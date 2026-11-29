@@ -52,7 +52,7 @@ What the engine does, and what `mm-audio` does:
 |--------|------|
 | Wave device: AudioMan mixer at 22050 Hz **mono** 16-bit (`APPB::_FInitSound(kwav22M16)`), 12 voices | Waves mixed in mono (stereo sounds mixed down), both output channels the same, at the output rate (44.1/48 kHz). No voice limit. |
 | Per-sound volume `vlm`, 0x10000 = full, linear (`LuVolScale`, `AMQUE::_Queue`). `LuVolScale` is an unsigned multiply saturating at full scale: a `vlm` above 0x10000 plays at full volume, and so does a negative one (cast to unsigned) | Linear, `cue.volume = vlm / 65536`, 1.0 for a `vlm` above full or negative (`mm_movie::play::sound::vlm_gain`); `Timeline::new` clamps any cue volume to 0–1. |
-| Mixing in 16-bit with saturation | Summed in `f32`, saturated at full scale. |
+| Mixing in 16-bit with saturation, then the mixer's volume (`SetMixerVolume`: the master volume, which the end fade lowers) | Summed in `f32`, saturated at full scale, then scaled by the master volume; the MIDI device's output (its own volume) is added and the sum saturated again. |
 | Sample-accurate seamless loops (`AllocLoopFilter`) | Loops wrap at the decoded length, the resampler reading across the seam. |
 | Start offset (`SetTimePos(dtsStart)`) | `cue.offset_ms`. |
 | Channels (`sqn`), replacement, queueing, "no sound", stops at scene changes and at the end, MIDI no-restart | Already in `mm_movie::Player`'s cues and stops (`MSQ`, `MSND::Play`, `SNDM`). |

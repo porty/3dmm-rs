@@ -164,3 +164,19 @@ fn engine_rules() {
     assert!((peak(2400.0, 2600.0) - 0.4 * 11.0 / 12.0).abs() < 0.01);
     assert_eq!(peak(2600.0, 5400.0), 0.0);
 }
+
+#[test]
+fn saturates_before_the_master_volume() {
+    // A pile-up during the end fade: the wave device saturates its mix, then applies the
+    // master volume, so the peak is the fade's level, not full scale.
+    let b = tone(22050, 660, 300.0, 0.6);
+    let cues: Vec<Cue> = (0..6).map(|k| cue(k, 0.0, 300.0, &b)).collect();
+    let fade = Fade {
+        start_ms: 0.0,
+        duration_ms: 3000.0,
+    };
+    let tl = Arc::new(Timeline::new(cues, Some(fade), 3000.0));
+    let s = Mixer::new(tl.clone(), 44100, None).render_range(0.0, 240.0);
+    let peak = s.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!((peak - 11.0 / 12.0).abs() < 1e-3, "{peak}");
+}

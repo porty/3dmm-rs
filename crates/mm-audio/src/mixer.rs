@@ -7,8 +7,10 @@
 //! is continuous from a starting frame, and starting anywhere else catches the streams
 //! up as Kauai does when a stream resumes (no notes restruck; see [`crate::synth`]).
 //!
-//! The mix is mono for waves (AudioMan mixed to 22050 Hz mono), with the MIDI
-//! synthesizer's stereo on top, and saturates at full scale as the 16-bit mixer did.
+//! The mix is mono for waves (AudioMan mixed to 22050 Hz mono), saturated at full scale
+//! as the 16-bit mixer did and then scaled by the master volume (the wave device's
+//! volume), with the MIDI synthesizer's stereo on top at its own device volume; the sum
+//! saturates again at the output.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -123,7 +125,14 @@ impl Mixer {
             let len = (frames - done).min(BLOCK);
             let a = n0 + done as u64;
             let block = &mut out[2 * done..2 * (done + len)];
-            self.mix_waves(a, block, &gain);
+            self.mix_waves(a, block);
+            // The wave device saturates its mix, then applies its volume (the master
+            // volume, `SetMixerVolume`); the MIDI device has its own volume.
+            for (k, f) in block.chunks_exact_mut(2).enumerate() {
+                let v = f[0].clamp(-1.0, 1.0) * gain(a + k as u64);
+                f[0] = v;
+                f[1] = v;
+            }
             if let Some(m) = self.midi.as_mut() {
                 m.render(&tl, a, block, !first, &gain);
             }
@@ -136,16 +145,14 @@ impl Mixer {
         self.next = Some(n0 + frames as u64);
     }
 
-    fn mix_waves(&self, a: u64, block: &mut [f32], gain: &dyn Fn(u64) -> f32) {
+    /// Add the waves heard in frames `a..` to `block` (mono, in both channels), at their
+    /// cue volumes.
+    fn mix_waves(&self, a: u64, block: &mut [f32]) {
         let len = (block.len() / 2) as u64;
         let b = a + len;
         let rate = f64::from(self.rate);
         // Cues starting before b, scanned back while some may still be playing at a.
         let hi = self.waves.partition_point(|w| w.1 < b);
-        let mut g = [0f32; BLOCK];
-        for (k, v) in g.iter_mut().enumerate().take(len as usize) {
-            *v = gain(a + k as u64);
-        }
         for j in (0..hi).rev() {
             if self.max_end[j] <= a {
                 break;
@@ -176,7 +183,6 @@ impl Mixer {
                 }
                 let v = kernel.sample(&p.samples, x, c.looping) * c.volume;
                 let k = (n - a) as usize;
-                let v = v * g[k];
                 block[2 * k] += v;
                 block[2 * k + 1] += v;
             }
