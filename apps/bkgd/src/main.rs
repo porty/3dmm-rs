@@ -12,6 +12,18 @@ use mm_image::{ImageChunk, Palette, RgbaImage, decode_chunk, is_image_tag, png};
 
 type Res<T> = Result<T, String>;
 
+/// `println!` that exits quietly when stdout is closed (e.g. piped to `head`).
+macro_rules! out {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        if let Err(e) = writeln!(std::io::stdout().lock(), $($t)*) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                std::process::exit(0);
+            }
+        }
+    }};
+}
+
 #[derive(Parser)]
 #[command(
     name = "mmbkgd",
@@ -223,22 +235,22 @@ fn run(cli: Cli) -> Res<()> {
     match cli.cmd {
         Cmd::List { file } => {
             let f = open(&bkgd_path(&file.file)?)?;
-            println!("{:>10}  {:>4}  NAME", "CNO", "CAMS");
+            out!("{:>10}  {:>4}  NAME", "CNO", "CAMS");
             for b in mm_bkgd::list(&f) {
-                println!("{:>#10x}  {:>4}  {}", b.cno.0, b.cameras, b.name);
+                out!("{:>#10x}  {:>4}  {}", b.cno.0, b.cameras, b.name);
             }
         }
         Cmd::Info { background, file } => {
             let f = open(&bkgd_path(&file.file)?)?;
             let b = find_background(&f, &background)?;
-            println!("{} ({})", b.name, b.id);
-            println!(
+            out!("{} ({})", b.name, b.id);
+            out!(
                 "palette: {} entries from index {}",
                 b.palette.as_ref().map_or(0, |p| p.entries.len()),
                 b.header.index_base
             );
             if let Some(s) = &b.sound {
-                println!(
+                out!(
                     "sound: {} {} (sid {}), volume {:#x}, loop {}",
                     s.sound.ctg,
                     s.sound.cno,
@@ -250,7 +262,7 @@ fn run(cli: Cli) -> Res<()> {
             for (i, l) in b.lights.iter().enumerate() {
                 let p = l.matrix.translation().to_f32();
                 let d = l.direction();
-                println!(
+                out!(
                     "light {i}: {:?}{} intensity {:.3} at ({:.1}, {:.1}, {:.1}) dir ({:.2}, {:.2}, {:.2})",
                     l.kind(),
                     if l.view_space() { " (view)" } else { "" },
@@ -267,7 +279,7 @@ fn run(cli: Cli) -> Res<()> {
                 let r = &c.record;
                 let p = r.position();
                 let d = r.forward();
-                println!(
+                out!(
                     "cam {i:>2} {}: pos ({:.1}, {:.1}, {:.1}) look ({:.2}, {:.2}, {:.2}) fov {:.1}° near {} far {} places {}",
                     c.id,
                     p.x,
