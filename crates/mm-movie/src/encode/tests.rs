@@ -580,6 +580,55 @@ fn write_movie(m: &MovieFile) -> Result<Vec<u8>> {
     doc.to_bytes()
 }
 
+/// Font arguments are stored in the `AG`'s byte order (a Mac file's are big-endian) and
+/// read back in it.
+#[test]
+fn font_arguments_follow_the_byte_order() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let rec = RichTextRecord {
+            order,
+            font_osk: OSK_WIN,
+            default_width: 100,
+            default_size: 12,
+            background: 0,
+            default_font: Stn {
+                osk: Osk::SbWin,
+                text: "Comic Sans MS".into(),
+            },
+            text_osk: OSK_WIN,
+            text: "hi".into(),
+            props_osk: OSK_WIN,
+            props: Vec::new(),
+            args: Some(rtxt::PropArgs {
+                osk: OSK_WIN,
+                entries: vec![Some(PropArg::Font(FontArg {
+                    cact: u32::from(rtxt::SPRM_FONT) << 24 | 1,
+                    onn: 0x0102_0304,
+                    osk: 0x0506,
+                    name: Stn {
+                        osk: Osk::SbWin,
+                        text: "Arial".into(),
+                    },
+                }))],
+                layout: Layout::Index,
+            }),
+        };
+        let c = rec.encode().unwrap();
+        let agpa = c.agpa.as_deref().unwrap();
+        let want: &[u8] = match order {
+            ByteOrder::Little => &[4, 3, 2, 1, 6, 5],
+            ByteOrder::Big => &[1, 2, 3, 4, 5, 6],
+        };
+        assert!(agpa.windows(6).any(|w| w == want), "{order:?}: {agpa:02x?}");
+        let back = RichTextRecord::parse(&c.rtxt, &c.text, &c.glmp, Some(agpa)).unwrap();
+        assert_eq!(back, rec, "{order:?}");
+        assert!(matches!(
+            &back.args.as_ref().unwrap().entries[0],
+            Some(PropArg::Font(f)) if f.onn == 0x0102_0304 && f.osk == 0x0506
+        ));
+    }
+}
+
 #[test]
 fn small_structures_match_their_layouts() {
     let fmt = Format::RETAIL;

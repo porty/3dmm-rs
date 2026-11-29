@@ -112,11 +112,14 @@ impl PropArg {
             PropArg::Raw { cact, .. } => *cact,
         }
     }
-    fn data(&self) -> Result<Vec<u8>> {
+    /// The entry's variable part in `order` (`onn` and `osk` are stored in the group's
+    /// byte order, as the `AG` was written on the machine that made it).
+    fn data(&self, order: ByteOrder) -> Result<Vec<u8>> {
         match self {
             PropArg::Font(f) => {
-                let mut v = f.onn.to_le_bytes().to_vec();
-                v.extend(f.osk.to_le_bytes());
+                let mut w = ByteWriter::new(order);
+                w.i32(f.onn).u16(f.osk);
+                let mut v = w.into_vec();
                 v.extend(stn::encode_stn_osk(&f.name.text, f.name.osk)?);
                 Ok(v)
             }
@@ -220,9 +223,10 @@ fn encode_text(osk_raw: u16, s: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn parse_font_arg(cact: u32, var: &[u8]) -> Option<FontArg> {
-    let onn = i32::from_le_bytes(var.get(..4)?.try_into().ok()?);
-    let osk = u16::from_le_bytes(var.get(4..6)?.try_into().ok()?);
+fn parse_font_arg(cact: u32, var: &[u8], order: ByteOrder) -> Option<FontArg> {
+    let mut r = ByteReader::new(var.get(..6)?, order);
+    let onn = r.i32().ok()?;
+    let osk = r.u16().ok()?;
     let (name, used) = stn::decode_stn(var.get(6..)?).ok()?;
     let f = FontArg {
         cact,
@@ -231,7 +235,7 @@ fn parse_font_arg(cact: u32, var: &[u8]) -> Option<FontArg> {
         name,
     };
     // Only accept it if it writes back the same (no trailing bytes, canonical STN).
-    (used == var.len() - 6 && PropArg::Font(f.clone()).data().ok()? == var).then_some(f)
+    (used == var.len() - 6 && PropArg::Font(f.clone()).data(order).ok()? == var).then_some(f)
 }
 
 impl RichTextRecord {
@@ -277,7 +281,7 @@ impl RichTextRecord {
                 for e in ag.iter() {
                     entries.push(e.map(|e| {
                         let cact = ByteReader::new(e.fixed, ag.order).u32().unwrap_or(0);
-                        match parse_font_arg(cact, e.var) {
+                        match parse_font_arg(cact, e.var, ag.order) {
                             Some(f) if (cact >> 24) as u8 == SPRM_FONT => PropArg::Font(f),
                             _ => PropArg::Raw {
                                 cact,
@@ -503,7 +507,11 @@ fn write_ag(order: ByteOrder, a: &PropArgs) -> Result<Vec<u8>> {
     let datas: Vec<Option<(u32, Vec<u8>)>> = a
         .entries
         .iter()
-        .map(|e| e.as_ref().map(|p| Ok((p.cact(), p.data()?))).transpose())
+        .map(|e| {
+            e.as_ref()
+                .map(|p| Ok((p.cact(), p.data(order)?)))
+                .transpose()
+        })
         .collect::<Result<_>>()?;
     let order_v: Vec<usize> = match &a.layout {
         Layout::Index => (0..n).filter(|&i| datas[i].is_some()).collect(),
