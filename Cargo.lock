@@ -1953,6 +1953,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-movie-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mm-content",
+ "mm-image",
+ "mm-movie",
+ "serde_json",
+]
+
+[[package]]
 name = "mm-render"
 version = "0.1.0"
 dependencies = [

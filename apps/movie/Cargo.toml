@@ -1,0 +1,22 @@
+[package]
+name = "mm-movie-cli"
+description = "mmmovie: inspect, dump and render 3D Movie Maker movies (.3mm) to PNG frames or video"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "mmmovie"
+path = "src/main.rs"
+
+[dependencies]
+mm-image = { path = "../../crates/mm-image", features = ["png"] }
+mm-content = { path = "../../crates/mm-content" }
+mm-movie = { path = "../../crates/mm-movie" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
