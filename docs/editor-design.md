@@ -1,7 +1,8 @@
 # Movie editor design (phase 3)
 
-Status: design. M0 (encoders and fixed point) and M1 (`mm-edit`: `MovieDoc`, retail-order
-saving, semantic diff; see [edit.md](edit.md)) are done (§11); the rest is not implemented yet.
+Status: design. M0 (encoders and fixed point), M1 (`mm-edit`: `MovieDoc`, retail-order
+saving, semantic diff) and M2 (commands and undo, scene operations, thumbnails, `mmedit`)
+are done (§11; see [edit.md](edit.md)); the rest is not implemented yet.
 
 Phase 3 is a minimal movie editor whose saved `.3mm` files open, play and keep editing in the
 retail 3D Movie Maker 1.0. The **hard rule**, the same one the 3DMMForever fork keeps
@@ -298,10 +299,12 @@ The undo design follows retail's: **mementos of the affected unit**, swapped in 
 | Imported sound | (none; retail garbage-collects on close) | the `UserSound`; the chunk is kept until save-time GC |
 
 Each entry records the `Cursor` (`MUNB::_iscen`/`_nfrm`), so undo jumps back to where the edit
-happened. The history is bounded (default 100 entries, or 64 MB of mementos) and survives Save.
-That differs from retail, which clears it, but it is harmless. Live gestures (dragging,
-recording) change a scratch copy and commit **one** command when the mouse is released, as
-`AUND` does for the recording tools.
+happened. The history is bounded (default 100 entries, or 64 MB of mementos) and survives Save
+(saving serialises the document without changing it). That differs from retail, which clears
+it, but it is harmless. As built (M2), a command takes its snapshots through an `Edit` handle
+and undo swaps them back, so `apply` returns only the `Effect`; see [edit.md](edit.md). Live
+gestures (dragging, recording) change a scratch copy and commit **one** command when the mouse
+is released, as `AUND` does for the recording tools.
 
 Actor commands run `actor_edit` as retail does. `ActorEdit::at(&actor, frame, &template)` runs
 the actor to the frame (`ACTR::FGotoFrame`), the port of the `ACTR` method changes events and
@@ -495,7 +498,7 @@ Each one is sized for one agent, testable on its own, and merged with its tests 
 |---|---|---|
 | M0 ✓ | `mm-movie` encoders for every movie structure, plus a fixed-point `BR_LENGTH3`/`BrsDiv` port as needed | Codec symmetry tests (§8.1) pass on all 24 samples; the fuzz target is added. **Done 2026-11-29**: `mm_movie::encode` (every decoded chunk byte-identical except `TAG.pcrf`, `AEVADD` padding, GG padding and one stale 3-D text `cno`; `RichTextRecord` for exact rich text), `mm_math::brfixed`, `tests/codec_symmetry.rs`, fuzz target `codec`; see [formats/movie.md](formats/movie.md#encoding). |
 | M1 ✓ | `mm-edit` skeleton: `MovieDoc` open/save, lazy scenes, retail-order rewrite, GC, `semantic_diff`, `mmmovie diff` | §8.2 byte-identical untouched saves; §8.3 forced-rewrite saves equal in `semantic_diff` and `Player` output. **Done 2026-11-30**: all 24 samples save untouched byte for byte; with every scene rewritten they decode the same and all 16 926 pictures play identically; rewriting the scene each of the 21 Studio-saved samples wrote last reproduces retail's chunk numbers, graph and index creation order exactly. Stale user-sound tags are resolved on open (`MVIE::FResolveSndTag`; 4 in `THEBOOK.3MM`). See [edit.md](edit.md). |
-| M2 | Commands + undo framework; scene ops (new movie, add/delete/reorder scene, background with default sound, camera change, transition, pause, extend/chop); THUM generation; `mmedit` script CLI | Scripted movies reopen and play; undo/redo property test; the McZee's Cut CI plays a 3-scene fixture. |
+| M2 ✓ | Commands + undo framework; scene ops (new movie, add/delete/reorder scene, background with default sound, camera change, transition, pause, extend/chop); THUM generation; `mmedit` script CLI | Scripted movies reopen and play; undo/redo property test; the McZee's Cut CI plays a 3-scene fixture. **Done 2026-11-30**: `Editor`/`Command`/`SceneCommand` with snapshot undo that restores the saved bytes exactly (property test with random sequences; every sample edited, undone and redone); the scene operations ported from the `Core` functions, plus copying a scene; `MovieDoc::new`; thumbnails drawn as `_UpdateThumbnail` + GDI's `StretchBlt` (13 of the samples' 132 identical byte for byte, 71.5% of pixels); `mmedit` (`apps/edit`) with one-shot commands and scripts. Chopping actors waits for M3; the McZee's Cut CI run is still to do. See [edit.md](edit.md). |
 | M3 | `actor_edit` port: insert/merge/fill helpers, `FAddOnStageCore`, action, costume, rotate, size, pull, normalize, freeze, remove, delete; roll call | Operation goldens (§8.4), first checked against the original engine in McZee's Cut; invariants hold. |
 | M4 | Path recording: `FBeginRecord`/`FRecordMove`/`FEndRecord` (replace mode), the click-point driver, `FMoveRoute` | A recorded actor walks in our Player and in the original engine with matching captures. |
 | M5 | Sounds: scene `SSE`, actor `AEVSND` incl. motion-matched, WAV import (resample → PCM `WAVE`), `MSND` chids, sound GC | Imported sounds play in our Player; a fixture plays in the original engine. |

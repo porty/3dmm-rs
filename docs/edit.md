@@ -1,10 +1,12 @@
 # Movie editing: `mm-edit`
 
 `mm-edit` holds a movie being edited and saves it the way 3D Movie Maker 1.0 saves. It is
-milestone M1 of the [editor design](editor-design.md): the working document, the
-retail-order rewrite and the semantic diff. Commands, undo and the editing operations come
-with M2 and later. The crate does no I/O and builds for wasm32. Source references are to
-`Microsoft-3D-Movie-Maker/` (`SRC/ENGINE`, `kauai/SRC`).
+milestones M1 and M2 of the [editor design](editor-design.md): the working document, the
+retail-order rewrite and the semantic diff (M1); commands with multi-level undo, the scene
+operations, thumbnails drawn as retail draws them, and the `mmedit` command line (M2).
+Actor, sound and text-box editing come with M3 and later. The crate does no I/O and builds
+for wasm32 (the thumbnails need its `render` feature). Source references are to
+`Microsoft-3D-Movie-Maker/` (`SRC/ENGINE`, `SRC/STUDIO`, `kauai/SRC`).
 
 ## The document
 
@@ -143,6 +145,104 @@ mmmovie diff a.3mm b.3mm          # one line per difference; exit status 1 if an
 mmmovie diff a.3mm b.3mm --play   # also play both (needs content) and compare every picture
 ```
 
+
+## Scene operations
+
+The operations are ports of the `Core` functions of `MOVIE.CPP` and `SCENE.CPP`, as
+methods of `MovieDoc` and `SceneDoc` (`ops.rs`). Frame operations take the frame the user
+is at, retail's `_nfrmCur`: new frame events go after the events already at that frame
+(`SCEN::_FAddSev` inserts at `_isevFrmLim`).
+
+| Operation | Original | What it does |
+|---|---|---|
+| `MovieDoc::new(title)` | `MVIE::_FMakeCrfValid` | The working file of a new movie: `MVIE` (an `MFP` 2/2, the only loner), an empty roll call `GST` (chid 0), the source list `GST` (chid 1) with `"3D Movie Maker/3DMovie"` sid 2. Dirty, so the first save writes new `GST`s (2 and 3), as retail's does. |
+| `add_scene(at, bkgd)` | `FAddScen`, `FNewScenInsCore`, `FInsScenCore`, `SCEN::FSetBkgdCore` | A new scene (`PscenNew`: frames 1..=1, dissolve) at `at`, named after the background, with the background as its only start event and the background's default sound (`BDS`: volume, loop, the `MSND`'s `sty`) at frame 1. |
+| `change_camera(i, frame, icam)` | `SCEN::FChangeCamCore` | Stores nothing when `icam` is already in effect; replaces a change at the same frame, or removes it when it goes back to the previous view; a later change to the same view becomes redundant and is removed. A new scene starts with camera 0 and no event. |
+| `set_background(i, bkgd, frame)` | `FSetBkgdCore` | Replaces the background, takes its name, **drops every frame event** and adds the default sound at `frame`. |
+| `set_transition`, `set_scene_name` | `SetTransitionCore`, `SetNameCore` | |
+| `set_pause(i, frame, wait)` | `FPauseCore` | Sets, replaces or (`Wait::None`) removes the pause at `frame`. The Studio offers "until click" and "until the sounds end". |
+| `extend_scene(i, frame)` | `SCEN::FGotoFrm` | Past the last frame: the scene ends there. Before the first: the first frame moves back and takes its camera change with it (`_MoveBackFirstFrame`). |
+| `chop` / `chop_back(i, frame)` | `FChopCore`, `FChopBackCore` | The scene ends (starts) at `frame`; frame events after (before) it go, except that chopping back keeps the latest camera change, moved to `frame`; text boxes that start after (end before) the cut go, the others last to the end (start at the cut). Refused while an actor lives across the cut: `ACTR::DeleteFwdCore` comes with the actor port (M3). |
+| `insert_scene`, `remove_scene(at)` | `FInsScenCore`, `FRemScenCore` | Later scenes move; the scene's actors are counted in (out of) the roll call (`FAddActrsToRollCall`, `RemActrsFromRollCall`). Entries left at `cactRef` 0 are dropped when saving. |
+| `duplicate_scene(i, at)` | | A copy (`origin` none), its actors counted again. Retail has no such command. |
+| `move_scene(from, to)` | the scene sorter, `FSetCmvi` | Only the chids change: the scenes stay stored. |
+
+`BackgroundInfo::from_library` / `find` (by name or chunk number) read a background's
+name, camera count and default sound from the content.
+
+**Saving a changed scene list.** The loaded `SCEN`s get the chids of their new positions
+(`_MoveChids`, `ChangeChid`), and removed scenes are deleted (`DeleteChild`) before any
+scene is written, as retail does at the time of the edit, so their chunk numbers are free
+for the scenes written next. New and copied scenes are written in their `FAutoSave`
+cycle like any dirty scene. Chunks an open scene uses from outside its own `SCEN` (a
+copy's kept thumbnail, embedded template or unknown children) are held as loners until
+every scene is written, then get their own flags back.
+
+## Commands and undo
+
+`history.rs` adds retail's undo design with more levels. `Editor` holds the document, a
+`Cursor` (scene and frame, `MUNB::_iscen`/`_nfrm`) and the history. A `Command` changes the
+document through an `Edit`, which snapshots what is touched first:
+
+- a scene: its whole `SceneSlot`, once per command (`AUND`/`SUNC`-style: a stored scene
+  is only a chunk reference, an open one a `SceneDoc`);
+- the scene list: the position and slot of an insert or removal, or the move (`MUNS`);
+- the movie-level parts: title, roll call, sources, `arid_lim`.
+
+Undo applies the snapshots in reverse order and keeps what they replaced, which is the
+redo; so undo and redo are exact, down to the saved bytes. Undo goes back to the cursor of
+the edit. A failing command is rolled back and records nothing. The history keeps 100
+steps and at most 64 MB of snapshots (`set_limits`). Saving doesn't change the document
+(`to_bytes`), so the history survives it; `mark_saved` and `is_modified` track the saved
+state. Retail keeps one level and clears it on Save.
+
+`SceneCommand` has the M2 operations: `Add` (with the starting camera, as the splot
+machine does `FAddScen` + `FChangeCam`), `Remove`, `Duplicate`, `Move`,
+`SetBackground`, `Camera`, `Transition`, `Pause`, `Extend`, `Chop`, `ChopBack`, `Rename`
+and `Title`. `check_camera` refuses a camera the background doesn't have (`FChangeCam`
+builds the `CAM` child's tag).
+
+## Thumbnails
+
+`thumb.rs` (feature `render`) draws a scene's thumbnail as `SCEN::_UpdateThumbnail` does
+whenever it writes a scene of a changed movie: the scene's first frame at 544 × 306 in the
+screen palette (the studio palette with the background's `GLCR`), reduced to 144 × 81 by
+`GNV::CopyPixels` into an offscreen whose colours are the studio palette
+(`MVIE::PglclrThumbPalette`). That is a GDI `StretchBlt` in `COLORONCOLOR` mode between two
+8-bit DIBs with different colour tables: it keeps the source pixel under the centre of
+each thumbnail pixel and matches its colour to the nearest studio colour (an exact colour
+to its first index). The `MBMP` has 250 as its transparent index (`kbTransparent`).
+
+The frame is drawn by `mm_movie::render::FrameRenderer` (faithful) from the saved form of
+the document. `redraw_thumbnails(doc, lib)` returns a copy whose dirty scenes have fresh
+thumbnails; clean scenes keep theirs. Comparing with the 132 thumbnails stored in the 24
+samples: the centre sampling scores best of all phases, and squared RGB distance best of
+the metrics tried; 13 thumbnails are identical, `MBMP` byte for byte, and 71.5% of all
+pixels are. The others differ where our frame differs from BRender's or GDI's text, or
+where the stored thumbnail is older than the scene.
+
+## `mmedit`
+
+```
+mmedit new street.3mm --title Street --bkgd "MY-Street Background" --cam 2
+mmedit scene street.3mm add --bkgd "HH-Interior Background" --at 0
+mmedit scene street.3mm extend 1 30          # scenes are numbered from 0
+mmedit scene street.3mm cam 1 3 --frame 10
+mmedit scene street.3mm pause 1 20 click     # click | sound | none
+mmedit scene street.3mm transition 0 fade-black
+mmedit scene street.3mm dup 0 -o copy.3mm    # also: del, move, set-bkgd, chop, chop-back, rename
+mmedit title street.3mm "A Street"
+mmedit run script.txt                        # new/open, scene ..., title, undo/redo [N], save, info
+mmedit info street.3mm [--json]
+mmedit check street.3mm                      # play to the end: pictures, warnings, digest
+mmedit thumbs street.3mm thumbs/ [--redraw]  # the thumbnails as PNG
+```
+
+Backgrounds are found by their `BKGD` name in the content or by chunk number. Each save
+redraws the thumbnails of the changed scenes when the content is available, checks that
+the file reads back, and writes through a temporary file. A script has one command per
+line, `#` comments and `"quoted words"`; errors name the line.
+
 ## Verification
 
 `cargo test -p mm-edit` runs the tests below. The sample tests need `MM_MOVIES_DIR`,
@@ -168,13 +268,22 @@ In the matching files, the only bytes that differ are the garbage the encoders w
 zero (`TAG.pcrf` in `ACTF`, `MACTR`, `AEVCOST`, `AEVSND` and `SSE` tags, and the `AEVADD`
 padding). That puts them in the `ACTR`, `GGAE`, `GGFR` and roll-call `GST` chunks.
 
+M2 adds these tests:
+
+| Test | Checks |
+|---|---|
+| `tests/ops.rs` (no files) | Each operation against the retail logic it ports (camera, pause, extend, chop with text boxes, roll call). Every command undone and redone gives the same saved bytes and cursor; a failing command changes nothing; new movies and scenes have retail's chunk graph. A property test runs random command sequences with undos and redos on the synthetic movie: the invariants hold after every step, every save decodes without warnings and reopens to the same bytes, and undoing everything gives back the file as loaded. |
+| `tests/scene_samples.rs` | On all 24 samples: a sequence of scene edits (transition, camera, pause, extend, copy, move, rename, title, delete), each undone and redone by bytes; the result decodes, reopens and saves unchanged, plays with no new warnings, and plays identically after every scene is rewritten again; undoing everything gives back the original file. For the 136 sample scenes with a background in the content, a new scene from the same background has the same name (132; the others were renamed), the same `SCEN` children, and the same default sound event where the scene still has it. |
+| `tests/thumbnails.rs` | The thumbnail comparison above, and thumbnails drawn on save. |
+| `apps/edit/tests/cli.rs` | A script making a three-scene movie: the file decodes, plays without warnings, is the same when made again, and equals (`semantic_diff`) the movie made by the same edits as one-shot commands. Bad edits leave the file alone. |
+
 A synthetic movie built with the encoders (`tests/common`) checks the details without
 sample files: the cno of each new chunk, the creation-order tail of the index, kept unknown
 children, `GGAE` data order and stored rich text, MTRL garbage collection, roll-call
 cleaning, the sound purge, title-only saves, and that rewriting the last scene twice is a
 fixed point.
 
-## Limits of M1
+## Limits
 
 - Retail's real numbering depends on the order in which the user visited the scenes.
   Retail also rewrites the scene open at Save even when it is unchanged. The model here is
@@ -183,7 +292,15 @@ fixed point.
   dirty (`_FComputeLifetime`, which also rewrites every event's `nfrm`). That arrives with
   the actor edits in M3. An old 40-byte `ACTF` would be written with `knfrmInvalid`. None of
   the samples has one.
-- A dirty scene's thumbnail is the stored one. Redrawing it (`_UpdateThumbnail`) is M2.
+- Thumbnails are redrawn only by `thumb::redraw_thumbnails` (with the content); without
+  it a dirty scene keeps its stored thumbnail, and a new scene has none.
+- Retail writes a new scene at once (`FInsScenCore` calls `SCEN::FWrite`) and again when
+  the user leaves it, so its chunk numbers depend on the session; here it is written once,
+  in its save cycle.
+- `MVIE::FAddScen` reuses the current scene instead of adding one when it is empty
+  (`FIsEmpty`); `add_scene` always adds.
+- Chopping a scene with actors across the cut, actors' `nfrm`s and roll-call names wait for
+  the actor port (M3).
 - The source list is the file's own. Retail writes the session's merged list
   (`TAGM::PgstSource`).
 - Only little-endian (Windows) output, as everywhere in the editor.
