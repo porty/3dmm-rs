@@ -558,6 +558,22 @@ pub struct SceneFile {
 }
 
 impl SceneFile {
+    /// Decode one scene, the `SCEN` chunk `cno` at child id `chid` of the movie, as
+    /// [`MovieFile::parse`] decodes each scene (`SCEN::PscenRead`). Returns the warnings
+    /// about parts that were skipped or repaired. Used to decode scenes on demand.
+    pub fn parse(
+        file: &ChunkyFile,
+        chid: u32,
+        cno: ChunkNumber,
+    ) -> Result<(SceneFile, Vec<Warning>)> {
+        let mut d = Decoder {
+            file,
+            warnings: Vec::new(),
+        };
+        let s = d.scene(chid, cno)?;
+        Ok((s, d.warnings))
+    }
+
     /// Number of frames (`nfrmLast - nfrmFirst + 1`).
     pub fn frame_count(&self) -> i64 {
         i64::from(self.last_frame) - i64::from(self.first_frame) + 1
