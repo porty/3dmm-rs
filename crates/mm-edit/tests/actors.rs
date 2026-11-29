@@ -343,6 +343,19 @@ fn actor_operations_undo_save_and_play() {
     assert_eq!(ed.doc().roll_call_entry(prop_arid).unwrap().ref_count, 2);
     plays_clean(&lib, &bytes(ed.doc()));
 
+    // Chopping the scene cuts the prop's path (SCEN::FChopCore).
+    run(
+        &mut ed,
+        &mut ActorCommand::new(&env, 0, 30, ActorOp::Chop),
+        "chop",
+    );
+    let s = ed.doc().scene(0).unwrap();
+    assert_eq!(s.last_frame, 30);
+    let p = &s.actors[s.actor_index(prop_arid).unwrap()].actor;
+    assert_eq!(p.last_frame, Some(30));
+    assert!(p.events.iter().all(|e| e.frame <= 30));
+    plays_clean(&lib, &bytes(ed.doc()));
+
     // Failing operations change nothing.
     let before = bytes(ed.doc());
     for op in [

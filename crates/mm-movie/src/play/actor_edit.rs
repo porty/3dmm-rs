@@ -1489,6 +1489,12 @@ impl ActorPlay {
         }
     }
 
+    /// `DeleteFwdCore(fTrue)` as `SCEN::FChopCore` runs it on every actor: delete
+    /// everything after this frame. Returns whether anything of the actor is left.
+    pub fn chop(&mut self, sink: &mut dyn ActorSink) -> bool {
+        self.delete_fwd_core(true, None, sink)
+    }
+
     /// `_InitState`.
     fn init_state(&mut self) {
         self.hide();

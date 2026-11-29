@@ -234,6 +234,10 @@ pub enum ActorOp {
     Delete { arid: i32 },
     /// `MVIE::FNameActr`: rename the actor in the roll call.
     Rename { arid: i32, name: String },
+    /// `SCEN::FChopCore`: the scene ends at the frame; every actor loses what comes
+    /// after it (`ACTR::DeleteFwdCore(fTrue)`, actors left with nothing are removed),
+    /// then the text boxes and scene events are chopped ([`SceneDoc::chop`]).
+    Chop,
 }
 
 impl ActorOp {
@@ -254,13 +258,14 @@ impl ActorOp {
             ActorOp::DeleteForward { .. } => "Delete Path",
             ActorOp::Delete { .. } => "Delete Actor",
             ActorOp::Rename { .. } => "Rename Actor",
+            ActorOp::Chop => "Chop",
         }
     }
 
     /// The actor it changes (the new one's arid is only known afterwards).
     pub fn arid(&self) -> Option<i32> {
         match self {
-            ActorOp::Add { .. } => None,
+            ActorOp::Add { .. } | ActorOp::Chop => None,
             ActorOp::AddFromRollCall { arid, .. }
             | ActorOp::AddOnStage { arid, .. }
             | ActorOp::Action { arid, .. }
@@ -383,6 +388,30 @@ impl MovieDoc {
                 self.count_refs(&[*arid], -1);
                 self.dirty = true;
                 Ok(*arid)
+            }
+            ActorOp::Chop => {
+                let s = self.scene(scene).expect("opened above").clone();
+                let mut removed = Vec::new();
+                let mut kept = s.clone();
+                for (i, a) in s.actors.iter().enumerate() {
+                    let mut ap = play_at(env, self, a, i, frame, &mut sink)?;
+                    if ap.chop(&mut sink) && !ap.is_empty() {
+                        store(&mut ap, &mut kept.actors[i], &mut sink);
+                    } else {
+                        removed.push(i);
+                    }
+                }
+                for &i in removed.iter().rev() {
+                    kept.remove_actor(i);
+                }
+                let arids: Vec<i32> = removed.iter().map(|&i| s.actors[i].actor.arid).collect();
+                kept.chop(frame)?;
+                *self.open_scene(scene)? = kept;
+                self.count_refs(&arids, -1);
+                if !arids.is_empty() {
+                    self.dirty = true;
+                }
+                Ok(-1)
             }
             ActorOp::Rename { arid, name } => {
                 let e = self
@@ -554,7 +583,8 @@ pub struct ActorCommand<'e, 'l> {
     pub scene: usize,
     pub frame: i32,
     pub op: ActorOp,
-    /// The arid the last run changed (the new actor's for [`ActorOp::Add`]).
+    /// The arid the last run changed (the new actor's for [`ActorOp::Add`]; -1 for
+    /// [`ActorOp::Chop`]).
     pub arid: Option<i32>,
 }
 
@@ -584,9 +614,12 @@ impl Command for ActorCommand<'_, '_> {
             scene: Some(self.scene),
             frame: self.frame,
         };
-        Ok(Effect::Actor {
-            scene: self.scene,
-            arid,
+        Ok(match self.op {
+            ActorOp::Chop => Effect::Scene(self.scene),
+            _ => Effect::Actor {
+                scene: self.scene,
+                arid,
+            },
         })
     }
 }
