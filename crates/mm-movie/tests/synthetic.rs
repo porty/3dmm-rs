@@ -347,3 +347,27 @@ fn damaged_frame_ranges_are_repaired() {
     );
     assert_eq!(p.take(100).count(), 100);
 }
+
+#[test]
+fn oversized_render_settings_are_refused() {
+    use mm_movie::render::{FrameRenderer, RenderSettings};
+    let m = movie(&[scene(0, 3)], &[]);
+    let ok = RenderSettings {
+        scale: 5,
+        supersample: 3,
+        ..Default::default()
+    };
+    assert!(ok.validate().is_ok());
+    let mut r = FrameRenderer::new(m.clone(), ok).unwrap();
+    for bad in [(8, 4), (16, 8), (0, 1), (1, 0), (17, 1)] {
+        let s = RenderSettings {
+            scale: bad.0,
+            supersample: bad.1,
+            ..Default::default()
+        };
+        assert!(s.validate().is_err(), "{bad:?}");
+        assert!(FrameRenderer::new(m.clone(), s).is_err(), "{bad:?}");
+        assert!(r.set_settings(s).is_err(), "{bad:?}");
+        assert_eq!(r.settings(), ok);
+    }
+}

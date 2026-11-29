@@ -205,8 +205,10 @@ impl Player {
 
     fn apply_settings(&mut self) {
         let s = self.settings();
-        if let Some(ses) = self.session.as_mut() {
-            ses.set_settings(s);
+        if let Some(ses) = self.session.as_mut()
+            && let Err(e) = ses.set_settings(s)
+        {
+            self.status = e;
         }
         self.generation += 1;
     }
@@ -302,7 +304,10 @@ impl Player {
         match r {
             Ok(mut s) => {
                 // Settings may have changed while it loaded.
-                s.set_settings(self.settings());
+                if let Err(e) = s.set_settings(self.settings()) {
+                    self.status = e;
+                    return;
+                }
                 self.status = format!(
                     "{}: {} scenes, {} pictures, {}",
                     name,

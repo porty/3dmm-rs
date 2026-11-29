@@ -206,6 +206,7 @@ fn run(cli: Cli) -> Res<()> {
             Ok(())
         }
         Cmd::Render { args, output } => {
+            check_settings(&args)?;
             let lib = library(cli.content.as_deref())?;
             let movie = load_movie(&lib, &args.movie)?;
             output::render_cmd(movie, &args, &output)
@@ -222,6 +223,7 @@ fn run(cli: Cli) -> Res<()> {
             if !(1.0..=240.0).contains(&fps) {
                 return Err(format!("--fps {fps}: must be between 1 and 240"));
             }
+            check_settings(&args)?;
             let lib = library(cli.content.as_deref())?;
             let movie = load_movie(&lib, &args.movie)?;
             let v = media::VideoOptions {
@@ -234,6 +236,14 @@ fn run(cli: Cli) -> Res<()> {
             media::video_cmd(movie, &args, &output, &v)
         }
     }
+}
+
+/// Refuse a --scale x --ss combination the renderer cannot allocate (instead of black
+/// frames).
+fn check_settings(args: &RenderArgs) -> Res<()> {
+    output::settings(args)
+        .validate()
+        .map_err(|e| format!("--scale {} --ss {}: {e}", args.scale, args.supersample))
 }
 
 fn read_movie(path: &Path) -> Res<Vec<u8>> {

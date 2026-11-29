@@ -14,6 +14,7 @@ use std::sync::Arc;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use mm_chunky::{ChunkId, ChunkyFile};
 use mm_content::Tag;
+use mm_core::{Error, Result};
 use mm_image::{Palette, RgbaImage};
 use mm_render::{
     Backdrop, Camera, Clear, ColorMode, Light, Material, Mesh, Object, RenderOptions, Renderer,
@@ -51,6 +52,49 @@ pub struct RenderSettings {
     pub text: bool,
 }
 
+impl RenderSettings {
+    /// Largest output scale.
+    pub const MAX_SCALE: u32 = 16;
+    /// Largest supersampling factor.
+    pub const MAX_SUPERSAMPLE: u32 = 8;
+
+    /// The size of the 3-D render target: the output size times the supersampling.
+    pub fn target_size(&self) -> (u64, u64) {
+        let k = u64::from(self.scale) * u64::from(self.supersample);
+        (u64::from(STAGE.0) * k, u64::from(STAGE.1) * k)
+    }
+
+    /// Checks the scale and supersampling are in range and the render target fits in
+    /// [`mm_render::MAX_PIXELS`].
+    pub fn validate(&self) -> Result<()> {
+        if !(1..=Self::MAX_SCALE).contains(&self.scale) {
+            return Err(Error::invalid(format!(
+                "scale {} is not in 1..={}",
+                self.scale,
+                Self::MAX_SCALE
+            )));
+        }
+        if !(1..=Self::MAX_SUPERSAMPLE).contains(&self.supersample) {
+            return Err(Error::invalid(format!(
+                "supersample {} is not in 1..={}",
+                self.supersample,
+                Self::MAX_SUPERSAMPLE
+            )));
+        }
+        let (w, h) = self.target_size();
+        if w * h > mm_render::MAX_PIXELS as u64 {
+            return Err(Error::invalid(format!(
+                "scale {} x supersample {} needs a {w}x{h} render target, more than {} pixels; \
+                 lower one of them",
+                self.scale,
+                self.supersample,
+                mm_render::MAX_PIXELS
+            )));
+        }
+        Ok(())
+    }
+}
+
 impl Default for RenderSettings {
     fn default() -> Self {
         RenderSettings {
@@ -69,9 +113,27 @@ struct View {
     renderer: Renderer,
 }
 
-/// File identity for caches (chunk ids are per file).
-fn fkey(f: &Arc<ChunkyFile>) -> usize {
-    Arc::as_ptr(f) as *const () as usize
+/// Stable small ids for the files the caches key on (chunk ids are per file). Each file
+/// is kept alive by the registry, so its id cannot be handed to another file the way a
+/// bare pointer address could be after the file is freed.
+#[derive(Default)]
+struct FileIds {
+    /// By address; valid because `files` keeps every file alive.
+    by_ptr: HashMap<usize, usize>,
+    files: Vec<Arc<ChunkyFile>>,
+}
+
+impl FileIds {
+    fn id(&mut self, f: &Arc<ChunkyFile>) -> usize {
+        let addr = Arc::as_ptr(f) as usize;
+        if let Some(&i) = self.by_ptr.get(&addr) {
+            return i;
+        }
+        let i = self.files.len();
+        self.files.push(f.clone());
+        self.by_ptr.insert(addr, i);
+        i
+    }
 }
 
 /// Draws frames of one movie, caching backgrounds, meshes and materials.
@@ -79,6 +141,7 @@ pub struct FrameRenderer {
     movie: Arc<Movie>,
     settings: RenderSettings,
     views: HashMap<(Tag, i32), Option<View>>,
+    files: FileIds,
     meshes: HashMap<(usize, ChunkId), Mesh>,
     materials: HashMap<MatKey, Material>,
     default_material: Material,
@@ -103,23 +166,22 @@ impl std::fmt::Debug for FrameRenderer {
 }
 
 impl FrameRenderer {
-    /// A renderer for `movie`.
-    pub fn new(movie: Arc<Movie>, settings: RenderSettings) -> FrameRenderer {
-        FrameRenderer {
+    /// A renderer for `movie`. Fails if the settings do not
+    /// [validate](RenderSettings::validate) (e.g. a render target that would be too large).
+    pub fn new(movie: Arc<Movie>, settings: RenderSettings) -> Result<FrameRenderer> {
+        settings.validate()?;
+        Ok(FrameRenderer {
             movie,
-            settings: RenderSettings {
-                scale: settings.scale.clamp(1, 16),
-                supersample: settings.supersample.clamp(1, 8),
-                ..settings
-            },
+            settings,
             views: HashMap::new(),
+            files: FileIds::default(),
             meshes: HashMap::new(),
             materials: HashMap::new(),
             default_material: Material::brender_default(),
             font: FontRef::try_from_slice(INTER).ok(),
             layouts: LayoutCache::default(),
             errors: Vec::new(),
-        }
+        })
     }
 
     /// The settings.
@@ -127,16 +189,15 @@ impl FrameRenderer {
         self.settings
     }
 
-    /// Change mode/scale (clears per-mode caches).
-    pub fn set_settings(&mut self, s: RenderSettings) {
+    /// Change mode/scale (clears per-mode caches). Invalid settings are refused and the
+    /// old ones kept.
+    pub fn set_settings(&mut self, s: RenderSettings) -> Result<()> {
+        s.validate()?;
         if s.mode != self.settings.mode {
             self.views.clear();
         }
-        self.settings = RenderSettings {
-            scale: s.scale.clamp(1, 16),
-            supersample: s.supersample.clamp(1, 8),
-            ..s
-        };
+        self.settings = s;
+        Ok(())
     }
 
     /// Output size.
@@ -224,7 +285,7 @@ impl FrameRenderer {
             }
             PartMaterial::Generic(g) => (g.file.clone(), g.material.clone()),
         };
-        let k = MatKey::Mtrl(fkey(&file), m.cno.0);
+        let k = MatKey::Mtrl(self.files.id(&file), m.cno.0);
         if !self.materials.contains_key(&k) {
             let tex = match m.load_texture(&file) {
                 Ok(Some(t)) => match Texture::from_tmap(&t) {
@@ -268,8 +329,13 @@ impl FrameRenderer {
         };
         // Prepare meshes and materials.
         let mut items: Vec<(usize, ChunkId, mm_math::Mat34, Option<MatKey>)> = Vec::new();
-        for a in &f.actors {
-            let fk = fkey(&a.body.file);
+        // BRender's world draws the most recently shown actor first (`BrActorAdd` links
+        // at the head); parts come in the body's drawing order already. With `z <=
+        // zbuffer`, the order decides depth ties.
+        let mut actors: Vec<&crate::play::ActorFrame> = f.actors.iter().collect();
+        actors.sort_by_key(|a| std::cmp::Reverse(a.shown));
+        for a in actors {
+            let fk = self.files.id(&a.body.file);
             for p in &a.parts {
                 if let std::collections::hash_map::Entry::Vacant(e) =
                     self.meshes.entry((fk, p.model))
@@ -305,9 +371,16 @@ impl FrameRenderer {
                 })
                 .collect();
             let views = &mut self.views;
-            if let Some(Some(v)) = views.get(&(tag, camera))
-                && let Some(mut target) = Target::new(w * ss, h * ss, mode)
-            {
+            if let Some(Some(v)) = views.get(&(tag, camera)) {
+                let Some(mut target) = Target::new(w * ss, h * ss, mode) else {
+                    self.errors.push(format!(
+                        "{}x{} pixels (scale {}, supersample {ss}) is too large to render",
+                        w * ss,
+                        h * ss,
+                        self.settings.scale
+                    ));
+                    return img;
+                };
                 {
                     let scene = SceneDesc {
                         camera: v.camera,
@@ -360,7 +433,23 @@ impl FrameRenderer {
         let [l, t, r, b] = area;
         let clip = [(bl + 5) * s, (bt + 5) * s, (br - 5) * s, (bb - 5) * s];
         let lines = self.layouts.get(text, r - l);
-        let run_at = |cp: usize| text.runs.iter().find(|x| cp >= x.start && cp < x.end);
+        // Glyphs come in text order, so the run of the previous glyph (or the next one) is
+        // almost always the right one: start the search there.
+        let mut run_ix = 0usize;
+        let mut run_at = |cp: usize| {
+            let runs = &text.runs;
+            let hit = |x: &crate::text::TextRun| cp >= x.start && cp < x.end;
+            if let Some(x) = runs.get(run_ix).filter(|x| hit(x)) {
+                return Some(x);
+            }
+            if let Some(x) = runs.get(run_ix + 1).filter(|x| hit(x)) {
+                run_ix += 1;
+                return Some(x);
+            }
+            let i = runs.iter().position(hit)?;
+            run_ix = i;
+            Some(&runs[i])
+        };
         let sf = s as f32;
         for line in lines.iter() {
             let y_top = t.saturating_add(line.top).saturating_sub(scroll);

@@ -8,7 +8,7 @@ fn main() {
         Arc::new(mm_movie::Movie::load_bytes(&lib, std::fs::read(&args[1]).unwrap()).unwrap());
     let out = std::path::PathBuf::from(&args[2]);
     std::fs::create_dir_all(&out).unwrap();
-    let mut r = mm_movie::render::FrameRenderer::new(movie.clone(), Default::default());
+    let mut r = mm_movie::render::FrameRenderer::new(movie.clone(), Default::default()).unwrap();
     for spec in &args[3..] {
         let mut p = mm_movie::Player::new(movie.clone(), Default::default());
         let (fs, s, f) = if let Some(ms) = spec.strip_prefix('@') {

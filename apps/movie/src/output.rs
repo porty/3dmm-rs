@@ -192,7 +192,7 @@ pub fn play(
     sink: &mut dyn PictureSink,
     mut progress: impl FnMut(u64, u64),
 ) -> Res<PlayStats> {
-    let mut renderer = FrameRenderer::new(movie.clone(), settings);
+    let mut renderer = FrameRenderer::new(movie.clone(), settings).map_err(|e| e.to_string())?;
     let (w, h) = renderer.size();
     let mut player = Player::new(movie.clone(), plan.opts.clone());
     let first_state = &plan.all[plan.first];

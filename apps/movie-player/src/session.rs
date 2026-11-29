@@ -183,9 +183,11 @@ impl Session {
         let cur = player
             .next_frame()
             .ok_or_else(|| format!("{name}: the movie has no pictures"))?;
+        let renderer =
+            FrameRenderer::new(movie.clone(), settings).map_err(|e| format!("{name}: {e}"))?;
         let mut s = Session {
             name,
-            renderer: FrameRenderer::new(movie.clone(), settings),
+            renderer,
             movie,
             player,
             pics,
@@ -208,12 +210,13 @@ impl Session {
         if t.is_empty() { &self.name } else { t }
     }
 
-    pub fn set_settings(&mut self, s: RenderSettings) {
+    pub fn set_settings(&mut self, s: RenderSettings) -> Result<(), String> {
         if s != self.renderer.settings() {
-            self.renderer.set_settings(s);
+            self.renderer.set_settings(s).map_err(|e| e.to_string())?;
             self.cur_img = None;
             self.prev_img = None;
         }
+        Ok(())
     }
 
     /// Player warnings so far.
