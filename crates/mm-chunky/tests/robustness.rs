@@ -169,3 +169,75 @@ proptest! {
         }
     }
 }
+
+/// Build a version-2 file by hand: big index with four flag bytes instead
+/// of `grfcrp` and raw (pre-STN) chunk names.
+fn old_v2_file() -> Vec<u8> {
+    use mm_core::ByteWriter;
+    let order = ByteOrder::Little;
+    let packed = codec::compress(Format::Kcdc, &[9u8; 500]).unwrap();
+    let mut out = vec![0u8; 128];
+    let fp_a = out.len() as u32;
+    out.extend_from_slice(b"abc");
+    let fp_b = out.len() as u32;
+    out.extend_from_slice(&packed);
+    // entry: ctg, cno, fp, cb, ckid, ccrpRef, rti, 4 flag bytes
+    let mut fa = ByteWriter::new(order);
+    fa.u32(MVIE.0)
+        .u32(1)
+        .u32(fp_a)
+        .i32(3)
+        .i32(1)
+        .i32(0)
+        .i32(0)
+        .bytes(&[0, 1, 0, 0]);
+    let mut va = ByteWriter::new(order);
+    va.u32(SCEN.0).u32(2).u32(7).bytes(b"Old name");
+    let mut fb = ByteWriter::new(order);
+    fb.u32(SCEN.0)
+        .u32(2)
+        .u32(fp_b)
+        .i32(packed.len() as i32)
+        .i32(0)
+        .i32(1)
+        .i32(0)
+        .bytes(&[0, 0, 1, 0]);
+    let (fa, va, fb) = (fa.into_vec(), va.into_vec(), fb.into_vec());
+    let index = mm_chunky::group::write_gg(order, 0x0303, 32, &[(&fa, &va), (&fb, &[])]).unwrap();
+    let fp_index = out.len() as u32;
+    out.extend_from_slice(&index);
+    let end = out.len() as u32;
+    let mut h = ByteWriter::new(order);
+    h.bytes(b"CHN2")
+        .u32(ChunkTag::new(b"OLD!").0)
+        .u16(2)
+        .u16(1)
+        .bytes(&[1, 0])
+        .u16(0x0303);
+    h.u32(end)
+        .u32(fp_index)
+        .u32(index.len() as u32)
+        .u32(end)
+        .u32(0);
+    out[..h.len()].copy_from_slice(h.as_slice());
+    out
+}
+
+#[test]
+fn reads_pre_v4_layout() {
+    let f = ChunkyFile::from_bytes(old_v2_file()).unwrap();
+    assert_eq!(f.header().version, 2);
+    assert_eq!(f.header().index_format, IndexFormat::Big);
+    let a = f.get(MVIE, 1).unwrap();
+    assert!(a.flags.loner() && !a.flags.packed());
+    assert_eq!(a.name.as_deref(), Some("Old name"));
+    assert_eq!(a.kids[0].chid, ChildId(7));
+    let b = f.get(SCEN, 2).unwrap();
+    assert!(b.flags.packed());
+    assert_eq!(&*f.data(b).unwrap(), &[9u8; 500][..]);
+    assert!(f.validate().is_empty(), "{:?}", f.validate());
+    // and it converts to a current-format file
+    let g = ChunkyFile::from_bytes(ChunkyWriter::from_file(&f).unwrap().finish().unwrap()).unwrap();
+    assert_eq!(g.header().version, 5);
+    assert_eq!(g.get(MVIE, 1).unwrap().name.as_deref(), Some("Old name"));
+}
