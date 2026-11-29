@@ -8,8 +8,9 @@
 //!
 //! Where 3DMM's palette comes from (see `docs/formats/images.md`):
 //! * The studio loads the common palette, `GLCR` 0x20001 (`kidPalette`), compiled by
-//!   `SRC/STUDIO/STUDIO.CHT` from `SRC/STUDIO/BMP/SOCPAL.BMP`, and makes it the system
-//!   palette (`STUDIO.CPP`, `GPT::SetActiveColors`). [`Palette::studio`] embeds it.
+//!   `SRC/STUDIO/STUDIO.CHT` from `SRC/STUDIO/BMP/SOCPAL.BMP` (`STDIO::_FOpenStudio`), and
+//!   its script switches the screen to it with a palette transition. [`Palette::studio`]
+//!   embeds it.
 //! * Each background may carry a `GLCR` child (chid 0) holding colours for indices
 //!   `bIndexBase..` (`BKGDF.bIndexBase`, 10 in all shipped backgrounds, 236 entries).
 //!   `MVIE::DoTrans` copies it over the system palette when the scene's background comes
