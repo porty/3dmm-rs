@@ -141,9 +141,29 @@ pub struct Cel {
     pub parts: Vec<CelPart>,
 }
 
+/// Reject a group whose entries decode to more bytes than the chunk holds.
+///
+/// `Group::parse_gg` already refuses entries that share bytes, which bounds the decoded
+/// size by the chunk size; this keeps the guarantee local to the decoders below so that
+/// many locations naming one body can never multiply the allocation (a 40 KB chunk
+/// decoding to tens of megabytes).
+fn budget(total: &mut usize, add: usize, limit: usize, what: &str) -> Result<()> {
+    *total = total.saturating_add(add);
+    if *total > limit {
+        return Err(Error::too_large(format!(
+            "{what}: entries decode to more than the chunk's {limit} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Parse a `GGCL`.
+///
+/// The decoded size is bounded by the chunk size: entries may not overlap and the
+/// cumulative fixed + variable bytes may not exceed `data.len()`.
 pub fn parse_cels(data: &[u8]) -> Result<Vec<Cel>> {
     let gg = Group::parse_gg(data)?;
+    let mut total = 0usize;
     if gg.fixed_size != CEL_SIZE {
         return Err(Error::invalid(format!(
             "GGCL: fixed size {} (expected {CEL_SIZE})",
@@ -153,6 +173,7 @@ pub fn parse_cels(data: &[u8]) -> Result<Vec<Cel>> {
     let mut out = Vec::with_capacity(gg.len());
     for (i, e) in gg.iter().enumerate() {
         let e = e.ok_or_else(|| Error::invalid(format!("GGCL: entry {i} is free")))?;
+        budget(&mut total, e.fixed.len() + e.var.len(), data.len(), "GGCL")?;
         let mut r = ByteReader::new(e.fixed, gg.order);
         let sound = r.u32()?;
         let distance = r.i32()?;
@@ -221,9 +242,11 @@ pub fn parse_i16_list(data: &[u8], what: &'static str) -> Result<Vec<i16>> {
 }
 
 /// Parse a `GGCM`: for each body part set, the cmids (chids of `CMTL`
-/// children) available; the first is the default.
+/// children) available; the first is the default. Like [`parse_cels`], the decoded size
+/// is bounded by the chunk size.
 pub fn parse_costume_lists(data: &[u8]) -> Result<Vec<Vec<u32>>> {
     let gg = Group::parse_gg(data)?;
+    let mut total = 0usize;
     if gg.fixed_size != 4 {
         return Err(Error::invalid(format!(
             "GGCM: fixed size {} (expected 4)",
@@ -233,6 +256,7 @@ pub fn parse_costume_lists(data: &[u8]) -> Result<Vec<Vec<u32>>> {
     let mut out = Vec::with_capacity(gg.len());
     for (i, e) in gg.iter().enumerate() {
         let e = e.ok_or_else(|| Error::invalid(format!("GGCM: entry {i} is free")))?;
+        budget(&mut total, e.fixed.len() + e.var.len(), data.len(), "GGCM")?;
         let count = ByteReader::new(e.fixed, gg.order).len_i32("GGCM count")?;
         if count.checked_mul(4).is_none_or(|n| n > e.var.len()) {
             return Err(Error::invalid(format!(
@@ -248,4 +272,57 @@ pub fn parse_costume_lists(data: &[u8]) -> Result<Vec<Vec<u32>>> {
         out.push(v);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A little-endian GG whose `locs` all point into `body`.
+    fn raw_gg(fixed: i32, body: &[u8], locs: &[(i32, i32)]) -> Vec<u8> {
+        let mut b = vec![1, 0, 3, 3];
+        for v in [locs.len() as i32, body.len() as i32, -1, fixed] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(body);
+        for (bv, cb) in locs {
+            b.extend(bv.to_le_bytes());
+            b.extend(cb.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn shared_cel_bodies_are_refused() {
+        // One 40 KB cel (8 fixed bytes + 10,000 CPS) named by 800 locations would decode to
+        // 32 MB of CPS.
+        let body = vec![0u8; 8 + 4 * 10_000];
+        let one = raw_gg(8, &body, &[(0, body.len() as i32)]);
+        assert_eq!(parse_cels(&one).unwrap()[0].parts.len(), 10_000);
+        let many = raw_gg(8, &body, &vec![(0, body.len() as i32); 800]);
+        assert!(parse_cels(&many).is_err());
+        // Distinct, adjacent entries are fine.
+        let two = raw_gg(8, &[0u8; 24], &[(0, 12), (12, 12)]);
+        assert_eq!(parse_cels(&two).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn shared_costume_lists_are_refused() {
+        let mut body = 10_000i32.to_le_bytes().to_vec();
+        body.resize(4 + 4 * 10_000, 0);
+        let one = raw_gg(4, &body, &[(0, body.len() as i32)]);
+        assert_eq!(parse_costume_lists(&one).unwrap()[0].len(), 10_000);
+        let many = raw_gg(4, &body, &vec![(0, body.len() as i32); 800]);
+        assert!(parse_costume_lists(&many).is_err());
+    }
+
+    #[test]
+    fn budget_counts_cumulatively() {
+        let mut t = 0;
+        assert!(budget(&mut t, 10, 16, "x").is_ok());
+        assert!(budget(&mut t, 6, 16, "x").is_ok());
+        assert!(budget(&mut t, 1, 16, "x").is_err());
+        let mut t = 0;
+        assert!(budget(&mut t, usize::MAX, 16, "x").is_err());
+    }
 }
