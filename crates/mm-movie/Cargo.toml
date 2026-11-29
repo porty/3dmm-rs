@@ -24,7 +24,7 @@ ab_glyph = { version = "0.2", optional = true }
 
 [dev-dependencies]
 mm-image = { path = "../mm-image", features = ["png"] }
-proptest = "1"
+proptest.workspace = true
 
 [lints]
 workspace = true

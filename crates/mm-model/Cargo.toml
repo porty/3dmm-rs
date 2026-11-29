@@ -13,7 +13,7 @@ mm-math = { path = "../mm-math" }
 mm-image = { path = "../mm-image" }
 
 [dev-dependencies]
-proptest = "1"
+proptest.workspace = true
 
 [lints]
 workspace = true

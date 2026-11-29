@@ -8,6 +8,11 @@ edition = "2024"
 license = "MIT"
 rust-version = "1.100"
 
+# Shared dev-dependencies. proptest without its default `fork`/`timeout` features, which
+# need process spawning and do not build for wasm32 (rusty-fork -> wait-timeout).
+[workspace.dependencies]
+proptest = { version = "1", default-features = false, features = ["std", "bit-set"] }
+
 [workspace.lints.rust]
 unsafe_code = "deny"
 
