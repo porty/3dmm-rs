@@ -2056,6 +2056,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-edit-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mm-chunky",
+ "mm-content",
+ "mm-core",
+ "mm-edit",
+ "mm-image",
+ "mm-movie",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "mm-gui"
 version = "0.1.0"
 dependencies = [

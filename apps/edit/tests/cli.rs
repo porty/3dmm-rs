@@ -1,0 +1,223 @@
+//! End-to-end checks of `mmedit`. The content checks need `MM_CONTENT_DIR` and are
+//! skipped when it is unset.
+
+use std::path::Path;
+use std::process::Command;
+
+use mm_chunky::ChunkyFile;
+use mm_movie::MovieFile;
+use mm_movie::file::{SceneEventKind, Transition, Wait};
+
+fn bin() -> Command {
+    Command::new(env!("CARGO_BIN_EXE_mmedit"))
+}
+
+fn content() -> Option<String> {
+    let c = std::env::var("MM_CONTENT_DIR").ok();
+    if c.is_none() {
+        eprintln!("MM_CONTENT_DIR not set; skipping");
+    }
+    c
+}
+
+fn ok(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{cmd:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+fn fails(cmd: &mut Command) -> String {
+    let out = cmd.output().unwrap();
+    assert!(!out.status.success(), "{cmd:?} should fail");
+    String::from_utf8(out.stderr).unwrap()
+}
+
+fn parse(path: &Path) -> MovieFile {
+    let f = ChunkyFile::open(path).unwrap();
+    let m = MovieFile::parse(&f).unwrap();
+    assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+    m
+}
+
+#[test]
+fn new_movie_without_content() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("empty.3mm");
+    ok(bin()
+        .env_remove("MM_CONTENT_DIR")
+        .args(["new", "--title", "Empty"])
+        .arg(&out));
+    let m = parse(&out);
+    assert_eq!(m.title, "Empty");
+    assert!(m.scenes.is_empty());
+    let info = ok(bin().env_remove("MM_CONTENT_DIR").arg("info").arg(&out));
+    assert!(info.contains("title: Empty"), "{info}");
+    // backgrounds need the content
+    let err = fails(
+        bin()
+            .env_remove("MM_CONTENT_DIR")
+            .args(["scene"])
+            .arg(&out)
+            .args(["add", "--bkgd", "0"]),
+    );
+    assert!(err.contains("needs the content"), "{err}");
+    // a script error names the line
+    let script = dir.path().join("bad.txt");
+    std::fs::write(&script, "new\n\nscene frobnicate 1\n").unwrap();
+    let err = fails(bin().env_remove("MM_CONTENT_DIR").arg("run").arg(&script));
+    assert!(err.contains("line 3"), "{err}");
+}
+
+const SCRIPT: &str = r#"
+# three scenes, then some changes and an undo
+new "Scripted"
+scene add --bkgd 0 --cam 1
+scene add --bkgd 6
+scene add --bkgd 7 --cam 2
+scene extend 0 24
+scene cam 0 2 --frame 12
+scene pause 0 18 click
+scene transition 1 fade-black
+scene extend 2 10
+scene dup 0 --at 3
+scene move 3 1
+scene del 2
+scene rename 0 "Street \"corner\""
+title "Scripted movie"
+scene extend 1 99
+undo
+redo 0
+save OUT
+"#;
+
+fn run_script(dir: &Path, c: &str, name: &str) -> std::path::PathBuf {
+    let out = dir.join(name);
+    let script = dir.join(format!("{name}.txt"));
+    std::fs::write(&script, SCRIPT.replace("OUT", &out.display().to_string())).unwrap();
+    ok(bin().args(["--content", c, "run"]).arg(&script));
+    out
+}
+
+#[test]
+fn scripted_movie_saves_reopens_and_plays() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let out = run_script(dir.path(), &c, "a.3mm");
+    let m = parse(&out);
+    assert_eq!(m.title, "Scripted movie");
+    let names: Vec<_> = m.scenes.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Street \"corner\"",
+            "MY-Street Background",
+            "HH-Interior Background"
+        ]
+    );
+    let s0 = &m.scenes[0];
+    assert_eq!((s0.first_frame, s0.last_frame), (1, 24));
+    let cams: Vec<_> = s0
+        .frame_events
+        .iter()
+        .filter_map(|e| match e.kind {
+            SceneEventKind::Camera(c) => Some((e.frame, c)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cams, [(1, 1), (12, 2)]);
+    assert!(
+        s0.frame_events
+            .iter()
+            .any(|e| e.frame == 18 && e.kind == SceneEventKind::Pause(Wait::UntilClick))
+    );
+    // the copy (scene 1) was made before the transition of the original HH scene
+    assert_eq!(m.scenes[1].last_frame, 24, "the undone extend");
+    assert_eq!(m.scenes[2].last_frame, 10);
+    assert_eq!(m.scenes[2].transition, Transition::Dissolve);
+    // every scene has a thumbnail
+    assert!(m.scenes.iter().all(|s| s.thumbnail.is_some()));
+
+    // plays to the end without warnings; the digest is stable
+    let check = ok(bin().args(["--content", &c, "check"]).arg(&out));
+    assert!(check.contains(" 0 warnings"), "{check}");
+    let digest = check.split("digest ").nth(1).unwrap().trim().to_string();
+
+    // the same script gives the same file
+    let again = run_script(dir.path(), &c, "b.3mm");
+    assert!(std::fs::read(&out).unwrap() == std::fs::read(&again).unwrap());
+
+    // reopened and saved without changes: the same bytes; with a change: the same
+    // pictures except what changed
+    let copy = dir.path().join("c.3mm");
+    ok(bin()
+        .args(["--content", &c, "title"])
+        .arg(&out)
+        .arg("Scripted movie")
+        .arg("-o")
+        .arg(&copy));
+    let check2 = ok(bin().args(["--content", &c, "check"]).arg(&copy));
+    assert!(check2.contains(&digest), "{check} vs {check2}");
+    let f1 = ChunkyFile::open(&out).unwrap();
+    let f2 = ChunkyFile::open(&copy).unwrap();
+    let d = mm_edit::semantic_diff(&f1, &f2).unwrap();
+    assert!(d.is_empty(), "{d:?}");
+
+    // the one-shot commands give the same movie as the script
+    let one = dir.path().join("one.3mm");
+    let steps: &[&[&str]] = &[
+        &["add", "--bkgd", "0", "--cam", "1"],
+        &["add", "--bkgd", "6"],
+        &["add", "--bkgd", "7", "--cam", "2"],
+        &["extend", "0", "24"],
+        &["cam", "0", "2", "--frame", "12"],
+        &["pause", "0", "18", "click"],
+        &["transition", "1", "fade-black"],
+        &["extend", "2", "10"],
+        &["dup", "0", "--at", "3"],
+        &["move", "3", "1"],
+        &["del", "2"],
+        &["rename", "0", "Street \"corner\""],
+    ];
+    ok(bin()
+        .args(["--content", &c, "new", "--title", "Scripted movie"])
+        .arg(&one));
+    for s in steps {
+        ok(bin().args(["--content", &c, "scene"]).arg(&one).args(*s));
+    }
+    let f3 = ChunkyFile::open(&one).unwrap();
+    let d = mm_edit::semantic_diff(&f1, &f3).unwrap();
+    assert!(d.is_empty(), "{d:?}");
+
+    // thumbnails export
+    let th = dir.path().join("thumbs");
+    let list = ok(bin().arg("thumbs").arg(&out).arg(&th));
+    assert_eq!(list.lines().count(), 3);
+}
+
+#[test]
+fn bad_edits_are_refused() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("m.3mm");
+    ok(bin()
+        .args(["--content", &c, "new", "--bkgd", "0"])
+        .arg(&out));
+    let before = std::fs::read(&out).unwrap();
+    for args in [
+        &["cam", "0", "99"][..],
+        &["cam", "0", "1", "--frame", "5"],
+        &["del", "3"],
+        &["move", "0", "2"],
+        &["add", "--bkgd", "no such background"],
+    ] {
+        fails(bin().args(["--content", &c, "scene"]).arg(&out).args(args));
+        assert!(
+            std::fs::read(&out).unwrap() == before,
+            "{args:?} changed the file"
+        );
+    }
+}
