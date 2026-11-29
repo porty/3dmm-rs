@@ -415,14 +415,19 @@ fn ima_adpcm(d: &[u8], f: &WaveFormat) -> Result<Vec<f32>, WaveError> {
         let mix = |v: &[i32]| v.iter().map(|&s| s as f32).sum::<f32>() / ch as f32 / 32768.0;
         out.push(mix(&pred[..ch]));
         let body = &block[header..];
-        // Each channel's nibbles come in 4-byte groups (8 samples), low nibble first.
-        let groups = body.len() / (4 * ch);
-        let mut buf = vec![[0i32; 8]; ch];
-        for g in 0..groups {
-            for (c, b) in buf.iter_mut().enumerate() {
+        // Each channel's nibbles come in 4-byte groups (8 samples), low nibble first. A
+        // short last group (a truncated block) is decoded as far as every channel goes.
+        let mut g = 0;
+        loop {
+            let mut buf = [[0i32; 8]; 2];
+            let mut frames = 8;
+            for (c, b) in buf.iter_mut().enumerate().take(ch) {
                 let o = (g * ch + c) * 4;
-                for k in 0..8 {
-                    let byte = body[o + k / 2];
+                let bytes = body.get(o..).map_or(&[][..], |r| &r[..r.len().min(4)]);
+                let n = 2 * bytes.len();
+                frames = frames.min(n);
+                for (k, v) in b.iter_mut().enumerate().take(n) {
+                    let byte = bytes[k / 2];
                     let nib = if k % 2 == 0 { byte & 0x0F } else { byte >> 4 };
                     let step = IMA_STEP[idx[c] as usize];
                     let mut diff = step >> 3;
@@ -440,16 +445,17 @@ fn ima_adpcm(d: &[u8], f: &WaveFormat) -> Result<Vec<f32>, WaveError> {
                     }
                     pred[c] = (pred[c] + diff).clamp(-32768, 32767);
                     idx[c] = (idx[c] + IMA_INDEX[usize::from(nib)]).clamp(0, 88);
-                    b[k] = pred[c];
+                    *v = pred[c];
                 }
             }
-            for k in 0..8 {
-                let mut frame = [0i32; 2];
-                for (f, b) in frame.iter_mut().zip(&buf) {
-                    *f = b[k];
-                }
+            for k in 0..frames {
+                let frame = [buf[0][k], buf[1][k]];
                 out.push(mix(&frame[..ch]));
             }
+            if frames < 8 {
+                break;
+            }
+            g += 1;
         }
     }
     Ok(out)
@@ -567,6 +573,26 @@ pub(crate) mod tests {
                 .iter()
                 .all(|&s| (s * 32768.0 - 1000.0).abs() < 1.0)
         );
+    }
+
+    #[test]
+    fn ima_adpcm_partial_groups() {
+        // Mono: a block cut 3 bytes into its second group still gives those 6 samples.
+        let mut block = Vec::new();
+        block.extend(1000i16.to_le_bytes());
+        block.extend([0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let p = decode(&riff(0x11, 1, 22050, 40, 4, &[2, 0, 65, 0], &block)).unwrap();
+        assert_eq!(p.samples.len(), 1 + 8 + 6);
+        // Stereo: left has its whole second group, right only 2 bytes of it: 4 frames.
+        let mut block = Vec::new();
+        for _ in 0..2 {
+            block.extend(1000i16.to_le_bytes());
+            block.extend([0, 0]);
+        }
+        block.extend([0; 8]); // first group, both channels
+        block.extend([0; 4 + 2]); // second group: left, then half of right
+        let p = decode(&riff(0x11, 2, 22050, 64, 4, &[2, 0, 57, 0], &block)).unwrap();
+        assert_eq!(p.samples.len(), 1 + 8 + 4);
     }
 
     #[test]
