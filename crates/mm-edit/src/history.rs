@@ -35,6 +35,8 @@ pub enum Effect {
     None,
     /// One scene's contents.
     Scene(usize),
+    /// One actor of a scene (and the roll call).
+    Actor { scene: usize, arid: i32 },
     /// The scene list.
     SceneList,
     /// Movie-level parts (title).

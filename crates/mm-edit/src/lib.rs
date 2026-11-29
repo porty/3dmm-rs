@@ -27,6 +27,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod actor;
 pub mod diff;
 pub mod doc;
 pub mod history;
@@ -35,6 +36,7 @@ mod save;
 #[cfg(feature = "render")]
 pub mod thumb;
 
+pub use actor::{ActorCommand, ActorEnv, ActorOp, Costume, Place};
 pub use diff::{Difference, playback_diff, semantic_diff};
 pub use doc::{
     ActorDoc, MovieDoc, Problem, SceneDoc, SceneInfo, SceneSlot, StartEvent, StartKind, TboxDoc,

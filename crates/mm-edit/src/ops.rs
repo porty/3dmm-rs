@@ -501,7 +501,7 @@ impl MovieDoc {
     }
 
     /// `cactRef` of each arid += `delta` (`FAddToRollCall` / `RemFromRollCall`).
-    fn count_refs(&mut self, arids: &[i32], delta: i32) {
+    pub(crate) fn count_refs(&mut self, arids: &[i32], delta: i32) {
         for arid in arids {
             if let Some(e) = self.roll_call.iter_mut().find(|e| e.arid == *arid) {
                 e.ref_count = (e.ref_count + delta).max(0);

@@ -1,0 +1,592 @@
+//! Actor operations (editor milestone M3): adding actors and props from the library,
+//! actions, costumes, rotation, size, squash and stretch, freezing, leaving the stage,
+//! deleting, and the roll call.
+//!
+//! Each operation runs the port of the retail `ACTR` method
+//! (`mm_movie::play::actor::ActorPlay`, `SRC/ENGINE/ACTOR.CPP`) on the actor as it is at
+//! the frame the user is at: the actor is played to that frame (`ACTR::FGotoFrame`),
+//! edited, and written back with its lifetime recomputed when the edit made it dirty
+//! (`ACTR::FWrite` → `FGetLifetime` → `_FComputeLifetime`). The movie-level parts
+//! follow `MVIE::FAddToRollCall`, `RemFromRollCall`, `FNameActr` and
+//! `SCEN::FAddActrCore`/`RemActrCore`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use mm_chunky::{ChunkyDoc, ChunkyFile};
+use mm_content::{Crf, Library, SourceOverlay};
+use mm_core::{ChunkTag, Error, Result, SID_USE_CRF, Tag};
+use mm_movie::encode::Layout;
+use mm_movie::file::{RollCallEntry, Xyz};
+use mm_movie::fixed::Brs;
+use mm_movie::load::{Body, LoadedMaterial};
+use mm_movie::play::actor::{
+    ActorPlay, ActorSink, ActorSoundRequest, EditLookup, Normalize, Placement, SoundFacts,
+};
+
+use crate::doc::{ActorDoc, MovieDoc, SceneDoc, StartEvent, StartKind};
+use crate::history::{Command, Cursor, Edit, Effect};
+
+/// `grfbrws` flags of a roll-call entry (`INC/MOVIE.H`).
+pub const BRWS_PROP: u32 = 1;
+/// The entry is 3-D text.
+pub const BRWS_TDT: u32 = 2;
+
+/// The content actor operations read: templates (cached), backgrounds' cameras and
+/// sounds' facts.
+pub struct ActorEnv<'l> {
+    lib: &'l Library,
+    bodies: RefCell<HashMap<Tag, Arc<Body>>>,
+    cameras: RefCell<HashMap<Tag, Arc<Vec<mm_bkgd::CameraRecord>>>>,
+    empty: Arc<ChunkyFile>,
+}
+
+impl<'l> ActorEnv<'l> {
+    pub fn new(lib: &'l Library) -> Result<ActorEnv<'l>> {
+        let empty = ChunkyFile::from_bytes(ChunkyDoc::new(ChunkTag::new(b"SOC ")).to_bytes()?)?;
+        Ok(ActorEnv {
+            lib,
+            bodies: RefCell::default(),
+            cameras: RefCell::default(),
+            empty: Arc::new(empty),
+        })
+    }
+
+    /// The library.
+    pub fn library(&self) -> &'l Library {
+        self.lib
+    }
+
+    fn crf(&self, doc: &MovieDoc, tag: &Tag) -> Crf {
+        let sources = SourceOverlay::from_sources(
+            self.lib,
+            doc.sources().iter().map(|(sid, t)| (*sid, t.as_str())),
+        );
+        let file = if tag.sid == SID_USE_CRF {
+            Arc::new(doc.snapshot.clone())
+        } else {
+            self.empty.clone()
+        };
+        Crf::new("movie", file).with_sources(Arc::new(sources))
+    }
+
+    /// The template an actor uses (`TMPL::FReadTmpl`), loaded once.
+    pub fn body(&self, doc: &MovieDoc, tag: &Tag) -> Result<Arc<Body>> {
+        if tag.sid != SID_USE_CRF
+            && let Some(b) = self.bodies.borrow().get(tag)
+        {
+            return Ok(b.clone());
+        }
+        let b = Arc::new(mm_movie::load::load_body(
+            self.lib,
+            &self.crf(doc, tag),
+            tag,
+        )?);
+        if tag.sid != SID_USE_CRF {
+            self.bodies.borrow_mut().insert(*tag, b.clone());
+        }
+        Ok(b)
+    }
+
+    /// The camera views of a background (`CAM` records).
+    pub fn cameras(&self, bkgd: &Tag) -> Result<Arc<Vec<mm_bkgd::CameraRecord>>> {
+        if let Some(c) = self.cameras.borrow().get(bkgd) {
+            return Ok(c.clone());
+        }
+        let r = self
+            .lib
+            .resolve(bkgd)?
+            .ok_or_else(|| Error::not_found(format!("background {bkgd:?}")))?;
+        let b = mm_bkgd::Background::load(&r.file, r.id.number)?;
+        let c = Arc::new(b.cameras.into_iter().map(|c| c.record).collect::<Vec<_>>());
+        self.cameras.borrow_mut().insert(*bkgd, c.clone());
+        Ok(c)
+    }
+
+    /// Where `place` puts a new actor in camera view `camera` of `bkgd`.
+    pub fn placement(&self, bkgd: &Tag, camera: i32, place: Place) -> Result<Placement> {
+        let cams = self.cameras(bkgd)?;
+        let cam = usize::try_from(camera)
+            .ok()
+            .and_then(|c| cams.get(c))
+            .ok_or_else(|| Error::invalid(format!("the background has no camera {camera}")))?;
+        let mut m = [0; 12];
+        for (i, v) in m.iter_mut().enumerate() {
+            *v = cam.matrix.m[i / 3][i % 3].0;
+        }
+        let point = match place {
+            Place::Point(i) => {
+                let p = cam.placement_points().nth(i).ok_or_else(|| {
+                    Error::invalid(format!(
+                        "camera {camera} has {} placement points; no point {i}",
+                        cam.placement_points().count()
+                    ))
+                })?;
+                Xyz::new(p.x.0, p.y.0, p.z.0)
+            }
+            Place::At { x, z } => Xyz::new(x, 0, z),
+        };
+        Ok(Placement {
+            point,
+            yaw: Placement::camera_yaw(&m),
+            camera: m,
+            hither: cam.hither.0,
+            yon: cam.yon.0,
+        })
+    }
+}
+
+impl EditLookup for ActorEnv<'_> {
+    fn sound(&self, tag: &Tag) -> Option<SoundFacts> {
+        let r = self.lib.resolve(tag).ok()??;
+        let info = mm_movie::SoundInfo::from_chunk(&r.file, r.chunk()?).ok()?;
+        Some(SoundFacts {
+            volume: info.default_volume,
+            sty: info.sty,
+            no_sound: info.data.is_none(),
+        })
+    }
+}
+
+/// The sink of an edit: nothing is played; the warnings are kept.
+#[derive(Default)]
+struct EditSink {
+    warnings: Vec<String>,
+}
+
+impl ActorSink for EditSink {
+    fn sound(&mut self, _arid: i32, _req: ActorSoundRequest) {}
+    fn material(&self, _tag: &Tag) -> Option<Arc<LoadedMaterial>> {
+        None
+    }
+    fn warn(&mut self, msg: String) {
+        self.warnings.push(msg);
+    }
+}
+
+/// Where a new actor goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The camera's placement point `i` (0 is `apos`; `BKGD::GetActorPlacePoint`
+    /// hands them out in turn).
+    Point(usize),
+    /// On the floor at world `x`, `z` (16.16).
+    At { x: Brs, z: Brs },
+}
+
+impl Default for Place {
+    fn default() -> Self {
+        Place::Point(0)
+    }
+}
+
+/// A costume (`FSetCostumeCore`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Costume {
+    /// A custom material of the template (`CMTL` by cmid); it names its body part set.
+    Custom(i32),
+    /// A generic material (`MTRL`, e.g. from `mtrl.3th`) on body part set `set`.
+    Generic { set: i32, material: Tag },
+}
+
+/// What an actor operation does. Actors are named by arid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActorOp {
+    /// `MVIE::FInsActr`: a new actor or prop from the library, on stage at the frame.
+    Add { template: Tag, place: Place },
+    /// Bring an actor of the roll call into this scene (`SCEN::FAddActr` with its arid).
+    AddFromRollCall { arid: i32, place: Place },
+    /// `ACTR::FAddOnStage`: an actor of this scene enters again (a new subroute).
+    AddOnStage { arid: i32, place: Place },
+    /// `ACTR::FSetAction`.
+    Action {
+        arid: i32,
+        anid: i32,
+        cel: i32,
+        freeze: bool,
+    },
+    /// `ACTR::FSetCostume`.
+    Costume { arid: i32, costume: Costume },
+    /// `ACTR::FRotate` by `br_angle`s about x, then y, then z; `forward` from here on,
+    /// otherwise for this frame's segment.
+    Rotate {
+        arid: i32,
+        x: u16,
+        y: u16,
+        z: u16,
+        forward: bool,
+    },
+    /// `ACTR::FScale` by a factor (16.16).
+    Size { arid: i32, factor: Brs },
+    /// `ACTR::FPull` (squash and stretch) by factors (16.16).
+    Stretch { arid: i32, x: Brs, y: Brs, z: Brs },
+    /// `ACTR::FNormalize`.
+    Normalize { arid: i32, size: bool, rotate: bool },
+    /// `_FFreeze` / `_FUnfreeze`.
+    Freeze { arid: i32, frozen: bool },
+    /// `ACTR::FRemFromStage`.
+    RemoveFromStage { arid: i32 },
+    /// `ACTR::FDelete`: the path and events from this frame on (this subroute, or
+    /// everything with `all`). An actor with nothing left is removed from the scene.
+    DeleteForward { arid: i32, all: bool },
+    /// `SCEN::FRemActr`: the actor leaves the scene.
+    Delete { arid: i32 },
+    /// `MVIE::FNameActr`: rename the actor in the roll call.
+    Rename { arid: i32, name: String },
+}
+
+impl ActorOp {
+    /// The menu label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            ActorOp::Add { .. } | ActorOp::AddFromRollCall { .. } => "Add Actor",
+            ActorOp::AddOnStage { .. } => "Bring On Stage",
+            ActorOp::Action { .. } => "Action",
+            ActorOp::Costume { .. } => "Costume",
+            ActorOp::Rotate { .. } => "Rotate",
+            ActorOp::Size { .. } => "Size",
+            ActorOp::Stretch { .. } => "Squash and Stretch",
+            ActorOp::Normalize { .. } => "Normalize",
+            ActorOp::Freeze { frozen: true, .. } => "Freeze",
+            ActorOp::Freeze { frozen: false, .. } => "Unfreeze",
+            ActorOp::RemoveFromStage { .. } => "Remove From Stage",
+            ActorOp::DeleteForward { .. } => "Delete Path",
+            ActorOp::Delete { .. } => "Delete Actor",
+            ActorOp::Rename { .. } => "Rename Actor",
+        }
+    }
+
+    /// The actor it changes (the new one's arid is only known afterwards).
+    pub fn arid(&self) -> Option<i32> {
+        match self {
+            ActorOp::Add { .. } => None,
+            ActorOp::AddFromRollCall { arid, .. }
+            | ActorOp::AddOnStage { arid, .. }
+            | ActorOp::Action { arid, .. }
+            | ActorOp::Costume { arid, .. }
+            | ActorOp::Rotate { arid, .. }
+            | ActorOp::Size { arid, .. }
+            | ActorOp::Stretch { arid, .. }
+            | ActorOp::Normalize { arid, .. }
+            | ActorOp::Freeze { arid, .. }
+            | ActorOp::RemoveFromStage { arid }
+            | ActorOp::DeleteForward { arid, .. }
+            | ActorOp::Delete { arid }
+            | ActorOp::Rename { arid, .. } => Some(*arid),
+        }
+    }
+}
+
+impl SceneDoc {
+    /// The index of the actor with this arid (`SCEN::PactrFromArid`).
+    pub fn actor_index(&self, arid: i32) -> Option<usize> {
+        self.actors.iter().position(|a| a.actor.arid == arid)
+    }
+
+    /// `SCEN::RemActrCore`: take actor `i` out of the scene (its start event and
+    /// itself; later actors move up).
+    pub(crate) fn remove_actor(&mut self, i: usize) {
+        self.actors.remove(i);
+        self.start.retain(|e| e.kind != StartKind::Actor(i));
+        for e in &mut self.start {
+            if let StartKind::Actor(j) = &mut e.kind
+                && *j > i
+            {
+                *j -= 1;
+            }
+        }
+        self.dirty = true;
+    }
+}
+
+/// An actor, ready to edit at a frame.
+fn play_at(
+    env: &ActorEnv<'_>,
+    doc: &MovieDoc,
+    a: &ActorDoc,
+    index: usize,
+    frame: i32,
+    sink: &mut EditSink,
+) -> Result<ActorPlay> {
+    let body = env.body(doc, &a.actor.template)?;
+    let mut ap = ActorPlay::new(body, index, &a.actor);
+    if let Layout::Order(o) = &a.event_layout {
+        ap.set_data_order(o);
+    }
+    ap.goto_frame(frame, sink);
+    Ok(ap)
+}
+
+/// Write an edited actor back into its `ActorDoc`.
+fn store(ap: &mut ActorPlay, a: &mut ActorDoc, sink: &mut EditSink) {
+    let (af, order) = ap.to_file(sink);
+    let (chid, cno) = (a.actor.chid, a.actor.cno);
+    a.actor = af;
+    a.actor.chid = chid;
+    a.actor.cno = cno;
+    a.event_layout = if order.windows(2).all(|w| w[0] < w[1]) {
+        Layout::Index
+    } else {
+        Layout::Order(order)
+    };
+}
+
+impl MovieDoc {
+    /// The roll-call entry of `arid`.
+    pub fn roll_call_entry(&self, arid: i32) -> Option<&RollCallEntry> {
+        self.roll_call.iter().find(|e| e.arid == arid)
+    }
+
+    /// Run an actor operation in scene `scene` at `frame`. Returns the arid of the
+    /// actor it changed (for [`ActorOp::Add`], the new one).
+    pub fn actor_op(
+        &mut self,
+        env: &ActorEnv<'_>,
+        scene: usize,
+        frame: i32,
+        op: &ActorOp,
+    ) -> Result<i32> {
+        {
+            let s = self.open_scene(scene)?;
+            if frame < s.first_frame || frame > s.last_frame {
+                return Err(Error::invalid(format!(
+                    "frame {frame} is outside the scene ({}..={})",
+                    s.first_frame, s.last_frame
+                )));
+            }
+        }
+        let mut sink = EditSink::default();
+        match op {
+            ActorOp::Add { template, place } => {
+                let arid = self.arid_lim;
+                self.add_actor(env, scene, frame, *template, arid, *place, &mut sink)?;
+                Ok(arid)
+            }
+            ActorOp::AddFromRollCall { arid, place } => {
+                let entry = self
+                    .roll_call_entry(*arid)
+                    .ok_or_else(|| Error::not_found(format!("no actor {arid} in the roll call")))?;
+                let template = entry.template;
+                if self.open_scene(scene)?.actor_index(*arid).is_some() {
+                    return Err(Error::invalid(format!(
+                        "actor {arid} is in scene {scene} already"
+                    )));
+                }
+                self.add_actor(env, scene, frame, template, *arid, *place, &mut sink)?;
+                Ok(*arid)
+            }
+            ActorOp::Delete { arid } => {
+                let s = self.open_scene(scene)?;
+                let i = s.actor_index(*arid).ok_or_else(|| no_actor(scene, *arid))?;
+                s.remove_actor(i);
+                self.count_refs(&[*arid], -1);
+                self.dirty = true;
+                Ok(*arid)
+            }
+            ActorOp::Rename { arid, name } => {
+                let e = self
+                    .roll_call
+                    .iter_mut()
+                    .find(|e| e.arid == *arid)
+                    .ok_or_else(|| Error::not_found(format!("no actor {arid} in the roll call")))?;
+                if e.name != *name {
+                    e.name = name.clone();
+                    self.dirty = true;
+                }
+                Ok(*arid)
+            }
+            _ => {
+                let arid = op.arid().expect("ops on an actor name it");
+                let bkgd = self.open_scene(scene)?.background();
+                let camera = self.open_scene(scene)?.camera_at(frame);
+                let placement = |place: &Place| -> Result<Placement> {
+                    let b = bkgd.ok_or_else(|| Error::invalid("the scene has no background"))?;
+                    env.placement(&b, camera, *place)
+                };
+                let place = match op {
+                    ActorOp::AddOnStage { place, .. } => Some(placement(place)?),
+                    _ => None,
+                };
+                let snapshot = &*self;
+                let s = snapshot.scene(scene).expect("opened above");
+                let i = s.actor_index(arid).ok_or_else(|| no_actor(scene, arid))?;
+                let mut ap = play_at(env, snapshot, &s.actors[i], i, frame, &mut sink)?;
+                let mut alive = true;
+                match op {
+                    ActorOp::AddOnStage { .. } => {
+                        ap.add_on_stage(place.as_ref().expect("computed above"), env, &mut sink)?
+                    }
+                    ActorOp::Action {
+                        anid, cel, freeze, ..
+                    } => ap.set_action(*anid, *cel, *freeze, env, &mut sink)?,
+                    ActorOp::Costume { costume, .. } => match *costume {
+                        Costume::Custom(cmid) => {
+                            ap.set_costume(0, Tag::default(), cmid, true, &mut sink)?
+                        }
+                        Costume::Generic { set, material } => {
+                            self.ensure_source(material.sid);
+                            ap.set_costume(set, material, 0, false, &mut sink)?
+                        }
+                    },
+                    ActorOp::Rotate {
+                        x, y, z, forward, ..
+                    } => ap.rotate(*x, *y, *z, *forward, &mut sink)?,
+                    ActorOp::Size { factor, .. } => ap.scale(*factor, &mut sink)?,
+                    ActorOp::Stretch { x, y, z, .. } => ap.pull(*x, *y, *z, &mut sink)?,
+                    ActorOp::Normalize { size, rotate, .. } => ap.normalize(
+                        Normalize {
+                            size: *size,
+                            rotate: *rotate,
+                        },
+                        &mut sink,
+                    )?,
+                    ActorOp::Freeze { frozen, .. } => ap.set_frozen(*frozen, &mut sink)?,
+                    ActorOp::RemoveFromStage { .. } => ap.remove_from_stage(&mut sink)?,
+                    ActorOp::DeleteForward { all, .. } => {
+                        alive = ap.delete_forward(*all, &mut sink)?;
+                    }
+                    _ => unreachable!("handled above"),
+                }
+                let s = self.open_scene(scene)?;
+                if alive && !ap.is_empty() {
+                    store(&mut ap, &mut s.actors[i], &mut sink);
+                    s.dirty = true;
+                } else {
+                    // Nothing left of the actor (SCEN::FRemActr after FDelete).
+                    s.remove_actor(i);
+                    self.count_refs(&[arid], -1);
+                    self.dirty = true;
+                }
+                Ok(arid)
+            }
+        }
+    }
+
+    /// `SCEN::FAddActr`: a new `ACTR` with arid `arid` (new or from the roll call) at
+    /// `frame`, its start event first (`FAddActrCore` inserts at 0), counted in the
+    /// roll call, then `FAddOnStageCore`.
+    #[allow(clippy::too_many_arguments)]
+    fn add_actor(
+        &mut self,
+        env: &ActorEnv<'_>,
+        scene: usize,
+        frame: i32,
+        template: Tag,
+        arid: i32,
+        place: Place,
+        sink: &mut EditSink,
+    ) -> Result<()> {
+        let body = env.body(self, &template)?;
+        let s = self.open_scene(scene)?;
+        let bkgd = s
+            .background()
+            .ok_or_else(|| Error::invalid("the scene has no background"))?;
+        let camera = s.camera_at(frame);
+        let placement = env.placement(&bkgd, camera, place)?;
+        let index = s.actors.len();
+        let mut ap = ActorPlay::new_actor(body.clone(), index, arid);
+        ap.goto_frame(frame, sink);
+        ap.add_on_stage(&placement, env, sink)?;
+        let mut doc = ActorDoc {
+            actor: mm_movie::file::ActorFile {
+                chid: 0,
+                cno: mm_core::ChunkNumber(0),
+                arid,
+                origin: Xyz::default(),
+                first_frame: frame,
+                last_frame: None,
+                template,
+                route: Vec::new(),
+                events: Vec::new(),
+            },
+            event_layout: Layout::Index,
+            template_chunk: None,
+            extra_kids: Vec::new(),
+        };
+        store(&mut ap, &mut doc, sink);
+        s.actors.push(doc);
+        s.start.insert(
+            0,
+            StartEvent {
+                frame: 0,
+                kind: StartKind::Actor(index),
+            },
+        );
+        s.dirty = true;
+        // MVIE::FAddToRollCall
+        match self.roll_call.iter_mut().find(|e| e.arid == arid) {
+            Some(e) => {
+                e.ref_count += 1;
+                e.template = template;
+            }
+            None => {
+                let mut flags = 0;
+                if body.template.header.is_prop() || body.is_text() {
+                    flags |= BRWS_PROP;
+                    if body.is_text() {
+                        flags |= BRWS_TDT;
+                    }
+                }
+                self.roll_call.push(RollCallEntry {
+                    name: body.name().to_string(),
+                    arid,
+                    ref_count: 1,
+                    browser_flags: flags,
+                    template,
+                });
+                self.arid_lim = self.arid_lim.max(arid + 1);
+            }
+        }
+        self.ensure_source(template.sid);
+        self.dirty = true;
+        Ok(())
+    }
+}
+
+fn no_actor(scene: usize, arid: i32) -> Error {
+    Error::not_found(format!("scene {scene} has no actor {arid}"))
+}
+
+/// An actor operation as an undoable [`Command`], at a scene and frame.
+pub struct ActorCommand<'e, 'l> {
+    pub env: &'e ActorEnv<'l>,
+    pub scene: usize,
+    pub frame: i32,
+    pub op: ActorOp,
+    /// The arid the last run changed (the new actor's for [`ActorOp::Add`]).
+    pub arid: Option<i32>,
+}
+
+impl<'e, 'l> ActorCommand<'e, 'l> {
+    pub fn new(env: &'e ActorEnv<'l>, scene: usize, frame: i32, op: ActorOp) -> Self {
+        ActorCommand {
+            env,
+            scene,
+            frame,
+            op,
+            arid: None,
+        }
+    }
+}
+
+impl Command for ActorCommand<'_, '_> {
+    fn label(&self) -> String {
+        self.op.label().to_string()
+    }
+
+    fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect> {
+        ed.touch_movie();
+        let doc = ed.touch_scene(self.scene)?;
+        let arid = doc.actor_op(self.env, self.scene, self.frame, &self.op)?;
+        self.arid = Some(arid);
+        *ed.cursor = Cursor {
+            scene: Some(self.scene),
+            frame: self.frame,
+        };
+        Ok(Effect::Actor {
+            scene: self.scene,
+            arid,
+        })
+    }
+}
