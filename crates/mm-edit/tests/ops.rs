@@ -43,7 +43,7 @@ fn check_saved(b: &[u8]) {
 
 /// Run `cmd`; undo must give back the bytes and cursor of before, redo those of after.
 fn run_checked(ed: &mut Editor, mut cmd: SceneCommand) -> mm_core::Result<()> {
-    let (before, cur) = (bytes(ed.doc()), ed.cursor());
+    let (before, cur, depth) = (bytes(ed.doc()), ed.cursor(), ed.undo_count());
     let res = ed.run(&mut cmd);
     if res.is_err() {
         assert_eq!(
@@ -61,17 +61,14 @@ fn run_checked(ed: &mut Editor, mut cmd: SceneCommand) -> mm_core::Result<()> {
     );
     let (after, cur_after) = (bytes(ed.doc()), ed.cursor());
     check_saved(&after);
-    if ed.undo() {
+    // (with the history full, a new step drops the oldest and the count stays)
+    if ed.undo_count() > depth || after != before {
+        assert!(ed.undo(), "{cmd:?} changed the document but recorded nothing");
         assert_eq!(bytes(ed.doc()), before, "undo of {cmd:?}");
         assert_eq!(ed.cursor(), cur);
         assert!(ed.redo());
         assert_eq!(bytes(ed.doc()), after, "redo of {cmd:?}");
         assert_eq!(ed.cursor(), cur_after);
-    } else {
-        assert_eq!(
-            after, before,
-            "{cmd:?} recorded nothing but changed the document"
-        );
     }
     Ok(())
 }
@@ -426,6 +423,80 @@ fn moving_scenes_relinks_stored_scenes() {
     );
     let d = mm_edit::semantic_diff(&x, &y).unwrap();
     assert!(d.is_empty(), "{d:?}");
+}
+
+/// A command that changes nothing records no step and doesn't make the movie modified;
+/// the scenes it opened are stored again.
+#[test]
+fn no_op_commands_record_nothing() {
+    let doc = MovieDoc::open(common::synthetic()).unwrap();
+    let orig = bytes(&doc);
+    let info = doc.scene_info(1).unwrap();
+    let mut ed = Editor::new(doc);
+    let noops = [
+        SceneCommand::Title("Synthetic".into()),
+        SceneCommand::Rename {
+            scene: 1,
+            name: info.name.clone(),
+        },
+        SceneCommand::Transition {
+            scene: 1,
+            transition: info.transition,
+        },
+        SceneCommand::Extend {
+            scene: 1,
+            frame: info.last_frame,
+        },
+        SceneCommand::Pause {
+            scene: 1,
+            frame: 2,
+            wait: Wait::None,
+        },
+        SceneCommand::Camera {
+            scene: 1,
+            frame: 1,
+            camera: 0,
+        },
+        SceneCommand::Move { from: 1, to: 1 },
+        SceneCommand::Chop {
+            scene: 1,
+            frame: info.last_frame,
+        },
+    ];
+    for mut c in noops {
+        let cam = ed.doc().scene(1).map(|s| s.camera_at(1));
+        ed.run(&mut c).unwrap();
+        assert!(!ed.can_undo(), "{c:?} recorded a step (camera {cam:?})");
+        assert!(!ed.is_modified(), "{c:?}");
+        assert!(
+            ed.doc()
+                .scenes()
+                .iter()
+                .all(|s| matches!(s, SceneSlot::Stored(_))),
+            "{c:?}"
+        );
+        assert_eq!(bytes(ed.doc()), orig, "{c:?}");
+    }
+    // a pause set and then removed: two steps, back to the original bytes
+    run_checked(
+        &mut ed,
+        SceneCommand::Pause {
+            scene: 1,
+            frame: 2,
+            wait: Wait::CLICK,
+        },
+    )
+    .unwrap();
+    assert!(ed.is_modified());
+    let mut remove = SceneCommand::Pause {
+        scene: 1,
+        frame: 2,
+        wait: Wait::None,
+    };
+    ed.run(&mut remove).unwrap();
+    assert!(ed.undo() && ed.undo() && !ed.undo());
+    assert!(!ed.is_modified());
+    assert_eq!(bytes(ed.doc()), orig);
 }
 
 #[test]

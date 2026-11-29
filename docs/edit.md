@@ -196,7 +196,11 @@ document through an `Edit`, which snapshots what is touched first:
 
 Undo applies the snapshots in reverse order and keeps what they replaced, which is the
 redo; so undo and redo are exact, down to the saved bytes. Undo goes back to the cursor of
-the edit. A failing command is rolled back and records nothing. The history keeps 100
+the edit. A failing command is rolled back and records nothing. So is a command that
+changes nothing (the same title, the camera already in effect, removing a pause that
+isn't there): its snapshots equal the document (opening a scene or marking it dirty is not
+a change), so they are put back, no step is recorded, and the movie isn't modified. The
+history keeps 100
 steps and at most 64 MB of snapshots (`set_limits`). Saving doesn't change the document
 (`to_bytes`), so the history survives it; `mark_saved` and `is_modified` track the saved
 state. Retail keeps one level and clears it on Save.

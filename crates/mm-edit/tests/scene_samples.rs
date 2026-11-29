@@ -27,10 +27,15 @@ fn library() -> Option<mm_content::Library> {
 
 /// Run and check undo/redo by bytes.
 fn run(ed: &mut Editor, mut cmd: SceneCommand, name: &str) {
-    let before = bytes(ed.doc());
+    let (before, depth) = (bytes(ed.doc()), ed.undo_count());
     ed.run(&mut cmd)
         .unwrap_or_else(|e| panic!("{name}: {cmd:?}: {e}"));
     let after = bytes(ed.doc());
+    if ed.undo_count() == depth {
+        // a command that changes nothing (the camera already in effect) records nothing
+        assert!(after == before, "{name}: {cmd:?} changed the document unrecorded");
+        return;
+    }
     assert!(ed.undo());
     assert!(bytes(ed.doc()) == before, "{name}: undo of {cmd:?}");
     assert!(ed.redo());

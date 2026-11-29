@@ -112,6 +112,41 @@ impl Change {
         }
     }
 
+    /// Whether undoing this would leave the document's contents as they are: a scene
+    /// snapshot equal to the scene now (opening a stored scene or marking it dirty is
+    /// not a change), or movie-level parts equal to the current ones.
+    fn is_noop(&self, doc: &MovieDoc) -> bool {
+        let same = |a: &SceneDoc, b: &SceneDoc| {
+            if a.dirty == b.dirty {
+                a == b
+            } else {
+                let mut a = a.clone();
+                a.dirty = b.dirty;
+                a == *b
+            }
+        };
+        match self {
+            Change::Slot(i, old) => match (&**old, doc.scenes.get(*i)) {
+                (SceneSlot::Stored(a), Some(SceneSlot::Stored(b))) => a == b,
+                (SceneSlot::Stored(id), Some(SceneSlot::Open(d))) => {
+                    d.origin == Some(*id)
+                        && (!d.dirty
+                            || SceneDoc::decode(&doc.snapshot, *i as u32, *id)
+                                .is_ok_and(|o| same(&o, d)))
+                }
+                (SceneSlot::Open(a), Some(SceneSlot::Open(b))) => same(a, b),
+                _ => false,
+            },
+            Change::Move(from, to) => from == to,
+            Change::Insert(..) | Change::Remove(_) => false,
+            Change::Movie(m) => {
+                let now = doc.movie_state();
+                (&m.title, &m.roll_call, &m.sources, m.arid_lim)
+                    == (&now.title, &now.roll_call, &now.sources, now.arid_lim)
+            }
+        }
+    }
+
     /// Rough memory use, for the history's byte budget.
     fn bytes(&self) -> usize {
         let scene = |s: &SceneSlot| match s {
@@ -339,7 +374,11 @@ impl Editor {
         };
         match res {
             Ok(effect) => {
-                if !entry.changes.is_empty() {
+                if entry.changes.iter().all(|c| c.is_noop(&self.doc)) {
+                    // Nothing changed (a scene was at most opened or marked dirty): put
+                    // the slots back as they were and record nothing.
+                    entry.flip(&mut self.doc);
+                } else {
                     if self.saved_at.is_some_and(|d| d > self.undo.len()) {
                         self.saved_at = None; // the saved state was in the redo list
                     }
@@ -367,6 +406,11 @@ impl Editor {
                 Some(d) => Some(d - 1),
             };
         }
+    }
+
+    /// The number of steps [`Editor::undo`] can revert.
+    pub fn undo_count(&self) -> usize {
+        self.undo.len()
     }
 
     pub fn can_undo(&self) -> bool {
