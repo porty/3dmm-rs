@@ -27,7 +27,7 @@ mod source;
 mod sources;
 mod thumbs;
 
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock};
 
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ChunkNumber, ChunkTag, Error, Result};
@@ -114,7 +114,7 @@ pub struct Product {
     pub sid: i32,
     /// Product name (e.g. `3D Movie Maker`).
     pub name: String,
-    /// The directory name matched against registrations ([`Library::register_source`]).
+    /// The directory name matched against registrations ([`SourceOverlay::bind`]).
     dir_name: String,
     source: Box<dyn ContentSource>,
     files: Vec<FileSlot>,
@@ -184,22 +184,91 @@ impl Product {
     }
 }
 
-/// The referencing file (`pcrf`) that [`SID_USE_CRF`] tags resolve in, e.g. a movie.
+/// Sids a referencing file (a movie) binds to the library's products, from its own source
+/// list (`TAGM::FAddStnSource`): add-on products have install-specific sids.
+///
+/// The overlay belongs to the referencing file, never to the [`Library`], so movies
+/// loaded from one shared library (even concurrently) cannot see each other's
+/// registrations. Pass it with the file as [`Crf::sources`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceOverlay {
+    /// `(sid, product index)`.
+    aliases: Vec<(i32, usize)>,
+}
+
+impl SourceOverlay {
+    /// No extra sids.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Bind `sid` to the product of `lib` whose directory is the title's long or short
+    /// name, unless `sid` already names a product (of the library or of this overlay).
+    /// Returns the sid's product index when `sid` is (now) known.
+    pub fn bind(&mut self, lib: &Library, sid: i32, title: &str) -> Option<usize> {
+        if let Some(i) = lib.product_index(sid, Some(self)) {
+            return Some(i);
+        }
+        let src = Source::new(sid, title);
+        let i = lib
+            .products
+            .iter()
+            .position(|p| src.matches_dir(&p.dir_name) || src.matches_dir(&p.name))?;
+        self.aliases.push((sid, i));
+        Some(i)
+    }
+
+    /// An overlay with every `(sid, title)` of a source list bound (see [`bind`](Self::bind)).
+    pub fn from_sources<'a>(
+        lib: &Library,
+        sources: impl IntoIterator<Item = (i32, &'a str)>,
+    ) -> Self {
+        let mut o = Self::new();
+        for (sid, title) in sources {
+            o.bind(lib, sid, title);
+        }
+        o
+    }
+
+    fn get(&self, sid: i32) -> Option<usize> {
+        self.aliases
+            .iter()
+            .find(|&&(s, _)| s == sid)
+            .map(|&(_, i)| i)
+    }
+
+    /// Whether nothing is bound.
+    pub fn is_empty(&self) -> bool {
+        self.aliases.is_empty()
+    }
+}
+
+/// The referencing file (`pcrf`) that [`SID_USE_CRF`] tags resolve in, e.g. a movie,
+/// with the sids it binds ([`SourceOverlay`]).
 #[derive(Debug, Clone)]
 pub struct Crf {
     /// A name for the file (reported as [`ChunkRef::file_name`]).
     pub name: String,
     /// The file.
     pub file: Arc<ChunkyFile>,
+    /// The file's sid bindings; product tags resolved with this `Crf` use them.
+    pub sources: Arc<SourceOverlay>,
 }
 
 impl Crf {
-    /// A referencing file.
+    /// A referencing file without sid bindings.
     pub fn new(name: impl Into<String>, file: Arc<ChunkyFile>) -> Self {
         Crf {
             name: name.into(),
             file,
+            sources: Arc::default(),
         }
+    }
+
+    /// The same file with sid bindings.
+    pub fn with_sources(mut self, sources: Arc<SourceOverlay>) -> Self {
+        self.sources = sources;
+        self
     }
 }
 
@@ -207,6 +276,13 @@ impl From<&ChunkRef> for Crf {
     /// The file a resolved chunk lives in (children of a sid-0 chunk resolve there).
     fn from(r: &ChunkRef) -> Self {
         Crf::new(r.file_name.clone(), r.file.clone())
+    }
+}
+
+impl Crf {
+    /// The file a resolved chunk lives in, keeping this file's sid bindings.
+    pub fn child(&self, r: &ChunkRef) -> Crf {
+        Crf::from(r).with_sources(self.sources.clone())
     }
 }
 
@@ -281,8 +357,6 @@ struct Index {
 #[derive(Debug, Default)]
 pub struct Library {
     products: Vec<Product>,
-    /// Extra sids bound to products by [`Library::register_source`]: `(sid, product index)`.
-    aliases: RwLock<Vec<(i32, usize)>>,
     index: OnceLock<Index>,
     thumbs: OnceLock<(Vec<Thumbnail>, Vec<String>)>,
 }
@@ -363,8 +437,8 @@ impl Library {
     /// no registration names is taken to be 3D Movie Maker (sid 2), so a bare copy of the
     /// content files works. Other unmatched directories get local sids from
     /// [`SID_UNREGISTERED_BASE`] up, in name order; movies cannot refer to them until
-    /// [`register_source`](Self::register_source) binds their real sid (for example
-    /// from the movie's own source list).
+    /// a [`SourceOverlay`] binds their real sid (for example from the movie's own source
+    /// list); the library itself is never changed by that.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_dir_with(path: impl AsRef<std::path::Path>, table: &SourceTable) -> Result<Self> {
         let root = path.as_ref();
@@ -379,12 +453,12 @@ impl Library {
                 .unwrap_or_default();
             let registered = table
                 .sid_of_dir(&dir_name)
-                .filter(|&sid| lib.product_index(sid).is_none());
+                .filter(|&sid| lib.product_index(sid, None).is_none());
             let sid = match registered {
                 Some(sid) => sid,
                 None if direct => SID_3DMM,
                 None => {
-                    while lib.product_index(next_local).is_some() {
+                    while lib.product_index(next_local, None).is_some() {
                         next_local += 1;
                     }
                     next_local
@@ -399,34 +473,11 @@ impl Library {
         Ok(lib)
     }
 
-    /// `TAGM::FAddStnSource` for a source list such as a movie's (`GST`
-    /// `kchidGstSource`): bind `sid` to the product whose directory is the title's long or
-    /// short name, unless `sid` already names a product. Returns the sid's product index
-    /// when `sid` is (now) known.
-    pub fn register_source(&self, sid: i32, title: &str) -> Option<usize> {
-        if let Some(i) = self.product_index(sid) {
-            return Some(i);
-        }
-        let src = Source::new(sid, title);
-        let i = self
-            .products
+    fn product_index(&self, sid: i32, overlay: Option<&SourceOverlay>) -> Option<usize> {
+        self.products
             .iter()
-            .position(|p| src.matches_dir(&p.dir_name) || src.matches_dir(&p.name))?;
-        if let Ok(mut a) = self.aliases.write() {
-            a.push((sid, i));
-        }
-        Some(i)
-    }
-
-    fn product_index(&self, sid: i32) -> Option<usize> {
-        self.products.iter().position(|p| p.sid == sid).or_else(|| {
-            self.aliases
-                .read()
-                .ok()?
-                .iter()
-                .find(|&&(s, _)| s == sid)
-                .map(|&(_, i)| i)
-        })
+            .position(|p| p.sid == sid)
+            .or_else(|| overlay?.get(sid))
     }
 
     /// [`open_dir`](Self::open_dir) on `$MM_CONTENT_DIR`.
@@ -442,9 +493,14 @@ impl Library {
         &self.products
     }
 
-    /// A product by sid (its own or one bound by [`register_source`](Self::register_source)).
+    /// A product by its own sid.
     pub fn product(&self, sid: i32) -> Option<&Product> {
-        self.product_index(sid).map(|i| &self.products[i])
+        self.product_in(sid, None)
+    }
+
+    /// A product by sid: its own, or one `overlay` binds.
+    pub fn product_in(&self, sid: i32, overlay: Option<&SourceOverlay>) -> Option<&Product> {
+        self.product_index(sid, overlay).map(|i| &self.products[i])
     }
 
     /// The default product (the first added).
@@ -469,7 +525,8 @@ impl Library {
     }
 
     /// Resolve `tag` as referenced from `crf`: [`SID_USE_CRF`] tags are looked up in
-    /// `crf` only (`ptag->pcrf->PbacoFetch`), other tags in their product.
+    /// `crf` only (`ptag->pcrf->PbacoFetch`), other tags in their product (by its own sid
+    /// or one [`Crf::sources`] binds).
     pub fn resolve_in(&self, tag: &Tag, crf: &Crf) -> Result<Option<ChunkRef>> {
         self.resolve_with(tag, Some(crf))
     }
@@ -490,7 +547,7 @@ impl Library {
                 id,
             }));
         }
-        let Some(p) = self.product(tag.sid) else {
+        let Some(p) = self.product_in(tag.sid, crf.map(|c| &*c.sources)) else {
             return Ok(None);
         };
         for s in p.files.iter().filter(|s| s.kind == FileKind::Content) {

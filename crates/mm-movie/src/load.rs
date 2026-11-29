@@ -2,11 +2,12 @@
 //!
 //! Tags are resolved the way the movie engine does (`TAGM`, `SRC/ENGINE/TAGMAN.CPP`):
 //! a tag with a product sid is looked up in that product's content files (the movie's
-//! source list, `kchidGstSource`, is registered with the library first, since add-on sids
-//! differ between installs); a tag with sid 0 (`ksidUseCrf`) means "in the movie file
-//! itself" and is resolved in it (`Library::resolve_in` with the movie as the `Crf`): 3-D
-//! text templates are the `TMPL` child of the actor, and user sounds are the MSND child of
-//! the *scene* with the sound event's chid (`MVIE::FResolveSndTag`).
+//! source list, `kchidGstSource`, binds add-on sids, which differ between installs, in a
+//! per-movie [`SourceOverlay`], [`Movie::sources`]; the library is never changed); a tag
+//! with sid 0 (`ksidUseCrf`) means "in the movie file itself" and is resolved in it
+//! (`Library::resolve_in` with the movie as the `Crf`): 3-D text templates are the `TMPL`
+//! child of the actor, and user sounds are the MSND child of the *scene* with the sound
+//! event's chid (`MVIE::FResolveSndTag`).
 //!
 //! Missing content is not fatal: the affected actor, background or sound is left out
 //! and a warning recorded (3DMM would refuse the scene).
@@ -16,7 +17,7 @@ use std::sync::Arc;
 
 use mm_bkgd::Background;
 use mm_chunky::{ChunkId, ChunkyFile};
-use mm_content::{Crf, Library, SID_USE_CRF, Tag};
+use mm_content::{Crf, Library, SID_USE_CRF, SourceOverlay, Tag};
 use mm_core::{Error, Result};
 use mm_model::{ActorTemplate, Model};
 
@@ -193,6 +194,9 @@ pub struct Movie {
     pub scenes: Vec<LoadedScene>,
     /// Content that could not be resolved or loaded.
     pub warnings: Vec<String>,
+    /// The sids the movie's source list binds to library products (the library itself
+    /// is not changed).
+    pub sources: Arc<SourceOverlay>,
     sounds: BTreeMap<SoundKey, Arc<ResolvedSound>>,
     materials: HashMap<Tag, Arc<LoadedMaterial>>,
 }
@@ -206,6 +210,7 @@ impl Movie {
             data,
             scenes: Vec::new(),
             warnings: Vec::new(),
+            sources: Arc::default(),
             sounds: BTreeMap::new(),
             materials: HashMap::new(),
         };
@@ -244,9 +249,11 @@ impl Movie {
 
     fn resolve(&mut self, lib: &Library) {
         // Add-on products have install-specific sids: map the movie's to the library's.
-        for (sid, title) in &self.data.sources {
-            lib.register_source(*sid, title);
-        }
+        // The bindings are the movie's own: a shared library is left untouched.
+        self.sources = Arc::new(SourceOverlay::from_sources(
+            lib,
+            self.data.sources.iter().map(|(sid, t)| (*sid, t.as_str())),
+        ));
         let crf = Crf::new(
             if self.data.title.is_empty() {
                 "movie".to_string()
@@ -254,7 +261,8 @@ impl Movie {
                 self.data.title.clone()
             },
             self.file.clone(),
-        );
+        )
+        .with_sources(self.sources.clone());
         let mut bodies: HashMap<Tag, Option<Arc<Body>>> = HashMap::new();
         let mut bkgds: HashMap<Tag, Option<Arc<LoadedBackground>>> = HashMap::new();
         let mut scenes = Vec::with_capacity(self.data.scenes.len());

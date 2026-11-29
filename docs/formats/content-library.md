@@ -118,8 +118,10 @@ the TFC is authoritative.
   table. Each product directory gets the sid whose long or short name matches its name; a
   directory opened directly that nothing names is taken to be 3D Movie Maker (sid 2);
   other unnamed directories get local sids from 1000 up that no movie uses.
-  `Library::register_source(sid, title)` is `TAGM::FAddStnSource`: it binds a movie's
-  source-list entry to the directory with that name, unless the sid is already known.
+  `SourceOverlay::bind(lib, sid, title)` is `TAGM::FAddStnSource`: it binds a movie's
+  source-list entry to the directory with that name, unless the sid is already known. The
+  overlay belongs to the movie (`Crf::sources`, `Movie::sources`); the `Library` is never
+  changed, so movies loaded from one shared library cannot affect each other.
 * Files are listed once and opened lazily on first use (`OnceLock`). Lookups by file name
   are case-insensitive, so the uppercase CD layout (`TMPLS.3CN`) works. Content files are
   searched in case-insensitive name order.

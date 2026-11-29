@@ -190,6 +190,28 @@ fn sid0_tags_resolve_only_in_the_referencing_file() {
 }
 
 #[test]
+fn movie_sid_bindings_stay_with_the_movie() {
+    let mut lib = Library::new();
+    lib.add_product(SID_3DMM, "3D Movie Maker", memory_product())
+        .unwrap();
+    let addon = Tag::new(42, t(b"BKGD"), 3u32);
+    let plain = Crf::new("a.3mm", movie_file());
+    let bound = plain
+        .clone()
+        .with_sources(Arc::new(mm_content::SourceOverlay::from_sources(
+            &lib,
+            [(42, "3D Movie Maker/3DMOVIE")],
+        )));
+    assert!(lib.resolve_in(&addon, &bound).unwrap().is_some());
+    // Neither the library nor another movie learns sid 42.
+    assert!(lib.resolve(&addon).unwrap().is_none());
+    assert!(lib.resolve_in(&addon, &plain).unwrap().is_none());
+    // Children of a bound tag resolve with the same bindings.
+    let cam = lib.child_tag_in(&addon, 2, t(b"CAM "), &bound).unwrap();
+    assert_eq!(cam, Some(Tag::new(42, t(b"CAM "), 9u32)));
+}
+
+#[test]
 fn sids_come_from_registrations_not_directory_order() {
     let root = std::env::temp_dir().join(format!("mm-content-sids-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
@@ -214,18 +236,31 @@ fn sids_come_from_registrations_not_directory_order() {
     assert!(sid_of(&lib, "AAA Unknown").unwrap() >= mm_content::SID_UNREGISTERED_BASE);
     // A movie's source list binds its sid to the directory with that name.
     assert!(lib.product(12).is_none());
-    assert!(lib.register_source(12, "The Playdo/Playdo").is_some());
-    assert_eq!(lib.product(12).unwrap().sid, local);
-    assert!(lib.register_source(13, "Nowhere/NOWHERE").is_none());
+    let mut ov = mm_content::SourceOverlay::new();
+    assert!(ov.bind(&lib, 12, "The Playdo/Playdo").is_some());
+    assert_eq!(lib.product_in(12, Some(&ov)).unwrap().sid, local);
+    // The library itself is unchanged: another movie does not see sid 12.
+    assert!(lib.product(12).is_none());
+    assert!(
+        lib.product_in(12, Some(&mm_content::SourceOverlay::new()))
+            .is_none()
+    );
+    assert!(ov.bind(&lib, 13, "Nowhere/NOWHERE").is_none());
     // Known sids are not rebound (TAGM::FAddStnSource).
-    lib.register_source(SID_3DMM, "Playdo/Playdo");
+    ov.bind(&lib, SID_3DMM, "Playdo/Playdo");
     assert_eq!(sid_of(&lib, "3DMOVIE"), Some(SID_3DMM));
     assert!(
-        lib.product(SID_3DMM)
+        lib.product_in(SID_3DMM, Some(&ov))
             .unwrap()
             .describe()
             .ends_with("3DMOVIE")
     );
+    // A second movie binding the same sid elsewhere does not disturb the first.
+    let mut ov2 = mm_content::SourceOverlay::new();
+    let unknown = sid_of(&lib, "AAA Unknown").unwrap();
+    assert!(ov2.bind(&lib, 12, "AAA Unknown/AAA Unknown").is_some());
+    assert_eq!(lib.product_in(12, Some(&ov2)).unwrap().sid, unknown);
+    assert_eq!(lib.product_in(12, Some(&ov)).unwrap().sid, local);
 
     // products.tsv overrides the built-in table.
     std::fs::write(
