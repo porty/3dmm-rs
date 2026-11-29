@@ -239,7 +239,7 @@ fn fixture_poses_hierarchically_in_both_byte_orders() {
         assert_eq!(a.name, "Wiggle");
         assert!(a.is_static());
         assert_eq!(a.cels.len(), 2);
-        assert_eq!(a.cels[0].sound, -1);
+        assert_eq!(a.cels[0].sound, u32::MAX);
         assert_eq!(a.wrap_cel(-1), Some(1));
         assert!(tp.is_accessory_set(1));
         assert!(!tp.is_accessory_set(0));
@@ -343,6 +343,23 @@ fn missing_ggcm_is_rebuilt_from_cmtls() {
     let tp = ActorTemplate::load(&f2, 1u32).unwrap();
     assert!(tp.costumes_rebuilt);
     assert_eq!(tp.costumes, vec![vec![0, 1], vec![2]]);
+}
+
+#[test]
+fn cmtl_with_max_chid_does_not_overflow() {
+    let order = ByteOrder::Little;
+    let mut w = ChunkyWriter::new(t(b"CHMP"));
+    let mut c = ByteWriter::new(order);
+    hdr(&mut c);
+    c.i32(0);
+    w.add(t(b"CMTL"), 1, ChunkData::Raw(c.into_vec())).unwrap();
+    w.set_loner(t(b"CMTL"), 1, true).unwrap();
+    w.add(t(b"BMDL"), 2, ChunkData::Raw(model(order, 0, false)))
+        .unwrap();
+    w.add_child((t(b"CMTL"), 1u32), (t(b"BMDL"), 2u32), u32::MAX)
+        .unwrap();
+    let f = ChunkyFile::from_bytes(w.finish().unwrap()).unwrap();
+    assert!(CustomMaterial::load(&f, 1u32).is_err());
 }
 
 #[test]

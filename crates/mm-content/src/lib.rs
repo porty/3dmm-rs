@@ -369,7 +369,10 @@ impl Library {
         };
         for p in products {
             for s in p.files.iter().filter(|s| s.kind == FileKind::Content) {
-                let f = p.open_slot(s)?;
+                // Like the indexer, skip files that fail to open.
+                let Ok(f) = p.open_slot(s) else {
+                    continue;
+                };
                 if f.get_id(id).is_some() {
                     return Ok(Some(ChunkRef {
                         sid: p.sid,

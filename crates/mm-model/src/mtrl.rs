@@ -229,12 +229,17 @@ impl CustomMaterial {
         let c = util::chunk(file, id)?;
         let part_set = parse_cmtl_header(&file.data(c)?)?;
         // "Highest chid is number of body part sets - 1" — over all kids.
-        let count = c.kids.iter().map(|k| k.chid.0).max().map_or(0, |m| m + 1);
-        if count > MAX_CMTL_PARTS {
+        let count = c
+            .kids
+            .iter()
+            .map(|k| u64::from(k.chid.0) + 1)
+            .max()
+            .unwrap_or(0);
+        if count > u64::from(MAX_CMTL_PARTS) {
             return Err(Error::too_large(format!("{id}: {count} parts")));
         }
         let mut parts = Vec::with_capacity(count as usize);
-        for i in 0..count {
+        for i in 0..count as u32 {
             let material = match util::kid(file, id, i, MTRL) {
                 Some(m) => Some(Material::load(file, m.id.number)?),
                 None => None,

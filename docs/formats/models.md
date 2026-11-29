@@ -57,14 +57,17 @@ way (`_ccmid`). A `TMPL` with a `TDT ` child is 3-D text (`TDT`) and has no body
 |-----|------|-------|-------|
 | 0 | i16 | bo | |
 | 2 | i16 | osk | |
-| 4 | 3 × BRA | xaRest, yaRest, zaRest | rest orientation, used when the actor has no path |
+| 4 | 3 × BRA | xaRest, yaRest, zaRest | rest orientation |
 | 10 | i16 | swPad | padding. Not zeroed in the shipped data, so readers must ignore it. |
 | 12 | u32 | grftmpl | `1` ftmplOnlyCustomCostumes, `2` ftmplTdt, `4` ftmplProp |
 
 `ACTR::_MatrixRotUpdate` (`ACTOR.CPP`) builds the rest orientation with
 `BrMatrix34PostRotateX(xa)`, then `PostRotateY(ya)`, then `PostRotateZ(za)`. With row vectors
 that means "rotate about X first". All 45 shipped actors have flags `1` and `yaRest = 0x4000`
-(90°): models are authored facing +X and turned to face the camera (+Z). The 21 props have
+(90°): models are authored facing −X, and the rest rotation (`BrMatrix34RotateY(90°)` maps
+−X to +Z) turns them to face the camera. `_MatrixRotUpdate` always applies it, before
+stretching and path rotation (the comment on `TMPL::GetRestOrien` says "when actor has no
+path", but the code does not check that). The 21 props have
 flags `4`. See `TemplateHeader::rest_matrix`.
 
 ### `ACTNF` (8 bytes, `kbomActnf`)
@@ -78,7 +81,7 @@ A GG with an 8-byte fixed part `CEL` (`kbomCel = 0xf0000000`) and a variable par
 
 | CEL | Type | Meaning |
 |-----|------|---------|
-| chidSnd | i32 | index into the action's `GLMS`. `ACTN::GetSnd` ignores it if there is no GLMS or it is negative. |
+| chidSnd | CHID (u32) | index into the action's `GLMS`. `ACTN::GetSnd` ignores it only when there is no GLMS; its `chidSnd >= 0` test is always true for the unsigned type. |
 | dwr | BRS | distance moved since the previous cel |
 
 | CPS (4 bytes) | Type | Meaning |
@@ -211,15 +214,14 @@ plus 63 3-D text TMPLs in `3dmovie.ms`, 1,560 ACTN, GGCL and GLXF chunks, 4,707 
 MTRL, 760 CMTL, 66 each of GLPI, GLBS and GGCM, 2,281 TXXF and 5 TDF. It loads all 66 actor
 and prop templates. It poses every one of the 29,244 cels with the default costume and with
 every costume variant, 115,463 poses in all, and every pose succeeds with finite matrices.
-No action has a `GLMS`, so although every cel has `chidSnd = 0`, no cel plays a
-motion-match sound.
+No action has a `GLMS`, so no cel plays a motion-match sound.
 
 ## Corrections to `3DMMVibes/docs/actors-and-props.md`
 
 * `GGCM` is not a "GOK command group". It is the costume table: for each body part set, a
   count followed by the cmids of the CMTLs that can be worn, with the default first.
 * `CEL.chidSnd` is an index into the action's `GLMS` list of TAGs, not a CHID under
-  `ACTN`, and "no sound" is a negative value or a missing `GLMS`, not 0. The shipped data
+  `ACTN`, and "no sound" means a missing `GLMS`, not 0. The shipped data
   stores 0 everywhere and has no `GLMS`.
 * `GLPI` (after commit 8c2b147) is correctly the body part parent list. A part's matrix is
   relative to its parent. The Go renderer walked the chain applying each ancestor's matrix,

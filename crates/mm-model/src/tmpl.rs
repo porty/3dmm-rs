@@ -130,9 +130,11 @@ pub struct CelPart {
 /// `CEL` plus its `CPS` list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Cel {
-    /// `chidSnd`: index into the action's motion-match sounds (GLMS);
-    /// negative means no sound (`ACTN::GetSnd`).
-    pub sound: i32,
+    /// `chidSnd` (a `CHID`, unsigned): index into the action's
+    /// motion-match sounds (`GLMS`). `ACTN::GetSnd` only skips the sound
+    /// when the action has no `GLMS` (its `chidSnd >= 0` test is always
+    /// true for the unsigned type).
+    pub sound: u32,
     /// `dwr`: distance from the previous cel (16.16).
     pub distance: i32,
     /// One entry per body part (at least).
@@ -152,7 +154,7 @@ pub fn parse_cels(data: &[u8]) -> Result<Vec<Cel>> {
     for (i, e) in gg.iter().enumerate() {
         let e = e.ok_or_else(|| Error::invalid(format!("GGCL: entry {i} is free")))?;
         let mut r = ByteReader::new(e.fixed, gg.order);
-        let sound = r.i32()?;
+        let sound = r.u32()?;
         let distance = r.i32()?;
         if e.var.len() % CPS_SIZE != 0 {
             return Err(Error::invalid(format!(

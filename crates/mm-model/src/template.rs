@@ -376,7 +376,8 @@ impl ActorTemplate {
             if cps.model == CHID_MODEL_NIL {
                 model.push(accessory[i]);
             } else {
-                let chid = u32::from(cps.model as u16);
+                // `_PmodlFetch(cps.chidModl)` sign-extends the short to a CHID.
+                let chid = i32::from(cps.model) as u32;
                 let mm = self.models.get(&chid).ok_or_else(|| {
                     Error::not_found(format!(
                         "action {action} cel {icel} part {i}: no BMDL with chid {chid}"

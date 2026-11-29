@@ -88,6 +88,10 @@ fn pad4(v: &mut Vec<u8>, byte: u8) {
 
 /// Write a self-contained binary glTF 2.0 file (textures embedded as PNG).
 pub fn write_glb(scene: &Scene, path: &Path, title: &str) -> Res<()> {
+    if scene.meshes.is_empty() {
+        // glTF forbids empty meshes/accessors/bufferViews arrays and empty buffers.
+        return Err("nothing visible to export in this pose".into());
+    }
     let mut bin: Vec<u8> = Vec::new();
     let mut views: Vec<Value> = Vec::new();
     let mut accessors: Vec<Value> = Vec::new();
