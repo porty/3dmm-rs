@@ -41,7 +41,7 @@ use mm_gui::{
     ViewEvent, ViewOptions, col, row,
 };
 use mm_movie::render::{Mode, RenderSettings};
-use session::{AudioSpec, Pausing, Session, Shown};
+use session::{Pausing, Session, Shown};
 
 const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 
@@ -346,7 +346,7 @@ impl Player {
                         if c.load(Ordering::SeqCst) {
                             return Err("superseded".into());
                         }
-                        let spec: Option<AudioSpec> = spec.map(|f| f());
+                        let spec: Option<session::AudioSpec> = spec.map(|f| f());
                         Session::open(&lib, n, bytes, settings, spec)
                     });
                     // A superseded load's result is dropped here, not on the UI thread.
