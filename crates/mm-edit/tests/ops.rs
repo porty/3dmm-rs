@@ -155,7 +155,7 @@ fn add_scene_like_faddscen() {
 fn camera_changes_follow_fchangecamcore() {
     let mut s = SceneDoc::new();
     s.set_background(&bkgd(1, "B", false), 1);
-    s.extend_to(20);
+    s.extend_to(20).unwrap();
     let cams = |s: &SceneDoc| -> Vec<(i32, i32)> {
         s.frame
             .iter()
@@ -191,7 +191,17 @@ fn camera_changes_follow_fchangecamcore() {
 fn pauses_extend_and_chop() {
     let mut s = SceneDoc::new();
     s.set_background(&bkgd(1, "B", true), 1);
-    s.extend_to(30);
+    // the reader's limits: no klwMax, no frame numbers past 2^30, at most
+    // MAX_SCENE_FRAMES frames; a refused extension changes nothing
+    let before = s.clone();
+    for f in [i32::MAX, i32::MIN, 1 << 30, -(1 << 30) - 1, 1_000_001, -999_999] {
+        assert!(s.extend_to(f).is_err(), "extend to {f}");
+        assert_eq!(s, before);
+    }
+    let mut big = s.clone();
+    big.extend_to(1_000_000).unwrap();
+    assert_eq!(big.last_frame, 1_000_000);
+    s.extend_to(30).unwrap();
     assert_eq!(s.last_frame, 30);
     s.change_camera(1, 2).unwrap();
     assert_eq!(s.set_pause(10, Wait::CLICK).unwrap(), Wait::None);
@@ -207,7 +217,7 @@ fn pauses_extend_and_chop() {
     };
     assert_eq!(s.frame.len(), 3, "{:?}", kinds(&s));
     // _MoveBackFirstFrame: the first frame's camera change moves, the sound stays
-    s.extend_to(-4);
+    s.extend_to(-4).unwrap();
     assert_eq!(s.first_frame, -4);
     assert_eq!(
         s.frame[0],

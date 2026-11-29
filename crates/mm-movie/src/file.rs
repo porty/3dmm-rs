@@ -102,8 +102,9 @@ pub const MAX_SCENE_FRAMES: i32 = 1_000_000;
 /// Frame numbers stay within this magnitude, far from `i32` overflow.
 const MAX_NFRM: i32 = 1 << 30;
 
-/// Check a scene's frame range; a bad one is repaired (and the reason returned).
-pub(crate) fn valid_frames(
+/// Check a scene's frame range as the reader does; a bad one is repaired (and the reason
+/// returned).
+pub fn valid_frames(
     first: i32,
     last: i32,
 ) -> std::result::Result<(i32, i32), ((i32, i32), String)> {

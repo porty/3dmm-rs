@@ -792,8 +792,7 @@ impl Session {
             Some(lib) => mm_edit::thumb::redraw_thumbnails(ed.doc(), &lib)?.to_bytes(opts)?,
             None => ed.doc().to_bytes(opts)?,
         };
-        // What we write must read back.
-        MovieDoc::open(bytes.clone())?;
+        verify_saved(ed.doc(), &bytes)?;
         Ok(bytes)
     }
 
@@ -863,6 +862,28 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// Check that `bytes`, saved from `doc`, read back: the movie-level parts, the same
+/// number of scenes, and every changed scene decoding without loss (as
+/// [`MovieDoc::open_scene`] requires), before anything is overwritten.
+pub fn verify_saved(doc: &MovieDoc, bytes: &[u8]) -> Result<()> {
+    let mut back = MovieDoc::open(bytes.to_vec())
+        .map_err(|e| Fail(format!("the saved movie doesn't read back: {e}")))?;
+    if back.scene_count() != doc.scene_count() {
+        return fail(format!(
+            "the saved movie has {} scenes instead of {}",
+            back.scene_count(),
+            doc.scene_count()
+        ));
+    }
+    for i in 0..doc.scene_count() {
+        if doc.scene(i).is_some_and(|s| s.is_dirty()) {
+            back.open_scene(i)
+                .map_err(|e| Fail(format!("the saved scene {i} doesn't read back: {e}")))?;
+        }
+    }
+    Ok(())
 }
 
 /// Split a script line into words: spaces separate, `"..."` quotes (with `\"` and `\\`),
@@ -1090,6 +1111,28 @@ mod tests {
         assert_eq!(w(r#"x "" y"#), ["x", "", "y"]);
         assert_eq!(w("# only a comment"), Vec::<String>::new());
         assert!(split_words(r#"title "open"#).is_err());
+    }
+
+    #[test]
+    fn saved_scenes_are_decoded_before_writing() {
+        let mut s = Session::new(None);
+        s.new_movie("T").unwrap();
+        let mut scene = mm_edit::SceneDoc::new();
+        let bkgd = BackgroundInfo {
+            tag: mm_core::Tag::new(2, mm_movie::file::tags::BKGD, 1),
+            name: "B".into(),
+            cameras: 1,
+            sound: None,
+        };
+        scene.set_background(&bkgd, 1);
+        // a frame range the reader repairs: the movie-level parts still read back
+        scene.last_frame = i32::MAX;
+        let ed = s.editor().unwrap();
+        ed.doc_mut().insert_scene(0, scene).unwrap();
+        let bytes = ed.doc().to_bytes(&SaveOptions::default()).unwrap();
+        MovieDoc::open(bytes).unwrap();
+        let e = s.save_bytes(&SaveOptions::default()).unwrap_err();
+        assert!(e.0.contains("saved scene 0 doesn't read back"), "{e}");
     }
 
     #[test]

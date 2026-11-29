@@ -282,7 +282,17 @@ impl SceneDoc {
     /// `SCEN::FGotoFrm` past either end of the scene: going to a frame after the last
     /// one makes it the last frame; going before the first moves the first frame back,
     /// taking the camera change of the old first frame with it (`_MoveBackFirstFrame`).
-    pub fn extend_to(&mut self, frame: i32) {
+    /// Fails, changing nothing, if the new range is one the reader would repair
+    /// ([`mm_movie::file::valid_frames`]: frame numbers out of range, `klwMax`, or more
+    /// than [`mm_movie::file::MAX_SCENE_FRAMES`] frames).
+    pub fn extend_to(&mut self, frame: i32) -> Result<()> {
+        let range = (frame.min(self.first_frame), frame.max(self.last_frame));
+        if frame == NFRM_INVALID || mm_movie::file::valid_frames(range.0, range.1) != Ok(range) {
+            return Err(Error::invalid(format!(
+                "can't extend scene {}..={} to frame {frame}",
+                self.first_frame, self.last_frame
+            )));
+        }
         if frame > self.last_frame {
             self.last_frame = frame;
             self.dirty = true;
@@ -300,6 +310,7 @@ impl SceneDoc {
             self.first_frame = frame;
             self.dirty = true;
         }
+        Ok(())
     }
 
     /// Actors that a chop at `frame` would change (retail runs `ACTR::DeleteFwdCore` /
@@ -640,8 +651,7 @@ impl MovieDoc {
 
     /// `SCEN::FGotoFrm` past an end of scene `i`; see [`SceneDoc::extend_to`].
     pub fn extend_scene(&mut self, i: usize, frame: i32) -> Result<()> {
-        self.open_scene(i)?.extend_to(frame);
-        Ok(())
+        self.open_scene(i)?.extend_to(frame)
     }
 
     /// `SCEN::FChopCore` on scene `i`; see [`SceneDoc::chop`].
