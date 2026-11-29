@@ -2119,6 +2119,7 @@ dependencies = [
  "mm-chunky",
  "mm-content",
  "mm-core",
+ "mm-edit",
  "mm-image",
  "mm-movie",
  "rayon",

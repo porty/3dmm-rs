@@ -19,6 +19,8 @@ path = "src/main.rs"
 mm-image = { path = "../../crates/mm-image", features = ["png"] }
 mm-content = { path = "../../crates/mm-content" }
 mm-movie = { path = "../../crates/mm-movie" }
+mm-edit = { path = "../../crates/mm-edit" }
+mm-chunky = { path = "../../crates/mm-chunky" }
 mm-audio = { path = "../../crates/mm-audio" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
@@ -27,7 +29,6 @@ ctrlc = "3"
 rayon = "1"
 
 [dev-dependencies]
-mm-chunky = { path = "../../crates/mm-chunky" }
 mm-core = { path = "../../crates/mm-core" }
 
 [lints]

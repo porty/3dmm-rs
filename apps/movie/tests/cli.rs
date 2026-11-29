@@ -162,6 +162,47 @@ fn bad_input() {
 }
 
 #[test]
+fn diff_movies() {
+    let (Some(a), Some(b)) = (hospital(), movie("Jungle.3mm")) else {
+        return;
+    };
+    let out = bin().arg("diff").arg(&a).arg(&a).output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "same movie\n");
+
+    // The same movie with every scene rewritten (new chunk numbers) is still the same.
+    let d = tmp("diff");
+    let mut doc = mm_edit::MovieDoc::open(std::fs::read(&a).unwrap()).unwrap();
+    for i in 0..doc.scene_count() {
+        doc.mark_scene_dirty(i).unwrap();
+    }
+    let rewritten = d.join("rewritten.3mm");
+    std::fs::write(&rewritten, doc.to_bytes(&Default::default()).unwrap()).unwrap();
+    assert_ne!(
+        std::fs::read(&rewritten).unwrap(),
+        std::fs::read(&a).unwrap()
+    );
+    let mut cmd = bin();
+    cmd.arg("diff").arg(&a).arg(&rewritten);
+    if has_content() {
+        cmd.arg("--play");
+    }
+    let out = cmd.output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    let out = bin().arg("diff").arg(&a).arg(&b).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("movie / title"), "{text}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("differences"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn render_scene_and_range() {
     let Some(h) = hospital() else { return };
     if !has_content() {

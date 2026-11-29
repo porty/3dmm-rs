@@ -5,12 +5,14 @@
 //! * `render`: PNG frames + an ffmpeg concat timeline, events, and the sounds used.
 //! * `video`: an mp4 (or anything ffmpeg writes) with the movie's sound.
 //! * `audio`: the movie's sound as a WAVE file.
+//! * `diff`: compare two movies semantically (and, with `--play`, picture by picture).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
+use mm_chunky::ChunkyFile;
 use mm_content::Library;
 use mm_movie::{Movie, MovieFile};
 use mm_movie_cli::media::{self, VideoOptions};
@@ -138,6 +140,26 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = AudioEngine::Native)]
         audio_engine: AudioEngine,
     },
+    /// Compare two movies semantically; fails if they differ
+    ///
+    /// Two saves of one movie can number their chunks differently, renumber actors and
+    /// text boxes, lay out groups differently and keep different garbage bytes, and still
+    /// be the same movie. This compares what matters, one line per difference: the
+    /// decoded structures (title, roll call, sources, user sounds, each scene's header,
+    /// events, actors with routes and events, text boxes with their rich text) with chunk
+    /// numbers, child ids and start-event frame garbage cleared, then the chunks the
+    /// decoder does not interpret (thumbnails, sound data, embedded templates, unknown
+    /// chunks) by their (tag, child id) path from MVIE. With --play (needs content) both
+    /// movies are also played and every picture, pose and sound cue compared.
+    Diff {
+        /// The first movie (.3mm)
+        left: PathBuf,
+        /// The second movie (.3mm)
+        right: PathBuf,
+        /// Also play both and compare every picture
+        #[arg(long)]
+        play: bool,
+    },
     /// Play the movie and write its sound as a WAVE file (44.1 kHz, 16-bit stereo)
     ///
     /// The built-in engine's mix, as in `video`: exactly as long as the selection.
@@ -249,6 +271,29 @@ fn run(cli: Cli) -> Res<()> {
                 }
             })?;
             Ok(())
+        }
+        Cmd::Diff { left, right, play } => {
+            let parse = |p: &Path| -> Res<ChunkyFile> {
+                ChunkyFile::from_bytes(read_movie(p)?).map_err(|e| format!("{}: {e}", p.display()))
+            };
+            let (a, b) = (parse(&left)?, parse(&right)?);
+            let mut diffs =
+                mm_edit::semantic_diff(&a, &b).map_err(|e| format!("not a movie: {e}"))?;
+            if play {
+                let lib = library(cli.content.as_deref())?;
+                let (a, b) = (load_movie(&lib, &left)?, load_movie(&lib, &right)?);
+                diffs.extend(mm_edit::playback_diff(a, b));
+            }
+            for d in &diffs {
+                out!("{d}");
+            }
+            match diffs.len() {
+                0 => {
+                    out!("same movie");
+                    Ok(())
+                }
+                n => Err(format!("{n} difference{}", if n == 1 { "" } else { "s" })),
+            }
         }
         Cmd::Audio {
             args,
