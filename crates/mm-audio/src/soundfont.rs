@@ -120,8 +120,30 @@ pub fn find(explicit: Option<&Path>, sf3: bool) -> Result<PathBuf, String> {
 /// Largest SoundFont loaded (the big GM sets are about 150 MB).
 pub const MAX_BYTES: u64 = 1 << 30;
 
-/// Largest `pdta` sub-chunk (the big GM sets have about 2 MB of them).
-const MAX_PDTA_CHUNK: usize = 64 << 20;
+/// Most records in a `pdta` table. Bag, generator and modulator records are addressed
+/// by 16-bit indices, so more are useless; the big GM sets have under 30 000 of any.
+const MAX_RECORDS: usize = 65536;
+
+/// Most memory `rustysynth` may allocate for the `pdta` tables it reads (the sample data
+/// comes on top, as many bytes as the file has). Each record becomes larger objects: a
+/// 4-byte bag record becomes a zone and a region of about 200 bytes, even without
+/// generators. [`MAX_RECORDS`] of every table would be about 106 MB, so they cannot all
+/// be that large; GeneralUser GS needs about 3.5 MB.
+const MAX_PDTA_ALLOC: usize = 64 << 20;
+
+/// Bytes `rustysynth` allocates per record of each `pdta` table (generous: its structs,
+/// names, and `Vec` growth by doubling).
+fn alloc_per_record(id: &[u8; 4]) -> usize {
+    match id {
+        b"phdr" => 320,
+        b"pbag" => 400,
+        b"pgen" | b"igen" => 32,
+        b"inst" => 240,
+        b"ibag" => 400,
+        b"shdr" => 200,
+        _ => 0, // modulators are skipped
+    }
+}
 
 /// A cursor over the file, as `rustysynth` reads it.
 struct Walk<'a> {
@@ -193,12 +215,15 @@ fn check_index(name: &str, idx: &[u16], len: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Check that `bytes` is a SoundFont `rustysynth` can read without allocating more than
-/// the file holds: it allocates every chunk at its declared size before reading it (a
-/// failed allocation aborts the process, which `catch_unwind` cannot catch), and copies
-/// generators per zone from the bag indices (quadratic if they go backwards). This walks
-/// the file exactly as `rustysynth` reads it, checking every length against what is
-/// left, and the preset/instrument/bag indices.
+/// Check that `bytes` is a SoundFont `rustysynth` can read within a bounded amount of
+/// memory: it allocates every chunk at its declared size before reading it (a failed
+/// allocation aborts the process, which `catch_unwind` cannot catch), turns every bag
+/// record into a zone and a region (about 200 bytes from 4, generators or not), and
+/// copies generators per zone from the bag indices (quadratic if they go backwards).
+/// This walks the file exactly as `rustysynth` reads it, checking every length against
+/// what is left, the size of every table ([`MAX_RECORDS`], one of each) and what they
+/// would cost together ([`MAX_PDTA_ALLOC`]), and the preset/instrument/bag indices.
+/// What the parsed font then plays is checked by [`check_regions`] and [`check_playable`].
 pub fn validate(bytes: &[u8]) -> Result<(), String> {
     if bytes.len() as u64 > MAX_BYTES {
         return Err("larger than 1 GB".into());
@@ -225,25 +250,36 @@ pub fn validate(bytes: &[u8]) -> Result<(), String> {
         _ => Err("bad sample data".into()),
     })?;
     let mut tables: [Option<&[u8]>; 9] = [None; 9];
+    // Record sizes (modulators: rustysynth skips them, any size).
     const PDTA: [(&[u8; 4], usize); 9] = [
         (b"phdr", 38),
         (b"pbag", 4),
-        (b"pmod", 1),
+        (b"pmod", 10),
         (b"pgen", 4),
         (b"inst", 22),
         (b"ibag", 4),
-        (b"imod", 1),
+        (b"imod", 10),
         (b"igen", 4),
         (b"shdr", 46),
     ];
+    let mut alloc = 0usize;
     w.list(b"pdta", |w, id, size| {
         let k = PDTA
             .iter()
             .position(|(n, _)| **n == id)
             .ok_or("unknown pdta chunk")?;
         let rec = PDTA[k].1;
-        if size > MAX_PDTA_CHUNK || (rec > 1 && (size == 0 || size % rec != 0)) {
-            return Err(format!("bad {} chunk", String::from_utf8_lossy(&id)));
+        let name = String::from_utf8_lossy(&id).into_owned();
+        let modulators = matches!(&id, b"pmod" | b"imod");
+        if size.div_ceil(rec) > MAX_RECORDS || (!modulators && (size == 0 || size % rec != 0)) {
+            return Err(format!("bad {name} chunk"));
+        }
+        if tables[k].is_some() {
+            return Err(format!("two {name} chunks"));
+        }
+        alloc += size / rec * alloc_per_record(&id);
+        if alloc > MAX_PDTA_ALLOC {
+            return Err("its tables would take too much memory".into());
         }
         let start = w.pos;
         w.take(size)?;
@@ -482,6 +518,70 @@ mod tests {
         let mut g = f.clone();
         g[at + 4..at + 6].copy_from_slice(&9u16.to_le_bytes());
         assert!(validate(&g).is_err());
+    }
+
+    /// `f` with the body of its `pdta` sub-chunk `id` replaced by `body`.
+    fn with_chunk(f: &[u8], id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let at = f.windows(4).position(|w| w == id).unwrap();
+        let old = u32::from_le_bytes(f[at + 4..at + 8].try_into().unwrap()) as usize;
+        let mut g = f[..at + 4].to_vec();
+        g.extend((body.len() as u32).to_le_bytes());
+        g.extend(body);
+        g.extend(&f[at + 8 + old..]);
+        let grow = |g: &mut Vec<u8>, size_at: usize| {
+            let n = u32::from_le_bytes(g[size_at..size_at + 4].try_into().unwrap()) as i64
+                + body.len() as i64
+                - old as i64;
+            g[size_at..size_at + 4].copy_from_slice(&(n as u32).to_le_bytes());
+        };
+        let pdta = g.windows(4).position(|w| w == b"pdta").unwrap();
+        grow(&mut g, pdta - 4);
+        grow(&mut g, 4);
+        g
+    }
+
+    #[test]
+    fn table_sizes_and_their_cost_are_bounded() {
+        let f = test_font();
+        // Zero-generator zones: 65536 instrument bag records (all at generator 0) are
+        // read, 65537 are not.
+        let bags = |n: usize| vec![0u8; 4 * n];
+        assert!(validate(&with_chunk(&f, b"ibag", &bags(MAX_RECORDS))).is_ok());
+        let e = validate(&with_chunk(&f, b"ibag", &bags(MAX_RECORDS + 1))).unwrap_err();
+        assert!(e.contains("ibag"), "{e}");
+        for id in [b"pbag", b"pgen", b"igen", b"phdr", b"inst", b"shdr"] {
+            let rec = if id == b"phdr" {
+                38
+            } else if id == b"inst" {
+                22
+            } else if id == b"shdr" {
+                46
+            } else {
+                4
+            };
+            let g = with_chunk(&f, id, &vec![0u8; rec * (MAX_RECORDS + 1)]);
+            assert!(validate(&g).is_err(), "{}", String::from_utf8_lossy(id));
+        }
+        let g = with_chunk(&f, b"imod", &vec![0u8; 10 * MAX_RECORDS + 1]);
+        assert!(validate(&g).is_err());
+        // Each table within its count, but all of them together too costly.
+        let mut g = f.clone();
+        for (id, rec) in [(b"pbag", 4), (b"ibag", 4), (b"phdr", 38), (b"inst", 22)] {
+            g = with_chunk(&g, id, &vec![0u8; rec * MAX_RECORDS]);
+        }
+        let e = validate(&g).unwrap_err();
+        assert!(e.contains("memory"), "{e}");
+        // A table twice.
+        let at = f.windows(4).position(|w| w == b"imod").unwrap();
+        let mut g = f[..at].to_vec();
+        g.extend(&f[at..at + 18]);
+        g.extend(&f[at..]);
+        let pdta = g.windows(4).position(|w| w == b"pdta").unwrap();
+        for size_at in [pdta - 4, 4] {
+            let n = u32::from_le_bytes(g[size_at..size_at + 4].try_into().unwrap()) + 18;
+            g[size_at..size_at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        assert!(validate(&g).unwrap_err().contains("two"));
     }
 
     #[test]
