@@ -48,6 +48,11 @@ test give the same results on x86_64, aarch64, i686, wasm32 and big-endian s390x
   a hash of the table). The mix hash is the same on x86_64, i686 and wasm32; it covers
   waves only, since `rustysynth` (MIDI) uses the platform's libm.
 - An `mmmovie` test expected `./-b.wav`; on Windows the argument is `.\-b.wav`.
+- Windows MSVC builds link the C runtime statically (`+crt-static` in
+  `.cargo/config.toml`), so the portable zips do not need the Visual C++
+  redistributable: a `cargo xwin` build of `mmchunk.exe` imports only `KERNEL32`,
+  `ntdll`, `bcryptprimitives` and `api-ms-win-core-synch-l1-2-0` (no `VCRUNTIME140`,
+  no `api-ms-win-crt-*`).
 - clippy on wasm32: `drop(File)` before a rename (needed on Windows) is a no-op type there.
 
 `mmchunk extract`/`pack` were already portable: tag directory names are made safe for
