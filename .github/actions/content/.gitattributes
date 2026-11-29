@@ -1,0 +1,3 @@
+# Scripts and checksum lists the CI runs with bash on every OS: LF line ends everywhere.
+.github/actions/content/*.sh text eol=lf
+.github/actions/content/*.sha256 text eol=lf
