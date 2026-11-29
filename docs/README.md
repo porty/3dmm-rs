@@ -12,6 +12,10 @@ Engine:
 - [Web apps](web.md) — the browser build on GitHub Pages: content loading, sound, file
   dialogs without JSPI, performance, deployment.
 
+- [Movie editor design](editor-design.md) — phase 3 plan: a minimal editor (`mm-edit`) whose
+  `.3mm` saves retail 3DMM opens. Covers how retail edits and saves, the `MovieDoc` model,
+  commands and undo, preview, serialisation rules, tests, UI and milestones.
+
 Project:
 
 - [Platforms](platforms.md) — the target × check/build/test matrix, how to reproduce it
