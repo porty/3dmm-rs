@@ -1,0 +1,205 @@
+# Continuous integration. Third-party actions are pinned by commit SHA (version in the
+# comment); the Rust toolchain comes from rust-toolchain.toml through the runners' rustup.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      fuzz:
+        description: Also run the fuzz targets (60 s each)
+        type: boolean
+        default: false
+  schedule:
+    # Weekly: everything, plus the fuzz job.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  lint:
+    name: fmt + clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: GUI build dependencies
+        run: ./.github/linux-deps.sh
+      - name: Toolchain
+        shell: bash
+        run: ./.github/rustup.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy (wasm32 libraries and web apps)
+        run: >
+          cargo clippy --locked --target wasm32-unknown-unknown
+          -p mm-core -p mm-chunky -p mm-math -p mm-image -p mm-bkgd -p mm-model
+          -p mm-content -p mm-render -p mm-movie -p mm-audio -p mm-gui
+          -p gui-demo -p movie-player -- -D warnings
+
+  test:
+    name: test (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x64, os: ubuntu-latest }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: windows-x64, os: windows-latest }
+          - { name: macos-arm64, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: GUI build dependencies
+        if: runner.os == 'Linux'
+        run: ./.github/linux-deps.sh
+      - name: ffmpeg (for the mmmovie video tests)
+        if: matrix.name == 'linux-x64'
+        run: sudo apt-get install -y --no-install-recommends ffmpeg
+      - name: Toolchain
+        shell: bash
+        run: ./.github/rustup.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/content
+      # Everything, GUI apps included.
+      - run: cargo build --workspace --all-targets --locked
+      - run: cargo test --workspace --locked
+      - name: Portable zip (smoke test of cargo xtask dist)
+        if: matrix.name == 'linux-x64'
+        run: cargo xtask dist --label ${{ matrix.name }}
+
+  i686:
+    name: test (linux-i686, 32-bit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: 32-bit C toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-multilib
+      - name: Toolchain
+        run: |
+          ./.github/rustup.sh
+          rustup target add i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/content
+      # The GUI crates would need 32-bit xkbcommon/wayland (and ALSA for movie-player's
+      # audio) to link; they are type-checked only.
+      - name: Test (32-bit usize)
+        run: >
+          cargo test --workspace --locked --target i686-unknown-linux-gnu
+          --exclude mm-gui --exclude gui-demo --exclude actor-viewer
+          --exclude bkgd-viewer --exclude movie-player
+      - name: Check GUI crates
+        run: >
+          cargo check --locked --target i686-unknown-linux-gnu --all-targets
+          -p mm-gui -p gui-demo -p actor-viewer -p bkgd-viewer
+
+  wasm:
+    name: wasm32 (build + WASI tests)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=/ --env MM_CONTENT_DIR --env MM_MOVIES_DIR
+      LIBS: >-
+        -p mm-core -p mm-chunky -p mm-math -p mm-image -p mm-bkgd -p mm-model
+        -p mm-content -p mm-render -p mm-movie
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          ./.github/rustup.sh
+          rustup target add wasm32-unknown-unknown wasm32-wasip1
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: wasmtime
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: ./.github/actions/content
+      - name: Build libraries (wasm32-unknown-unknown)
+        run: | # $LIBS is a word list
+          # shellcheck disable=SC2086
+          cargo build --locked --target wasm32-unknown-unknown $LIBS -p mm-audio
+      - name: Build web apps (wasm32-unknown-unknown)
+        run: cargo build --locked --target wasm32-unknown-unknown -p gui-demo -p movie-player
+      # Library test suites, golden render hashes and the content tests under wasmtime.
+      # mm-audio is left out until its golden_mix hash is the same on wasm (resample.rs uses
+      # f64::sin, whose last bits differ between libms).
+      - name: Test libraries (wasm32-wasip1)
+        run: | # $LIBS is a word list
+          # shellcheck disable=SC2086
+          cargo test --locked --target wasm32-wasip1 $LIBS
+
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+
+  fuzz:
+    name: fuzz (${{ matrix.crate }} ${{ matrix.target }})
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.fuzz)
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { crate: mm-chunky, target: chunky_file, max_len: 1048576 }
+          - { crate: mm-chunky, target: codec_decode, max_len: 4096 }
+          - { crate: mm-chunky, target: codec_roundtrip, max_len: 4096 }
+          - { crate: mm-chunky, target: groups, max_len: 4096 }
+          - { crate: mm-image, target: decode, max_len: 4096 }
+          - { crate: mm-image, target: mbmp_roundtrip, max_len: 4096 }
+          - { crate: mm-model, target: records, max_len: 65536 }
+          - { crate: mm-model, target: template_file, max_len: 1048576 }
+          - { crate: mm-bkgd, target: records, max_len: 4096 }
+          - { crate: mm-bkgd, target: background_file, max_len: 4194304 }
+          - { crate: mm-movie, target: movie, max_len: 1048576 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Nightly toolchain
+        run: |
+          ./.github/rustup.sh
+          rustup toolchain install nightly --profile minimal
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/${{ matrix.crate }}/fuzz
+      - name: Fuzz for 60 s
+        working-directory: crates/${{ matrix.crate }}
+        run: >
+          cargo +nightly fuzz run ${{ matrix.target }} --
+          -max_total_time=60 -timeout=20 -max_len=${{ matrix.max_len }} -print_final_stats=1
+      - name: Upload crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-${{ matrix.crate }}-${{ matrix.target }}
+          path: crates/${{ matrix.crate }}/fuzz/artifacts

@@ -1,0 +1,54 @@
+name: 3D Movie Maker content
+description: >
+  Fetches the original 3D Movie Maker content files and the CD's sample movies (both MIT,
+  from public repositories at pinned commits), caches them, and sets MM_CONTENT_DIR and
+  MM_MOVIES_DIR for the content-dependent tests.
+runs:
+  using: composite
+  steps:
+    - name: Restore content cache
+      id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: .mm-content
+        # Bump the key together with the pinned commits below.
+        key: mm-content-0dc9f73f-104b2653
+        enableCrossOsArchive: true
+
+    # content-files/ (*.3cn, *.3th, *.chk) of 3DMMForever, the community fork of the
+    # Microsoft source release ("Merge pull request #55", 2023-10-08).
+    - name: Fetch content files (foone/3DMMForever)
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: foone/3DMMForever
+        ref: 0dc9f73f0ef6ce94babb5fe359ab01f8fdd9fd6a
+        path: .mm-content/forever
+        sparse-checkout: content-files
+        persist-credentials: false
+
+    # cd3/SAMPLES: the 16 sample movies of the 3DMM CD, from Microsoft's source release.
+    - name: Fetch sample movies (microsoft/Microsoft-3D-Movie-Maker)
+      if: steps.cache.outputs.cache-hit != 'true'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: microsoft/Microsoft-3D-Movie-Maker
+        ref: 104b2653e68046c2f6373186169f281006db35b1
+        path: .mm-content/microsoft
+        sparse-checkout: cd3/SAMPLES
+        persist-credentials: false
+
+    - name: Drop git metadata
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: rm -rf .mm-content/forever/.git .mm-content/microsoft/.git
+
+    - name: Set MM_CONTENT_DIR and MM_MOVIES_DIR
+      shell: bash
+      # github.workspace is a native path (D:\a\... on Windows), unlike bash's $PWD.
+      run: |
+        root='${{ github.workspace }}/.mm-content'
+        echo "MM_CONTENT_DIR=$root/forever/content-files" >> "$GITHUB_ENV"
+        echo "MM_MOVIES_DIR=$root/microsoft/cd3/SAMPLES" >> "$GITHUB_ENV"
+        echo "$(ls .mm-content/forever/content-files | wc -l) content files," \
+          "$(ls .mm-content/microsoft/cd3/SAMPLES | wc -l) sample movies"
