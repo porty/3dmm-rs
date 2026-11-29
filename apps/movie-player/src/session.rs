@@ -4,6 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use mm_audio::{Mixer, Timeline, TimelineBuilder};
 use mm_image::RgbaImage;
 use mm_movie::render::{FrameRenderer, RenderSettings, transition_frame};
 use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, SoundType, Transition, Wait};
@@ -79,6 +80,17 @@ pub struct Session {
     pub problems: Vec<String>,
     /// The player panicked: playback and seeking are off for this session.
     broken: bool,
+    /// Every sound cue of the movie (from the timing pass).
+    pub timeline: Arc<Timeline>,
+    /// A mixer for the audio output, made while loading (taken by the app).
+    pub mixer: Option<Mixer>,
+}
+
+/// What the audio output needs from a load: its rate and the SoundFont for MIDI.
+#[derive(Clone)]
+pub struct AudioSpec {
+    pub rate: u32,
+    pub font: Option<Arc<mm_audio::soundfont::SoundFont>>,
 }
 
 /// Player options (the default text measure lays credits out as 3DMM does).
@@ -123,9 +135,10 @@ impl Session {
         name: String,
         bytes: Vec<u8>,
         settings: RenderSettings,
+        audio: Option<AudioSpec>,
     ) -> Result<Session, String> {
         guarded(&name, || {
-            Session::open_inner(lib, name.clone(), bytes, settings)
+            Session::open_inner(lib, name.clone(), bytes, settings, audio)
         })?
     }
 
@@ -134,10 +147,12 @@ impl Session {
         name: String,
         bytes: Vec<u8>,
         settings: RenderSettings,
+        audio: Option<AudioSpec>,
     ) -> Result<Session, String> {
         let movie = Arc::new(Movie::load_bytes(lib, bytes).map_err(|e| format!("{name}: {e}"))?);
-        // Timeline: one pose-less pass.
+        // Timeline: one pose-less pass, collecting the sound cues on the way.
         let mut pics = Vec::new();
+        let mut sounds = TimelineBuilder::default();
         let mut timing = Player::new(
             movie.clone(),
             PlayerOptions {
@@ -146,6 +161,7 @@ impl Session {
             },
         );
         while let Some(f) = timing.next_frame() {
+            sounds.add(&f);
             pics.push(Pic {
                 scene: f.scene,
                 frame: f.frame,
@@ -187,6 +203,9 @@ impl Session {
             .ok_or_else(|| format!("{name}: the movie has no pictures"))?;
         let renderer =
             FrameRenderer::new(movie.clone(), settings).map_err(|e| format!("{name}: {e}"))?;
+        // Sounds are decoded here, off the UI thread.
+        let timeline = Arc::new(sounds.finish());
+        let mixer = audio.map(|a| Mixer::new(timeline.clone(), a.rate, a.font.as_ref()));
         let mut s = Session {
             name,
             renderer,
@@ -203,7 +222,10 @@ impl Session {
             cues: Vec::new(),
             problems: Vec::new(),
             broken: false,
+            timeline,
+            mixer,
         };
+        s.problems.extend(s.timeline.notes.iter().cloned());
         s.note_sounds();
         Ok(s)
     }
@@ -467,14 +489,28 @@ mod tests {
         let lib = mm_content::Library::from_env().ok()?;
         let dir = std::env::var_os("MM_MOVIES_DIR")?;
         let bytes = std::fs::read(std::path::Path::new(&dir).join(name)).ok()?;
-        Session::open(&lib, name.into(), bytes, RenderSettings::default()).ok()
+        let audio = AudioSpec {
+            rate: 44100,
+            font: None,
+        };
+        Session::open(
+            &lib,
+            name.into(),
+            bytes,
+            RenderSettings::default(),
+            Some(audio),
+        )
+        .ok()
     }
 
     #[test]
     fn garbage_is_an_error_not_a_panic() {
         let lib = mm_content::Library::new();
         for bytes in [Vec::new(), b"CHN2".to_vec(), vec![0xff; 4096]] {
-            assert!(Session::open(&lib, "x.3mm".into(), bytes, RenderSettings::default()).is_err());
+            assert!(
+                Session::open(&lib, "x.3mm".into(), bytes, RenderSettings::default(), None)
+                    .is_err()
+            );
         }
     }
 

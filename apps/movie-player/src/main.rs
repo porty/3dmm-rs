@@ -1,28 +1,36 @@
 //! Movie player: opens 3D Movie Maker movies (`.3mm`) and plays them in real time with
 //! `mm-movie`'s frame-exact player and CPU renderer. Scenes list, timeline scrubber, frame
-//! stepping, speed, faithful (8-bit) or smooth rendering. No audio yet: sound cues are shown
-//! in the status line as they start.
+//! stepping, speed, faithful (8-bit) or smooth rendering, and sound (`mm-audio`: waves,
+//! MIDI music with a General MIDI SoundFont), with volume and mute. Sound follows the
+//! movie clock: pauses, seeks and speed (at ½×, 2× and 4× it plays slower or faster,
+//! pitch included).
 //!
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`; movies from the Open button, the
 //! command line, or a list of the `*.3mm` files under `MM_MOVIES_DIR`.
 //!
 //! Keys: Space play/pause, Left/Right previous/next frame, Home rewind, PageUp/PageDown
-//! previous/next scene, S smooth, T text boxes, 1/2/3/4 speed ½×/1×/2×/4×. Click the stage
-//! to end a wait-for-click pause.
+//! previous/next scene, S smooth, T text boxes, M mute, 1/2/3/4 speed ½×/1×/2×/4×. Click
+//! the stage to end a wait-for-click pause.
 //!
 //! Command line (besides Rune's headless flags):
 //! `movie-player [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME | --seek-time SECONDS]
-//! [--paused] [--smooth] [--render-scale N] [--no-text]`, where SCENE is the 0-based scene index.
+//! [--paused] [--smooth] [--render-scale N] [--no-text] [--no-audio] [--soundfont FILE]
+//! [--volume 0..1] [--audio-capture OUT.wav]`, where SCENE is the 0-based scene index.
+//! The SoundFont is `--soundfont`, `MM_SOUNDFONT`, one in the usual places, or one chosen
+//! with the "SoundFont…" button. `--audio-capture` writes what would be played to a WAVE
+//! file instead of the sound card, on the UI clock (headless runs use a virtual clock).
 //! Headless: `movie-player Venus31.3mm --seek 4:29 --paused --snap out.png --at 1 --size
 //! 1280x800 --scale 1`.
 
 #![forbid(unsafe_code)]
 
+mod audio;
 mod session;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use audio::Audio;
 use mm_content::Library;
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
 use mm_gui::widgets::{
@@ -33,7 +41,7 @@ use mm_gui::{
     ViewEvent, ViewOptions, col, row,
 };
 use mm_movie::render::{Mode, RenderSettings};
-use session::{Pausing, Session, Shown};
+use session::{AudioSpec, Pausing, Session, Shown};
 
 const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 
@@ -122,6 +130,10 @@ struct Player {
     status: String,
     /// The status line as last built (rebuild the view when it changes).
     last_info: String,
+    /// Sound output (`None`: no device, or `--no-audio`).
+    audio: Option<Audio>,
+    /// Why there is no sound.
+    audio_off: String,
 }
 
 fn fmt_time(ms: f64) -> String {
@@ -183,6 +195,10 @@ struct Args {
     smooth: bool,
     scale: Option<u32>,
     no_text: bool,
+    no_audio: bool,
+    soundfont: Option<PathBuf>,
+    volume: Option<f32>,
+    audio_capture: Option<PathBuf>,
     errors: Vec<String>,
 }
 
@@ -224,6 +240,17 @@ fn parse_args(argv: &[String]) -> Args {
                     a.scale = v.parse().ok().filter(|&n| (1..=4).contains(&n));
                 }
             }
+            "--soundfont" => a.soundfont = value("--soundfont").map(PathBuf::from),
+            "--audio-capture" => a.audio_capture = value("--audio-capture").map(PathBuf::from),
+            "--volume" => {
+                if let Some(v) = value("--volume") {
+                    match v.parse::<f32>() {
+                        Ok(x) if (0.0..=1.0).contains(&x) => a.volume = Some(x),
+                        _ => a.errors.push(format!("--volume 0..1, not {v:?}")),
+                    }
+                }
+            }
+            "--no-audio" => a.no_audio = true,
             "--paused" => a.paused = true,
             "--smooth" => a.smooth = true,
             "--no-text" => a.no_text = true,
@@ -261,7 +288,8 @@ impl Player {
             self.no_library(&name);
             return;
         };
-        let r = Session::open(&lib, name.clone(), bytes, self.settings());
+        let spec = self.audio.as_ref().map(|a| a.spec_maker()());
+        let r = Session::open(&lib, name.clone(), bytes, self.settings(), spec);
         self.opened(&name, r);
     }
 
@@ -285,6 +313,9 @@ impl Player {
         self.loads += 1;
         self.playing = false;
         self.status = format!("Loading {name}…");
+        if let Some(a) = self.audio.as_mut() {
+            a.unload();
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(l) = &self.loading {
             l.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -307,6 +338,7 @@ impl Player {
             let n = name.clone();
             let cancel = Arc::new(AtomicBool::new(false));
             let c = cancel.clone();
+            let spec = self.audio.as_ref().map(|a| a.spec_maker());
             let spawned = std::thread::Builder::new()
                 .name("load-movie".into())
                 .spawn(move || {
@@ -314,7 +346,8 @@ impl Player {
                         if c.load(Ordering::SeqCst) {
                             return Err("superseded".into());
                         }
-                        Session::open(&lib, n, bytes, settings)
+                        let spec: Option<AudioSpec> = spec.map(|f| f());
+                        Session::open(&lib, n, bytes, settings, spec)
                     });
                     // A superseded load's result is dropped here, not on the UI thread.
                     if !c.load(Ordering::SeqCst) {
@@ -368,7 +401,10 @@ impl Player {
                 return false;
             };
             match self.lib.clone() {
-                Some(lib) => Session::open(&lib, l.name.clone(), bytes, self.settings()),
+                Some(lib) => {
+                    let spec = self.audio.as_ref().map(|a| a.spec_maker()());
+                    Session::open(&lib, l.name.clone(), bytes, self.settings(), spec)
+                }
                 None => Err(format!("{}: no content library", l.name)),
             }
         };
@@ -399,6 +435,15 @@ impl Player {
                     s.pics.len(),
                     fmt_time(s.total_ms)
                 );
+                if let (Some(a), Some(m)) = (self.audio.as_mut(), s.mixer.take()) {
+                    a.load(m);
+                    self.status += &format!(" · ♪ {}", a.description());
+                    if let Some(Ok(font)) = a.font_status()
+                        && s.timeline.has_midi()
+                    {
+                        self.status += &format!(", MIDI with {font}");
+                    }
+                }
                 if !s.movie.warnings.is_empty() || !s.movie.data.warnings.is_empty() {
                     self.status += &format!(
                         " · {} load warnings",
@@ -592,6 +637,37 @@ impl Player {
         out
     }
 
+    /// The sound's state for the status line.
+    fn sound_status(&self) -> String {
+        match &self.audio {
+            None => self.audio_off.clone(),
+            Some(a) if !a.notice.is_empty() => a.notice.clone(),
+            Some(a) if a.muted => "muted".into(),
+            Some(_) => String::new(),
+        }
+    }
+
+    fn set_volume(&mut self, v: f32) {
+        if let Some(a) = self.audio.as_mut() {
+            a.volume = v.clamp(0.0, 1.0);
+            a.muted = false;
+        }
+    }
+
+    fn toggle_mute(&mut self) {
+        if let Some(a) = self.audio.as_mut() {
+            a.muted = !a.muted;
+        }
+    }
+
+    fn on_soundfont(&mut self, r: OpenedResult) {
+        match (r, self.audio.as_mut()) {
+            (Ok(Some(f)), Some(a)) => a.choose_font(f.name, f.bytes),
+            (Ok(_), _) => {}
+            (Err(e), _) => self.status = format!("SoundFont: {e}"),
+        }
+    }
+
     fn problems(&self) -> String {
         let Some(s) = self.session.as_ref() else {
             return String::new();
@@ -661,7 +737,22 @@ impl App for Player {
         if !args.errors.is_empty() {
             status = args.errors.join("; ");
         }
+        let (audio, audio_off) = if args.no_audio {
+            (None, "sound off".to_string())
+        } else {
+            match Audio::open(args.audio_capture.clone(), args.soundfont.clone()) {
+                Ok(mut a) => {
+                    if let Some(v) = args.volume {
+                        a.volume = v;
+                    }
+                    (Some(a), String::new())
+                }
+                Err(e) => (None, e),
+            }
+        };
         let mut p = Player {
+            audio,
+            audio_off,
             lib: lib.map(Arc::new),
             loading: None,
             pending: None,
@@ -732,8 +823,26 @@ impl App for Player {
                 }
             }
         }
+        let pos = self.pos_ms;
+        let (playing, speed) = (self.playing, self.speed);
+        let mut reload = None;
+        if let Some(a) = self.audio.as_mut() {
+            if let Some(Ok(_)) = a.poll() {
+                reload = self.session.as_ref().map(|s| s.timeline.clone());
+            }
+            if let Some(tl) = &reload {
+                a.reload(tl);
+            }
+            a.update(pos, playing && self.session.is_some(), speed, now);
+        }
         changed |= self.present();
-        let info = format!("{}|{}|{}", self.info(), self.problems(), self.status);
+        let info = format!(
+            "{}|{}|{}|{}",
+            self.info(),
+            self.problems(),
+            self.status,
+            self.sound_status()
+        );
         if info != self.last_info {
             self.last_info = info;
             changed = true;
@@ -756,6 +865,7 @@ impl App for Player {
                 };
                 self.apply_settings();
             }
+            Key::Text(s) if s.eq_ignore_ascii_case("m") => self.toggle_mute(),
             Key::Text(s) if s.eq_ignore_ascii_case("t") => {
                 self.text = !self.text;
                 self.apply_settings();
@@ -889,6 +999,33 @@ impl App for Player {
                 s.text = !s.text;
                 s.apply_settings();
             }),
+        ];
+        if let Some(a) = &self.audio {
+            options.push(toggle_button(
+                theme,
+                "mute",
+                if a.muted { "🔇 Muted" } else { "🔊 Sound" },
+                !a.muted,
+                |s: &mut Player| s.toggle_mute(),
+            ));
+            options.push(slider(
+                theme,
+                "volume",
+                if a.muted { 0.0 } else { a.volume },
+                0.0,
+                1.0,
+                if compact { 60.0 } else { 90.0 },
+                |s: &mut Player, v| s.set_volume(v),
+            ));
+            options.push(open_file_button(
+                theme,
+                "soundfont",
+                "SoundFont…",
+                FileRequest::new("Choose a General MIDI SoundFont").filter("SoundFonts", &["sf2"]),
+                |s: &mut Player, r| s.on_soundfont(r),
+            ));
+        }
+        options.extend([
             spacer(),
             open_file_button(
                 theme,
@@ -897,7 +1034,7 @@ impl App for Player {
                 FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
                 |s: &mut Player, r| s.on_opened(r),
             ),
-        ];
+        ]);
         // Below ~1000 px windows the buttons no longer fit one row: two rows.
         let controls = if two_rows {
             col()
@@ -961,6 +1098,7 @@ impl App for Player {
             .fill(theme.panel)
             .child(label(theme, self.info()).truncate().grow(1.0))
             .child(caption(theme, self.problems()).truncate())
+            .child(caption(theme, self.sound_status()).truncate())
             .child(caption(theme, self.status.clone()).truncate_middle());
 
         let main = col()
@@ -1030,6 +1168,14 @@ mod tests {
         assert_eq!(a.movie, Some(PathBuf::from("m.3mm")));
         assert_eq!(a.seek, Some((4, 29)));
         assert!(a.paused && a.smooth && a.errors.is_empty());
+        let a = parse_args(&v(
+            "--no-audio --volume 0.5 --soundfont f.sf2 --audio-capture o.wav",
+        ));
+        assert!(a.no_audio && a.errors.is_empty());
+        assert_eq!(a.volume, Some(0.5));
+        assert_eq!(a.soundfont, Some(PathBuf::from("f.sf2")));
+        assert_eq!(a.audio_capture, Some(PathBuf::from("o.wav")));
+        assert_eq!(parse_args(&v("--volume 2")).errors.len(), 1);
         let a = parse_args(&v("--seek x --seek-time"));
         assert_eq!(a.errors.len(), 2);
     }

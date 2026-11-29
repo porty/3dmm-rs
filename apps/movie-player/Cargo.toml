@@ -12,6 +12,7 @@ mm-gui = { path = "../../crates/mm-gui" }
 mm-image = { path = "../../crates/mm-image" }
 mm-content = { path = "../../crates/mm-content" }
 mm-movie = { path = "../../crates/mm-movie" }
+mm-audio = { path = "../../crates/mm-audio", features = ["cpal"] }
 
 [lints]
 workspace = true
