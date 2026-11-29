@@ -374,3 +374,117 @@ fn scripted_actors_save_reopen_and_play() {
     );
     assert!(std::fs::read(&one).unwrap() == before);
 }
+
+const PATH_SCRIPT: &str = r#"
+new "Paths"
+scene add --bkgd "MY-Street Background" --cam 1
+actor add 0 Charlie --frame 1
+actor action 0 0 "Walk Slowly"
+actor path record 0 0 --to 0,15 --to 10,15@2 --relative
+actor path move 0 0 1,0,1 --frame 3
+actor path move 0 0 -2,0 --subroute
+actor path tweak 0 0 0,2,0 --frame 4 --ground
+actor path record 0 0 --to -10,0 --relative --frame 6
+actor path mouse 0 0 --at 0:0,0,0 --at 200:4,0,0 --at 400:8,0,0 --at 600:12,0,0 --relative --frame 9
+save OUT
+"#;
+
+#[test]
+fn scripted_paths_save_reopen_and_play() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("paths.3mm");
+    let script = dir.path().join("paths.txt");
+    std::fs::write(
+        &script,
+        PATH_SCRIPT.replace("OUT", &out.display().to_string()),
+    )
+    .unwrap();
+    ok(bin().args(["--content", &c, "run"]).arg(&script));
+    let m = parse(&out);
+    let s = &m.scenes[0];
+    let a = &s.actors[0];
+    assert!(a.route.len() > 10, "{:?}", a.route);
+    assert!(s.last_frame >= a.last_frame.unwrap() && s.last_frame > 10);
+    let check = ok(bin().args(["--content", &c, "check"]).arg(&out));
+    assert!(check.contains(" 0 warnings"), "{check}");
+
+    // The same edits as one-shot commands give the same movie.
+    let one = dir.path().join("one.3mm");
+    ok(bin()
+        .args(["--content", &c, "new", "--title", "Paths"])
+        .arg(&one));
+    ok(bin().args(["--content", &c, "scene"]).arg(&one).args([
+        "add",
+        "--bkgd",
+        "MY-Street Background",
+        "--cam",
+        "1",
+    ]));
+    let actor: &[&[&str]] = &[
+        &["add", "0", "Charlie", "--frame", "1"],
+        &["action", "0", "0", "Walk Slowly"],
+        &[
+            "path",
+            "record",
+            "0",
+            "0",
+            "--to",
+            "0,15",
+            "--to",
+            "10,15@2",
+            "--relative",
+        ],
+        &["path", "move", "0", "0", "1,0,1", "--frame", "3"],
+        &["path", "move", "0", "0", "-2,0", "--subroute"],
+        &[
+            "path", "tweak", "0", "0", "0,2,0", "--frame", "4", "--ground",
+        ],
+        &[
+            "path",
+            "record",
+            "0",
+            "0",
+            "--to",
+            "-10,0",
+            "--relative",
+            "--frame",
+            "6",
+        ],
+        &[
+            "path",
+            "mouse",
+            "0",
+            "0",
+            "--at",
+            "0:0,0,0",
+            "--at",
+            "200:4,0,0",
+            "--at",
+            "400:8,0,0",
+            "--at",
+            "600:12,0,0",
+            "--relative",
+            "--frame",
+            "9",
+        ],
+    ];
+    for st in actor {
+        ok(bin().args(["--content", &c, "actor"]).arg(&one).args(*st));
+    }
+    let f1 = ChunkyFile::open(&out).unwrap();
+    let f2 = ChunkyFile::open(&one).unwrap();
+    let d = mm_edit::semantic_diff(&f1, &f2).unwrap();
+    assert!(d.is_empty(), "{d:?}");
+
+    // Bad path edits leave the file alone.
+    let before = std::fs::read(&one).unwrap();
+    for bad in [
+        &["path", "record", "0", "7", "--to", "0,15"][..],
+        &["path", "move", "0", "0", "1"],
+        &["path", "record", "0", "0", "--to", "1,2@x"],
+    ] {
+        fails(bin().args(["--content", &c, "actor"]).arg(&one).args(bad));
+    }
+    assert!(std::fs::read(&one).unwrap() == before);
+}

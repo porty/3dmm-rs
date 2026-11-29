@@ -13,11 +13,13 @@ use clap::{Parser, Subcommand, ValueEnum};
 use mm_content::EntryKind;
 use mm_content::Library;
 use mm_edit::{
-    ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Costume, Editor, MovieDoc, Place, SaveOptions,
-    SceneCommand, check_camera,
+    ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Costume, Editor, MouseSample, MovieDoc,
+    PathCommand, PathInput, PathOp, PathPoint, Place, SaveOptions, SceneCommand, check_camera,
 };
 use mm_movie::Movie;
+use mm_movie::file::Xyz;
 use mm_movie::file::{SceneEventKind, Transition, Wait};
+use mm_movie::play::actor::MoveScope;
 
 /// An error for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -318,6 +320,104 @@ pub enum ActorArg {
     Del { scene: usize, arid: i32 },
     /// Rename the actor in the roll call
     Rename { arid: i32, name: String },
+    /// Record, move or tweak the actor's path
+    Path {
+        #[command(subcommand)]
+        op: PathArg,
+    },
+}
+
+/// A path operation. Positions are world units (a meter is 10), `X,Z` (on the floor)
+/// or `X,Y,Z`; `--frame` defaults to the actor's first frame.
+#[derive(Subcommand, Debug, Clone)]
+pub enum PathArg {
+    /// Record a walk from a frame on (replacing the rest of this path) through clicked
+    /// points (`--to`, in order), one step of the action a frame
+    Record {
+        scene: usize,
+        arid: i32,
+        /// A point; `X,Z@N` stands N frames there
+        #[arg(
+            long = "to",
+            value_name = "X,Z[@N]",
+            required = true,
+            allow_hyphen_values = true
+        )]
+        points: Vec<String>,
+        /// The points are offsets from where the actor is at the frame
+        #[arg(long)]
+        relative: bool,
+        /// Keep the cel (Shift in the Studio)
+        #[arg(long)]
+        freeze: bool,
+        /// Don't go below the floor
+        #[arg(long)]
+        ground: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Record from timed mouse positions, as the Studio's record tool sees the mouse
+    Mouse {
+        scene: usize,
+        arid: i32,
+        /// A mouse position at a time (ms since the press, which is the first)
+        #[arg(
+            long = "at",
+            value_name = "MS:X,Y,Z",
+            required = true,
+            allow_hyphen_values = true
+        )]
+        samples: Vec<String>,
+        #[arg(long)]
+        relative: bool,
+        #[arg(long)]
+        freeze: bool,
+        #[arg(long)]
+        ground: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Move the path by DX,DY,DZ from a frame on, or the whole entrance (--subroute)
+    /// or every entrance (--all)
+    Move {
+        scene: usize,
+        arid: i32,
+        #[arg(allow_hyphen_values = true)]
+        delta: String,
+        #[arg(long, conflicts_with = "all")]
+        subroute: bool,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        ground: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Show the actor moved by DX,DY,DZ at this frame only
+    Tweak {
+        scene: usize,
+        arid: i32,
+        #[arg(allow_hyphen_values = true)]
+        delta: String,
+        #[arg(long)]
+        ground: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+}
+
+/// `X,Z` (on the floor) or `X,Y,Z` in world units.
+fn xyz_arg(s: &str) -> Result<Xyz> {
+    let v: Vec<f64> = s
+        .split(',')
+        .map(|w| w.trim().parse::<f64>())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| Fail(format!("{s}: expected X,Z or X,Y,Z")))?;
+    match v[..] {
+        [x, z] => Ok(Xyz::new(brs(x), 0, brs(z))),
+        [x, y, z] => Ok(Xyz::new(brs(x), brs(y), brs(z))),
+        _ => fail(format!("{s}: expected X,Z or X,Y,Z")),
+    }
 }
 
 fn brs(v: f64) -> i32 {
@@ -580,6 +680,9 @@ impl Session {
             Fail("actors need the content: pass --content DIR or set MM_CONTENT_DIR".into())
         })?;
         let env = ActorEnv::new(&lib)?;
+        if let ActorArg::Path { op } = op {
+            return self.path_op(&env, op);
+        }
         let (scene, arid, frame, op) = match op.clone() {
             ActorArg::Add {
                 scene,
@@ -813,11 +916,129 @@ impl Session {
                 let scene = self.editor()?.cursor().scene.unwrap_or(0);
                 (scene, None, None, ActorOp::Rename { arid, name })
             }
+            ActorArg::Path { .. } => unreachable!("handled above"),
         };
         let frame = self.actor_frame(scene, arid, frame)?;
         let mut cmd = ActorCommand::new(&env, scene, frame, op);
         self.editor()?.run(&mut cmd)?;
         Ok(cmd.arid.unwrap_or_default())
+    }
+
+    /// Run a path operation; returns the arid.
+    fn path_op(&mut self, env: &ActorEnv<'_>, op: &PathArg) -> Result<i32> {
+        let (scene, arid, frame) = match op {
+            PathArg::Record {
+                scene, arid, frame, ..
+            }
+            | PathArg::Mouse {
+                scene, arid, frame, ..
+            }
+            | PathArg::Move {
+                scene, arid, frame, ..
+            }
+            | PathArg::Tweak {
+                scene, arid, frame, ..
+            } => (*scene, *arid, *frame),
+        };
+        let frame = self.actor_frame(scene, Some(arid), frame)?;
+        let relative = matches!(
+            op,
+            PathArg::Record { relative: true, .. } | PathArg::Mouse { relative: true, .. }
+        );
+        let origin = if relative {
+            self.editor()?
+                .doc()
+                .actor_position(env, scene, frame, arid)?
+                .0
+        } else {
+            Xyz::default()
+        };
+        let op = match op {
+            PathArg::Record {
+                points,
+                freeze,
+                ground,
+                ..
+            } => {
+                let points = points
+                    .iter()
+                    .map(|p| {
+                        let (at, hold) = match p.split_once('@') {
+                            Some((at, n)) => (
+                                at,
+                                n.parse::<u32>()
+                                    .map_err(|_| Fail(format!("{p}: expected X,Z@FRAMES")))?,
+                            ),
+                            None => (p.as_str(), 0),
+                        };
+                        Ok(PathPoint {
+                            at: origin.plus(xyz_arg(at)?),
+                            hold,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                PathOp::Record {
+                    arid,
+                    input: PathInput::Points(points),
+                    freeze: *freeze,
+                    ground: *ground,
+                }
+            }
+            PathArg::Mouse {
+                samples,
+                freeze,
+                ground,
+                ..
+            } => {
+                let samples = samples
+                    .iter()
+                    .map(|m| {
+                        let (t, at) = m
+                            .split_once(':')
+                            .ok_or_else(|| Fail(format!("{m}: expected MS:X,Y,Z")))?;
+                        Ok(MouseSample {
+                            time: t
+                                .parse()
+                                .map_err(|_| Fail(format!("{m}: expected MS:X,Y,Z")))?,
+                            point: origin.plus(xyz_arg(at)?),
+                            freeze: *freeze,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                PathOp::Record {
+                    arid,
+                    input: PathInput::Mouse(samples),
+                    freeze: *freeze,
+                    ground: *ground,
+                }
+            }
+            PathArg::Move {
+                delta,
+                subroute,
+                all,
+                ground,
+                ..
+            } => PathOp::Move {
+                arid,
+                delta: xyz_arg(delta)?,
+                scope: if *all {
+                    MoveScope::Scene
+                } else if *subroute {
+                    MoveScope::Subroute
+                } else {
+                    MoveScope::FromHere
+                },
+                ground: *ground,
+            },
+            PathArg::Tweak { delta, ground, .. } => PathOp::Tweak {
+                arid,
+                delta: xyz_arg(delta)?,
+                ground: *ground,
+            },
+        };
+        let mut cmd = PathCommand::new(env, scene, frame, op);
+        self.editor()?.run(&mut cmd)?;
+        Ok(arid)
     }
 
     /// The template of actor `arid` (its roll-call entry).
