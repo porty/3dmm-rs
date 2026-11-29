@@ -242,6 +242,7 @@ impl Audio {
     }
 
     /// How often to ask whether the default output device changed (s).
+    #[cfg(not(target_arch = "wasm32"))]
     const DEVICE_CHECK_S: f64 = 2.0;
     /// A device whose callbacks stop this long is reopened (s): errors cpal does not
     /// call fatal (an unclassified backend error) leave the stream as it is.
