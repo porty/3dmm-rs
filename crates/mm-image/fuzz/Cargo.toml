@@ -1,0 +1,30 @@
+[package]
+name = "mm-image-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: not part of the 3dmm-rs workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mm-image = { path = ".." }
+mm-core = { path = "../../mm-core" }
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mbmp_roundtrip"
+path = "fuzz_targets/mbmp_roundtrip.rs"
+test = false
+doc = false
+bench = false

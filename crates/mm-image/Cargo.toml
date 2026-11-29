@@ -1,0 +1,26 @@
+[package]
+name = "mm-image"
+description = "3D Movie Maker images: GLCR palettes, MBMP masked bitmaps, TMAP textures, ZBMP depth buffers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# PNG export helpers (`png` module). Pure Rust; also builds for wasm32.
+png = ["dep:png"]
+# Conversions to `image` crate buffers (`image::RgbaImage`, `image::GrayImage`).
+image = ["dep:image"]
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+png = { version = "0.18", optional = true }
+image = { version = "0.25", optional = true, default-features = false }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

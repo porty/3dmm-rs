@@ -1838,6 +1838,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-image"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "mm-chunky",
+ "mm-core",
+ "png 0.18.1",
+ "proptest",
+]
+
+[[package]]
+name = "mm-math"
+version = "0.1.0"
+dependencies = [
+ "mm-core",
+ "proptest",
+]
+
+[[package]]
+name = "mm-model"
+version = "0.1.0"
+dependencies = [
+ "mm-chunky",
+ "mm-core",
+ "proptest",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,16 @@
+[package]
+name = "mm-math"
+description = "BRender fixed-point scalars, angles, vectors and matrices as stored in 3D Movie Maker files"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true
