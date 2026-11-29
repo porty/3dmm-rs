@@ -48,7 +48,10 @@ yuv422p10le for ProRes, yuv444p for FFV1; `bgr0` makes FFV1 truly lossless),
 The export is written to `OUTPUT.part` beside OUTPUT (a directory `OUTPUT.part/` for a
 PNG sequence) and moved over OUTPUT only when it is complete: a failed or cancelled
 export (Ctrl-C, the panel's Cancel, also while the sound is mixed) removes it and leaves
-an existing OUTPUT as it was. With 4:2:0 (the default `yuv420p`) or 4:2:2 the output's
+an existing OUTPUT as it was. The `.part` name is reserved by creating it exclusively;
+if it already exists (another export of the same file, or something left behind),
+`OUTPUT.part-1`, `OUTPUT.part-2`, ... is used instead, and only what this export created
+is ever removed. With 4:2:0 (the default `yuv420p`) or 4:2:2 the output's
 width and height must be even (4:2:2: the width); an odd size is refused before anything
 is done, with the nearest size that works (`--size 1919x1080` → use `1920x1080`, or
 `--pix-fmt yuv444p`).

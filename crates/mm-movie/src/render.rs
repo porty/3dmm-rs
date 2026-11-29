@@ -275,7 +275,7 @@ type ViewSlot = Arc<std::sync::OnceLock<Option<Arc<View>>>>;
 
 /// Camera views (background picture, depth, upscaled colour, lights), shared by a
 /// renderer and its [forks](FrameRenderer::fork). Upscaled pictures are large (32 MB at
-/// 4K), so only the most recently requested [`VIEW_CACHE`] are kept.
+/// 4K), so only the [`VIEW_CACHE`] most recently used are kept.
 #[derive(Default)]
 struct ViewCache {
     map: HashMap<(Tag, i32), ViewSlot>,
@@ -284,6 +284,41 @@ struct ViewCache {
 
 /// Views kept by [`ViewCache`].
 pub const VIEW_CACHE: usize = 8;
+
+impl ViewCache {
+    /// The slot of `key`, made if needed, now the most recently used. Beyond
+    /// [`VIEW_CACHE`] slots, the least recently used views that are made are dropped; a
+    /// view still being made stays, so that the threads asking for it meanwhile wait for
+    /// it instead of making it again.
+    fn slot(&mut self, key: (Tag, i32)) -> ViewSlot {
+        let s = match self.map.get(&key) {
+            Some(s) => {
+                let s = s.clone();
+                if let Some(i) = self.order.iter().position(|k| *k == key) {
+                    self.order.remove(i);
+                }
+                s
+            }
+            None => {
+                let s = ViewSlot::default();
+                self.map.insert(key, s.clone());
+                s
+            }
+        };
+        self.order.push_back(key);
+        while self.order.len() > VIEW_CACHE {
+            let made = self
+                .order
+                .iter()
+                .position(|k| self.map.get(k).is_none_or(|s| s.get().is_some()));
+            let Some(i) = made else { break };
+            if let Some(old) = self.order.remove(i) {
+                self.map.remove(&old);
+            }
+        }
+        s
+    }
+}
 
 /// Draws frames of one movie, caching backgrounds, meshes and materials.
 pub struct FrameRenderer {
@@ -384,23 +419,7 @@ impl FrameRenderer {
 
     fn view(&mut self, tag: Tag, camera: i32) -> Option<Arc<View>> {
         let key = (tag, camera);
-        let slot: ViewSlot = {
-            let mut c = self.views.lock().ok()?;
-            match c.map.get(&key) {
-                Some(s) => s.clone(),
-                None => {
-                    let s = ViewSlot::default();
-                    c.map.insert(key, s.clone());
-                    c.order.push_back(key);
-                    while c.order.len() > VIEW_CACHE {
-                        if let Some(old) = c.order.pop_front() {
-                            c.map.remove(&old);
-                        }
-                    }
-                    s
-                }
-            }
-        };
+        let slot = self.views.lock().ok()?.slot(key);
         // Made outside the cache's lock (upscaling takes a while); threads needing the
         // same view wait on its slot.
         slot.get_or_init(|| self.make_view(tag, camera).map(Arc::new))
@@ -919,5 +938,38 @@ pub fn color_mode(m: Mode) -> ColorMode {
     match m {
         Mode::Faithful => ColorMode::Indexed,
         Mode::Smooth => ColorMode::TrueColor,
+    }
+}
+
+#[cfg(test)]
+mod view_cache_tests {
+    use super::*;
+
+    fn key(n: u32) -> (Tag, i32) {
+        (Tag::new(2, crate::file::tags::BKGD, n), 0)
+    }
+
+    #[test]
+    fn views_are_evicted_least_recently_used_and_never_while_being_made() {
+        let mut c = ViewCache::default();
+        for n in 0..VIEW_CACHE as u32 {
+            let _ = c.slot(key(n)).set(None); // made
+        }
+        // using view 0 again keeps it: view 1 is the least recently used
+        let _ = c.slot(key(0));
+        let _ = c.slot(key(100)).set(None);
+        assert!(c.map.contains_key(&key(0)));
+        assert!(!c.map.contains_key(&key(1)));
+        assert_eq!(c.map.len(), VIEW_CACHE);
+        // a view being made (its slot not set yet) is not dropped: whoever asks for it
+        // gets the same slot and waits for it
+        let making = c.slot(key(200));
+        for n in 300..300 + 2 * VIEW_CACHE as u32 {
+            let _ = c.slot(key(n)).set(None);
+        }
+        assert!(Arc::ptr_eq(&making, &c.slot(key(200))));
+        assert_eq!(c.map.len(), VIEW_CACHE);
+        let _ = making.set(None);
+        assert_eq!(c.order.len(), c.map.len());
     }
 }

@@ -676,11 +676,29 @@ fn muxer(container: &str) -> Option<&'static str> {
     })
 }
 
+/// The reasons steps were held, for the summary line: most frequent first, then by
+/// name (the counts come from a hash map, whose order changes from run to run).
+fn held_reasons(held: &std::collections::HashMap<mm_movie::smooth::Hold, u64>) -> String {
+    let mut v: Vec<(u64, &str)> = held.iter().map(|(k, n)| (*n, k.name())).collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
+    if v.is_empty() {
+        return "none".into();
+    }
+    v.iter()
+        .map(|(n, k)| format!("{n} {k}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Where an export is written until it is complete: `<target>.part` beside the target
 /// (`<target>.part.<ext>` for a container [`muxer`] does not know, so ffmpeg still
-/// guesses it from the name). Dropped without [`commit`](Self::commit), it is removed,
-/// so a failed or cancelled export leaves nothing behind and never touches an existing
-/// target.
+/// guesses it from the name). The path is reserved when the part is made: the file (or
+/// the PNG sequence's directory) is created exclusively, and if that name is taken
+/// (another export, or something left behind) the next free one of `<target>.part-1`,
+/// `<target>.part-2`, ... is used, so nothing already there is ever overwritten or
+/// deleted. Dropped without [`commit`](Self::commit), what this part created is
+/// removed, so a failed or cancelled export leaves nothing behind and never touches an
+/// existing target.
 struct Part {
     path: PathBuf,
     target: PathBuf,
@@ -689,22 +707,49 @@ struct Part {
 }
 
 impl Part {
-    fn new(target: &Path, dir: bool, known_muxer: bool) -> Part {
-        let mut name = target.file_name().unwrap_or_default().to_os_string();
-        name.push(".part");
-        if !dir
-            && !known_muxer
-            && let Some(e) = target.extension()
-        {
-            name.push(".");
-            name.push(e);
+    fn new(target: &Path, dir: bool, known_muxer: bool) -> Res<Part> {
+        let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
+        for n in 0..1000u32 {
+            let mut name = target.file_name().unwrap_or_default().to_os_string();
+            name.push(".part");
+            if n > 0 {
+                name.push(format!("-{n}"));
+            }
+            if !dir
+                && !known_muxer
+                && let Some(e) = target.extension()
+            {
+                name.push(".");
+                name.push(e);
+            }
+            let path = target.with_file_name(name);
+            let made = if dir {
+                std::fs::create_dir(&path)
+            } else {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map(drop)
+            };
+            match made {
+                Ok(()) => {
+                    return Ok(Part {
+                        path,
+                        target: target.to_path_buf(),
+                        dir,
+                        done: false,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(err(&path, e)),
+            }
         }
-        Part {
-            path: target.with_file_name(name),
-            target: target.to_path_buf(),
-            dir,
-            done: false,
-        }
+        Err(format!(
+            "{}: no free name for the partial export ({}.part, .part-1, ... all exist)",
+            target.display(),
+            target.display()
+        ))
     }
 
     /// Move the complete export to the target: a file replaces it; a PNG sequence's
@@ -1031,14 +1076,7 @@ pub fn video_cmd(
         check_size_for(&enc.pix_fmt, l.width, l.height)?;
         (Some(ff), Some(enc))
     };
-    let part = Part::new(output, v.png_sequence, muxer(&container).is_some());
-    if v.png_sequence {
-        if std::fs::symlink_metadata(&part.path).is_ok() {
-            std::fs::remove_dir_all(&part.path)
-                .map_err(|e| format!("{}: {e}", part.path.display()))?;
-        }
-        std::fs::create_dir_all(&part.path).map_err(|e| format!("{}: {e}", part.path.display()))?;
-    }
+    let part = Part::new(output, v.png_sequence, muxer(&container).is_some())?;
     if v.ctrl_c {
         proc::install_interrupt_handler();
     }
@@ -1261,12 +1299,7 @@ pub fn video_cmd(
     for w in &stats.warnings {
         eprintln!("mmmovie: play: {w}");
     }
-    let held: Vec<String> = stats
-        .sample
-        .held
-        .iter()
-        .map(|(k, n)| format!("{n} {}", k.name()))
-        .collect();
+    let held = held_reasons(&stats.sample.held);
     out!(
         "{}: {} pictures played, {} frames at {} fps ({:.3} s, timeline {:.3} s){} -> {}",
         movie.title(),
@@ -1288,11 +1321,7 @@ pub fn video_cmd(
             stats.sample.steps_blended,
             stats.sample.blend_frames,
             stats.sample.steps_still,
-            if held.is_empty() {
-                "none".to_string()
-            } else {
-                held.join(", ")
-            },
+            held,
             stats.sample.actors_teleported,
             stats.sample.actors_held,
             stats.sample.parts_snapped
@@ -1449,21 +1478,21 @@ mod tests {
         std::fs::write(&target, b"old").unwrap();
         // Failed: the part file goes, the old file stays.
         {
-            let p = Part::new(&target, false, true);
+            let p = Part::new(&target, false, true).unwrap();
             assert_eq!(p.path, d.join("movie.mp4.part"));
             std::fs::write(&p.path, b"half").unwrap();
         }
         assert!(!d.join("movie.mp4.part").exists());
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
         // Complete: it replaces the target.
-        let p = Part::new(&target, false, true);
+        let p = Part::new(&target, false, true).unwrap();
         std::fs::write(&p.path, b"new").unwrap();
         p.commit().unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!d.join("movie.mp4.part").exists());
         // An unknown container keeps its extension last.
         assert_eq!(
-            Part::new(&d.join("m.xyz"), false, false).path,
+            Part::new(&d.join("m.xyz"), false, false).unwrap().path,
             d.join("m.xyz.part.xyz")
         );
         // PNG sequences: earlier frames are replaced only on success; other files stay.
@@ -1473,8 +1502,8 @@ mod tests {
         std::fs::write(out.join("frame_000001.png"), b"old1").unwrap();
         std::fs::write(out.join("notes.txt"), b"mine").unwrap();
         {
-            let p = Part::new(&out, true, false);
-            std::fs::create_dir_all(&p.path).unwrap();
+            let p = Part::new(&out, true, false).unwrap();
+            assert!(p.path.is_dir());
             std::fs::write(p.path.join("frame_000000.png"), b"x").unwrap();
         }
         assert!(!d.join("frames.part").exists());
@@ -1482,8 +1511,7 @@ mod tests {
             std::fs::read(out.join("frame_000001.png")).unwrap(),
             b"old1"
         );
-        let p = Part::new(&out, true, false);
-        std::fs::create_dir_all(&p.path).unwrap();
+        let p = Part::new(&out, true, false).unwrap();
         std::fs::write(p.path.join("frame_000000.png"), b"new0").unwrap();
         p.commit().unwrap();
         assert_eq!(
@@ -1493,6 +1521,71 @@ mod tests {
         assert!(!out.join("frame_000001.png").exists());
         assert_eq!(std::fs::read(out.join("notes.txt")).unwrap(), b"mine");
         assert!(!d.join("frames.part").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn held_reasons_are_sorted() {
+        use mm_movie::smooth::Hold;
+        let mut m = std::collections::HashMap::new();
+        assert_eq!(held_reasons(&m), "none");
+        for (k, n) in [
+            (Hold::Pause, 2),
+            (Hold::Camera, 5),
+            (Hold::Transition, 2),
+            (Hold::Duration, 9),
+        ] {
+            m.insert(k, n);
+        }
+        let names = |k: Hold| k.name();
+        let mut want = [(2, names(Hold::Pause)), (2, names(Hold::Transition))];
+        want.sort_by_key(|w| w.1);
+        assert_eq!(
+            held_reasons(&m),
+            format!(
+                "9 {}, 5 {}, 2 {}, 2 {}",
+                names(Hold::Duration),
+                names(Hold::Camera),
+                want[0].1,
+                want[1].1
+            )
+        );
+    }
+
+    /// A `.part` path that already exists (another export running, or the user's own
+    /// directory) is never overwritten or deleted: the part takes the next free name.
+    #[test]
+    fn part_paths_are_reserved_exclusively() {
+        let d = scratch("part-taken");
+        std::fs::create_dir_all(&d).unwrap();
+        let out = d.join("frames");
+        let theirs = d.join("frames.part");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::write(theirs.join("keep.txt"), b"mine").unwrap();
+        {
+            let p = Part::new(&out, true, false).unwrap();
+            assert_eq!(p.path, d.join("frames.part-1"));
+            std::fs::write(p.path.join("frame_000000.png"), b"x").unwrap();
+            // a second export at the same time gets its own
+            let q = Part::new(&out, true, false).unwrap();
+            assert_eq!(q.path, d.join("frames.part-2"));
+        }
+        assert_eq!(std::fs::read(theirs.join("keep.txt")).unwrap(), b"mine");
+        assert!(!d.join("frames.part-1").exists() && !d.join("frames.part-2").exists());
+        // files: an existing part file (or a link) is left alone
+        let target = d.join("movie.mp4");
+        std::fs::write(d.join("movie.mp4.part"), b"other").unwrap();
+        {
+            let p = Part::new(&target, false, true).unwrap();
+            assert_eq!(p.path, d.join("movie.mp4.part-1"));
+            assert_eq!(std::fs::read(&p.path).unwrap(), b"");
+        }
+        assert_eq!(std::fs::read(d.join("movie.mp4.part")).unwrap(), b"other");
+        assert!(!d.join("movie.mp4.part-1").exists());
+        assert_eq!(
+            Part::new(&d.join("m.xyz"), false, false).unwrap().path,
+            d.join("m.xyz.part.xyz")
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 
