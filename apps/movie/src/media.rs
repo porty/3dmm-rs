@@ -780,9 +780,11 @@ mod tests {
         // `-f wav` right before each input; the looping one has -stream_loop first.
         let i0 = a.iter().position(|s| s == "sounds/a.wav").unwrap();
         assert_eq!(a[i0 - 3..i0], ["-f", "wav", "-i"]);
-        let i1 = a.iter().position(|s| s == "./-b.wav").unwrap();
+        // `./-b.wav`; `.\-b.wav` on Windows.
+        let dot = |n: &str| Path::new(".").join(n).to_string_lossy().into_owned();
+        let i1 = a.iter().position(|s| *s == dot("-b.wav")).unwrap();
         assert_eq!(a[i1 - 5..i1], ["-stream_loop", "-1", "-f", "wav", "-i"]);
-        assert_eq!(a.last().unwrap(), "./-out.wav");
+        assert_eq!(*a.last().unwrap(), dot("-out.wav"));
         let graph = &a[a.iter().position(|s| s == "-filter_complex").unwrap() + 1];
         assert!(graph.contains("[0:a]asplit=2[s0_0][s0_1]"), "{graph}");
         assert!(graph.contains("amix=inputs=3"), "{graph}");
