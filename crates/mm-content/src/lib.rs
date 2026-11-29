@@ -4,13 +4,17 @@
 //! itself (`sid` 2, directory `3D Movie Maker` / `3DMOVIE`) and any add-on
 //! product installed next to it under `Microsoft Kids`. Each product is a
 //! [`ContentSource`] — a directory on disk ([`DirSource`], not on wasm) or
-//! files in memory ([`MemorySource`]).
+//! files in memory ([`MemorySource`]). Which sid a directory has comes from a
+//! [`SourceTable`] (the registry's `Products` key in the original), never from
+//! directory order; see [`Library::open_dir_with`].
 //!
 //! Files are opened lazily and cached. Lookups by file name are
 //! case-insensitive. Like the original tag manager (`TAGM`,
 //! `SRC/ENGINE/TAGMAN.CPP`), a [`Tag`] `{sid, ctg, cno}` is resolved by
 //! searching all `*.3cn` content files of the product with that `sid` for
-//! the chunk `(ctg, cno)`; the first file containing it wins. Thumbnail
+//! the chunk `(ctg, cno)`; the first file containing it wins. A
+//! [`SID_USE_CRF`] tag names a chunk in the *referencing* file, so it is only
+//! resolved with that file as context ([`Library::resolve_in`]). Thumbnail
 //! files (`*.3th`) are indexed the way the studio browsers do
 //! (`BCL::_FAddGokdToThd`, `SRC/STUDIO/BROWSER.CPP`): every thumbnail chunk
 //! carries a `TFC` naming the content it shows.
@@ -20,9 +24,10 @@
 #![forbid(unsafe_code)]
 
 mod source;
+mod sources;
 mod thumbs;
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ChunkNumber, ChunkTag, Error, Result};
@@ -30,12 +35,10 @@ use mm_core::{ChunkNumber, ChunkTag, Error, Result};
 pub use source::{ContentSource, MemorySource};
 #[cfg(not(target_arch = "wasm32"))]
 pub use source::{DirSource, find_product_dirs};
+pub use sources::{BUILTIN_SOURCES, SID_3DMM, SID_UNREGISTERED_BASE, Source, SourceTable};
 pub use thumbs::{Tfc, Thumbnail, parse_tfc};
 
 pub use mm_core::{SID_INVALID, SID_USE_CRF};
-/// The sid 3D Movie Maker registers for itself (`SETUP.STF`:
-/// `...\Products,2,3D Movie Maker/3DMovie`).
-pub const SID_3DMM: i32 = 2;
 
 /// Tags of the content kinds indexed by the library.
 pub mod tags {
@@ -111,6 +114,8 @@ pub struct Product {
     pub sid: i32,
     /// Product name (e.g. `3D Movie Maker`).
     pub name: String,
+    /// The directory name matched against registrations ([`Library::register_source`]).
+    dir_name: String,
     source: Box<dyn ContentSource>,
     files: Vec<FileSlot>,
 }
@@ -179,10 +184,37 @@ impl Product {
     }
 }
 
+/// The referencing file (`pcrf`) that [`SID_USE_CRF`] tags resolve in, e.g. a movie.
+#[derive(Debug, Clone)]
+pub struct Crf {
+    /// A name for the file (reported as [`ChunkRef::file_name`]).
+    pub name: String,
+    /// The file.
+    pub file: Arc<ChunkyFile>,
+}
+
+impl Crf {
+    /// A referencing file.
+    pub fn new(name: impl Into<String>, file: Arc<ChunkyFile>) -> Self {
+        Crf {
+            name: name.into(),
+            file,
+        }
+    }
+}
+
+impl From<&ChunkRef> for Crf {
+    /// The file a resolved chunk lives in (children of a sid-0 chunk resolve there).
+    fn from(r: &ChunkRef) -> Self {
+        Crf::new(r.file_name.clone(), r.file.clone())
+    }
+}
+
 /// A resolved chunk: the file holding it and its id.
 #[derive(Debug, Clone)]
 pub struct ChunkRef {
-    /// The product's sid.
+    /// The sid of the tag that was resolved ([`SID_USE_CRF`] for a chunk found in the
+    /// referencing file).
     pub sid: i32,
     /// The file name.
     pub file_name: String,
@@ -249,6 +281,8 @@ struct Index {
 #[derive(Debug, Default)]
 pub struct Library {
     products: Vec<Product>,
+    /// Extra sids bound to products by [`Library::register_source`]: `(sid, product index)`.
+    aliases: RwLock<Vec<(i32, usize)>>,
     index: OnceLock<Index>,
     thumbs: OnceLock<(Vec<Thumbnail>, Vec<String>)>,
 }
@@ -266,6 +300,18 @@ impl Library {
         name: impl Into<String>,
         source: impl ContentSource + 'static,
     ) -> Result<&mut Self> {
+        let name = name.into();
+        self.push_product(sid, name.clone(), name, Box::new(source))?;
+        Ok(self)
+    }
+
+    fn push_product(
+        &mut self,
+        sid: i32,
+        name: String,
+        dir_name: String,
+        source: Box<dyn ContentSource>,
+    ) -> Result<()> {
         if self.products.iter().any(|p| p.sid == sid) {
             return Err(Error::invalid(format!("sid {sid} already added")));
         }
@@ -282,27 +328,105 @@ impl Library {
             .collect();
         self.products.push(Product {
             sid,
-            name: name.into(),
-            source: Box::new(source),
+            name,
+            dir_name,
+            source,
             files,
         });
         self.index = OnceLock::new();
         self.thumbs = OnceLock::new();
-        Ok(self)
+        Ok(())
     }
 
     /// Open a directory: a product directory, one containing `3D Movie
     /// Maker`/`3DMOVIE`, or a `Microsoft Kids` tree (see
-    /// [`find_product_dirs`]). 3D Movie Maker gets sid 2, other products
-    /// sids 3, 4, ...
+    /// [`find_product_dirs`]), with the [`SourceTable::builtin`] registrations
+    /// overridden by a `products.tsv` manifest in `path`, if there is one. See
+    /// [`open_dir_with`](Self::open_dir_with).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn open_dir(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let mut table = SourceTable::builtin();
+        let manifest = path.join("products.tsv");
+        if manifest.is_file() {
+            let text = std::fs::read_to_string(&manifest)
+                .map_err(|e| Error::invalid(format!("{}: {e}", manifest.display())))?;
+            table = table.overridden_by(&SourceTable::parse_tsv(&text)?);
+        }
+        Self::open_dir_with(path, &table)
+    }
+
+    /// Open a directory like [`open_dir`](Self::open_dir) with explicit registrations.
+    ///
+    /// Every product directory gets the sid whose long or short name matches the
+    /// directory's name (`TAGM::_FBuildFniHD`). A directory given directly as `path` that
+    /// no registration names is taken to be 3D Movie Maker (sid 2), so a bare copy of the
+    /// content files works. Other unmatched directories get local sids from
+    /// [`SID_UNREGISTERED_BASE`] up, in name order; movies cannot refer to them until
+    /// [`register_source`](Self::register_source) binds their real sid (for example
+    /// from the movie's own source list).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_dir_with(path: impl AsRef<std::path::Path>, table: &SourceTable) -> Result<Self> {
+        let root = path.as_ref();
+        let dirs = find_product_dirs(root)?;
+        let direct = dirs.len() == 1 && dirs[0].1 == root;
         let mut lib = Library::new();
-        for (i, (name, dir)) in find_product_dirs(path.as_ref())?.into_iter().enumerate() {
-            let sid = SID_3DMM + i32::try_from(i).unwrap_or(i32::MAX - SID_3DMM);
-            lib.add_product(sid, name, DirSource::new(dir))?;
+        let mut next_local = SID_UNREGISTERED_BASE;
+        for (name, dir) in dirs {
+            let dir_name = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let registered = table
+                .sid_of_dir(&dir_name)
+                .filter(|&sid| lib.product_index(sid).is_none());
+            let sid = match registered {
+                Some(sid) => sid,
+                None if direct => SID_3DMM,
+                None => {
+                    while lib.product_index(next_local).is_some() {
+                        next_local += 1;
+                    }
+                    next_local
+                }
+            };
+            let name = match table.get(sid) {
+                Some(s) if registered.is_some() => s.long.clone(),
+                _ => name,
+            };
+            lib.push_product(sid, name, dir_name, Box::new(DirSource::new(dir)))?;
         }
         Ok(lib)
+    }
+
+    /// `TAGM::FAddStnSource` for a source list such as a movie's (`GST`
+    /// `kchidGstSource`): bind `sid` to the product whose directory is the title's long or
+    /// short name, unless `sid` already names a product. Returns the sid's product index
+    /// when `sid` is (now) known.
+    pub fn register_source(&self, sid: i32, title: &str) -> Option<usize> {
+        if let Some(i) = self.product_index(sid) {
+            return Some(i);
+        }
+        let src = Source::new(sid, title);
+        let i = self
+            .products
+            .iter()
+            .position(|p| src.matches_dir(&p.dir_name) || src.matches_dir(&p.name))?;
+        if let Ok(mut a) = self.aliases.write() {
+            a.push((sid, i));
+        }
+        Some(i)
+    }
+
+    fn product_index(&self, sid: i32) -> Option<usize> {
+        self.products.iter().position(|p| p.sid == sid).or_else(|| {
+            self.aliases
+                .read()
+                .ok()?
+                .iter()
+                .find(|&&(s, _)| s == sid)
+                .map(|&(_, i)| i)
+        })
     }
 
     /// [`open_dir`](Self::open_dir) on `$MM_CONTENT_DIR`.
@@ -318,9 +442,9 @@ impl Library {
         &self.products
     }
 
-    /// A product by sid.
+    /// A product by sid (its own or one bound by [`register_source`](Self::register_source)).
     pub fn product(&self, sid: i32) -> Option<&Product> {
-        self.products.iter().find(|p| p.sid == sid)
+        self.product_index(sid).map(|i| &self.products[i])
     }
 
     /// The default product (the first added).
@@ -335,44 +459,108 @@ impl Library {
             .file(name)
     }
 
-    /// Resolve a tag the way `TAGM::PbacoFetch` does: search the content
-    /// files of product `tag.sid` (in name order) for `(ctg, cno)`.
-    /// [`SID_USE_CRF`] tags cannot be resolved without the referencing file;
-    /// they are looked up in every product as a convenience.
+    /// Resolve a product tag the way `TAGM::PbacoFetch` does: search the content files
+    /// of product `tag.sid` (in case-insensitive name order) for `(ctg, cno)`.
+    ///
+    /// A [`SID_USE_CRF`] tag names a chunk in the referencing file, which this call does
+    /// not know: it is an error. Use [`resolve_in`](Self::resolve_in).
     pub fn resolve(&self, tag: &Tag) -> Result<Option<ChunkRef>> {
+        self.resolve_with(tag, None)
+    }
+
+    /// Resolve `tag` as referenced from `crf`: [`SID_USE_CRF`] tags are looked up in
+    /// `crf` only (`ptag->pcrf->PbacoFetch`), other tags in their product.
+    pub fn resolve_in(&self, tag: &Tag, crf: &Crf) -> Result<Option<ChunkRef>> {
+        self.resolve_with(tag, Some(crf))
+    }
+
+    /// [`resolve`](Self::resolve) or [`resolve_in`](Self::resolve_in).
+    pub fn resolve_with(&self, tag: &Tag, crf: Option<&Crf>) -> Result<Option<ChunkRef>> {
         let id = ChunkId::new(tag.ctg, tag.cno);
-        let products: Vec<&Product> = if tag.sid == SID_USE_CRF {
-            self.products.iter().collect()
-        } else {
-            self.product(tag.sid).into_iter().collect()
+        if tag.sid == SID_USE_CRF {
+            let crf = crf.ok_or_else(|| {
+                Error::invalid(format!(
+                    "{id} has sid 0 (ksidUseCrf): it can only be resolved in the referencing file"
+                ))
+            })?;
+            return Ok(crf.file.get_id(id).is_some().then(|| ChunkRef {
+                sid: SID_USE_CRF,
+                file_name: crf.name.clone(),
+                file: crf.file.clone(),
+                id,
+            }));
+        }
+        let Some(p) = self.product(tag.sid) else {
+            return Ok(None);
         };
-        for p in products {
-            for s in p.files.iter().filter(|s| s.kind == FileKind::Content) {
-                // Like the indexer, skip files that fail to open.
-                let Ok(f) = p.open_slot(s) else {
-                    continue;
-                };
-                if f.get_id(id).is_some() {
-                    return Ok(Some(ChunkRef {
-                        sid: p.sid,
-                        file_name: s.name.clone(),
-                        file: f,
-                        id,
-                    }));
-                }
+        for s in p.files.iter().filter(|s| s.kind == FileKind::Content) {
+            // Like the indexer, skip files that fail to open.
+            let Ok(f) = p.open_slot(s) else {
+                continue;
+            };
+            if f.get_id(id).is_some() {
+                return Ok(Some(ChunkRef {
+                    sid: tag.sid,
+                    file_name: s.name.clone(),
+                    file: f,
+                    id,
+                }));
             }
         }
         Ok(None)
     }
 
-    /// `TAGM::FBuildChildTag`: the tag of child `(chid, ctg)` of `parent`.
+    /// `TAGM::FBuildChildTag`: the tag of child `(chid, ctg)` of a product tag.
+    /// A [`SID_USE_CRF`] parent is an error; use [`child_tag_in`](Self::child_tag_in).
     pub fn child_tag(&self, parent: &Tag, chid: u32, ctg: ChunkTag) -> Result<Option<Tag>> {
-        let Some(r) = self.resolve(parent)? else {
+        self.child_tag_with(parent, chid, ctg, None)
+    }
+
+    /// `TAGM::FBuildChildTag` with the referencing file: the child of a [`SID_USE_CRF`]
+    /// parent is looked up in `crf` and is itself a sid-0 tag (resolve it with the same
+    /// `crf`); the child of a product tag keeps the parent's sid.
+    pub fn child_tag_in(
+        &self,
+        parent: &Tag,
+        chid: u32,
+        ctg: ChunkTag,
+        crf: &Crf,
+    ) -> Result<Option<Tag>> {
+        self.child_tag_with(parent, chid, ctg, Some(crf))
+    }
+
+    fn child_tag_with(
+        &self,
+        parent: &Tag,
+        chid: u32,
+        ctg: ChunkTag,
+        crf: Option<&Crf>,
+    ) -> Result<Option<Tag>> {
+        Ok(self
+            .resolve_child_with(parent, chid, ctg, crf)?
+            .map(|r| Tag::new(parent.sid, r.id.tag, r.id.number)))
+    }
+
+    /// The child `(chid, ctg)` of `parent`, found in the file that holds the parent (so
+    /// it never lands in another file that happens to hold the same `(ctg, cno)`).
+    pub fn resolve_child_with(
+        &self,
+        parent: &Tag,
+        chid: u32,
+        ctg: ChunkTag,
+        crf: Option<&Crf>,
+    ) -> Result<Option<ChunkRef>> {
+        let Some(r) = self.resolve_with(parent, crf)? else {
             return Ok(None);
         };
         Ok(r.file
             .child_by_chid(r.id, mm_core::ChildId(chid), ctg)
-            .map(|c| Tag::new(r.sid, c.id.tag, c.id.number)))
+            .map(|c| ChunkRef {
+                sid: r.sid,
+                file_name: r.file_name.clone(),
+                file: r.file.clone(),
+                id: c.id,
+            }))
     }
 
     fn index(&self) -> &Index {
@@ -496,10 +684,7 @@ impl Library {
             return self.resolve(&t);
         }
         if let (Some(parent), Tfc::Child { ctg, chid }) = (th.parent_content, th.tfc) {
-            let Some(child) = self.child_tag(&parent, chid, ctg)? else {
-                return Ok(None);
-            };
-            return self.resolve(&child);
+            return self.resolve_child_with(&parent, chid, ctg, None);
         }
         Ok(None)
     }

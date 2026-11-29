@@ -31,6 +31,23 @@ into one `CRM` (chunky resource manager). `CRM::PcrfFindChunk` returns the first
 enumeration order, that contains a requested `(ctg, cno)`. Chunk numbers are allocated so
 that the shipped files do not collide.
 
+**Search order.** The original's order is whatever `FNE` (`FindFirstFile`/`FindNextFile`)
+returns: name order on NTFS, directory (creation) order on FAT and on the CD. `mm-content`
+always searches in case-insensitive name order, which is deterministic on every platform.
+The two only differ when two content files of one product hold the same `(ctg, cno)`, which
+the shipped content never does; third-party add-ons that collide can resolve differently
+than on a FAT-installed original.
+
+**Sids are registrations, not directory order.** The sid of an add-on is whatever its
+installer wrote into the `Products` key, so it is installation specific. The sample movies
+show this: their own source lists (`GST` `kchidGstSource` under the `MVIE`, merged by
+`MOVIE.CPP` through `TAGM::FMergeGstSource`, which only adds unknown sids) record
+`3 = Playdo/Playdo` in one movie and `5 = playdo1/playdo1`, `12 = The Playdo1/Playdo1` in
+others, beside the fixed `2 = 3D Movie Maker/3DMovie`, `0 = This movie document` and
+`1 = Your User Rolls`. A reference installation (3dmm-research) has `3 = N3DMM
+EXPANSION/N3DMMExp`, `4 = Doraemon Character Kit/DORAEMON`, `5 = Expansions/EXPANSIONS`,
+and v3dmm portable expansions share `6 = Virtual3dmm/v3dmm`.
+
 | File | Holds |
 |------|-------|
 | `tmpls.3cn` | 66 `TMPL` (45 actors, 21 props) with their models, materials, actions |
@@ -92,13 +109,26 @@ the TFC is authoritative.
 * `ContentSource` is a trait (`describe`, `list`, `read`) with two implementations:
   `MemorySource` (any target, including wasm) and `DirSource` (not on wasm).
   `find_product_dirs` accepts a product directory, a directory containing `3D Movie
-  Maker`/`3DMOVIE`, or a `Microsoft Kids`/`MSKIDS` tree. `Library::open_dir` gives the 3DMM
-  product sid 2 and any further products 3, 4, …
+  Maker`/`3DMOVIE`, or a `Microsoft Kids`/`MSKIDS` tree.
+* `SourceTable` holds `sid = "Long/Short"` registrations. `SourceTable::builtin()` has the
+  ones listed above (2 is authoritative; 3–6 apply only when a directory of that name
+  exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened
+  directory (`sid<TAB>Long/Short` per line, `#` comments; the 3dmm-research SDL port's
+  format, so an installation's registry can be copied). `open_dir_with` takes an explicit
+  table. Each product directory gets the sid whose long or short name matches its name; a
+  directory opened directly that nothing names is taken to be 3D Movie Maker (sid 2);
+  other unnamed directories get local sids from 1000 up that no movie uses.
+  `Library::register_source(sid, title)` is `TAGM::FAddStnSource`: it binds a movie's
+  source-list entry to the directory with that name, unless the sid is already known.
 * Files are listed once and opened lazily on first use (`OnceLock`). Lookups by file name
   are case-insensitive, so the uppercase CD layout (`TMPLS.3CN`) works. Content files are
   searched in case-insensitive name order.
-* `Library::resolve(&Tag)` follows `TAGM` semantics. `child_tag` corresponds to
-  `FBuildChildTag`.
+* `Library::resolve(&Tag)` follows `TAGM::PbacoFetch` for product tags. A sid-0
+  (`ksidUseCrf`) tag is an error there: it can only be resolved in the referencing file,
+  `Library::resolve_in(&tag, &Crf)` (`Crf` = a name and an `Arc<ChunkyFile>`, e.g. the
+  movie). `child_tag` / `child_tag_in` correspond to `FBuildChildTag`: the child of a sid-0
+  parent is a sid-0 tag in the same file, the child of a product tag keeps its sid.
+  `resolve_child_with` finds the child in the very file holding the parent.
 * `Library::entries()` indexes, across all products: templates (actor, prop or 3-D text,
   from `grftmpl` and a `TDT ` child), `BKGD`, `MSND`, root `MTRL`s and `TDF `s. Each entry
   has its name, tag and file. `find_template` and `find_by_name` match names

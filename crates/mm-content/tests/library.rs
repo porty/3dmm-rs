@@ -2,8 +2,12 @@
 //! original content.
 
 use mm_chunky::{ChunkData, ChunkyWriter};
+use std::sync::Arc;
+
+use mm_chunky::ChunkyFile;
 use mm_content::{
-    ContentSource, EntryKind, FileKind, Library, MemorySource, SID_3DMM, Tag, Tfc, parse_tfc,
+    ContentSource, Crf, EntryKind, FileKind, Library, MemorySource, SID_3DMM, SID_USE_CRF,
+    SourceTable, Tag, Tfc, parse_tfc,
 };
 use mm_core::{ByteOrder, ByteWriter, ChunkTag};
 
@@ -125,6 +129,108 @@ fn memory_library_indexes_and_resolves() {
     );
     let r = lib.resolve_thumbnail(cam).unwrap().unwrap();
     assert_eq!(r.id.number.0, 9);
+}
+
+/// A "movie" holding its own BKGD 3 (with a CAM child) that differs from the product's.
+fn movie_file() -> Arc<ChunkyFile> {
+    let mut c = ChunkyWriter::new(t(b"MVIE"));
+    c.add(t(b"BKGD"), 3u32, ChunkData::Raw(vec![1, 0, 3, 3, 9, 9, 9, 9]))
+        .unwrap();
+    c.add(t(b"CAM "), 0x50u32, ChunkData::Raw(vec![0; 4])).unwrap();
+    c.add_child((t(b"BKGD"), 3u32), (t(b"CAM "), 0x50u32), 2)
+        .unwrap();
+    c.add(t(b"MSND"), 0x77u32, ChunkData::Raw(vec![0; 4])).unwrap();
+    Arc::new(ChunkyFile::from_bytes(c.finish().unwrap()).unwrap())
+}
+
+#[test]
+fn sid0_tags_resolve_only_in_the_referencing_file() {
+    let mut lib = Library::new();
+    lib.add_product(SID_3DMM, "3D Movie Maker", memory_product())
+        .unwrap();
+    let crf = Crf::new("movie.3mm", movie_file());
+    let own = Tag::new(SID_USE_CRF, t(b"MSND"), 0x77u32);
+    // Without the referencing file a sid-0 tag cannot be resolved (it used to be
+    // searched for in every product).
+    assert!(lib.resolve(&own).is_err());
+    let r = lib.resolve_in(&own, &crf).unwrap().unwrap();
+    assert_eq!((r.sid, r.file_name.as_str()), (SID_USE_CRF, "movie.3mm"));
+    // A sid-0 tag never falls back to the products, even when one holds the chunk...
+    let bkgd0 = Tag::new(SID_USE_CRF, t(b"BKGD"), 3u32);
+    let r = lib.resolve_in(&bkgd0, &crf).unwrap().unwrap();
+    assert_eq!(r.data().unwrap()[4..], [9, 9, 9, 9]);
+    let missing = Tag::new(SID_USE_CRF, t(b"TMPL"), 0x1010u32);
+    assert!(lib.resolve_in(&missing, &crf).unwrap().is_none());
+    // ...and product tags ignore the referencing file.
+    let bkgd2 = Tag::new(SID_3DMM, t(b"BKGD"), 3u32);
+    let r = lib.resolve_in(&bkgd2, &crf).unwrap().unwrap();
+    assert_eq!((r.sid, r.file_name.as_str()), (SID_3DMM, "TMPLS.3CN"));
+    // Children keep the context: the sid-0 BKGD's camera is the movie's.
+    let cam = lib
+        .child_tag_in(&bkgd0, 2, t(b"CAM "), &crf)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cam, Tag::new(SID_USE_CRF, t(b"CAM "), 0x50u32));
+    assert!(lib.resolve_in(&cam, &crf).unwrap().is_some());
+    assert!(lib.child_tag(&bkgd0, 2, t(b"CAM ")).is_err());
+    let cam2 = lib.child_tag(&bkgd2, 2, t(b"CAM ")).unwrap().unwrap();
+    assert_eq!(cam2, Tag::new(SID_3DMM, t(b"CAM "), 9u32));
+    // Any resolved chunk's file can serve as the context.
+    let r = lib
+        .resolve_child_with(&bkgd0, 2, t(b"CAM "), Some(&Crf::from(&r)))
+        .unwrap()
+        .unwrap();
+    assert_eq!((r.sid, r.id.number.0), (SID_USE_CRF, 9));
+}
+
+#[test]
+fn sids_come_from_registrations_not_directory_order() {
+    let root = std::env::temp_dir().join(format!("mm-content-sids-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let kids = root.join("Microsoft Kids");
+    // "AAA" sorts before "3DMOVIE"'s siblings and "Playdo" after: order must not matter.
+    for d in ["AAA Unknown", "3DMOVIE", "Playdo", "N3DMMExp"] {
+        std::fs::create_dir_all(kids.join(d)).unwrap();
+        std::fs::write(kids.join(d).join("x.3cn"), b"").unwrap();
+    }
+    let lib = Library::open_dir(&root).unwrap();
+    let sid_of = |lib: &Library, name: &str| {
+        lib.products()
+            .iter()
+            .find(|p| p.describe().ends_with(name))
+            .map(|p| p.sid)
+    };
+    assert_eq!(sid_of(&lib, "3DMOVIE"), Some(SID_3DMM));
+    assert_eq!(sid_of(&lib, "N3DMMExp"), Some(3));
+    assert_eq!(lib.product(3).unwrap().name, "N3DMM EXPANSION");
+    let local = sid_of(&lib, "Playdo").unwrap();
+    assert!(local >= mm_content::SID_UNREGISTERED_BASE);
+    assert!(sid_of(&lib, "AAA Unknown").unwrap() >= mm_content::SID_UNREGISTERED_BASE);
+    // A movie's source list binds its sid to the directory with that name.
+    assert!(lib.product(12).is_none());
+    assert!(lib.register_source(12, "The Playdo/Playdo").is_some());
+    assert_eq!(lib.product(12).unwrap().sid, local);
+    assert!(lib.register_source(13, "Nowhere/NOWHERE").is_none());
+    // Known sids are not rebound (TAGM::FAddStnSource).
+    lib.register_source(SID_3DMM, "Playdo/Playdo");
+    assert_eq!(sid_of(&lib, "3DMOVIE"), Some(SID_3DMM));
+    assert!(lib.product(SID_3DMM).unwrap().describe().ends_with("3DMOVIE"));
+
+    // products.tsv overrides the built-in table.
+    std::fs::write(root.join("products.tsv"), "3\tPlaydo/Playdo\n7\tN3DMM EXPANSION/N3DMMExp\n")
+        .unwrap();
+    let lib = Library::open_dir(&root).unwrap();
+    assert_eq!(sid_of(&lib, "Playdo"), Some(3));
+    assert_eq!(sid_of(&lib, "N3DMMExp"), Some(7));
+    // Explicit tables too.
+    let mut table = SourceTable::builtin();
+    table.insert(40, "AAA Unknown/AAA");
+    let lib = Library::open_dir_with(&root, &table).unwrap();
+    assert_eq!(sid_of(&lib, "AAA Unknown"), Some(40));
+    // A bare product directory that no registration names is 3D Movie Maker.
+    let lib = Library::open_dir(kids.join("AAA Unknown")).unwrap();
+    assert_eq!(lib.products()[0].sid, SID_3DMM);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
