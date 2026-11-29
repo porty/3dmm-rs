@@ -39,6 +39,11 @@ impl Ticker<'_> {
         self.tx.wake_after(Duration::ZERO);
     }
 
+    /// Close the window (and quit), e.g. after [`App::close_requested`] kept it open.
+    pub fn close_window(&mut self) {
+        self.tx.close_window();
+    }
+
     /// The underlying Rune transaction, for anything this wrapper doesn't cover.
     pub fn rune(&mut self) -> &mut Tx {
         self.tx
@@ -83,6 +88,13 @@ pub trait App: Sized + 'static {
     fn dark(&self) -> bool {
         true
     }
+
+    /// The user asked to close the window (its close button; ignored on the web). Return
+    /// true to close now, false to keep it open (to ask about unsaved changes first; close
+    /// it later with [`Ticker::close_window`]).
+    fn close_requested(&mut self) -> bool {
+        true
+    }
 }
 
 fn view_tramp<A: App>(s: &A, cx: &mut Cx<A>) -> El {
@@ -96,6 +108,14 @@ fn poll_tramp<A: App>(s: &mut A, clock: f64, tx: &mut Tx) -> bool {
 
 fn key_tramp<A: App>(s: &mut A, key: &KeyEvent, _tx: &mut Tx) -> bool {
     s.key(key)
+}
+
+fn close_tramp<A: App>(s: &mut A, _tx: &mut Tx) -> rune::CloseResponse {
+    if s.close_requested() {
+        rune::CloseResponse::Close
+    } else {
+        rune::CloseResponse::Defer
+    }
 }
 
 /// The Rune spec for an app, for callers that want to customise it further (or drive it in a
@@ -115,7 +135,7 @@ pub fn spec<A: App>() -> AppSpec<A> {
 /// `--script`, `--video`, `--size WxH`, `--scale N`, `--scene NAME`.
 pub fn run<A: App>() {
     rune::set_app_id(A::APP_ID);
-    let app = rune::App::new(spec::<A>());
+    let app = rune::App::new(spec::<A>()).on_close_request(close_tramp::<A>);
     #[cfg(target_arch = "wasm32")]
     crate::web::set_handle(app.handle());
     app.run();

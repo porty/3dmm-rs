@@ -272,3 +272,52 @@ pub fn toolbar(theme: &Theme, children: impl IntoIterator<Item = El>) -> El {
 pub fn spacer() -> El {
     el().grow(1.0)
 }
+
+/// A selectable picture tile: `image` drawn `w × h` points large (a placeholder box without
+/// one) over a one-line caption, outlined in the accent colour while `selected`. `key` must
+/// be unique in the window (scripts tap it).
+pub fn tile<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    image: Option<&crate::Image>,
+    caption: &str,
+    selected: bool,
+    (w, h): (f32, f32),
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let picture = match image {
+        Some(i) if i.size().0 > 0 => i.element(w, h),
+        _ => el().size(w, h).fill(theme.track),
+    };
+    let ring = if selected {
+        theme.accent
+    } else {
+        rune::Color::TRANSPARENT
+    };
+    col()
+        .key(key)
+        .role("button")
+        .label(caption)
+        .checked(selected)
+        .w(w + 8.0)
+        .padding(4.0)
+        .gap(3.0)
+        .radius(6.0)
+        .border(2.0, ring)
+        .fill(if selected {
+            theme.hover
+        } else {
+            rune::Color::TRANSPARENT
+        })
+        .hover_fill(theme.hover)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(on_press)
+        .focusable(true)
+        .child(picture)
+        .child(
+            text(caption.to_string())
+                .font(theme.label)
+                .color(if selected { theme.text } else { theme.text_dim })
+                .max_lines(1),
+        )
+}

@@ -176,7 +176,8 @@ python3 -m http.server 8000 -d target/web                  # http://localhost:80
 
 - `Framebuffer` (no Rune types)
 - `ViewEvent` / `ViewOptions` / `Scaling` / `Filter` / `MouseButton` / `Modifiers`
-- the `App` trait's `tick` / `key` (Rune's `Tx` is wrapped in `Ticker`)
+- the `App` trait's `tick` / `key` / `close_requested` (Rune's `Tx` is wrapped in `Ticker`;
+  `close_requested` returning false defers the close, `Ticker::close_window` closes later)
 - `widgets::*` and `files::*`, which take plain closures over app state
 
 Views still return Rune `El` trees, built with re-exported `col`/`row`/`text`/`el`. Swapping
@@ -202,7 +203,10 @@ logic, rendering and input handling would carry over.
 
 - `crates/mm-gui/src/view.rs`: `FramebufferView`, scaling maths and tests.
 - `crates/mm-gui/src/shell.rs`: `App` trait, `Ticker`, `run`.
-- `crates/mm-gui/src/widgets.rs`: button, toggle, slider, virtual list, sidebar/toolbar layout.
+- `crates/mm-gui/src/widgets.rs`: button, toggle, slider, virtual list, picture tile,
+  sidebar/toolbar layout.
+- `crates/mm-gui/src/image.rs`: `Image`, a still picture (thumbnails) from RGBA pixels: one
+  `rune::Pixels` set once, drawn with nearest filtering.
 - `crates/mm-gui/src/files.rs`: Open/Save buttons.
 - `apps/gui-demo/`: the demo. `scripts/interact.json` taps Pause, selects row 10, drags
   with the left and right buttons and zooms. Run it with

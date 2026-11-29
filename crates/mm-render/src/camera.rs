@@ -182,6 +182,41 @@ impl Camera {
             self.depth_of_distance(d),
         ))
     }
+
+    /// The inverse of [`Camera::project`]: the ray from the eye through position `(x, y)` of
+    /// a `width × height` target (pixel centres at `i + 0.5`), as `(origin, direction)` in
+    /// world space. The direction is scaled so that `origin + t · direction` is `t` units in
+    /// front of the camera (its view-space depth is `t`), which is what Z-buffer distances
+    /// ([`Camera::distance_of_zbuffer`]) measure.
+    pub fn ray(&self, x: f32, y: f32, width: u32, height: u32) -> (Vec3, Vec3) {
+        let s = self.projection_scale();
+        let nx = x / width.max(1) as f32 * 2.0 - 1.0;
+        let ny = 1.0 - y / height.max(1) as f32 * 2.0;
+        // View space: the camera looks down −Z; a point at depth 1 projects to (nx, ny).
+        let view_dir = Vec3::new(nx * self.aspect / s, ny / s, -1.0);
+        let origin = self.position();
+        let m = &self.to_world;
+        let dir = m.row(0) * view_dir.x + m.row(1) * view_dir.y + m.row(2) * view_dir.z;
+        (origin, dir)
+    }
+
+    /// Where the ray through `(x, y)` (see [`Camera::ray`]) meets the horizontal plane at
+    /// height `plane_y`, if it does in front of the camera.
+    pub fn ray_plane_y(
+        &self,
+        x: f32,
+        y: f32,
+        width: u32,
+        height: u32,
+        plane_y: f32,
+    ) -> Option<Vec3> {
+        let (o, d) = self.ray(x, y, width, height);
+        if d.y.abs() < 1e-9 {
+            return None;
+        }
+        let t = (plane_y - o.y) / d.y;
+        (t > self.hither).then(|| o + d * t)
+    }
 }
 
 #[cfg(test)]
@@ -214,6 +249,28 @@ mod tests {
             "{x} {y}"
         );
         assert!(((cam.position() - Vec3::new(1.0, 2.0, 3.0)).length() - 10.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ray_inverts_project() {
+        let cam = Camera::orbit(Vec3::new(0.5, 1.0, -2.0), 0.9, 0.4, 12.0, 0.8, STAGE_ASPECT);
+        for p in [
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(3.0, 0.0, -4.0),
+            Vec3::new(-1.0, 2.0, 1.0),
+        ] {
+            let (x, y, _) = cam.project(p, 544, 306).unwrap();
+            let (o, d) = cam.ray(x, y, 544, 306);
+            let depth = -cam.world_to_view().transform_point(p).z;
+            let q = o + d * depth;
+            assert!((q - p).length() < 1e-3, "{p:?} -> {q:?}");
+            if p.y == 0.0 {
+                let f = cam.ray_plane_y(x, y, 544, 306, 0.0).unwrap();
+                assert!((f - p).length() < 1e-3, "{p:?} -> {f:?}");
+            }
+        }
+        // Looking down at the floor from above: a ray through the top edge misses it.
+        assert!(cam.ray_plane_y(272.0, 0.0, 544, 306, 50.0).is_none());
     }
 
     #[test]

@@ -4,7 +4,9 @@
 //! - [`FramebufferView`]: shows a framebuffer scaled (integer / fit / stretch, nearest or
 //!   linear) and reports drags and wheel turns as [`ViewEvent`]s.
 //! - [`App`] + [`run`]: the app shell (title, size, theme, per-frame [`App::tick`], keys).
-//! - [`widgets`]: buttons, slider, virtualized selectable list, sidebar/toolbar layout.
+//! - [`Image`]: a still picture (thumbnails) from RGBA pixels.
+//! - [`widgets`]: buttons, slider, virtualized selectable list, picture tiles,
+//!   sidebar/toolbar layout.
 //! - [`files`]: Open/Save dialogs; [`files::open_file_button`] hands over bytes + name and
 //!   works on the web too (in every browser; no JSPI needed).
 //! - `web` (wasm32 only): async work landing in app state, downloads with progress and
@@ -18,6 +20,7 @@
 
 pub mod files;
 mod framebuffer;
+mod image;
 mod shell;
 mod theme;
 mod view;
@@ -26,6 +29,7 @@ pub mod web;
 pub mod widgets;
 
 pub use framebuffer::{Framebuffer, SizeError};
+pub use image::Image;
 pub use shell::{App, Scenes, Ticker, run, spec};
 pub use theme::Theme;
 pub use view::{
