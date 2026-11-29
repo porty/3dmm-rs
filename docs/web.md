@@ -21,17 +21,25 @@ landing page: [web-landing.png](img/web-landing.png).*
 index.html, favicon.svg     landing page (web/index.html): links, how to use, browsers, credits
 player/ actors/ backgrounds/
   index.html                web/app.html (title filled in)
-  app.js, app_bg.wasm       wasm-bindgen output (Rune's web-build.sh)
-  snippets/                 JS modules of Rune and mm-gui (web.js)
+  app.js, app_bg.wasm       wasm-bindgen output (Rune's web-build.sh), loaded as ?v=<hash>
+  snippets/                 JS modules of Rune and mm-gui (web.js), imported as ?v=<hash>
   Inter-*.ttf               Rune's full UI font faces
 data/
   README.txt                where the data comes from (web/data-README.txt)
-  content/   *.3cn *.3th    original content, 80.3 MB, files.tsv
-  samples/   *.3MM          the CD's 16 sample movies, 2.9 MB, files.tsv
+  content/   *.3cn *.3th    original content, 80.3 MB, files.tsv, LICENSE.txt
+  samples/   *.3MM          the CD's 16 sample movies, 2.9 MB, files.tsv, LICENSE.txt
   soundfont/ *.sf2          GeneralUser GS v2.0.3, 32.3 MB, files.tsv, LICENSE.txt
 ```
 
-Each data set's `files.tsv` lists `name<TAB>size` (sizes give the progress bar its total).
+Each data set's `files.tsv` lists `name<TAB>size<TAB>sha256`. Sizes give the progress bar
+its total; every download is checked against size and hash (`crypto.subtle`) before it is
+used or cached, a cached copy that fails the check is deleted and fetched again, and all
+requests revalidate with the server (`cache: "no-cache"`). The cache's name holds a hash of
+`files.tsv`, so of every file's hash. `?v=<hash>` (of the app's build output, filled in by
+`scripts/web-site.sh`) on `app.js`, `app_bg.wasm` and the snippet imports keeps a new
+deployment from being mixed with modules from the HTTP cache. The license texts of the
+content and the samples (MIT, from the pinned checkouts) are served beside them and linked
+from the landing page's credits.
 The apps find `data/` at `../data/`; a page can set `globalThis.MM_DATA_URL` to put it
 elsewhere (any CORS-enabled URL).
 
@@ -53,23 +61,38 @@ player and actor viewer) fills an in-memory `mm_content::Library` three ways:
   (and does so automatically at start-up). Sample movies and the SoundFont are cached
   the same way.
 - **Zip…:** a `.zip` of a content folder, read with `mm_content::archive::ZipFiles` (pure
-  Rust: `zip` + `flate2`/`miniz_oxide`), one entry per step with a yield to the browser in
-  between. Only content files and movies are inflated. 73 MB zip → 0.5 s here.
+  Rust: `zip` for the directory, `miniz_oxide` inflating 2 MB per step with a yield to the
+  browser in between). Only content files and movies are inflated. 73 MB zip → 0.5 s here.
 - **Folder…:** `<input type="file" webkitdirectory>` (every current desktop browser; the
   File System Access directory picker is Chromium-only and not needed for reading). Only
-  wanted files (`*.3cn *.3th *.chk products.tsv *.3mm`) are read, so an install folder
-  with its videos is fine.
+  wanted files (`*.3cn *.3th *.chk products.tsv *.3mm`) are read, one at a time straight
+  into wasm memory, so an install folder with its videos is fine. Where the browser has the
+  input's `cancel` event a cancelled pick ends there; elsewhere the pick stays open (a late
+  choice still counts) until the next one, and nothing shows as busy until files arrive.
+
+Limits for a tab, checked before anything is read or allocated (file sizes from `File.size`,
+entry counts from the zip's end record, declared sizes from its directory) and again while
+inflating, since declared sizes can lie: zips up to 512 MB, at most 20 000 entries, 512 MB
+of wanted files in all and 256 MB in one; folder picks at most 20 000 wanted files, 512 MB
+in all, 256 MB each; *Open…* 512 MB; paths at most 16 folders deep (`MAX_PATH_DEPTH`; real
+trees are 2–4). Zip bombs (1 GB of zeros in a 1 MB zip, or one whose headers claim 100
+bytes), a zip of 100 000 empty content files, a path 30 000 folders deep and folders of
+25 000 files or 1 000 levels each end in an error in the content panel within 0.3–2.5 s
+(headless Chromium, longest main-thread stall 25 ms for the zips); a good zip loads after.
 
 `Library::from_files` finds product directories like `open_dir` does, after skipping wrapper
 folders (the zip's or picked folder's own top folder), and keeps the bytes in a
 `OnceSource` that hands each file over on its first open, so they aren't held twice. Movies
 found in a zip or folder are listed with the site's samples.
 
-The background viewer only needs `bkgds.3cn`: it downloads that one file at start
-(`mm_web::fetch_content_file`, same cache as *Load original content*).
+The background viewer only needs `bkgds.3cn` (30 MB): *Load original backgrounds* downloads
+that one file (`mm_web::fetch_content_file`, same cache as *Load original content*); at
+start it is loaded only when it is cached already or the page has `?content=original`.
 
-Links: `player/?movie=VENUS31&play` loads the original content if needed, opens the sample
-and plays it; `?content=original` loads the content at start.
+Links: `player/?movie=VENUS31&play` loads the original content if needed (once: a load
+that is running or done is not repeated), opens the sample and plays it;
+`?content=original` loads the content at start. Picking a movie supersedes a download for
+an earlier pick still running.
 
 ## Sound
 
@@ -79,11 +102,15 @@ Browsers keep an `AudioContext` suspended until the page has had a user gesture.
   tapped or pressed a key (`mm_gui::web::user_activated`). Until then the toolbar shows
   **🔇 Turn sound on** and the status line says *click anywhere to turn the sound on*.
 - `mm-gui`'s `web.js` also remembers every `AudioContext` the page creates and resumes
-  suspended ones on each click or key press (capture-phase listeners), which covers
-  browsers that only allow `resume()` inside the gesture itself.
-- With sound on, the site's SoundFont (32.3 MB) downloads in the background (progress in
-  the status line), is parsed and the movie's mixer is remade with MIDI. *SoundFont…*
-  takes the user's own `.sf2` instead.
+  any that is neither running nor closed (`suspended`, iOS's `interrupted`) on each click
+  or key press (capture-phase listeners, for browsers that only allow `resume()` inside
+  the gesture itself) and when the tab becomes visible again. The *Turn sound on* prompt
+  shows for every such state.
+- The site's SoundFont (32.3 MB) downloads only once the sound really plays and a movie
+  with MIDI music is open, not at the first click (which may be *Load original content*).
+  Parsing it blocks the page for a moment, so the movie is paused for that tick and plays
+  on after, instead of jumping and stuttering mid-playback. *SoundFont…* takes the user's
+  own `.sf2` instead.
 
 The mixer and the MIDI synthesizer run on the main thread in cpal's buffer callbacks
 (2048-frame buffers, ~43 ms at 48 kHz).
