@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use mm_content::Library;
-use mm_content::archive::ZipFiles;
+use mm_content::archive::{Step, ZipFiles};
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
 use mm_gui::web::{self, Expect, Progress};
 use mm_gui::widgets::{button, caption, heading};
@@ -372,16 +372,18 @@ impl Content {
             let r = async {
                 let mut zip = ZipFiles::new(f.bytes, wanted).map_err(|e| e.to_string())?;
                 let total = zip.total_bytes() as f64;
-                let mut done = 0.0;
                 let mut files = Vec::with_capacity(zip.len());
-                while let Some(file) = zip.next_file() {
-                    let file = file.map_err(|e| e.to_string())?;
-                    done += file.1.len() as f64;
-                    progress.set(done, total);
-                    files.push(file);
-                    // One file a step: the page keeps drawing between them.
+                // A few MB a step, with a yield between: the page keeps drawing.
+                while let Some(step) = zip.step(ZIP_STEP_BYTES) {
+                    match step.map_err(|e| e.to_string())? {
+                        Step::Partial => {}
+                        Step::File(name, bytes) => files.push((name, bytes)),
+                    }
+                    progress.set(zip.inflated_bytes() as f64, total);
                     web::yield_now().await;
                 }
+                let done = zip.inflated_bytes() as f64;
+                drop(zip);
                 loaded(files, format!("{} ({})", f.name, mb(done)))
             }
             .await;
@@ -390,17 +392,32 @@ impl Content {
     }
 
     /// Let the user choose a content folder (an installed `3D Movie Maker` folder, or
-    /// `content-files`); movies in it are listed too.
+    /// `content-files`); movies in it are listed too. Nothing shows as busy until the user
+    /// has chosen: a picker some browsers never report as cancelled can't leave the panel
+    /// stuck.
     pub fn open_folder<S: 'static>(&mut self, get: Get<S>) {
+        if self.busy.is_some() {
+            return;
+        }
+        web::spawn::<S, _, _>(async move {
+            let r = web::pick_folder_files(wanted, web::FolderLimits::default()).await;
+            move |s: &mut S| match r {
+                Ok(Some(files)) => get(s).read_folder(get, files),
+                Ok(None) => {}
+                Err(e) => get(s).error = format!("Folder: {e}"),
+            }
+        });
+    }
+
+    fn read_folder<S: 'static>(&mut self, get: Get<S>, files: web::PickedFiles) {
         let Some(progress) = self.begin("Reading the folder", true) else {
             return;
         };
         web::spawn::<S, _, _>(async move {
             let r = async {
                 let p = progress.clone();
-                let Some(files) = web::pick_folder(wanted, move |d, t| p.set(d, t)).await? else {
-                    return Ok(None);
-                };
+                let max = web::FolderLimits::default().file_bytes;
+                let files = web::read_picked(files, max, move |d, t| p.set(d, t)).await?;
                 let top = files
                     .first()
                     .and_then(|(p, _)| p.split(['/', '\\']).next())
@@ -459,3 +476,6 @@ fn loaded(files: Vec<(String, Vec<u8>)>, source: String) -> Result<Option<Loaded
         source,
     }))
 }
+
+/// Uncompressed bytes inflated between two yields to the browser while unpacking a zip.
+const ZIP_STEP_BYTES: usize = 2 << 20;

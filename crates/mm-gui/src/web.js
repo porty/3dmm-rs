@@ -187,12 +187,20 @@ export async function deleteCache(name) {
     }
 }
 
-// --- Folders -------------------------------------------------------------------------
+// --- Folders and files ----------------------------------------------------------------
+
+// The pick still waiting for an answer: a new pick abandons it.
+let pending = null;
 
 // Let the user pick a folder (`<input type="file" webkitdirectory>`, in every current
-// browser) and read the files `want(path)` accepts. Resolves to an array of
-// `[relativePath, Uint8Array]`, or null when cancelled. `onProgress(done, total)` counts files.
-export function pickFolder(want, onProgress) {
+// browser). Resolves to the files `want(path)` accepts, as `[relativePath, File]` (nothing
+// is read yet), or null when cancelled. `limits` = `{ files, fileBytes, totalBytes }`: a
+// pick over any of them rejects before anything is read.
+//
+// Cancelling: browsers with the input's "cancel" event say so. Older ones say nothing; there
+// the pick stays open (a late "change" still counts) until the next pick abandons it.
+export function pickFolder(want, limits) {
+    pending?.abandon();
     return new Promise((resolve, reject) => {
         const input = document.createElement("input");
         input.type = "file";
@@ -201,53 +209,62 @@ export function pickFolder(want, onProgress) {
         input.style.cssText = "position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;";
         document.body.append(input);
         let settled = false;
-        let focusTimer = 0;
+        const me = { abandon: () => done(null) };
+        pending = me;
         const done = (value, error) => {
             if (settled) return;
             settled = true;
-            clearTimeout(focusTimer);
-            globalThis.removeEventListener("focus", onFocus);
+            if (pending === me) pending = null;
             input.remove();
             if (error) reject(error);
             else resolve(value);
         };
-        // Older browsers fire no "cancel": a focus return without files is one.
-        const onFocus = () => {
-            clearTimeout(focusTimer);
-            focusTimer = setTimeout(() => {
-                if (!input.files?.length) done(null);
-            }, 1000);
-        };
-        input.addEventListener("cancel", () => done(null));
-        input.addEventListener("change", async () => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(focusTimer);
-            globalThis.removeEventListener("focus", onFocus);
+        if ("oncancel" in input) input.addEventListener("cancel", () => done(null));
+        input.addEventListener("change", () => {
             try {
-                const files = [...(input.files ?? [])]
-                    .map(f => [f.webkitRelativePath || f.name, f])
-                    .filter(([path]) => want(path));
-                const out = [];
-                let n = 0;
-                for (const [path, f] of files) {
-                    out.push([path, new Uint8Array(await f.arrayBuffer())]);
-                    onProgress?.(++n, files.length);
+                const all = [...(input.files ?? [])];
+                if (!all.length) return done(null);
+                const files = [];
+                let total = 0;
+                for (const f of all) {
+                    const path = f.webkitRelativePath || f.name;
+                    if (!want(path)) continue;
+                    if (files.length >= limits.files) {
+                        throw new Error(`more than ${limits.files} content files and movies`);
+                    }
+                    if (f.size > limits.fileBytes) {
+                        throw new Error(`${path}: larger than ${Math.floor(limits.fileBytes / 2 ** 20)} MB`);
+                    }
+                    total += f.size;
+                    if (total > limits.totalBytes) {
+                        throw new Error(`the content files and movies come to more than ${Math.floor(limits.totalBytes / 2 ** 20)} MB`);
+                    }
+                    files.push([path, f]);
                 }
-                input.remove();
-                resolve(out);
+                done(files);
             } catch (err) {
-                input.remove();
-                reject(err);
+                done(null, err);
             }
         });
-        globalThis.addEventListener("focus", onFocus);
         try {
             input.click();
         } catch (err) {
             done(null, err);
         }
     });
+}
+
+// The size of a picked `File`, or of the file behind a `FileSystemFileHandle`.
+export async function fileSize(f) {
+    if (typeof f?.size === "number") return f.size;
+    if (typeof f?.getFile === "function") return (await f.getFile()).size;
+    return -1;
+}
+
+// The bytes of a picked `File` (or `FileSystemFileHandle`).
+export async function readFile(f) {
+    const file = typeof f?.getFile === "function" ? await f.getFile() : f;
+    return new Uint8Array(await file.arrayBuffer());
 }
 
 // Yield to the browser (one macrotask), so a long job split into steps lets frames through.

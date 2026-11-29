@@ -45,7 +45,11 @@ extern "C" {
     #[wasm_bindgen(js_name = deleteCache)]
     fn js_delete_cache(name: &str) -> Promise;
     #[wasm_bindgen(js_name = pickFolder)]
-    fn js_pick_folder(want: &Function, on_progress: &Function) -> Promise;
+    fn js_pick_folder(want: &Function, limits: &JsValue) -> Promise;
+    #[wasm_bindgen(js_name = fileSize)]
+    fn js_file_size(file: &JsValue) -> Promise;
+    #[wasm_bindgen(js_name = readFile)]
+    fn js_read_file(file: &JsValue) -> Promise;
     #[wasm_bindgen(js_name = nextTask)]
     fn js_next_task() -> Promise;
 }
@@ -241,35 +245,130 @@ pub async fn delete_cache(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Let the user pick a folder and read the files whose relative path (starting with the
-/// folder's own name) `want` accepts. `Ok(None)` when cancelled. `on_progress(done, total)`
-/// counts files. Call it from a press handler: browsers open pickers only shortly after a
-/// user gesture.
-pub async fn pick_folder(
+/// What a folder pick may read: checked against the files' sizes before any is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FolderLimits {
+    /// Most wanted files.
+    pub files: usize,
+    /// Largest wanted file.
+    pub file_bytes: u64,
+    /// Largest total of the wanted files.
+    pub total_bytes: u64,
+}
+
+impl Default for FolderLimits {
+    /// What a browser tab can hold next to the app (the original content is about 80 MB).
+    fn default() -> Self {
+        FolderLimits {
+            files: 20_000,
+            file_bytes: 256 << 20,
+            total_bytes: 512 << 20,
+        }
+    }
+}
+
+/// Files chosen in a folder pick, not read yet: `(relative path, browser File)`.
+pub type PickedFiles = Vec<(String, JsValue)>;
+
+/// Let the user pick a folder and keep the files whose relative path (starting with the
+/// folder's own name) `want` accepts, without reading them ([`read_picked`] does).
+/// `Ok(None)` when cancelled. A pick of more or larger files than `limits` allow is an
+/// error. Call it from a press handler: browsers open pickers only shortly after a user
+/// gesture. Where the browser doesn't say when the picker is cancelled, the future stays
+/// pending until the next pick (a late answer still counts).
+pub async fn pick_folder_files(
     want: fn(&str) -> bool,
-    on_progress: impl FnMut(f64, f64) + 'static,
-) -> Result<Option<Vec<(String, Vec<u8>)>>, String> {
+    limits: FolderLimits,
+) -> Result<Option<PickedFiles>, String> {
     let want = Closure::<dyn FnMut(String) -> bool>::new(move |p: String| want(&p));
-    let on_progress = Closure::<dyn FnMut(f64, f64)>::new(on_progress);
-    let r = JsFuture::from(js_pick_folder(
-        want.as_ref().unchecked_ref(),
-        on_progress.as_ref().unchecked_ref(),
-    ))
-    .await
-    .map_err(js_error)?;
-    drop((want, on_progress));
+    let js_limits = js_sys::Object::new();
+    for (k, v) in [
+        ("files", limits.files as f64),
+        ("fileBytes", limits.file_bytes as f64),
+        ("totalBytes", limits.total_bytes as f64),
+    ] {
+        Reflect::set(&js_limits, &k.into(), &v.into()).map_err(js_error)?;
+    }
+    let r = JsFuture::from(js_pick_folder(want.as_ref().unchecked_ref(), &js_limits))
+        .await
+        .map_err(js_error)?;
+    drop(want);
     if r.is_null() || r.is_undefined() {
         return Ok(None);
     }
     let list: Array = r.unchecked_into();
-    let mut out = Vec::with_capacity(list.length() as usize);
-    for item in list.iter() {
-        let pair: Array = item.unchecked_into();
-        let path = pair.get(0).as_string().unwrap_or_default();
-        let bytes = pair.get(1).unchecked_into::<Uint8Array>().to_vec();
+    Ok(Some(
+        list.iter()
+            .map(|item| {
+                let pair: Array = item.unchecked_into();
+                (pair.get(0).as_string().unwrap_or_default(), pair.get(1))
+            })
+            .collect(),
+    ))
+}
+
+/// Read picked files one at a time (each copied into wasm memory and dropped on the JS
+/// side before the next), with a yield in between; none may be larger than `max` bytes.
+/// `on_progress(done, total)` counts files.
+pub async fn read_picked(
+    files: PickedFiles,
+    max: u64,
+    mut on_progress: impl FnMut(f64, f64),
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let total = files.len() as f64;
+    let mut out = Vec::with_capacity(files.len());
+    for (i, (path, file)) in files.into_iter().enumerate() {
+        let bytes = read_js_file(&file, max)
+            .await
+            .map_err(|e| format!("{path}: {e}"))?;
         out.push((path, bytes));
+        on_progress(i as f64 + 1.0, total);
+        yield_now().await;
     }
-    Ok(Some(out))
+    Ok(out)
+}
+
+/// [`pick_folder_files`], then [`read_picked`].
+pub async fn pick_folder(
+    want: fn(&str) -> bool,
+    limits: FolderLimits,
+    on_progress: impl FnMut(f64, f64),
+) -> Result<Option<Vec<(String, Vec<u8>)>>, String> {
+    match pick_folder_files(want, limits).await? {
+        Some(files) => read_picked(files, limits.file_bytes, on_progress)
+            .await
+            .map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The size of a browser `File` or `FileSystemFileHandle` (from its metadata; nothing is
+/// read).
+pub async fn file_size(file: &JsValue) -> Result<u64, String> {
+    let n = JsFuture::from(js_file_size(file))
+        .await
+        .map_err(js_error)?
+        .as_f64()
+        .unwrap_or(-1.0);
+    if n < 0.0 {
+        return Err("not a file".into());
+    }
+    Ok(n as u64)
+}
+
+/// Read a browser `File` or `FileSystemFileHandle`, refusing (before reading) one larger
+/// than `max` bytes.
+pub async fn read_js_file(file: &JsValue, max: u64) -> Result<Vec<u8>, String> {
+    let size = file_size(file).await?;
+    if size > max {
+        return Err(format!("larger than {} MB", max >> 20));
+    }
+    let bytes = JsFuture::from(js_read_file(file)).await.map_err(js_error)?;
+    let bytes: Uint8Array = bytes.unchecked_into();
+    if u64::from(bytes.length()) > max {
+        return Err(format!("larger than {} MB", max >> 20));
+    }
+    Ok(bytes.to_vec())
 }
 
 /// Let the browser run (draw a frame, take input) before continuing a long job.

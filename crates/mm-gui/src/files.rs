@@ -76,8 +76,14 @@ pub struct OpenedFile {
 /// when no dialog could show or the file could not be read.
 pub type OpenedResult = Result<Option<OpenedFile>, String>;
 
-/// Largest file [`open_file_button`] reads (1 GiB); bigger files give `Err`.
-pub const MAX_OPEN_BYTES: u64 = 1 << 30;
+/// Largest file [`open_file_button`] reads (1 GiB; 512 MiB in a browser tab, which holds
+/// it next to the app and what is made from it); bigger files give `Err`, before they are
+/// read.
+pub const MAX_OPEN_BYTES: u64 = if cfg!(target_arch = "wasm32") {
+    512 << 20
+} else {
+    1 << 30
+};
 
 /// A button that shows an Open dialog, reads the chosen file and hands its name and bytes to
 /// `on_result` on a later frame. Works on desktop, Android and the web. `S` must be the app
@@ -110,13 +116,17 @@ pub fn open_file_button<S: 'static>(
 }
 
 /// Reads a browser-picked file without blocking (no JSPI needed), capped at
-/// [`MAX_OPEN_BYTES`].
+/// [`MAX_OPEN_BYTES`]: its size is checked before anything is read.
 #[cfg(target_arch = "wasm32")]
 pub async fn read_handle_async(h: &FileHandle) -> Result<OpenedFile, String> {
     let name = h.name().to_string();
-    let bytes = h.read().await.map_err(|e| format!("{name}: {e}"))?;
+    let bytes = match h.js_file() {
+        Some(f) => crate::web::read_js_file(&f, MAX_OPEN_BYTES).await,
+        None => h.read().await.map_err(|e| e.to_string()),
+    }
+    .map_err(|e| format!("{name}: {e}"))?;
     if bytes.len() as u64 > MAX_OPEN_BYTES {
-        return Err(format!("{name}: larger than {MAX_OPEN_BYTES} bytes"));
+        return Err(format!("{name}: larger than {} MB", MAX_OPEN_BYTES >> 20));
     }
     Ok(OpenedFile {
         name,
@@ -155,7 +165,8 @@ pub fn open_folder_button<S: 'static>(
         {
             let _ = (&tx, &title);
             crate::web::spawn::<S, _, _>(async move {
-                let r = crate::web::pick_folder(want, |_, _| {}).await;
+                let limits = crate::web::FolderLimits::default();
+                let r = crate::web::pick_folder(want, limits, |_, _| {}).await;
                 move |s: &mut S| on_result(s, r)
             });
         }
