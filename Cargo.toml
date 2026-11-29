@@ -17,6 +17,10 @@ all = { level = "warn", priority = -1 }
 [profile.dev.package."*"]
 opt-level = 2
 
+# The software renderer is unusably slow unoptimised (~100x); GUI apps run it every frame.
+[profile.dev.package.mm-render]
+opt-level = 2
+
 # Rune GUI framework (pre-release), pinned to a commit on its `dev` branch. Cargo does not
 # inherit [patch.crates-io] from a dependency, so Rune's vendored forks must be patched here, all
 # at the same URL and rev as the `rune` dependency in crates/mm-gui. See docs/rune.md.
