@@ -87,15 +87,12 @@ impl std::fmt::Display for GroupKind {
 }
 
 fn read_prefix(data: &[u8]) -> Result<(ByteReader<'_>, u16)> {
-    let bo = data
-        .get(..2)
-        .ok_or_else(|| Error::invalid("group: too short"))?;
-    let order = ByteOrder::from_bo_bytes([bo[0], bo[1]])
-        .ok_or_else(|| Error::invalid("group: bad byte-order marker"))?;
-    let mut r = ByteReader::new(data, order);
-    r.skip(2)?;
-    let osk = r.u16()?;
-    Ok((r, osk))
+    ByteReader::with_bo_osk(data, "group")
+}
+
+/// Round up to a multiple of 4 (Kauai `CbRoundToLong`).
+fn round4(n: usize) -> Option<usize> {
+    n.checked_add(3).map(|n| n & !3)
 }
 
 fn need(cond: bool, msg: &'static str) -> Result<()> {
@@ -253,11 +250,9 @@ impl<'a> Group<'a> {
         need(iloc_mac >= 0 && bv_mac >= 0, "GG: negative size")?;
         need((0..i32::MAX).contains(&cb_fixed), "GG: bad fixed size")?;
         if allocated {
-            need(
-                cloc_free >= 0 && cloc_free < iloc_mac.max(1),
-                "AG: bad free count",
-            )?;
-            // Kauai checks clocFree < ilocMac (so an empty AG must be... odd).
+            // GGB::_FRead: clocFree must lie in [0, ilocMac), so an empty AG
+            // is refused (Kauai writes clocFree = cvNil for those... as a GG).
+            need(cloc_free >= 0 && cloc_free < iloc_mac, "AG: bad free count")?;
         } else {
             need(cloc_free == -1, "GG: free count must be -1 (not an AG?)")?;
         }
@@ -288,6 +283,21 @@ impl<'a> Group<'a> {
             )?;
             locs.push(Some((bv, cb)));
         }
+        // Kauai never lets entries share bytes (its debug AssertValid checks
+        // that the rounded entries tile bvMac exactly); the release reader
+        // does not check. Overlaps would let a small file describe huge
+        // amounts of entry data, so refuse them.
+        let mut spans: Vec<(usize, usize)> = locs
+            .iter()
+            .flatten()
+            .filter(|&&(_, cb)| cb > 0)
+            .copied()
+            .collect();
+        spans.sort_unstable();
+        need(
+            spans.windows(2).all(|w| w[0].0 + w[0].1 <= w[1].0),
+            "GG: overlapping entries",
+        )?;
         Ok(Self {
             order: r.order(),
             osk,
@@ -306,6 +316,12 @@ impl<'a> Group<'a> {
     /// Whether there are no slots.
     pub fn is_empty(&self) -> bool {
         self.locs.is_empty()
+    }
+
+    /// The stored location `(bv, cb)` of entry `i` (offset into the data
+    /// area and unrounded size), or `None` if out of range or free.
+    pub fn location(&self, i: usize) -> Option<(usize, usize)> {
+        *self.locs.get(i)?
     }
 
     /// Entry `i`, or `None` if out of range or free.
@@ -386,6 +402,11 @@ impl<'a> StringTable<'a> {
             "GST: size mismatch",
         )?;
         let strings = r.bytes(bst_mac as usize)?;
+        // Kauai stores every string once, so the strings referenced add up to
+        // at most bstMac bytes. Entries pointing at the same bytes would let a
+        // small table decode to far more text than it holds; allow some slack
+        // but refuse that.
+        let mut budget = strings.len().saturating_mul(2).saturating_add(1024);
         let mut entries = Vec::with_capacity(n);
         for _ in 0..n {
             let bst = r.i32()?;
@@ -399,7 +420,10 @@ impl<'a> StringTable<'a> {
             let s = strings
                 .get(at..)
                 .ok_or_else(|| Error::invalid("GST: string offset out of range"))?;
-            let (text, _) = stn::decode_st(s, osk)?;
+            let (text, used) = stn::decode_st(s, osk)?;
+            budget = budget.checked_sub(used).ok_or_else(|| {
+                Error::too_large("GST: strings overlap (decoded text exceeds the string area)")
+            })?;
             entries.push(Some(StringEntry { text, extra }));
         }
         Ok(Self {
@@ -502,40 +526,79 @@ pub fn write_gl(
     Ok(w.into_vec())
 }
 
-/// Serialize a `GG` (`GGB::FWrite`) from `(fixed, var)` pairs. The entries
-/// are laid out contiguously in order, as Kauai does after compaction.
+/// Serialize a `GG` (`GGB::FWrite`) from `(fixed, var)` pairs, laid out in
+/// order as Kauai's `GG::FInsert` builds it: each entry occupies its size
+/// rounded up to a multiple of 4 (`CbRoundToLong`; the padding is zeroed)
+/// while its `LOC.cb` keeps the exact size, and an empty entry gets
+/// `bv = 0` and no bytes.
 pub fn write_gg(
     order: ByteOrder,
     osk: u16,
     fixed_size: usize,
     entries: &[(&[u8], &[u8])],
 ) -> Result<Vec<u8>> {
+    let layout: Vec<usize> = (0..entries.len()).collect();
+    write_gg_with_layout(order, osk, fixed_size, entries, &layout)
+}
+
+/// [`write_gg`] with the entries' data placed in the order `layout` gives
+/// (a permutation of the entry indices) instead of entry order; the
+/// location table stays in entry order. Kauai's data area is in insertion
+/// order, so this reproduces a group whose entries were inserted out of
+/// order.
+pub fn write_gg_with_layout(
+    order: ByteOrder,
+    osk: u16,
+    fixed_size: usize,
+    entries: &[(&[u8], &[u8])],
+    layout: &[usize],
+) -> Result<Vec<u8>> {
     need(
         entries.iter().all(|(f, _)| f.len() == fixed_size),
         "GG: fixed part of wrong size",
     )?;
+    let mut seen = vec![false; entries.len()];
+    need(
+        layout.len() == entries.len()
+            && layout
+                .iter()
+                .all(|&i| i < seen.len() && !std::mem::replace(&mut seen[i], true)),
+        "GG: layout is not a permutation of the entries",
+    )?;
+    let mut locs = vec![(0i32, 0i32); entries.len()];
     let mut bv_mac = 0usize;
-    for (f, v) in entries {
-        bv_mac = bv_mac
-            .checked_add(f.len() + v.len())
+    for &i in layout {
+        let (f, v) = entries[i];
+        let cb = f
+            .len()
+            .checked_add(v.len())
+            .ok_or_else(|| Error::too_large("GG size"))?;
+        let bv = if cb == 0 { 0 } else { bv_mac };
+        locs[i] = (i32_len(bv, "GG data size")?, i32_len(cb, "GG entry size")?);
+        bv_mac = round4(cb)
+            .and_then(|r| bv_mac.checked_add(r))
             .ok_or_else(|| Error::too_large("GG size"))?;
     }
-    let mut w = ByteWriter::with_capacity(order, 20 + bv_mac + entries.len() * 8);
+    let total = mul(entries.len(), 8)?
+        .checked_add(20 + bv_mac)
+        .ok_or_else(|| Error::too_large("GG size"))?;
+    i32_len(total, "GG size")?;
+    let mut w = ByteWriter::with_capacity(order, total);
     w.bytes(&order.bo_bytes()).u16(osk);
     w.i32(i32_len(entries.len(), "GG count")?);
     w.i32(i32_len(bv_mac, "GG data size")?);
     w.i32(-1);
     w.i32(i32_len(fixed_size, "GG fixed size")?);
-    for (f, v) in entries {
-        w.bytes(f).bytes(v);
-    }
-    let mut bv = 0usize;
-    for (f, v) in entries {
+    for &i in layout {
+        let (f, v) = entries[i];
         let cb = f.len() + v.len();
-        w.i32(bv as i32).i32(cb as i32);
-        bv += cb;
+        w.bytes(f).bytes(v);
+        w.bytes(&[0; 3][..round4(cb).unwrap_or(cb) - cb]);
     }
-    i32_len(w.len(), "GG size")?;
+    for (bv, cb) in locs {
+        w.i32(bv).i32(cb);
+    }
+    debug_assert_eq!(w.len(), total);
     Ok(w.into_vec())
 }
 
@@ -621,6 +684,102 @@ mod tests {
             assert!(Group::parse_ag(&b).is_err());
             assert_eq!(AnyGroup::detect(&b, None).unwrap().kind(), GroupKind::Gg);
         }
+    }
+
+    #[test]
+    fn gg_entries_are_padded_like_kauai() {
+        // fixed 2 + var 5 = 7 -> padded to 8; empty entry -> bv 0; 2+2 = 4.
+        let b = write_gg(
+            ByteOrder::Little,
+            0x0303,
+            0,
+            &[(&[], b"1234567"), (&[], b""), (&[], b"ab")],
+        )
+        .unwrap();
+        let rd = |o: usize| i32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        assert_eq!(rd(4), 3); // ilocMac
+        assert_eq!(rd(8), 12); // bvMac: 8 + 0 + 4
+        assert_eq!(&b[20..32], b"1234567\0ab\0\0");
+        let locs: Vec<i32> = (0..6).map(|i| rd(32 + 4 * i)).collect();
+        assert_eq!(locs, [0, 7, 0, 0, 8, 2]);
+        let gg = Group::parse_gg(&b).unwrap();
+        assert_eq!(gg.get(0).unwrap().var, b"1234567");
+        assert_eq!(gg.get(1).unwrap().var, b"");
+        assert_eq!(gg.get(2).unwrap().var, b"ab");
+        assert_eq!(gg.location(2), Some((8, 2)));
+    }
+
+    /// A GG header followed by `body` and the given locations.
+    fn raw_gg(fixed: i32, cloc_free: i32, body: &[u8], locs: &[(i32, i32)]) -> Vec<u8> {
+        let mut b = vec![1, 0, 3, 3];
+        for v in [locs.len() as i32, body.len() as i32, cloc_free, fixed] {
+            b.extend(v.to_le_bytes());
+        }
+        b.extend(body);
+        for (bv, cb) in locs {
+            b.extend(bv.to_le_bytes());
+            b.extend(cb.to_le_bytes());
+        }
+        b
+    }
+
+    #[test]
+    fn gg_custom_layout() {
+        let e: [(&[u8], &[u8]); 3] = [(&[], b"aa"), (&[], b"bbbbb"), (&[], b"c")];
+        let b = write_gg_with_layout(ByteOrder::Big, 0x0303, 0, &e, &[2, 0, 1]).unwrap();
+        let gg = Group::parse_gg(&b).unwrap();
+        assert_eq!(gg.location(2), Some((0, 1)));
+        assert_eq!(gg.location(0), Some((4, 2)));
+        assert_eq!(gg.location(1), Some((8, 5)));
+        assert_eq!(gg.get(1).unwrap().var, b"bbbbb");
+        assert!(write_gg_with_layout(ByteOrder::Big, 0x0303, 0, &e, &[0, 0, 1]).is_err());
+        assert!(write_gg_with_layout(ByteOrder::Big, 0x0303, 0, &e, &[0, 1]).is_err());
+    }
+
+    #[test]
+    fn overlapping_entries_rejected() {
+        let body = [7u8; 64];
+        let ok = raw_gg(0, -1, &body, &[(0, 32), (32, 32), (0, 0)]);
+        assert!(Group::parse_gg(&ok).is_ok());
+        // a thousand entries all naming the same 64 bytes
+        let locs = vec![(0, 64); 1000];
+        let bad = raw_gg(0, -1, &body, &locs);
+        assert!(Group::parse_gg(&bad).is_err());
+        let partial = raw_gg(0, -1, &body, &[(0, 33), (32, 32)]);
+        assert!(Group::parse_gg(&partial).is_err());
+    }
+
+    #[test]
+    fn empty_ag_with_zero_free_rejected() {
+        // GGB::_FRead requires clocFree < ilocMac.
+        assert!(Group::parse_ag(&raw_gg(0, 0, &[], &[])).is_err());
+        assert!(Group::parse_ag(&raw_gg(0, 0, &[1, 2, 3, 4], &[(0, 4)])).is_ok());
+        assert!(Group::parse_ag(&raw_gg(0, 1, &[1, 2, 3, 4], &[(0, 4)])).is_err());
+    }
+
+    #[test]
+    fn gst_shared_strings_budgeted() {
+        // one 255-character string referenced by 100_000 entries
+        let mut b = vec![1, 0, 3, 3];
+        let n = 100_000i32;
+        for v in [4, n, 256, -1] {
+            b.extend(v.to_le_bytes());
+        }
+        b.push(255);
+        b.extend([b'x'; 255]);
+        for _ in 0..n {
+            b.extend(0i32.to_le_bytes());
+        }
+        assert!(StringTable::parse_gst(&b).is_err());
+        // a few shared references are tolerated
+        let mut small = vec![1, 0, 3, 3];
+        for v in [4i32, 2, 4, -1] {
+            small.extend(v.to_le_bytes());
+        }
+        small.extend([3, b'a', b'b', b'c']);
+        small.extend([0u8; 8]);
+        let t = StringTable::parse_gst(&small).unwrap();
+        assert_eq!(t.get(1).unwrap().text, "abc");
     }
 
     #[test]
