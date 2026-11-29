@@ -92,7 +92,6 @@ version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
  "mm-audio",
- "rustysynth",
 ]
 
 [[package]]

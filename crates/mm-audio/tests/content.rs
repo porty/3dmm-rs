@@ -32,8 +32,13 @@ fn find(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Check one MSND's data; returns its kind name.
-fn check_sound(file: &mm_chunky::ChunkyFile, c: &mm_chunky::Chunk, what: &str) -> &'static str {
+/// Check one MSND's data; returns its kind name. MIDI streams are added to `songs`.
+fn check_sound(
+    file: &mm_chunky::ChunkyFile,
+    c: &mm_chunky::Chunk,
+    what: &str,
+    songs: &mut Vec<(String, mids::MidiStream)>,
+) -> &'static str {
     let info = SoundInfo::from_chunk(file, c).unwrap_or_else(|e| panic!("{what}: {e}"));
     if info.is_silent() {
         return "silent";
@@ -64,6 +69,7 @@ fn check_sound(file: &mm_chunky::ChunkyFile, c: &mm_chunky::Chunk, what: &str) -
                 info.name
             );
             assert!(m.duration_ms > 0, "{what} {}: empty song", info.name);
+            songs.push((info.name.clone(), m));
             "midi"
         }
         k => panic!("{what} {}: unexpected kind {k:?}", info.name),
@@ -79,15 +85,28 @@ fn every_library_sound_decodes() {
     let mut files = Vec::new();
     find(&content, "3cn", &mut files);
     let mut counts = std::collections::BTreeMap::new();
+    let mut songs = Vec::new();
     for p in &files {
         let f = mm_chunky::ChunkyFile::open(p).unwrap();
         for c in f.chunks_with_tag(mm_core::ChunkTag::new(b"MSND")) {
-            let k = check_sound(&f, c, &p.display().to_string());
+            let k = check_sound(&f, c, &p.display().to_string(), &mut songs);
             *counts.entry(k).or_insert(0) += 1;
         }
     }
     eprintln!("library sounds: {counts:?}");
     assert!(counts.values().sum::<usize>() >= 714, "{counts:?}");
+    // A General MIDI SoundFont given plays every song at the usual device rates (none
+    // would step its synthesizer past a sample).
+    if let Some(p) = std::env::var_os("MM_SOUNDFONT") {
+        let font = mm_audio::soundfont::load(Path::new(&p)).expect("MM_SOUNDFONT");
+        for (name, song) in &songs {
+            let reach = mm_audio::soundfont::MidiReach::of(&song.events);
+            for rate in [44_100, 48_000] {
+                mm_audio::soundfont::check_playable(&font, rate, &reach)
+                    .unwrap_or_else(|e| panic!("{name} at {rate} Hz: {e}"));
+            }
+        }
+    }
 }
 
 fn movies() -> Option<(mm_content::Library, Vec<PathBuf>)> {
@@ -114,7 +133,7 @@ fn every_movie_sound_decodes_and_mixes() {
         // The movie's own sounds (user sounds).
         let f = mm_chunky::ChunkyFile::open(path).unwrap();
         for c in f.chunks_with_tag(mm_core::ChunkTag::new(b"MSND")) {
-            check_sound(&f, c, &name);
+            check_sound(&f, c, &name, &mut Vec::new());
         }
         let movie = Arc::new(Movie::load_bytes(&lib, std::fs::read(path).unwrap()).unwrap());
         let states: Vec<_> = Player::new(
@@ -146,6 +165,18 @@ fn every_movie_sound_decodes_and_mixes() {
         let audible = |c: &&mm_audio::Cue| font.is_some() || matches!(c.clip, Clip::Wave(_));
         if let Some(first) = tl.cues.iter().find(audible) {
             let mut mx = Mixer::new(tl.clone(), 22050, font.as_ref());
+            // A General MIDI font plays every movie's music.
+            assert!(
+                mx.midi_notice.is_none() || font.is_none(),
+                "{name}: {:?}",
+                mx.midi_notice
+            );
+            if font.is_some() && tl.has_midi() {
+                for rate in [44_100, 48_000] {
+                    let m = Mixer::new(tl.clone(), rate, font.as_ref());
+                    assert!(m.midi_notice.is_none(), "{name}: {:?}", m.midi_notice);
+                }
+            }
             let s = mx.render_range(first.start_ms, first.start_ms + 2000.0);
             assert!(s.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
             assert!(

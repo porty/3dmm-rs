@@ -262,24 +262,105 @@ fn midi_from_a_start_does_not_depend_on_history() {
     assert_ne!(got, want);
 }
 
-// Needs unwinding: on targets where panics abort (wasm32-wasip1, wasm32-unknown-unknown)
-// the mixer cannot catch a synthesizer panic, so there is nothing to test.
-#[cfg(panic = "unwind")]
-#[test]
-fn a_synthesizer_panic_silences_midi_instead_of_unwinding() {
-    // The test font with its sample's rate set to ~16.8 MHz (found by fuzzing): it loads,
-    // but rustysynth's oscillator then steps past its 48-sample loop and panics.
+/// The test font with its sample's rate set to `rate` Hz.
+fn font_at_rate(rate: u32) -> Vec<u8> {
     let mut f = mm_audio::soundfont::test_font();
     let at = f.windows(4).position(|w| w == b"shdr").unwrap() + 8 + 20 + 16;
-    f[at..at + 4].copy_from_slice(&0x0100_5622u32.to_le_bytes());
+    f[at..at + 4].copy_from_slice(&rate.to_le_bytes());
+    f
+}
+
+/// A timeline playing `events` (MIDI only).
+fn midi_only(events: Vec<mm_audio::mids::MidiEvent>) -> Arc<Timeline> {
+    let stream = Arc::new(mm_audio::mids::MidiStream {
+        events,
+        duration_ms: 1000,
+    });
+    let cue = Cue {
+        clip: Clip::Midi(stream),
+        ..cue(1, 0.0, 1000.0, &tone(11025, 440, 10.0, 0.1))
+    };
+    Arc::new(Timeline::new(vec![cue], None, 1000.0))
+}
+
+/// `f` with the body of its `pdta` sub-chunk `id` replaced by `body`.
+fn with_chunk(f: &[u8], id: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let at = f.windows(4).position(|w| w == id).unwrap();
+    let size = |g: &[u8], at: usize| u32::from_le_bytes(g[at..at + 4].try_into().unwrap());
+    let old = size(f, at + 4) as usize;
+    let mut g = f[..at + 4].to_vec();
+    g.extend((body.len() as u32).to_le_bytes());
+    g.extend(body);
+    g.extend(&f[at + 8 + old..]);
+    let pdta = g.windows(4).position(|w| w == b"pdta").unwrap();
+    for at in [pdta - 4, 4] {
+        let n = size(&g, at) + body.len() as u32 - old as u32;
+        g[at..at + 4].copy_from_slice(&n.to_le_bytes());
+    }
+    g
+}
+
+#[test]
+fn a_synthesizer_going_to_infinity_is_silenced() {
+    // The test font's instrument zone with a modulation LFO to volume of 1613 dB (found
+    // by fuzzing): within a few blocks rustysynth's gain overflows, then NaN.
+    let gens: Vec<u8> = [(13u16, 16129u16), (54, 1), (53, 0), (0, 0)]
+        .iter()
+        .flat_map(|&(op, v)| [op.to_le_bytes(), v.to_le_bytes()].concat())
+        .collect();
+    let f = with_chunk(&mm_audio::soundfont::test_font(), b"igen", &gens);
+    let f = with_chunk(&f, b"ibag", &[0, 0, 0, 0, 3, 0, 0, 0]);
     let font = mm_audio::soundfont::parse(&f).unwrap();
     let mut m = Mixer::new(midi_timeline(), 44100, Some(&font));
+    assert!(m.midi_notice.is_none());
     let mut out = vec![0f32; 2 * 4096];
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
-    m.render(0, &mut out);
-    m.render(4096, &mut out);
-    std::panic::set_hook(hook);
+    for k in 0..20 {
+        m.render(k * 4096, &mut out);
+        assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
+    }
     assert!(m.midi_failed());
-    assert!(out.iter().all(|v| v.is_finite()));
+}
+
+// Runs everywhere: a font that would make rustysynth panic (an abort on wasm, where
+// nothing can catch it) is refused before anything plays.
+#[test]
+fn fonts_that_would_step_past_their_samples_are_refused_before_playing() {
+    // The sample's rate at ~16.8 MHz (found by fuzzing): rustysynth loads it, but its
+    // oscillator then steps past the 48-sample loop and out of the sample data.
+    let e = mm_audio::soundfont::parse(&font_at_rate(0x0100_5622)).unwrap_err();
+    assert!(e.contains("sample rate"), "{e}");
+    let e = mm_audio::soundfont::parse(&font_at_rate(0x8000_0000)).unwrap_err();
+    assert!(e.contains("sample rate"), "{e}");
+    // 384 kHz loads, and plays middle C at 44.1 kHz (8.7 samples a step), but not the
+    // top key (420 a step), nor middle C at a bend range of 36 (71 a step): the mixer
+    // leaves MIDI out and says why.
+    let font = mm_audio::soundfont::parse(&font_at_rate(384_000)).unwrap();
+    let ev = |status: u8, d0: u8, d1: u8| mm_audio::mids::MidiEvent {
+        time_ms: 0,
+        status,
+        data: [d0, d1],
+        len: 3,
+    };
+    let ok = Mixer::new(midi_only(vec![ev(0x90, 60, 100)]), 44100, Some(&font));
+    assert!(ok.midi_notice.is_none(), "{:?}", ok.midi_notice);
+    for events in [
+        vec![ev(0x90, 127, 100)],
+        vec![
+            ev(0xB0, 101, 0),
+            ev(0xB0, 100, 0),
+            ev(0xB0, 6, 36),
+            ev(0x90, 60, 100),
+        ],
+    ] {
+        let mut m = Mixer::new(midi_only(events), 44100, Some(&font));
+        let n = m.midi_notice.clone().unwrap();
+        assert!(n.contains("step") && n.contains("loop"), "{n}");
+        assert!(m.midi_mut().is_none());
+        let mut out = vec![0f32; 2 * 4096];
+        m.render(0, &mut out);
+        assert!(!m.midi_failed());
+    }
+    // A note-off (velocity 0) strikes nothing.
+    let m = Mixer::new(midi_only(vec![ev(0x90, 127, 0)]), 44100, Some(&font));
+    assert!(m.midi_notice.is_none());
 }

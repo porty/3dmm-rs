@@ -9,6 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::mids::MidiEvent;
+
 pub use rustysynth::SoundFont;
 
 /// Where SoundFonts are usually installed.
@@ -312,15 +314,240 @@ pub fn validate(bytes: &[u8]) -> Result<(), String> {
 }
 
 /// Parse a SoundFont from bytes. A malformed file is an error, never a panic or an abort
-/// ([`validate`] first).
+/// ([`validate`] before `rustysynth` reads it, [`check_regions`] after).
 pub fn parse(bytes: &[u8]) -> Result<Arc<SoundFont>, String> {
     validate(bytes).map_err(|e| format!("not a usable SoundFont: {e}"))?;
+    // A last resort where panics unwind (validated input is not known to panic here).
     let r = std::panic::catch_unwind(|| SoundFont::new(&mut std::io::Cursor::new(bytes)));
-    match r {
-        Ok(Ok(sf)) => Ok(Arc::new(sf)),
-        Ok(Err(e)) => Err(format!("not a usable SoundFont: {e}")),
-        Err(_) => Err("not a usable SoundFont (malformed)".into()),
+    let sf = match r {
+        Ok(Ok(sf)) => sf,
+        Ok(Err(e)) => return Err(format!("not a usable SoundFont: {e}")),
+        Err(_) => return Err("not a usable SoundFont (malformed)".into()),
+    };
+    check_regions(&sf).map_err(|e| format!("not a usable SoundFont: {e}"))?;
+    Ok(Arc::new(sf))
+}
+
+/// Sample rates a sample may have (Hz). The SF2 specification recommends 400 Hz to
+/// 50 kHz; fonts at 96 and 192 kHz exist.
+pub const SAMPLE_RATES: std::ops::RangeInclusive<i32> = 1..=384_000;
+
+/// The (preset name, preset region, instrument region, sample header) of every region
+/// a note can play, as `rustysynth`'s `note_on` pairs them.
+fn playable_regions(
+    sf: &SoundFont,
+) -> impl Iterator<
+    Item = (
+        &str,
+        &rustysynth::PresetRegion,
+        &rustysynth::InstrumentRegion,
+        &rustysynth::SampleHeader,
+    ),
+> {
+    let instruments = sf.get_instruments();
+    let samples = sf.get_sample_headers();
+    sf.get_presets().iter().flat_map(move |p| {
+        p.get_regions().iter().flat_map(move |pr| {
+            // rustysynth checked both ids while loading.
+            let ir = instruments
+                .get(pr.get_instrument_id())
+                .map_or(&[][..], |i| i.get_regions());
+            ir.iter().filter_map(move |ir| {
+                samples
+                    .get(ir.get_sample_id())
+                    .map(|s| (p.get_name(), pr, ir, s))
+            })
+        })
+    })
+}
+
+/// Check what the parsed font plays, for every rate and MIDI: every sample a region
+/// plays has a sample rate in [`SAMPLE_RATES`] (a negative one steps `rustysynth`'s
+/// oscillator backwards out of its loop and past the sample data), and its start, end
+/// and loop lie in the sample data. How far a note may step at a given output rate is
+/// [`check_playable`]'s.
+pub fn check_regions(sf: &SoundFont) -> Result<(), String> {
+    let n = sf.get_wave_data().len() as i64;
+    for (preset, _, ir, s) in playable_regions(sf) {
+        let rate = s.get_sample_rate();
+        if !SAMPLE_RATES.contains(&rate) {
+            return Err(format!(
+                "sample {:?} (preset {preset:?}) has a sample rate of {rate} Hz",
+                s.get_name()
+            ));
+        }
+        let [a, b, ls, le] = [
+            ir.get_sample_start(),
+            ir.get_sample_end(),
+            ir.get_sample_start_loop(),
+            ir.get_sample_end_loop(),
+        ]
+        .map(i64::from);
+        // rustysynth's own check (`sanity_check`), which its oscillator relies on: it
+        // reads sample `end` (the one after the last) and loops within [ls, le].
+        if !(0 <= a && a < b && b < n && 0 <= ls && 0 <= le && le < n) {
+            return Err(format!(
+                "sample {:?} (preset {preset:?}) lies outside the sample data",
+                s.get_name()
+            ));
+        }
     }
+    Ok(())
+}
+
+/// How far MIDI can move the pitch of the notes it plays: what [`check_playable`]
+/// needs to know of the music.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MidiReach {
+    /// Lowest and highest key struck (`lo > hi`: none).
+    pub key_lo: i32,
+    pub key_hi: i32,
+    /// Largest pitch change of a channel (pitch wheel × bend range, coarse and fine
+    /// tuning), in semitones, either way.
+    pub shift: f64,
+}
+
+impl MidiReach {
+    /// What `events` can do, sent as the MIDI bus sends them (data bytes 7-bit, in any
+    /// order or subset: a stream caught up after a seek replays only some of them),
+    /// from a synthesizer in its initial state (bend range 2, no tuning).
+    ///
+    /// Data entry (controllers 6 and 38) sets the registered parameter selected by
+    /// controllers 101 and 100 (`rustysynth`: 0 the bend range, 1 the fine tune, 2 the
+    /// coarse tune). Conservatively, a data entry on a channel may hit any parameter
+    /// made of a 101 value and a 100 value seen on that channel, whatever the order.
+    pub fn of<'a>(events: impl IntoIterator<Item = &'a MidiEvent>) -> MidiReach {
+        #[derive(Default, Clone, Copy)]
+        struct Ch {
+            /// 101 values seen: bit v. 100 values seen: bit v.
+            msb: u128,
+            lsb: u128,
+            /// Data entry coarse values (lowest, highest) and the highest fine one.
+            coarse: Option<(i32, i32)>,
+            fine: Option<i32>,
+        }
+        let (mut key_lo, mut key_hi) = (i32::MAX, i32::MIN);
+        let mut ch = [Ch::default(); 16];
+        for e in events {
+            if !e.is_channel() {
+                continue;
+            }
+            let c = &mut ch[usize::from(e.status & 0x0F)];
+            let (d1, d2) = (i32::from(e.data[0] & 0x7F), i32::from(e.data[1] & 0x7F));
+            match (e.status & 0xF0, d1) {
+                (0x90, _) if d2 > 0 => {
+                    key_lo = key_lo.min(d1);
+                    key_hi = key_hi.max(d1);
+                }
+                (0xB0, 101) => c.msb |= 1 << d2,
+                (0xB0, 100) => c.lsb |= 1 << d2,
+                (0xB0, 6) => {
+                    c.coarse = Some(c.coarse.map_or((d2, d2), |(a, b)| (a.min(d2), b.max(d2))))
+                }
+                (0xB0, 38) => c.fine = Some(c.fine.map_or(d2, |f| f.max(d2))),
+                _ => {}
+            }
+        }
+        let shift = ch
+            .iter()
+            .map(|c| {
+                // Parameter 0, 1 or 2: 101 = 0 and 100 = that.
+                let selectable = |n: u32| c.msb & 1 != 0 && c.lsb & (1 << n) != 0;
+                // rustysynth: bend range = coarse + fine / 100 semitones (from 2),
+                // coarse tune = value - 64, fine tune within ±1.
+                let mut bend = 2.0;
+                if selectable(0) {
+                    bend = f64::from(c.coarse.map_or(2, |(_, b)| b.max(2)))
+                        + 0.01 * f64::from(c.fine.unwrap_or(0));
+                }
+                let entry = c.coarse.is_some() || c.fine.is_some();
+                let fine = if selectable(1) && entry { 1.0 } else { 0.0 };
+                let coarse = match c.coarse {
+                    Some((a, b)) if selectable(2) => f64::from((a - 64).abs().max((b - 64).abs())),
+                    _ => 0.0,
+                };
+                bend + fine + coarse
+            })
+            .fold(0.0, f64::max);
+        MidiReach {
+            key_lo,
+            key_hi,
+            shift,
+        }
+    }
+}
+
+/// Check that no note `reach` can play makes `rustysynth` read outside the sample data
+/// when rendering at `rate` Hz, mirroring its oscillator. A looping voice steps
+/// `sample rate / rate × 2^(pitch change / 12)` samples per output sample and wraps
+/// back by the loop's length once per sample: a step longer than the loop walks the
+/// position out of the sample data, an index panic (or, on wasm, an abort: such a font
+/// must not be played). The pitch change is `scale tuning × (key + MIDI pitch change +
+/// LFO and envelope modulation − root key) + tuning`, at its extremes over the keys of
+/// the region and of `reach`. A voice without a loop stops at its end, but its step
+/// must not overflow the 40.24 fixed-point position.
+pub fn check_playable(sf: &SoundFont, rate: u32, reach: &MidiReach) -> Result<(), String> {
+    use rustysynth::LoopMode;
+    let rate = f64::from(rate.max(1));
+    for (preset, pr, ir, s) in playable_regions(sf) {
+        let lo = pr
+            .get_key_range_start()
+            .max(ir.get_key_range_start())
+            .max(reach.key_lo);
+        let hi = pr
+            .get_key_range_end()
+            .min(ir.get_key_range_end())
+            .min(reach.key_hi);
+        let vel_lo = pr
+            .get_velocity_range_start()
+            .max(ir.get_velocity_range_start())
+            .max(1);
+        let vel_hi = pr
+            .get_velocity_range_end()
+            .min(ir.get_velocity_range_end())
+            .min(127);
+        if lo > hi || vel_lo > vel_hi {
+            continue; // never struck
+        }
+        let cents = |x: i32| 0.01 * f64::from(x);
+        let scale = cents(pr.get_scale_tuning() + ir.get_scale_tuning());
+        let tune = f64::from(pr.get_coarse_tune() + ir.get_coarse_tune())
+            + cents(pr.get_fine_tune() + ir.get_fine_tune());
+        // LFOs swing within ±1, the modulation envelope within 0..1; the modulation
+        // wheel adds up to 50 cents of vibrato.
+        let modulation = 0.5
+            + cents(pr.get_vibrato_lfo_to_pitch() + ir.get_vibrato_lfo_to_pitch()).abs()
+            + cents(pr.get_modulation_lfo_to_pitch() + ir.get_modulation_lfo_to_pitch()).abs()
+            + cents(pr.get_modulation_envelope_to_pitch() + ir.get_modulation_envelope_to_pitch())
+                .abs();
+        let swing = reach.shift + modulation;
+        let root = f64::from(ir.get_root_key());
+        let change = |pitch: f64| scale * (pitch - root) + tune;
+        let top = change(f64::from(hi) + swing).max(change(f64::from(lo) - swing));
+        // 1 % for rustysynth's f32 arithmetic and rounding.
+        let step = f64::from(s.get_sample_rate()) / rate * (top / 12.0).exp2() * 1.01;
+        let looping = ir.get_sample_modes() != LoopMode::NoLoop
+            && ir.get_sample_start_loop() < ir.get_sample_end_loop();
+        let room = if looping {
+            f64::from(ir.get_sample_end_loop() - ir.get_sample_start_loop())
+        } else {
+            f64::from(1 << 20)
+        };
+        // (NaN fails too.)
+        if step.is_nan() || step > room {
+            return Err(format!(
+                "sample {:?} (preset {preset:?}) would step {step:.0} samples at a time, \
+                 past its {}",
+                s.get_name(),
+                if looping {
+                    format!("{room:.0}-sample loop")
+                } else {
+                    "end".into()
+                }
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Load the SoundFont at `path`.
@@ -582,6 +809,45 @@ mod tests {
             g[size_at..size_at + 4].copy_from_slice(&n.to_le_bytes());
         }
         assert!(validate(&g).unwrap_err().contains("two"));
+    }
+
+    #[test]
+    fn midi_reach_follows_the_registered_parameters() {
+        let ev = |status: u8, d0: u8, d1: u8| MidiEvent {
+            time_ms: 0,
+            status,
+            data: [d0, d1],
+            len: 3,
+        };
+        let cc = |n, v| ev(0xB1, n, v);
+        let reach = |e: &[MidiEvent]| MidiReach::of(e);
+        // Keys struck (not note-offs), and the default bend range of 2.
+        let r = reach(&[ev(0x90, 40, 1), ev(0x90, 90, 0), ev(0x93, 70, 9)]);
+        assert_eq!((r.key_lo, r.key_hi, r.shift), (40, 70, 2.0));
+        assert!(reach(&[]).key_lo > reach(&[]).key_hi);
+        // Data entry with nothing selected changes nothing.
+        assert_eq!(reach(&[cc(6, 100)]).shift, 2.0);
+        // Bend range 4 (as the 3DMM songs set it), then 12.5.
+        assert_eq!(reach(&[cc(101, 0), cc(100, 0), cc(6, 4)]).shift, 4.0);
+        let r = reach(&[cc(101, 0), cc(100, 0), cc(6, 12), cc(38, 50)]);
+        assert!((r.shift - 12.5).abs() < 1e-9);
+        // Coarse tune 40 - 64: the bend range stays 2.
+        assert_eq!(
+            reach(&[cc(101, 0), cc(100, 2), cc(6, 40)]).shift,
+            2.0 + 24.0
+        );
+        // Both selected at some time: either may take any value, plus the fine tune.
+        let r = reach(&[
+            cc(101, 0),
+            cc(100, 0),
+            cc(6, 3),
+            cc(100, 2),
+            cc(6, 70),
+            cc(100, 1),
+        ]);
+        assert_eq!(r.shift, 70.0 + 1.0 + 61.0);
+        // Per channel: a selection on one channel does not select on another.
+        assert_eq!(reach(&[cc(101, 0), cc(100, 0), ev(0xB2, 6, 50)]).shift, 2.0);
     }
 
     #[test]

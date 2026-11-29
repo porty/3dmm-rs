@@ -38,7 +38,8 @@ pub struct Mixer {
     pub midi_notice: Option<String>,
     /// The frame after the last one rendered.
     next: Option<u64>,
-    /// The synthesizer panicked (a bad SoundFont): MIDI is silent from then on.
+    /// The synthesizer panicked or produced a non-finite sample (a bad SoundFont): MIDI
+    /// is silent from then on.
     midi_failed: bool,
 }
 
@@ -78,10 +79,25 @@ impl Mixer {
                     None,
                     Some("MIDI music is not played: no SoundFont (see docs/audio.md)".into()),
                 ),
-                Some(f) => match MidiBus::new(f, rate) {
-                    Ok(b) => (Some(b), None),
-                    Err(e) => (None, Some(format!("MIDI music is not played: {e}"))),
-                },
+                Some(f) => {
+                    // Before playing: whether any note of this music would make the
+                    // synthesizer read outside its sample data (a panic, an abort on
+                    // wasm) at this rate.
+                    let reach =
+                        crate::soundfont::MidiReach::of(tl.cues.iter().flat_map(
+                            |c| match &c.clip {
+                                Clip::Midi(m) => &m.events[..],
+                                _ => &[],
+                            },
+                        ));
+                    match crate::soundfont::check_playable(f, rate, &reach)
+                        .map_err(|e| format!("the SoundFont is unusable here: {e}"))
+                        .and_then(|()| MidiBus::new(f, rate))
+                    {
+                        Ok(b) => (Some(b), None),
+                        Err(e) => (None, Some(format!("MIDI music is not played: {e}"))),
+                    }
+                }
             }
         };
         Mixer {
@@ -109,9 +125,16 @@ impl Mixer {
         }
     }
 
-    /// Whether the MIDI synthesizer failed (panicked on its SoundFont) and was silenced.
+    /// Whether the MIDI synthesizer failed (panicked, or went to infinities or NaN, on
+    /// its SoundFont) and was silenced.
     pub fn midi_failed(&self) -> bool {
         self.midi_failed
+    }
+
+    /// As if the synthesizer had panicked (tests).
+    #[cfg(test)]
+    pub(crate) fn fail_midi(&mut self) {
+        self.midi_failed = true;
     }
 
     /// Make the next [`render`](Self::render) a fresh start (MIDI restarted, as after a
@@ -164,13 +187,21 @@ impl Mixer {
             if let Some(m) = self.midi.as_mut()
                 && !self.midi_failed
             {
-                // rustysynth can panic on a SoundFont that loads (an index past the
-                // sample data, e.g. for an absurd sample rate): MIDI then goes silent
-                // rather than the audio thread dying.
+                // A last resort where panics unwind (fonts are checked before playing,
+                // `soundfont::check_playable`): if rustysynth still panics, MIDI goes
+                // silent rather than the audio thread dying. On wasm a panic aborts.
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     m.render(&tl, a, block, !first, &gain)
                 }));
-                self.midi_failed = r.is_err();
+                // A font can also drive it to infinities or NaN (extreme filter,
+                // envelope or modulation values): silenced as well, and never sent out.
+                let finite = block.iter().all(|v| v.is_finite());
+                if !finite {
+                    for v in block.iter_mut().filter(|v| !v.is_finite()) {
+                        *v = 0.0;
+                    }
+                }
+                self.midi_failed = r.is_err() || !finite;
             }
             first = false;
             done += len;
