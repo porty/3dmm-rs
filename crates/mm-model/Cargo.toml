@@ -1,0 +1,19 @@
+[package]
+name = "mm-model"
+description = "3D Movie Maker models, materials, actor/prop templates, actions and 3-D fonts (BMDL, MTRL, CMTL, TMPL, ACTN, TDF)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+mm-math = { path = "../mm-math" }
+mm-image = { path = "../mm-image" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

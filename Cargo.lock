@@ -1805,6 +1805,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-bkgd"
+version = "0.1.0"
+dependencies = [
+ "mm-chunky",
+ "mm-core",
+ "mm-image",
+ "mm-math",
+ "proptest",
+]
+
+[[package]]
+name = "mm-bkgd-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mm-bkgd",
+ "mm-chunky",
+ "mm-core",
+ "mm-image",
+]
+
+[[package]]
 name = "mm-chunky"
 version = "0.1.0"
 dependencies = [
@@ -1821,6 +1843,15 @@ dependencies = [
  "mm-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "mm-content"
+version = "0.1.0"
+dependencies = [
+ "mm-chunky",
+ "mm-core",
+ "mm-model",
 ]
 
 [[package]]
@@ -1862,6 +1893,8 @@ version = "0.1.0"
 dependencies = [
  "mm-chunky",
  "mm-core",
+ "mm-image",
+ "mm-math",
  "proptest",
 ]
 

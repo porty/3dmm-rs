@@ -1,0 +1,17 @@
+[package]
+name = "mm-content"
+description = "3D Movie Maker content library: lazily opened .3cn/.3th files, name/cno indexes and TAG resolution"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+
+[dev-dependencies]
+mm-model = { path = "../mm-model" }
+
+[lints]
+workspace = true
