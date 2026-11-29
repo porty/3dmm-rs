@@ -1,8 +1,9 @@
 name: 3D Movie Maker content
 description: >
   Fetches the original 3D Movie Maker content files and the CD's sample movies (both MIT,
-  from public repositories at pinned commits), caches them, and sets MM_CONTENT_DIR and
-  MM_MOVIES_DIR for the content-dependent tests.
+  from public repositories at pinned commits), checks them against content.sha256, caches
+  them, and sets MM_CONTENT_DIR and MM_MOVIES_DIR for the content-dependent tests (and
+  MM_CONTENT_LICENSE, MM_MOVIES_LICENSE: the repositories' license texts).
 runs:
   using: composite
   steps:
@@ -13,13 +14,29 @@ runs:
         path: .mm-content
         # Bump the key together with the pinned commits below (and web/data-README.txt,
         # which credits them on the Pages site).
-        key: mm-content-0dc9f73f-104b2653
+        # (v2: the checkouts' LICENSE files are used too, by the Pages site.)
+        key: mm-content-0dc9f73f-104b2653-v2
         enableCrossOsArchive: true
+
+    # A cache restored with other bytes (a corrupted or poisoned entry) is thrown away and
+    # fetched again; content.sha256 holds the hashes at the pinned commits.
+    - name: Verify restored content
+      id: verify
+      if: steps.cache.outputs.cache-hit == 'true'
+      shell: bash
+      run: |
+        if (cd .mm-content && bash ../.github/actions/content/verify.sh ../.github/actions/content/content.sha256); then
+          echo "ok=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::restored content does not match content.sha256; fetching it again"
+          rm -rf .mm-content
+          echo "ok=false" >> "$GITHUB_OUTPUT"
+        fi
 
     # content-files/ (*.3cn, *.3th, *.chk) of 3DMMForever, the community fork of the
     # Microsoft source release ("Merge pull request #55", 2023-10-08).
     - name: Fetch content files (foone/3DMMForever)
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' || steps.verify.outputs.ok != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: foone/3DMMForever
@@ -30,7 +47,7 @@ runs:
 
     # cd3/SAMPLES: the 16 sample movies of the 3DMM CD, from Microsoft's source release.
     - name: Fetch sample movies (microsoft/Microsoft-3D-Movie-Maker)
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' || steps.verify.outputs.ok != 'true'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: microsoft/Microsoft-3D-Movie-Maker
@@ -40,9 +57,13 @@ runs:
         persist-credentials: false
 
     - name: Drop git metadata
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' || steps.verify.outputs.ok != 'true'
       shell: bash
       run: rm -rf .mm-content/forever/.git .mm-content/microsoft/.git
+
+    - name: Verify content
+      shell: bash
+      run: cd .mm-content && bash ../.github/actions/content/verify.sh ../.github/actions/content/content.sha256
 
     - name: Set MM_CONTENT_DIR and MM_MOVIES_DIR
       shell: bash
@@ -51,5 +72,7 @@ runs:
         root='${{ github.workspace }}/.mm-content'
         echo "MM_CONTENT_DIR=$root/forever/content-files" >> "$GITHUB_ENV"
         echo "MM_MOVIES_DIR=$root/microsoft/cd3/SAMPLES" >> "$GITHUB_ENV"
+        echo "MM_CONTENT_LICENSE=$root/forever/LICENSE" >> "$GITHUB_ENV"
+        echo "MM_MOVIES_LICENSE=$root/microsoft/LICENSE" >> "$GITHUB_ENV"
         echo "$(ls .mm-content/forever/content-files | wc -l) content files," \
           "$(ls .mm-content/microsoft/cd3/SAMPLES | wc -l) sample movies"
