@@ -133,6 +133,9 @@ struct Player {
     loads: u64,
     movies: Vec<MovieEntry>,
     selected_movie: Option<usize>,
+    /// Bumped by every movie the user picks: a download for an earlier pick that lands
+    /// late is dropped instead of replacing the later one.
+    picks: u64,
     session: Option<Session>,
     /// Movie time on screen (ms).
     pos_ms: f64,
@@ -527,6 +530,7 @@ impl Player {
             return;
         }
         self.selected_movie = Some(i);
+        self.picks += 1;
         let Some(m) = self.movies.get(i) else {
             return;
         };
@@ -540,11 +544,17 @@ impl Player {
                 let name = format!("{}.3mm", m.name);
                 match src.clone() {
                     mm_web::MovieSrc::Bytes(b) => self.open_bytes(name, (*b).clone()),
-                    mm_web::MovieSrc::Url { url, cache } => {
+                    mm_web::MovieSrc::Url { url, cache, expect } => {
                         self.status = format!("Downloading {name}…");
-                        mm_web::fetch_data::<Player>(url, cache, move |s, r| match r {
-                            Ok(bytes) => s.open_bytes(name, bytes),
-                            Err(e) => s.status = e,
+                        let pick = self.picks;
+                        mm_web::fetch_data::<Player>(url, cache, expect, move |s, r| {
+                            if s.picks != pick {
+                                return; // a later pick superseded this one
+                            }
+                            match r {
+                                Ok(bytes) => s.open_bytes(name, bytes),
+                                Err(e) => s.status = e,
+                            }
                         });
                     }
                 }
@@ -555,6 +565,7 @@ impl Player {
     fn on_opened(&mut self, r: OpenedResult) {
         match r {
             Ok(Some(f)) => {
+                self.picks += 1;
                 self.selected_movie = f
                     .path
                     .as_ref()
@@ -919,6 +930,7 @@ impl App for Player {
             loads: 0,
             movies: find_movies(),
             selected_movie: None,
+            picks: 0,
             session: None,
             pos_ms: 0.0,
             playing: false,

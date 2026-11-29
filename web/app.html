@@ -16,11 +16,13 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;overscroll-behavior:no
 globalThis.MM_DATA_URL ??= "../data/";
 </script>
 <script type="module">
-import init from './app.js';
+// ?v= (the build's hash, filled in by scripts/web-site.sh): a new deployment is never
+// mixed with an old app.js or app_bg.wasm from the browser's HTTP cache.
+import init from './app.js?v=@VERSION@';
 const status = document.querySelector('#status');
 try {
     if (typeof WebAssembly !== 'object') throw new Error('this browser has no WebAssembly');
-    await init();
+    await init({ module_or_path: new URL('app_bg.wasm?v=@VERSION@', import.meta.url) });
     status.remove();
 } catch (error) {
     status.innerHTML = '';

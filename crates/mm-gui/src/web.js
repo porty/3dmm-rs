@@ -71,49 +71,80 @@ export function hasCacheStorage() {
 
 // --- Downloads -----------------------------------------------------------------------
 
-async function readBody(response, onProgress) {
-    const total = Number(response.headers.get("content-length")) || 0;
+// Read a response's body into one buffer: `expected` bytes long when given (> 0), so the
+// body is not held twice (chunks and their concatenation); a body longer than that is an
+// error as soon as it gets there.
+async function readBody(response, onProgress, expected) {
+    const header = Number(response.headers.get("content-length")) || 0;
+    const total = expected > 0 ? expected : header;
     if (!response.body?.getReader) {
         const bytes = new Uint8Array(await response.arrayBuffer());
         onProgress?.(bytes.length, total || bytes.length);
         return bytes;
     }
     const reader = response.body.getReader();
-    const chunks = [];
+    let buf = new Uint8Array(expected > 0 ? expected : 0);
     let loaded = 0;
     for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        chunks.push(value);
+        if (expected > 0 && loaded + value.length > expected) {
+            reader.cancel().catch(() => {});
+            throw new Error(`${response.url}: longer than the ${expected} bytes expected`);
+        }
+        if (loaded + value.length > buf.length) {
+            const grown = new Uint8Array(Math.max(buf.length * 2, loaded + value.length, 1 << 16));
+            grown.set(buf.subarray(0, loaded));
+            buf = grown;
+        }
+        buf.set(value, loaded);
         loaded += value.length;
         onProgress?.(loaded, total);
     }
-    const bytes = new Uint8Array(loaded);
-    let at = 0;
-    for (const c of chunks) {
-        bytes.set(c, at);
-        at += c.length;
-    }
-    return bytes;
+    return loaded === buf.length ? buf : buf.slice(0, loaded);
 }
 
-// Fetch `url` as bytes, reporting `onProgress(loaded, total)` (total 0 when unknown). With a
-// cache name, an answer kept in that Cache Storage cache is used instead, and a fresh one is
-// kept there. Resolves to `{ bytes, cached }`.
-export async function fetchBytes(url, cacheName, onProgress) {
+function hex(buffer) {
+    return [...new Uint8Array(buffer)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Why `bytes` are not what was expected (`size` < 0 and `sha256` empty: anything goes), or
+// null. The hash needs a secure context (as Cache Storage does).
+async function mismatch(bytes, size, sha256) {
+    if (size >= 0 && bytes.length !== size) return `${bytes.length} bytes, expected ${size}`;
+    if (sha256 && globalThis.crypto?.subtle) {
+        const got = hex(await crypto.subtle.digest("SHA-256", bytes));
+        if (got !== sha256.toLowerCase()) return `SHA-256 ${got}, expected ${sha256}`;
+    }
+    return null;
+}
+
+// Fetch `url` as bytes, reporting `onProgress(loaded, total)` (total 0 when unknown).
+// `size` (-1: unknown) and `sha256` (hex, or empty) are checked before the bytes are used
+// or cached. With a cache name, a valid answer kept in that Cache Storage cache is used
+// instead (an invalid one is deleted and fetched again), and a fresh one is kept there.
+// Requests revalidate with the server (`cache: "no-cache"`), so a redeployed file is never
+// taken from a stale HTTP cache. Resolves to `{ bytes, cached }`.
+export async function fetchBytes(url, cacheName, size, sha256, onProgress) {
     let cache = null;
     if (cacheName && hasCacheStorage()) {
         try {
             cache = await caches.open(cacheName);
             const hit = await cache.match(url);
-            if (hit) return { bytes: await readBody(hit, onProgress), cached: true };
+            if (hit) {
+                const bytes = await readBody(hit, onProgress, size);
+                if (!(await mismatch(bytes, size, sha256))) return { bytes, cached: true };
+                await cache.delete(url);
+            }
         } catch {
-            cache = null;
+            if (cache) await cache.delete(url).catch(() => {});
         }
     }
-    const response = await fetch(url);
+    const response = await fetch(url, { cache: "no-cache" });
     if (!response.ok) throw new Error(`${url}: HTTP ${response.status} ${response.statusText}`);
-    const bytes = await readBody(response, onProgress);
+    const bytes = await readBody(response, onProgress, size);
+    const bad = await mismatch(bytes, size, sha256);
+    if (bad) throw new Error(`${url}: ${bad} (try reloading the page)`);
     if (cache) {
         try {
             const headers = { "content-type": "application/octet-stream", "content-length": String(bytes.length) };

@@ -18,7 +18,8 @@ soundfont/  GeneralUser GS v2.0.3, a General MIDI SoundFont by S. Christian Coll
             9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe).
             License: soundfont/LICENSE.txt. https://www.schristiancollins.com
 
-Each folder's files.tsv lists its files and sizes; the apps read it.
+Each folder's files.tsv lists its files, sizes and SHA-256 hashes; the apps read
+it and check what they download against it.
 The same commits are used by the project's CI (.github/actions/content) and
 scripts/get-soundfont.sh.
 

@@ -5,11 +5,11 @@ use std::sync::Arc;
 use mm_content::Library;
 use mm_content::archive::ZipFiles;
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
-use mm_gui::web::{self, Progress};
+use mm_gui::web::{self, Expect, Progress};
 use mm_gui::widgets::{button, caption, heading};
 use mm_gui::{El, Theme, col, row};
 
-use crate::{Manifest, mb, split_movies, wanted};
+use crate::{Manifest, ManifestFile, mb, split_movies, wanted};
 
 /// Where the site's data sets are: `globalThis.MM_DATA_URL` (the page can set it), else
 /// `../data/` beside the app's folder.
@@ -23,7 +23,7 @@ pub fn data_url(rel: &str) -> String {
 
 async fn manifest(set: &str) -> Result<Manifest, String> {
     let url = data_url(&format!("{set}/files.tsv"));
-    let f = web::fetch(&url, None, |_, _| {}).await?;
+    let f = web::fetch(&url, None, &Expect::default(), |_, _| {}).await?;
     Manifest::parse(&String::from_utf8_lossy(&f.bytes)).map_err(|e| format!("{url}: {e}"))
 }
 
@@ -31,15 +31,25 @@ fn cache_name(set: &str, m: &Manifest) -> String {
     format!("3dmm-{set}-{}", m.version)
 }
 
+/// What a manifest says a file is.
+fn expect(f: &ManifestFile) -> Expect {
+    Expect {
+        size: Some(f.size),
+        sha256: f.sha256.clone(),
+    }
+}
+
 /// Download a file of the site's data (`url` from [`data_url`]), through Cache Storage
-/// `cache` if given, and hand the bytes to `on` on the UI thread. `S` is the app type.
+/// `cache` if given, checked against `expect`, and hand the bytes to `on` on the UI
+/// thread. `S` is the app type.
 pub fn fetch_data<S: 'static>(
     url: String,
     cache: Option<String>,
+    expect: Expect,
     on: impl FnOnce(&mut S, Result<Vec<u8>, String>) + 'static,
 ) {
     web::spawn::<S, _, _>(async move {
-        let r = web::fetch(&url, cache.as_deref(), |_, _| {})
+        let r = web::fetch(&url, cache.as_deref(), &expect, |_, _| {})
             .await
             .map(|f| f.bytes);
         move |s: &mut S| on(s, r)
@@ -89,7 +99,10 @@ fn fetch_set_file<S: 'static>(
             web::prune_caches(&format!("3dmm-{set}-"), &cache).await;
             let url = data_url(&format!("{set}/{}", f.name));
             let total = f.size as f64;
-            let got = web::fetch(&url, Some(&cache), move |l, _| progress.set(l, total)).await?;
+            let got = web::fetch(&url, Some(&cache), &expect(f), move |l, _| {
+                progress.set(l, total)
+            })
+            .await?;
             Ok((f.name.clone(), got.bytes))
         }
         .await;
@@ -101,7 +114,11 @@ fn fetch_set_file<S: 'static>(
 #[derive(Clone, Debug)]
 pub enum MovieSrc {
     /// A sample on the site: downloaded (and cached) when opened.
-    Url { url: String, cache: Option<String> },
+    Url {
+        url: String,
+        cache: Option<String>,
+        expect: Expect,
+    },
     /// Found in a picked zip or folder.
     Bytes(Arc<Vec<u8>>),
 }
@@ -205,6 +222,7 @@ impl Content {
                             src: MovieSrc::Url {
                                 url: data_url(&format!("samples/{}", f.name)),
                                 cache: Some(cache.clone()),
+                                expect: expect(f),
                             },
                         })
                         .collect::<Vec<_>>(),
@@ -303,8 +321,10 @@ impl Content {
                     let p = progress.clone();
                     let base = done;
                     let url = data_url(&format!("content/{}", f.name));
-                    let got =
-                        web::fetch(&url, Some(&cache), move |l, _| p.set(base + l, total)).await?;
+                    let got = web::fetch(&url, Some(&cache), &expect(f), move |l, _| {
+                        p.set(base + l, total)
+                    })
+                    .await?;
                     from_cache &= got.cached;
                     done += got.bytes.len() as f64;
                     progress.set(done, total);

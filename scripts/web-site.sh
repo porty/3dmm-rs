@@ -13,6 +13,10 @@
 #                             (+ LICENSE.txt from --soundfont-license)
 #   OUT/data/README.txt       --notes: where the data comes from
 #
+# files.tsv lists `name<TAB>size<TAB>sha256` (the apps check downloads against both). Each
+# app's index.html loads app.js and app_bg.wasm with `?v=<hash of the build>`, as app.js
+# does its snippets, so a new deployment is never mixed with a cached old one.
+#
 # Needs the wasm32-unknown-unknown target, the wasm-bindgen CLI at the version in
 # Cargo.lock, python3, and (optional) wasm-opt. See docs/web.md.
 set -euo pipefail
@@ -67,7 +71,23 @@ for app in $apps; do
     CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-3} \
         "$web_build" "$app" --out "$dir" --no-html $opt $dev
     rm -f "$dir"/*.d.ts
-    sed "s/@TITLE@/${title[$app]}/g" web/app.html > "$dir/index.html"
+    # Cache busting: a version from the build's own bytes, on every unhashed module URL.
+    version=$(cd "$dir" && find . -name '*.js' -o -name '*.wasm' | LC_ALL=C sort \
+        | xargs cat | sha256sum | cut -c1-12)
+    python3 - "$dir/app.js" "$version" <<'PY'
+import re, sys
+path, version = sys.argv[1:]
+js = open(path).read()
+# Every import of a snippet (`import {..} from` and `import * as .. from`), the same URL
+# each time, so a module is never loaded twice. Only `from` clauses: the same paths are
+# also the module names of the wasm's imports, which must stay as they are.
+js, n = re.subn(r"""(\bfrom\s*)(['"])(\./snippets/[^'"?]+\.js)\2""",
+                rf"\1\2\3?v={version}\2", js)
+if n == 0:
+    sys.exit(f"{path}: no snippet imports to version")
+open(path, "w").write(js)
+PY
+    sed -e "s/@TITLE@/${title[$app]}/g" -e "s/@VERSION@/$version/g" web/app.html > "$dir/index.html"
 done
 
 cp web/index.html web/favicon.svg "$out/"
@@ -85,17 +105,20 @@ src, dest, pattern = sys.argv[1:]
 files = [src] if os.path.isfile(src) else sorted(
     os.path.join(src, f) for f in os.listdir(src) if os.path.isfile(os.path.join(src, f)))
 rx = re.compile(pattern, re.I)
+import hashlib
 lines = []
 for path in files:
     name = os.path.basename(path)
     if not rx.fullmatch(name):
         continue
     shutil.copyfile(path, os.path.join(dest, name))
-    lines.append(f"{name}\t{os.path.getsize(path)}")
+    with open(path, "rb") as f:
+        sha = hashlib.sha256(f.read()).hexdigest()
+    lines.append(f"{name}\t{os.path.getsize(path)}\t{sha}")
 if not lines:
     sys.exit(f"nothing matching {pattern} in {src}")
 with open(os.path.join(dest, "files.tsv"), "w") as f:
-    f.write("# name<TAB>size; written by scripts/web-site.sh\n" + "\n".join(lines) + "\n")
+    f.write("# name<TAB>size<TAB>sha256; written by scripts/web-site.sh\n" + "\n".join(lines) + "\n")
 print(f"data/{os.path.basename(dest)}: {len(lines)} files, "
       f"{sum(int(l.split(chr(9))[1]) for l in lines) / 1e6:.1f} MB")
 PY

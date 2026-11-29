@@ -31,7 +31,13 @@ extern "C" {
     #[wasm_bindgen(js_name = hasCacheStorage)]
     fn js_has_cache_storage() -> bool;
     #[wasm_bindgen(js_name = fetchBytes)]
-    fn js_fetch_bytes(url: &str, cache: Option<String>, on_progress: &Function) -> Promise;
+    fn js_fetch_bytes(
+        url: &str,
+        cache: Option<String>,
+        size: f64,
+        sha256: &str,
+        on_progress: &Function,
+    ) -> Promise;
     #[wasm_bindgen(js_name = isCached)]
     fn js_is_cached(url: &str, cache: &str) -> Promise;
     #[wasm_bindgen(js_name = pruneCaches)]
@@ -173,18 +179,30 @@ pub struct Fetched {
     pub cached: bool,
 }
 
+/// What a download must be: its length and SHA-256 (lowercase hex), where known.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Expect {
+    pub size: Option<u64>,
+    pub sha256: Option<String>,
+}
+
 /// Download `url` (relative to the page) as bytes, calling `on_progress(loaded, total)` as
 /// they arrive (total 0 when unknown). With `cache`, the answer is taken from, or kept in,
-/// that Cache Storage cache, so a reload doesn't download it again.
+/// that Cache Storage cache, so a reload doesn't download it again. Requests revalidate
+/// with the server (no stale HTTP cache). Bytes that are not what `expect` says are an
+/// error and never cached; a cached answer that isn't is deleted and fetched again.
 pub async fn fetch(
     url: &str,
     cache: Option<&str>,
+    expect: &Expect,
     on_progress: impl FnMut(f64, f64) + 'static,
 ) -> Result<Fetched, String> {
     let on_progress = Closure::<dyn FnMut(f64, f64)>::new(on_progress);
     let promise = js_fetch_bytes(
         url,
         cache.map(str::to_string),
+        expect.size.map_or(-1.0, |n| n as f64),
+        expect.sha256.as_deref().unwrap_or(""),
         on_progress.as_ref().unchecked_ref(),
     );
     let r = JsFuture::from(promise).await.map_err(js_error)?;

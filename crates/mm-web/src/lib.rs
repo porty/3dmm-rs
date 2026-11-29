@@ -28,15 +28,18 @@ use mm_content::memory::is_content_file;
 pub struct ManifestFile {
     pub name: String,
     pub size: u64,
+    /// SHA-256 of the file (lowercase hex), when the manifest gives it.
+    pub sha256: Option<String>,
 }
 
-/// A data set's `files.tsv`: one `name<TAB>size` per line (`#` comments and blank lines
-/// ignored).
+/// A data set's `files.tsv`: one `name<TAB>size<TAB>sha256` per line (the hash may be left
+/// out; `#` comments and blank lines ignored). Downloads are checked against the size and
+/// hash before they are used or cached.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Manifest {
     pub files: Vec<ManifestFile>,
-    /// Identifies this version of the data set (a hash of the manifest's text): the name of
-    /// the cache its files are kept in ends with it.
+    /// Identifies this version of the data set (a hash of the manifest's text, so of every
+    /// file's size and SHA-256): the name of the cache its files are kept in ends with it.
     pub version: String,
 }
 
@@ -48,19 +51,32 @@ impl Manifest {
             if line.trim().is_empty() || line.starts_with('#') {
                 continue;
             }
-            let (name, size) = line
-                .split_once('\t')
+            let mut cols = line.split('\t');
+            let name = cols.next().unwrap_or_default();
+            let size = cols
+                .next()
                 .ok_or_else(|| format!("files.tsv line {}: no tab", i + 1))?;
             let size = size
                 .trim()
                 .parse()
                 .map_err(|_| format!("files.tsv line {}: bad size {size:?}", i + 1))?;
+            let sha256 = match cols.next().map(str::trim) {
+                None => None,
+                Some(h) if h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                    Some(h.to_ascii_lowercase())
+                }
+                Some(h) => return Err(format!("files.tsv line {}: bad SHA-256 {h:?}", i + 1)),
+            };
+            if cols.next().is_some() {
+                return Err(format!("files.tsv line {}: too many columns", i + 1));
+            }
             if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
                 return Err(format!("files.tsv line {}: bad name {name:?}", i + 1));
             }
             files.push(ManifestFile {
                 name: name.to_string(),
                 size,
+                sha256,
             });
         }
         Ok(Manifest {
@@ -145,6 +161,15 @@ mod tests {
         assert!(Manifest::parse("a\tx").is_err());
         assert!(Manifest::parse("../a\t1").is_err());
         assert!(Manifest::parse("d/a\t1").is_err());
+        let h = "9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe";
+        let m = Manifest::parse(&format!("a.sf2\t5\t{}\n", h.to_uppercase())).unwrap();
+        assert_eq!(m.files[0].sha256.as_deref(), Some(h));
+        assert_eq!(m.files[0].size, 5);
+        // The hash is part of the version: new bytes of the same size are a new cache.
+        let other = Manifest::parse(&format!("a.sf2\t5\t{}\n", h.replace('9', "8"))).unwrap();
+        assert_ne!(m.version, other.version);
+        assert!(Manifest::parse("a\t1\tnothex").is_err());
+        assert!(Manifest::parse(&format!("a\t1\t{h}\tx")).is_err());
     }
 
     #[test]
