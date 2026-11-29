@@ -46,7 +46,7 @@ pub struct Cue {
     pub end_ms: f64,
     /// How far into the sound it starts.
     pub offset_ms: f64,
-    /// Linear, 1.0 = `kvlmFull`.
+    /// Linear, 0 to 1 (1.0 = `kvlmFull`); [`Timeline::new`] clamps it.
     pub volume: f32,
     pub looping: bool,
     pub clip: Clip,
@@ -91,9 +91,13 @@ impl Timeline {
     pub fn new(mut cues: Vec<Cue>, fade: Option<Fade>, end_ms: f64) -> Timeline {
         for c in &mut cues {
             c.end_ms = c.end_ms.min(end_ms);
-            if !c.volume.is_finite() || c.volume < 0.0 {
-                c.volume = 0.0;
-            }
+            // A gain, 0 to 1 (`mm_movie`'s `vlm_gain` already saturates the movie's
+            // volumes as Kauai does); anything else is clamped, NaN is silence.
+            c.volume = if c.volume.is_nan() {
+                0.0
+            } else {
+                c.volume.clamp(0.0, 1.0)
+            };
         }
         cues.retain(|c| c.end_ms > c.start_ms && c.start_ms.is_finite());
         cues.sort_by(|a, b| a.start_ms.total_cmp(&b.start_ms).then(a.id.cmp(&b.id)));
@@ -311,6 +315,21 @@ mod tests {
                 (6000.0, 10_000.0, 1, 6000.0),
             ]
         );
+    }
+
+    #[test]
+    fn volumes_are_clamped() {
+        let mut cues = vec![
+            midi_cue(1, 0.0, 10.0),
+            midi_cue(2, 0.0, 10.0),
+            midi_cue(3, 0.0, 10.0),
+        ];
+        cues[0].volume = 3.0;
+        cues[1].volume = -0.5;
+        cues[2].volume = f32::NAN;
+        let t = Timeline::new(cues, None, 20.0);
+        let v: Vec<f32> = t.cues.iter().map(|c| c.volume).collect();
+        assert_eq!(v, vec![1.0, 0.0, 0.0]);
     }
 
     #[test]

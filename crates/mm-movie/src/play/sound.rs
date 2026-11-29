@@ -60,7 +60,7 @@ pub struct SoundCue {
     /// When it starts (can be later than the frame for queued sounds).
     pub start_ms: f64,
     pub sound: Arc<ResolvedSound>,
-    /// 1.0 = full volume.
+    /// 0.0 to 1.0 (full volume), from the event's `vlm` by [`vlm_gain`].
     pub volume: f32,
     pub looping: bool,
     /// How far into the sound to start.
@@ -69,6 +69,20 @@ pub struct SoundCue {
     pub class: SoundClass,
     /// When it ends by itself (`None`: loops until stopped, or length unknown).
     pub end_ms: Option<f64>,
+}
+
+/// The linear gain of a sound volume `vlm` (`kvlmFull` = 0x10000 = 1.0).
+///
+/// Kauai scales a device volume by `vlm` with `LuVolScale` (`SNDM.CPP`), an unsigned
+/// 16x32-bit multiply that saturates each 16-bit half: a `vlm` above full volume plays
+/// at full volume, and so does a negative one (cast to a huge unsigned number). The MIDI
+/// device's `MSMIX::SetVlm` scales the same way before calling it.
+pub fn vlm_gain(vlm: i32) -> f32 {
+    if !(0..0x10000).contains(&vlm) {
+        1.0
+    } else {
+        vlm as f32 / 65536.0
+    }
 }
 
 /// A sound being cut off (stopped by another sound, a scene change or the end).
@@ -252,7 +266,7 @@ impl SoundSim {
             id,
             start_ms: start,
             sound: e.sound.clone(),
-            volume: e.volume as f32 / 65536.0,
+            volume: vlm_gain(e.volume),
             looping: e.looping,
             offset_ms: e.offset_ms,
             channel,
@@ -279,5 +293,21 @@ impl SoundSim {
     /// Drop the class `class` sounds (scene change stops looping waves).
     pub fn stop_class(&mut self, now: f64, class: SoundClass) {
         self.stop_where(now, |_, c| c == class);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::vlm_gain;
+
+    #[test]
+    fn vlm_saturates_like_lu_vol_scale() {
+        assert_eq!(vlm_gain(0), 0.0);
+        assert_eq!(vlm_gain(0x8000), 0.5);
+        assert_eq!(vlm_gain(0x10000), 1.0);
+        // Above full and negative both saturate to full volume.
+        assert_eq!(vlm_gain(0x30000), 1.0);
+        assert_eq!(vlm_gain(-1), 1.0);
+        assert_eq!(vlm_gain(i32::MIN), 1.0);
     }
 }
