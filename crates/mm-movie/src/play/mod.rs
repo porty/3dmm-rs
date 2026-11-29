@@ -465,6 +465,8 @@ pub struct Player {
     pending: VecDeque<FrameState>,
     /// The picture on screen (its hold is not known yet).
     current: Option<FrameState>,
+    /// While seeking: pose from this (scene, frame) on.
+    pose_from: Option<(usize, i32)>,
     /// When the next frame command runs (sounds start, pauses begin).
     next_cmd: f64,
     index: u64,
@@ -495,6 +497,7 @@ impl Player {
             wit: Wait::None,
             pending: VecDeque::new(),
             current: None,
+            pose_from: None,
             next_cmd: 0.0,
             index: 0,
             done: false,
@@ -682,7 +685,9 @@ impl Player {
         let (scene, frame, camera, actors, text_boxes, background) = match self.scene.as_ref() {
             Some(s) => {
                 let sf = &movie.data.scenes[s.index];
-                let actors = actor_frames(s, self.opts.pose, &mut self.warnings);
+                let pose =
+                    self.opts.pose || self.pose_from.is_some_and(|p| (s.index, s.nfrm_cur) >= p);
+                let actors = actor_frames(s, pose, &mut self.warnings);
                 let text_boxes = s
                     .tboxes
                     .iter()
@@ -940,21 +945,23 @@ impl Player {
     /// Play (without posing) until the next picture is of scene `scene` at or after
     /// `frame`, and return it. `None` if the movie ends first.
     pub fn seek(&mut self, scene: usize, frame: i32) -> Option<FrameState> {
-        let cur = self
+        let target = (scene, frame);
+        // The next picture to be returned; anything at or past the target was posed
+        // (or not) already, so start over.
+        let next = self
             .pending
             .front()
-            .map(|f| (f.scene, f.frame))
-            .or_else(|| self.scene.as_ref().map(|s| (s.index, s.nfrm_cur)));
-        if let Some(c) = cur
-            && c > (scene, frame)
-        {
+            .or(self.current.as_ref())
+            .map(|f| (f.scene, f.frame));
+        if self.started && next.is_none_or(|n| n >= target) {
             self.rewind();
         }
         let pose = self.opts.pose;
         self.opts.pose = false;
+        self.pose_from = pose.then_some(target);
         let found = loop {
             match self.next_frame() {
-                Some(f) if (f.scene, f.frame) >= (scene, frame) && f.kind == ShotKind::Frame => {
+                Some(f) if (f.scene, f.frame) >= target && f.kind == ShotKind::Frame => {
                     break Some(f);
                 }
                 Some(_) => continue,
@@ -962,17 +969,8 @@ impl Player {
             }
         };
         self.opts.pose = pose;
-        // Re-take the found picture with poses.
-        found.map(|mut f| {
-            if pose
-                && let Some(s) = self.scene.as_ref()
-                && s.index == f.scene
-                && s.nfrm_cur == f.frame
-            {
-                f.actors = actor_frames(s, true, &mut self.warnings);
-            }
-            f
-        })
+        self.pose_from = None;
+        found
     }
 }
 

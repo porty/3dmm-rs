@@ -393,3 +393,27 @@ fn transition_times_match_the_real_engine() {
         );
     }
 }
+
+#[test]
+fn seek_returns_posed_frames() {
+    let Some((lib, list)) = setup() else { return };
+    let Some(path) = list.iter().find(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("venus31.3mm"))
+    }) else {
+        return;
+    };
+    let movie = Arc::new(Movie::load_bytes(&lib, std::fs::read(path).unwrap()).unwrap());
+    let mut p = Player::new(movie, PlayerOptions::default());
+    for (scene, frame) in [(4, 29), (1, 10), (4, 30), (0, 1)] {
+        let f = p.seek(scene, frame).expect("frame");
+        assert_eq!((f.scene, f.frame), (scene, frame));
+        assert!(
+            f.actors.iter().all(|a| !a.parts.is_empty()),
+            "unposed actor at {scene}:{frame}"
+        );
+        if scene == 4 {
+            assert!(!f.actors.is_empty());
+        }
+    }
+}
