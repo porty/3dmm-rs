@@ -62,10 +62,10 @@ impl ContentSource for MemorySource {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use fs::{DirSource, find_product_dirs};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 mod fs {
     use std::path::{Path, PathBuf};
 

@@ -33,7 +33,7 @@ use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ChunkNumber, ChunkTag, Error, Result};
 
 pub use source::{ContentSource, MemorySource};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use source::{DirSource, find_product_dirs};
 pub use sources::{BUILTIN_SOURCES, SID_3DMM, SID_UNREGISTERED_BASE, Source, SourceTable};
 pub use thumbs::{Tfc, Thumbnail, parse_tfc};
@@ -417,7 +417,7 @@ impl Library {
     /// [`find_product_dirs`]), with the [`SourceTable::builtin`] registrations
     /// overridden by a `products.tsv` manifest in `path`, if there is one. See
     /// [`open_dir_with`](Self::open_dir_with).
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn open_dir(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let path = path.as_ref();
         let mut table = SourceTable::builtin();
@@ -439,7 +439,7 @@ impl Library {
     /// [`SID_UNREGISTERED_BASE`] up, in name order; movies cannot refer to them until
     /// a [`SourceOverlay`] binds their real sid (for example from the movie's own source
     /// list); the library itself is never changed by that.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn open_dir_with(path: impl AsRef<std::path::Path>, table: &SourceTable) -> Result<Self> {
         let root = path.as_ref();
         let dirs = find_product_dirs(root)?;
@@ -481,7 +481,7 @@ impl Library {
     }
 
     /// [`open_dir`](Self::open_dir) on `$MM_CONTENT_DIR`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn from_env() -> Result<Self> {
         let dir = std::env::var_os("MM_CONTENT_DIR")
             .ok_or_else(|| Error::not_found("MM_CONTENT_DIR is not set"))?;

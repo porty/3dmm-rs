@@ -1032,7 +1032,12 @@ mod tests {
 
     #[test]
     fn save_is_atomic_and_leaves_no_temporary_files() {
-        let dir = std::env::temp_dir().join(format!("mm-chunky-save-{}", std::process::id()));
+        // WASI has neither `temp_dir` nor process ids (both panic); the runner maps /tmp.
+        let dir = if cfg!(target_os = "wasi") {
+            std::path::PathBuf::from("/tmp/mm-chunky-save")
+        } else {
+            std::env::temp_dir().join(format!("mm-chunky-save-{}", std::process::id()))
+        };
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("out.chk");

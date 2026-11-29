@@ -213,7 +213,8 @@ fn movie_sid_bindings_stay_with_the_movie() {
 
 #[test]
 fn sids_come_from_registrations_not_directory_order() {
-    let root = std::env::temp_dir().join(format!("mm-content-sids-{}", std::process::id()));
+    // Not `temp_dir()`/`process::id()`: both panic on WASI.
+    let root = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("mm-content-sids");
     let _ = std::fs::remove_dir_all(&root);
     let kids = root.join("Microsoft Kids");
     // "AAA" sorts before "3DMOVIE"'s siblings and "Playdo" after: order must not matter.
