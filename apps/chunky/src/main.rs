@@ -2,8 +2,9 @@
 //! (3D Movie Maker `.chk`, `.3cn`, `.3th`, `.3mm`, ...).
 
 mod manifest;
+mod safe_fs;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,8 @@ struct Cli {
 
 #[derive(clap::Args, Clone)]
 struct Filter {
-    /// Only chunks with this tag (repeatable), e.g. --ctg TMPL --ctg "GST "
+    /// Only chunks with this tag (repeatable), e.g. --ctg TMPL --ctg "GST ". A `0x` prefix
+    /// with hex digits is a numeric tag: --ctg 0x544D504C is TMPL
     #[arg(long = "ctg", value_name = "CTG")]
     ctgs: Vec<ChunkTag>,
     /// Only chunks with this number (decimal or 0x hex; repeatable)
@@ -74,8 +76,8 @@ enum Cmd {
         #[arg(long, num_args = 2, value_names = ["CTG", "CNO"])]
         root: Option<Vec<String>>,
         /// Maximum depth to print
-        #[arg(long)]
-        depth: Option<usize>,
+        #[arg(long, default_value_t = 64)]
+        depth: usize,
         /// Emit a Graphviz DOT graph
         #[arg(long)]
         dot: bool,
@@ -91,6 +93,10 @@ enum Cmd {
         /// Keep packed chunks compressed exactly as stored
         #[arg(long)]
         raw: bool,
+        /// Stop with an error once this many bytes would be written (accepts K, M, G
+        /// suffixes; default 4G)
+        #[arg(long, value_name = "BYTES", default_value = "4G", value_parser = parse_size)]
+        max_output: u64,
     },
     /// Show one chunk: decoded group structure, forest, or hex dump
     Dump {
@@ -119,6 +125,11 @@ enum Cmd {
         /// Use the big (CRPBG) index format
         #[arg(long)]
         big_index: bool,
+        /// Write chunks the shipped 3D Movie Maker would reject (over 16 MiB, or over 65535
+        /// children or parents), using a big index. Only CHUNK_BIG_INDEX builds of Kauai read
+        /// such files.
+        #[arg(long)]
+        big_index_fallback: bool,
     },
 }
 
@@ -138,7 +149,8 @@ fn main() -> ExitCode {
             out,
             filter,
             raw,
-        } => cmd_extract(&file, &out, &filter, raw),
+            max_output,
+        } => cmd_extract(&file, &out, &filter, raw, max_output),
         Cmd::Dump {
             file,
             ctg,
@@ -152,7 +164,8 @@ fn main() -> ExitCode {
             dir,
             out,
             big_index,
-        } => cmd_pack(&dir, &out, big_index),
+            big_index_fallback,
+        } => cmd_pack(&dir, &out, big_index, big_index_fallback),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -169,12 +182,33 @@ fn open(path: &Path) -> Res<ChunkyFile> {
 
 fn out(s: &str) -> Res<()> {
     let mut o = std::io::stdout().lock();
-    match o.write_all(s.as_bytes()).and_then(|_| o.flush()) {
+    io_res(o.write_all(s.as_bytes()).and_then(|_| o.flush()))
+}
+
+/// Map a stdout error to `Res`, quietly exiting when piped into `head` etc.
+fn io_res(r: std::io::Result<()>) -> Res<()> {
+    match r {
         Ok(()) => Ok(()),
-        // quietly stop when piped into `head` etc.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => std::process::exit(0),
         Err(e) => Err(e.to_string()),
     }
+}
+
+/// `123`, `64K`, `16M`, `4G` (binary multiples).
+fn parse_size(s: &str) -> Result<u64, String> {
+    let t = s.trim();
+    let (num, mul) = match t.char_indices().last() {
+        Some((i, 'k' | 'K')) => (&t[..i], 1u64 << 10),
+        Some((i, 'm' | 'M')) => (&t[..i], 1 << 20),
+        Some((i, 'g' | 'G')) => (&t[..i], 1 << 30),
+        Some((i, 't' | 'T')) => (&t[..i], 1 << 40),
+        _ => (t, 1),
+    };
+    num.trim()
+        .parse::<u64>()
+        .ok()
+        .and_then(|n| n.checked_mul(mul))
+        .ok_or_else(|| format!("bad size {s:?} (expected e.g. 512M or 4G)"))
 }
 
 fn flags_str(c: &Chunk) -> String {
@@ -332,7 +366,7 @@ fn cmd_info(path: &Path, as_json: bool) -> Res<()> {
             "packed": {"kcdc": kcdc, "kcd2": kcd2, "stored": packed_bytes, "unpacked": unpacked_bytes},
             "free_map_entries": f.free_map().len(),
             "tags": tags,
-            "issues": issues,
+            "issues": issues.iter().map(ToString::to_string).collect::<Vec<_>>(),
         }));
     }
     let mut s = String::new();
@@ -418,7 +452,7 @@ fn label(c: &Chunk) -> String {
     s
 }
 
-fn cmd_tree(path: &Path, root: Option<Vec<String>>, depth: Option<usize>, dot: bool) -> Res<()> {
+fn cmd_tree(path: &Path, root: Option<Vec<String>>, max: usize, dot: bool) -> Res<()> {
     let f = open(path)?;
     let roots: Vec<ChunkId> = match &root {
         Some(r) => vec![parse_root(&f, r)?],
@@ -427,21 +461,39 @@ fn cmd_tree(path: &Path, root: Option<Vec<String>>, depth: Option<usize>, dot: b
     if dot {
         return out(&tree_dot(&f, &roots));
     }
-    let max = depth.unwrap_or(usize::MAX);
-    let mut s = String::new();
+    let mut o = std::io::BufWriter::new(std::io::stdout().lock());
+    io_res(write_tree(&mut o, &f, &roots, max).and_then(|_| o.flush()))
+}
+
+/// Print the trees under `roots` to `o`, at most `max` levels deep. Each chunk with children
+/// is expanded once; later references say "(shown above)". Memory is O(depth + chunks): the
+/// line prefix is one buffer grown and truncated as the walk goes down and up.
+fn write_tree(
+    o: &mut impl std::io::Write,
+    f: &ChunkyFile,
+    roots: &[ChunkId],
+    max: usize,
+) -> std::io::Result<()> {
     let mut shown = HashSet::new();
-    for r in roots {
+    let mut prefix = String::new();
+    for &r in roots {
         let Some(c) = f.get_id(r) else { continue };
-        let _ = writeln!(s, "{}", label(c));
+        writeln!(o, "{}", label(c))?;
         shown.insert(r);
-        // iterative DFS: (chunk, kid index, prefix)
-        let mut stack: Vec<(ChunkId, usize, String)> = vec![(r, 0, String::new())];
-        while let Some((id, i, prefix)) = stack.pop() {
-            let Some(c) = f.get_id(id) else { continue };
-            if i >= c.kids.len() || stack.len() >= max {
+        // iterative DFS: (chunk, next kid index, prefix length for its kids)
+        let mut stack: Vec<(ChunkId, usize, usize)> = vec![(r, 0, 0)];
+        while let Some(top) = stack.last_mut() {
+            let (id, i, plen) = *top;
+            let Some(c) = f.get_id(id) else {
+                stack.pop();
+                continue;
+            };
+            if i >= c.kids.len() {
+                stack.pop();
                 continue;
             }
-            stack.push((id, i + 1, prefix.clone()));
+            top.1 += 1;
+            prefix.truncate(plen);
             let k = c.kids[i];
             let last = i + 1 == c.kids.len();
             let (branch, cont) = if last {
@@ -450,25 +502,33 @@ fn cmd_tree(path: &Path, root: Option<Vec<String>>, depth: Option<usize>, dot: b
                 ("├── ", "│   ")
             };
             match f.get_id(k.id) {
-                None => {
-                    let _ = writeln!(s, "{prefix}{branch}#{} {} (missing)", k.chid.0, k.id);
+                None => writeln!(o, "{prefix}{branch}#{} {} (missing)", k.chid.0, k.id)?,
+                Some(kc) if kc.kids.is_empty() => {
+                    writeln!(o, "{prefix}{branch}#{} {}", k.chid.0, label(kc))?
                 }
-                Some(kc) if !shown.insert(k.id) && !kc.kids.is_empty() => {
-                    let _ = writeln!(
-                        s,
-                        "{prefix}{branch}#{} {} (shown above)",
-                        k.chid.0,
-                        label(kc)
-                    );
-                }
+                Some(kc) if shown.contains(&k.id) => writeln!(
+                    o,
+                    "{prefix}{branch}#{} {} (shown above)",
+                    k.chid.0,
+                    label(kc)
+                )?,
+                Some(kc) if stack.len() >= max => writeln!(
+                    o,
+                    "{prefix}{branch}#{} {} (… {} children past --depth {max})",
+                    k.chid.0,
+                    label(kc),
+                    kc.kids.len()
+                )?,
                 Some(kc) => {
-                    let _ = writeln!(s, "{prefix}{branch}#{} {}", k.chid.0, label(kc));
-                    stack.push((k.id, 0, format!("{prefix}{cont}")));
+                    writeln!(o, "{prefix}{branch}#{} {}", k.chid.0, label(kc))?;
+                    shown.insert(k.id);
+                    prefix.push_str(cont);
+                    stack.push((k.id, 0, prefix.len()));
                 }
             }
         }
     }
-    out(&s)
+    Ok(())
 }
 
 fn dot_escape(s: &str) -> String {
@@ -513,15 +573,48 @@ fn tree_dot(f: &ChunkyFile, roots: &[ChunkId]) -> String {
     s
 }
 
-fn cmd_extract(path: &Path, outdir: &Path, filter: &Filter, raw: bool) -> Res<()> {
+fn cmd_extract(path: &Path, outdir: &Path, filter: &Filter, raw: bool, max_output: u64) -> Res<()> {
     let f = open(path)?;
     std::fs::create_dir_all(outdir).map_err(|e| format!("{}: {e}", outdir.display()))?;
+    // Keep the first of any duplicate entries (what lookups find); later ones would
+    // overwrite its file and make a manifest `pack` refuses.
+    let mut seen = HashSet::new();
+    let mut selected = Vec::new();
+    let mut dups = 0usize;
+    for c in f.chunks().iter().filter(|c| filter.matches(c)) {
+        if seen.insert(c.id) {
+            selected.push(c);
+        } else {
+            dups += 1;
+        }
+    }
     let mut chunks = Vec::new();
     let mut bytes = 0u64;
-    for c in f.chunks().iter().filter(|c| filter.matches(c)) {
+    let mut dropped_kids = 0usize;
+    let mut made_dirs = HashSet::new();
+    let over = |n: u64| {
+        format!(
+            "extracting would write more than {} (--max-output); stopped after {} bytes",
+            human(max_output),
+            n
+        )
+    };
+    for c in selected {
         let dir = manifest::tag_dir_name(c.id.tag);
-        std::fs::create_dir_all(outdir.join(&dir)).map_err(|e| format!("{dir}: {e}"))?;
+        if made_dirs.insert(dir.clone()) {
+            safe_fs::ensure_dir(&outdir.join(&dir)).map_err(|e| format!("{dir}: {e}"))?;
+        }
         let p = packed_info(&f, c);
+        let expected = p.map_or(c.size as u64, |p| {
+            if raw {
+                c.size as u64
+            } else {
+                p.unpacked_len as u64
+            }
+        });
+        if bytes.saturating_add(expected) > max_output {
+            return Err(over(bytes));
+        }
         let (data, storage, ext) = if c.flags.packed() && raw {
             (
                 f.raw_data(c).map_err(|e| e.to_string())?.to_vec(),
@@ -529,8 +622,12 @@ fn cmd_extract(path: &Path, outdir: &Path, filter: &Filter, raw: bool) -> Res<()
                 "packed",
             )
         } else if c.flags.packed() {
+            let limit = usize::try_from(max_output - bytes)
+                .unwrap_or(usize::MAX)
+                .min(codec::DEFAULT_MAX_UNPACKED);
+            let raw = f.raw_data(c).map_err(|e| e.to_string())?;
             (
-                f.data(c).map_err(|e| e.to_string())?.into_owned(),
+                codec::decompress_with_limit(raw, limit).map_err(|e| format!("{}: {e}", c.id))?,
                 Storage::Compress,
                 "bin",
             )
@@ -542,8 +639,23 @@ fn cmd_extract(path: &Path, outdir: &Path, filter: &Filter, raw: bool) -> Res<()
             )
         };
         let rel = format!("{dir}/{:08X}.{ext}", c.id.number.0);
-        std::fs::write(outdir.join(&rel), &data).map_err(|e| format!("{rel}: {e}"))?;
+        safe_fs::write_new(&outdir.join(&rel), &data).map_err(|e| format!("{rel}: {e}"))?;
         bytes += data.len() as u64;
+        // Only keep links to chunks in this extraction: `pack` needs every child to exist.
+        let kids: Vec<ManifestKid> = c
+            .kids
+            .iter()
+            .filter(|k| {
+                let keep = seen.contains(&k.id);
+                dropped_kids += usize::from(!keep);
+                keep
+            })
+            .map(|k| ManifestKid {
+                ctg: k.id.tag.to_roundtrip_string(),
+                cno: k.id.number.0,
+                chid: k.chid.0,
+            })
+            .collect();
         chunks.push(ManifestChunk {
             ctg: c.id.tag.to_roundtrip_string(),
             cno: c.id.number.0,
@@ -553,15 +665,7 @@ fn cmd_extract(path: &Path, outdir: &Path, filter: &Filter, raw: bool) -> Res<()
             compression: p.map(|p| p.tag.to_roundtrip_string()),
             loner: c.flags.loner(),
             forest: c.flags.forest(),
-            kids: c
-                .kids
-                .iter()
-                .map(|k| ManifestKid {
-                    ctg: k.id.tag.to_roundtrip_string(),
-                    cno: k.id.number.0,
-                    chid: k.chid.0,
-                })
-                .collect(),
+            kids,
         });
     }
     let n = chunks.len();
@@ -573,8 +677,17 @@ fn cmd_extract(path: &Path, outdir: &Path, filter: &Filter, raw: bool) -> Res<()
         chunks,
     };
     let js = serde_json::to_string_pretty(&m).map_err(|e| e.to_string())?;
-    std::fs::write(outdir.join("manifest.json"), js + "\n")
+    safe_fs::write_new(&outdir.join("manifest.json"), (js + "\n").as_bytes())
         .map_err(|e| format!("manifest.json: {e}"))?;
+    if dups > 0 {
+        eprintln!("warning: skipped {dups} duplicate index entries (kept the first of each)");
+    }
+    if dropped_kids > 0 {
+        eprintln!(
+            "warning: dropped {dropped_kids} child links to chunks that were not extracted \
+             (filtered out or missing)"
+        );
+    }
     eprintln!(
         "extracted {n} chunks ({}) to {}",
         human(bytes),
@@ -795,7 +908,7 @@ fn dump_group(s: &mut String, g: &AnyGroup<'_>, max: usize) {
     }
 }
 
-fn cmd_pack(dir: &Path, outfile: &Path, big_index: bool) -> Res<()> {
+fn cmd_pack(dir: &Path, outfile: &Path, big_index: bool, big_fallback: bool) -> Res<()> {
     let mpath = dir.join("manifest.json");
     let text = std::fs::read_to_string(&mpath).map_err(|e| format!("{}: {e}", mpath.display()))?;
     let m: Manifest =
@@ -808,10 +921,18 @@ fn cmd_pack(dir: &Path, outfile: &Path, big_index: bool) -> Res<()> {
     if big_index {
         w.set_index_format(Some(IndexFormat::Big));
     }
+    w.set_big_index_fallback(big_fallback);
+    let mut seen = HashMap::new();
     for c in &m.chunks {
         let t = tag(&c.ctg)?;
+        if let Some(prev) = seen.insert((t, c.cno), &c.file) {
+            return Err(format!(
+                "manifest lists {} {} twice ({prev} and {})",
+                c.ctg, c.cno, c.file
+            ));
+        }
         let p = manifest::safe_join(dir, &c.file)?;
-        let data = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let data = manifest::read_checked(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         let d = match c.storage {
             Storage::Raw => ChunkData::Raw(data),
             Storage::Packed => ChunkData::Packed(data),

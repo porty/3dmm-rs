@@ -141,3 +141,154 @@ fn walk(p: &Path) -> Vec<PathBuf> {
     }
     v
 }
+
+fn fail(cmd: &mut Command) -> String {
+    let o = cmd.output().unwrap();
+    assert!(!o.status.success(), "{cmd:?} unexpectedly succeeded");
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn extract_never_writes_through_symlinks() {
+    use std::os::unix::fs::symlink;
+    let d = tmpdir("symlinks");
+    let f = fixture(&d);
+    let outside = d.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("keep"), b"keep").unwrap();
+    let out = d.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    // a planted manifest.json symlink is replaced, not followed
+    symlink(outside.join("keep"), out.join("manifest.json")).unwrap();
+    // a planted file symlink inside a tag directory is replaced, not followed
+    std::fs::create_dir_all(out.join("MVIE")).unwrap();
+    symlink(outside.join("keep"), out.join("MVIE/00000000.bin")).unwrap();
+    run(bin().arg("extract").arg(&f).arg("-o").arg(&out));
+    assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"keep");
+    assert!(
+        !std::fs::symlink_metadata(out.join("manifest.json"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        std::fs::read(out.join("MVIE/00000000.bin")).unwrap(),
+        b"root"
+    );
+    // a planted directory symlink is refused
+    let out2 = d.join("out2");
+    std::fs::create_dir_all(&out2).unwrap();
+    symlink(&outside, out2.join("GST_")).unwrap();
+    let e = fail(bin().arg("extract").arg(&f).arg("-o").arg(&out2));
+    assert!(e.contains("symbolic link"), "{e}");
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 1);
+}
+
+#[test]
+fn filtered_extract_packs_and_output_is_capped() {
+    let d = tmpdir("filtered");
+    let f = fixture(&d);
+    let out = d.join("mvie");
+    let o = bin()
+        .args(["extract", "--ctg", "MVIE"])
+        .arg(&f)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("dropped 2 child links"));
+    let packed = d.join("mvie.chk");
+    run(bin().arg("pack").arg(&out).arg("-o").arg(&packed));
+    let b = ChunkyFile::open(&packed).unwrap();
+    assert_eq!(b.len(), 1);
+    assert!(b.validate().is_empty());
+    // the KCD2 chunk unpacks to 5000 bytes
+    let e = fail(
+        bin()
+            .args(["extract", "--max-output", "4K"])
+            .arg(&f)
+            .arg("-o")
+            .arg(d.join("capped")),
+    );
+    assert!(e.contains("--max-output"), "{e}");
+    run(bin()
+        .args(["extract", "--max-output", "8K"])
+        .arg(&f)
+        .arg("-o")
+        .arg(d.join("ok")));
+}
+
+#[test]
+fn extract_skips_duplicate_entries() {
+    let d = tmpdir("dups");
+    let t = ChunkTag::new(b"AAAA");
+    let mut w = ChunkyWriter::new(ChunkTag::new(b"TEST"));
+    w.add(t, 1, ChunkData::Raw(b"first".to_vec())).unwrap();
+    w.add(t, 2, ChunkData::Raw(b"second".to_vec())).unwrap();
+    let mut bytes = w.finish().unwrap();
+    // renumber entry 1 to 1: two AAAA/1 entries
+    let cf = ChunkyFile::from_bytes(bytes.clone()).unwrap();
+    let at = cf.header().index_offset as usize + 20 + cf.index_entry_offset(1).unwrap() + 4;
+    bytes[at..at + 4].copy_from_slice(&1u32.to_le_bytes());
+    let p = d.join("dup.chk");
+    std::fs::write(&p, &bytes).unwrap();
+    let out = d.join("out");
+    let o = bin()
+        .arg("extract")
+        .arg(&p)
+        .arg("-o")
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("duplicate"));
+    assert_eq!(
+        std::fs::read(out.join("AAAA/00000001.bin")).unwrap(),
+        b"first"
+    );
+    run(bin().arg("pack").arg(&out).arg("-o").arg(d.join("re.chk")));
+}
+
+#[test]
+fn hex_looking_tags_roundtrip_and_deep_trees_are_capped() {
+    let d = tmpdir("deep");
+    let t = ChunkTag::new(b"AAAA");
+    let hexish = ChunkTag::new(b"0x12");
+    let mut w = ChunkyWriter::new(ChunkTag::new(b"TEST"));
+    let n = 3000u32;
+    for i in 0..n {
+        w.add(t, i, ChunkData::Raw(Vec::new())).unwrap();
+    }
+    for i in 0..n - 1 {
+        w.add_child((t, i), (t, i + 1), 0u32).unwrap();
+    }
+    w.add(hexish, 1, ChunkData::Raw(b"hex-looking".to_vec()))
+        .unwrap();
+    let p = d.join("deep.chk");
+    std::fs::write(&p, w.finish().unwrap()).unwrap();
+
+    let tree = run(bin().arg("tree").arg(&p));
+    assert!(tree.lines().count() < 100, "default depth caps the output");
+    assert!(tree.contains("past --depth 64"), "{tree}");
+    let full = run(bin().args(["tree", "--depth", "5000"]).arg(&p));
+    assert_eq!(full.lines().count() as u32, n + 1);
+    // the prefix grows four columns per level
+    assert!(full.lines().nth(n as usize - 1).unwrap().chars().count() as u32 >= 4 * (n - 2));
+
+    let out = d.join("out");
+    run(bin().arg("extract").arg(&p).arg("-o").arg(&out));
+    let m = std::fs::read_to_string(out.join("manifest.json")).unwrap();
+    assert!(
+        m.contains("\"0x30783132\""),
+        "printable 0x12 is written as hex"
+    );
+    let packed = d.join("re.chk");
+    run(bin().arg("pack").arg(&out).arg("-o").arg(&packed));
+    let b = ChunkyFile::open(&packed).unwrap();
+    assert_eq!(&*b.data_of(hexish, 1).unwrap(), b"hex-looking");
+    assert!(b.get(ChunkTag(0x12), 1).is_none());
+    let l = run(bin().args(["list", "--ctg", "0x30783132"]).arg(&packed));
+    assert!(l.contains("1 of"), "{l}");
+}

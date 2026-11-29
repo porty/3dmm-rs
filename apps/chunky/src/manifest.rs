@@ -91,6 +91,11 @@ pub fn tag_dir_name(tag: ChunkTag) -> String {
 
 /// Resolve a manifest-relative path, refusing anything that could escape
 /// `root` (absolute paths, `..`, drive prefixes, symlinks pointing out).
+///
+/// This is a check at one moment: if someone else can write to the manifest's directory
+/// they can swap a component for a symlink before the file is read. [`read_checked`]
+/// narrows that to the directories (it refuses a final component that changed or became a
+/// symlink); pack directories that untrusted users can write to remain unsafe.
 pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if rel.is_empty() {
@@ -114,6 +119,33 @@ pub fn safe_join(root: &Path, rel: &str) -> Result<PathBuf, String> {
         return Err(format!("path {rel:?} escapes the manifest directory"));
     }
     Ok(canon)
+}
+
+/// Read a file resolved by [`safe_join`], refusing it if it is not a regular file or if it
+/// was replaced between the check and the read (on Unix: device and inode must match).
+pub fn read_checked(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let before = std::fs::symlink_metadata(path)?;
+    if !before.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut f = std::fs::File::open(path)?;
+    let after = f.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(std::io::Error::other(
+                "file changed while it was being opened",
+            ));
+        }
+    }
+    if !after.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let mut data = Vec::with_capacity(after.len().min(1 << 30) as usize);
+    f.read_to_end(&mut data)?;
+    Ok(data)
 }
 
 #[cfg(test)]
