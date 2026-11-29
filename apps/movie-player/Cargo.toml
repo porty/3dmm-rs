@@ -1,0 +1,17 @@
+[package]
+name = "movie-player"
+description = "GUI player for 3D Movie Maker movies (.3mm): real-time playback, scenes, scrubbing, faithful or smooth rendering"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mm-gui = { path = "../../crates/mm-gui" }
+mm-image = { path = "../../crates/mm-image" }
+mm-content = { path = "../../crates/mm-content" }
+mm-movie = { path = "../../crates/mm-movie" }
+
+[lints]
+workspace = true

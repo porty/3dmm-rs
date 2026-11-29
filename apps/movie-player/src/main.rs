@@ -1,0 +1,811 @@
+//! Movie player: opens 3D Movie Maker movies (`.3mm`) and plays them in real time with
+//! `mm-movie`'s frame-exact player and CPU renderer. Scenes list, timeline scrubber, frame
+//! stepping, speed, faithful (8-bit) or smooth rendering. No audio yet: sound cues are shown
+//! in the status line as they start.
+//!
+//! Content comes from `MM_CONTENT_DIR` or `--content DIR`; movies from the Open button, the
+//! command line, or a list of the `*.3mm` files under `MM_MOVIES_DIR`.
+//!
+//! Keys: Space play/pause, Left/Right previous/next frame, Home rewind, PageUp/PageDown
+//! previous/next scene, S smooth, T text boxes, 1/2/3/4 speed ½×/1×/2×/4×. Click the stage
+//! to end a wait-for-click pause.
+//!
+//! Command line (besides Rune's headless flags):
+//! `movie-player [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME | --seek-time SECONDS]
+//! [--paused] [--smooth] [--render-scale N] [--no-text]`, where SCENE is the 0-based scene index.
+//! Headless: `movie-player Venus31.3mm --seek 4:29 --paused --snap out.png --at 1 --size
+//! 1280x800 --scale 1`.
+
+#![forbid(unsafe_code)]
+
+mod session;
+
+use std::path::PathBuf;
+
+use mm_content::Library;
+use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
+use mm_gui::widgets::{
+    button, caption, heading, label, list, slider, spacer, toggle_button, toolbar,
+};
+use mm_gui::{
+    App, Cx, El, Filter, Framebuffer, FramebufferView, Key, KeyEvent, Scaling, Theme, Ticker,
+    ViewEvent, ViewOptions, col, row,
+};
+use mm_movie::render::{Mode, RenderSettings};
+use session::{Pausing, Session, Shown};
+
+const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
+
+struct MovieEntry {
+    name: String,
+    folder: String,
+    path: PathBuf,
+}
+
+struct Player {
+    lib: Option<Library>,
+    movies: Vec<MovieEntry>,
+    selected_movie: Option<usize>,
+    session: Option<Session>,
+    /// Movie time on screen (ms).
+    pos_ms: f64,
+    playing: bool,
+    speed: f64,
+    last_clock: Option<f64>,
+    mode: Mode,
+    render_scale: u32,
+    text: bool,
+    pixel_exact: bool,
+    fb: Framebuffer,
+    view: FramebufferView,
+    /// `(generation, what)` presented last.
+    presented: Option<(u64, Shown)>,
+    /// Bumped whenever the picture must be presented again (settings, new movie).
+    generation: u64,
+    status: String,
+    /// The status line as last built (rebuild the view when it changes).
+    last_info: String,
+}
+
+fn fmt_time(ms: f64) -> String {
+    let s = (ms / 1000.0).max(0.0);
+    format!("{}:{:04.1}", (s / 60.0).floor() as u64, s % 60.0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn find_movies() -> Vec<MovieEntry> {
+    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<MovieEntry>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < 8 && name != ".git" {
+                    walk(&p, depth + 1, out);
+                }
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("3mm")) {
+                out.push(MovieEntry {
+                    name: p
+                        .file_stem()
+                        .map_or(name.clone(), |s| s.to_string_lossy().into_owned()),
+                    folder: dir
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    path: p,
+                });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(v) = std::env::var_os("MM_MOVIES_DIR") {
+        for d in std::env::split_paths(&v) {
+            walk(&d, 0, &mut out);
+        }
+    }
+    out.sort_by_key(|m| (m.name.to_lowercase(), m.folder.to_lowercase()));
+    out
+}
+
+#[cfg(target_arch = "wasm32")]
+fn find_movies() -> Vec<MovieEntry> {
+    Vec::new()
+}
+
+/// Our own command line (Rune takes its flags first).
+#[derive(Default)]
+struct Args {
+    movie: Option<PathBuf>,
+    content: Option<PathBuf>,
+    seek: Option<(usize, i32)>,
+    seek_time: Option<f64>,
+    paused: bool,
+    smooth: bool,
+    scale: Option<u32>,
+    no_text: bool,
+    errors: Vec<String>,
+}
+
+fn parse_args(argv: &[String]) -> Args {
+    let mut a = Args::default();
+    let mut missing = Vec::new();
+    let mut it = argv.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| {
+            let v = it.next().cloned();
+            if v.is_none() {
+                missing.push(format!("{name} needs a value"));
+            }
+            v
+        };
+        match arg.as_str() {
+            "--content" => a.content = value("--content").map(PathBuf::from),
+            "--seek" => {
+                if let Some(v) = value("--seek") {
+                    match v
+                        .split_once(':')
+                        .and_then(|(s, f)| Some((s.parse().ok()?, f.parse().ok()?)))
+                    {
+                        Some(sf) => a.seek = Some(sf),
+                        None => a.errors.push(format!("--seek SCENE:FRAME, not {v:?}")),
+                    }
+                }
+            }
+            "--seek-time" => {
+                if let Some(v) = value("--seek-time") {
+                    match v.parse::<f64>() {
+                        Ok(t) if t.is_finite() => a.seek_time = Some(t),
+                        _ => a.errors.push(format!("--seek-time SECONDS, not {v:?}")),
+                    }
+                }
+            }
+            "--render-scale" => {
+                if let Some(v) = value("--render-scale") {
+                    a.scale = v.parse().ok().filter(|&n| (1..=4).contains(&n));
+                }
+            }
+            "--paused" => a.paused = true,
+            "--smooth" => a.smooth = true,
+            "--no-text" => a.no_text = true,
+            s if !s.starts_with("--") && a.movie.is_none() => a.movie = Some(PathBuf::from(s)),
+            s => a.errors.push(format!("unknown argument {s:?}")),
+        }
+    }
+    a.errors.append(&mut missing);
+    a
+}
+
+impl Player {
+    fn settings(&self) -> RenderSettings {
+        RenderSettings {
+            scale: self.render_scale,
+            mode: self.mode,
+            supersample: if self.mode == Mode::Smooth { 2 } else { 1 },
+            text: self.text,
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        let s = self.settings();
+        if let Some(ses) = self.session.as_mut() {
+            ses.set_settings(s);
+        }
+        self.generation += 1;
+    }
+
+    fn open_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        let Some(lib) = self.lib.as_ref() else {
+            self.status =
+                format!("{name}: no content library (set MM_CONTENT_DIR or pass --content DIR)");
+            return;
+        };
+        match Session::open(lib, name.clone(), bytes, self.settings()) {
+            Ok(s) => {
+                self.status = format!(
+                    "{}: {} scenes, {} pictures, {}",
+                    name,
+                    s.scenes.len(),
+                    s.pics.len(),
+                    fmt_time(s.total_ms)
+                );
+                if !s.movie.warnings.is_empty() || !s.movie.data.warnings.is_empty() {
+                    self.status += &format!(
+                        " · {} load warnings",
+                        s.movie.warnings.len() + s.movie.data.warnings.len()
+                    );
+                }
+                self.session = Some(s);
+                self.pos_ms = 0.0;
+                self.playing = false;
+                self.generation += 1;
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn open_path(&mut self, path: &std::path::Path) {
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        match std::fs::read(path) {
+            Ok(bytes) => self.open_bytes(name, bytes),
+            Err(e) => self.status = format!("{}: {e}", path.display()),
+        }
+    }
+
+    fn select_movie(&mut self, i: usize) {
+        if self.selected_movie == Some(i) && self.session.is_some() {
+            return;
+        }
+        self.selected_movie = Some(i);
+        if let Some(p) = self.movies.get(i).map(|m| m.path.clone()) {
+            self.open_path(&p);
+        }
+    }
+
+    fn on_opened(&mut self, r: OpenedResult) {
+        match r {
+            Ok(Some(f)) => {
+                self.selected_movie = f
+                    .path
+                    .as_ref()
+                    .and_then(|p| self.movies.iter().position(|m| &m.path == p));
+                self.open_bytes(f.name, f.bytes);
+            }
+            Ok(None) => {}
+            Err(e) => self.status = format!("Open: {e}"),
+        }
+    }
+
+    /// Show timeline picture `k` complete (paused seeks, steps, scene jumps).
+    fn goto_pic(&mut self, k: usize) {
+        if let Some(s) = self.session.as_mut() {
+            s.goto(k);
+            self.pos_ms = s.cur.shown_ms();
+        }
+    }
+
+    /// Seek to a movie time (scrubber).
+    fn seek_time(&mut self, ms: f64) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let ms = ms.clamp(0.0, s.total_ms);
+        let k = s.pic_at(ms);
+        if k as u64 != s.cur.index {
+            s.goto(k);
+        }
+        self.pos_ms = ms.max(s.cur.time_ms);
+    }
+
+    fn goto_scene(&mut self, scene: usize) {
+        if let Some(k) = self
+            .session
+            .as_ref()
+            .and_then(|s| s.scenes.get(scene))
+            .and_then(|r| r.first_pic)
+        {
+            self.goto_pic(k);
+        }
+    }
+
+    fn step_scene(&mut self, d: isize) {
+        if let Some(s) = self.session.as_ref() {
+            let n = s.scenes.len() as isize;
+            let next = (s.cur.scene as isize + d).clamp(0, (n - 1).max(0));
+            self.goto_scene(next as usize);
+        }
+    }
+
+    fn step_frame(&mut self, forward: bool) {
+        self.playing = false;
+        let k = self.session.as_ref().and_then(|s| {
+            if forward {
+                s.next_frame_pic()
+            } else {
+                s.prev_frame_pic()
+            }
+        });
+        match k {
+            Some(k) => self.goto_pic(k),
+            // Already at the first frame: show it complete.
+            None if !forward => {
+                if let Some(s) = self.session.as_ref() {
+                    self.pos_ms = self.pos_ms.max(s.cur.shown_ms());
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.playing = false;
+            return;
+        }
+        if let Some(s) = self.session.as_ref() {
+            if s.cur.last && self.pos_ms >= s.total_ms {
+                self.rewind();
+            }
+            self.playing = true;
+            self.last_clock = None;
+        }
+    }
+
+    fn rewind(&mut self) {
+        if let Some(s) = self.session.as_mut() {
+            s.goto(0);
+            self.pos_ms = 0.0;
+        }
+    }
+
+    fn stop(&mut self) {
+        self.playing = false;
+        self.rewind();
+    }
+
+    fn set_speed(&mut self, v: f64) {
+        self.speed = v;
+    }
+
+    fn on_view(&mut self, e: ViewEvent) {
+        if let ViewEvent::DragStart { .. } = e
+            && let Some(s) = self.session.as_ref()
+            && s.pausing(self.pos_ms) == Some(Pausing::Click)
+        {
+            self.pos_ms = s.cur_end();
+        }
+    }
+
+    fn info(&self) -> String {
+        let Some(s) = self.session.as_ref() else {
+            return "No movie".into();
+        };
+        let f = &s.cur;
+        let scene_name = s.scenes.get(f.scene).map_or("", |r| r.name.as_str());
+        let mut out = format!(
+            "{} · scene {}/{} {} · frame {} · {} / {}",
+            s.title(),
+            f.scene + 1,
+            s.scenes.len(),
+            scene_name,
+            f.frame,
+            fmt_time(self.pos_ms),
+            fmt_time(s.total_ms),
+        );
+        match s.pausing(self.pos_ms) {
+            Some(Pausing::Click) => out += " · ⏸ click pause (click the stage)",
+            Some(Pausing::Sound) => out += " · ⏸ waiting for sound",
+            Some(Pausing::Time) => out += " · ⏸ pause",
+            None => {}
+        }
+        if let Some(t) = f.transition
+            && self.pos_ms < f.shown_ms()
+            && t.duration_ms > 0.0
+        {
+            out += &format!(" · {}", t.kind.name());
+        }
+        let cues = s.active_cues(self.pos_ms);
+        if !cues.is_empty() {
+            out += &format!(" · ♪ {}", cues.join(", "));
+        }
+        out
+    }
+
+    fn problems(&self) -> String {
+        let Some(s) = self.session.as_ref() else {
+            return String::new();
+        };
+        let w = s.warnings();
+        match (s.problems.last(), w) {
+            (Some(p), _) => format!("{} problems, last: {p}", s.problems.len()),
+            (None, 0) => String::new(),
+            (None, w) => format!("{w} playback warnings"),
+        }
+    }
+
+    /// Present what's on screen at `pos_ms` if it differs from what was presented.
+    fn present(&mut self) -> bool {
+        let Some(s) = self.session.as_mut() else {
+            return false;
+        };
+        let shown = s.shown(self.pos_ms);
+        if self.presented == Some((self.generation, shown)) {
+            return false;
+        }
+        let img = s.image(shown);
+        if self.fb.try_resize(img.width, img.height).is_err() {
+            return false;
+        }
+        self.fb.rgba_mut().copy_from_slice(&img.rgba);
+        self.presented = Some((self.generation, shown));
+        self.view.present(&mut self.fb)
+    }
+}
+
+/// The content library: `--content DIR`, else `MM_CONTENT_DIR`. Returns an error message
+/// instead when there is none.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_library(dir: Option<&std::path::Path>) -> (Option<Library>, String) {
+    let r = match dir {
+        Some(d) => Library::open_dir(d).map_err(|e| format!("{}: {e}", d.display())),
+        None => Library::from_env().map_err(|e| {
+            format!("No content library (set MM_CONTENT_DIR or pass --content DIR): {e}")
+        }),
+    };
+    match r {
+        Ok(l) => (Some(l), String::new()),
+        Err(e) => (None, e),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_library(_dir: Option<&std::path::Path>) -> (Option<Library>, String) {
+    (
+        None,
+        "No content library: the web build cannot read 3DMM's content yet".into(),
+    )
+}
+
+impl App for Player {
+    const TITLE: &'static str = "3DMM movie player";
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+    const APP_ID: &'static str = "3dmm-rs.movie-player";
+
+    fn init() -> Self {
+        let args = parse_args(mm_gui::rune::extra_args());
+        let (lib, mut status) = load_library(args.content.as_deref());
+        if status.is_empty() {
+            status = "Open a movie".into();
+        }
+        if !args.errors.is_empty() {
+            status = args.errors.join("; ");
+        }
+        let mut p = Player {
+            lib,
+            movies: find_movies(),
+            selected_movie: None,
+            session: None,
+            pos_ms: 0.0,
+            playing: false,
+            speed: 1.0,
+            last_clock: None,
+            mode: if args.smooth {
+                Mode::Smooth
+            } else {
+                Mode::Faithful
+            },
+            render_scale: args.scale.unwrap_or(1),
+            text: !args.no_text,
+            pixel_exact: false,
+            fb: Framebuffer::new(mm_movie::render::STAGE.0, mm_movie::render::STAGE.1),
+            view: FramebufferView::new(),
+            presented: None,
+            generation: 0,
+            status,
+            last_info: String::new(),
+        };
+        if let Some(m) = &args.movie {
+            p.selected_movie = p.movies.iter().position(|e| &e.path == m);
+            p.open_path(m);
+        }
+        if p.session.is_some() {
+            if let Some((scene, frame)) = args.seek {
+                match p.session.as_ref().and_then(|s| s.pic_of(scene, frame)) {
+                    Some(k) => p.goto_pic(k),
+                    None => p.status = format!("--seek {scene}:{frame}: no such frame"),
+                }
+            } else if let Some(t) = args.seek_time {
+                p.seek_time(t * 1000.0);
+            }
+            p.playing = !args.paused;
+        }
+        p
+    }
+
+    fn tick(&mut self, t: &mut Ticker) -> bool {
+        let now = t.clock();
+        let mut changed = false;
+        if self.playing {
+            let dt = self.last_clock.map_or(0.0, |l| (now - l).clamp(0.0, 1.0));
+            self.pos_ms += dt * 1000.0 * self.speed;
+            self.last_clock = Some(now);
+            t.next_frame();
+        } else {
+            self.last_clock = None;
+            t.wake_after(std::time::Duration::from_millis(250));
+        }
+        if let Some(s) = self.session.as_mut() {
+            changed |= s.advance_to(self.pos_ms);
+            if s.cur.last && self.pos_ms >= s.total_ms {
+                self.pos_ms = s.total_ms;
+                if self.playing {
+                    self.playing = false;
+                    changed = true;
+                }
+            }
+        }
+        changed |= self.present();
+        let info = format!("{}|{}|{}", self.info(), self.problems(), self.status);
+        if info != self.last_info {
+            self.last_info = info;
+            changed = true;
+        }
+        changed
+    }
+
+    fn key(&mut self, e: &KeyEvent) -> bool {
+        match &e.key {
+            Key::Left => self.step_frame(false),
+            Key::Right => self.step_frame(true),
+            Key::Home => self.stop(),
+            Key::PageUp => self.step_scene(-1),
+            Key::PageDown => self.step_scene(1),
+            Key::Text(s) if s == " " => self.toggle_play(),
+            Key::Text(s) if s.eq_ignore_ascii_case("s") => {
+                self.mode = match self.mode {
+                    Mode::Faithful => Mode::Smooth,
+                    Mode::Smooth => Mode::Faithful,
+                };
+                self.apply_settings();
+            }
+            Key::Text(s) if s.eq_ignore_ascii_case("t") => {
+                self.text = !self.text;
+                self.apply_settings();
+            }
+            Key::Text(s) if ["1", "2", "3", "4"].contains(&s.as_str()) => {
+                let i = s.parse::<usize>().unwrap_or(2) - 1;
+                self.set_speed(SPEEDS[i.min(3)]);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn view(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
+        let n_movies = self.movies.len();
+        let n_scenes = self.session.as_ref().map_or(0, |s| s.scenes.len());
+        let cur_scene = self.session.as_ref().map(|s| s.cur.scene);
+        let sidebar = col()
+            .h_full()
+            .w_full()
+            .gap(8.0)
+            .child(heading(theme, "Movies"))
+            .child(list(
+                theme,
+                "movies",
+                n_movies,
+                self.selected_movie,
+                |s: &Player, i| {
+                    s.movies
+                        .get(i)
+                        .map_or_else(String::new, |m| format!("{}  · {}", m.name, m.folder))
+                },
+                |s: &mut Player, i| s.select_movie(i),
+            ))
+            .child(caption(
+                theme,
+                if n_movies == 0 {
+                    "Set MM_MOVIES_DIR to list movies".to_string()
+                } else {
+                    format!("{n_movies} movies")
+                },
+            ))
+            .child(heading(theme, "Scenes"))
+            .child(list(
+                theme,
+                "scenes",
+                n_scenes,
+                cur_scene,
+                |s: &Player, i| {
+                    s.session
+                        .as_ref()
+                        .and_then(|ses| ses.scenes.get(i))
+                        .map_or_else(String::new, |r| {
+                            format!(
+                                "{}. {}  · {} fr · {}",
+                                i + 1,
+                                r.name,
+                                r.frames,
+                                fmt_time(r.start_ms)
+                            )
+                        })
+                },
+                |s: &mut Player, i| s.goto_scene(i),
+            ));
+
+        let speed_buttons = SPEEDS.iter().map(|&v| {
+            let key = format!("speed-{v}");
+            let lbl = if v == 0.5 {
+                "½×".to_string()
+            } else {
+                format!("{v}×")
+            };
+            toggle_button(theme, &key, &lbl, self.speed == v, move |s: &mut Player| {
+                s.set_speed(v)
+            })
+        });
+        let mut items = vec![
+            toggle_button(
+                theme,
+                "play",
+                if self.playing {
+                    "❚❚ Pause"
+                } else {
+                    "▶ Play"
+                },
+                self.playing,
+                |s: &mut Player| s.toggle_play(),
+            ),
+            button(theme, "stop", "■", |s: &mut Player| s.stop()),
+            button(theme, "prev", "◀", |s: &mut Player| s.step_frame(false)),
+            button(theme, "next", "▶", |s: &mut Player| s.step_frame(true)),
+        ];
+        items.extend(speed_buttons);
+        items.extend([
+            toggle_button(
+                theme,
+                "smooth",
+                "Smooth",
+                self.mode == Mode::Smooth,
+                |s: &mut Player| {
+                    s.mode = match s.mode {
+                        Mode::Faithful => Mode::Smooth,
+                        Mode::Smooth => Mode::Faithful,
+                    };
+                    s.apply_settings();
+                },
+            ),
+            button(
+                theme,
+                "scale",
+                &format!("Res {}×", self.render_scale),
+                |s: &mut Player| {
+                    s.render_scale = s.render_scale % 3 + 1;
+                    s.apply_settings();
+                },
+            ),
+            toggle_button(
+                theme,
+                "pixel",
+                "Exact",
+                self.pixel_exact,
+                |s: &mut Player| {
+                    s.pixel_exact = !s.pixel_exact;
+                },
+            ),
+            toggle_button(theme, "text", "Text", self.text, |s: &mut Player| {
+                s.text = !s.text;
+                s.apply_settings();
+            }),
+            spacer(),
+            open_file_button(
+                theme,
+                "open",
+                "Open…",
+                FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
+                |s: &mut Player, r| s.on_opened(r),
+            ),
+        ]);
+        let controls = toolbar(theme, items);
+
+        // Timeline scrubber, as wide as its row.
+        let total_s = self.session.as_ref().map_or(0.0, |s| s.total_ms / 1000.0) as f32;
+        let width = cx
+            .layout_size("scrub")
+            .map_or(600.0, |[w, _]| w - 20.0)
+            .max(100.0);
+        let scrub = row()
+            .key("scrub")
+            .w_full()
+            .h(30.0)
+            .px(10.0)
+            .center_y()
+            .fill(theme.panel)
+            .child(slider(
+                theme,
+                "timeline",
+                (self.pos_ms / 1000.0) as f32,
+                0.0,
+                total_s.max(0.001),
+                width,
+                |s: &mut Player, v| s.seek_time(f64::from(v) * 1000.0),
+            ));
+
+        let smooth = self.mode == Mode::Smooth;
+        let stage = self.view.element(
+            cx,
+            "stage",
+            ViewOptions {
+                scaling: if self.pixel_exact {
+                    Scaling::Integer
+                } else {
+                    Scaling::Fit
+                },
+                filter: if smooth && !self.pixel_exact {
+                    Filter::Linear
+                } else {
+                    Filter::Nearest
+                },
+            },
+            theme.stage,
+            |s: &mut Player, e| s.on_view(e),
+        );
+
+        let status = row()
+            .w_full()
+            .h(26.0)
+            .px(10.0)
+            .gap(16.0)
+            .center_y()
+            .fill(theme.panel)
+            .child(label(theme, self.info()).max_lines(1))
+            .child(spacer())
+            .child(caption(theme, self.problems()).max_lines(1))
+            .child(caption(theme, self.status.clone()).max_lines(1));
+
+        let main = col()
+            .w_full()
+            .h_full()
+            .child(controls)
+            .child(stage)
+            .child(scrub)
+            .child(status);
+        // `widgets::sidebar_layout` with a zero-basis main column (the stage takes exactly the
+        // space left over, as in actor-viewer).
+        row()
+            .w_full()
+            .h_full()
+            .fill(theme.bg)
+            .child(
+                col()
+                    .key("sidebar")
+                    .w(300.0)
+                    .h_full()
+                    .padding(10.0)
+                    .gap(8.0)
+                    .fill(theme.panel)
+                    .border(1.0, theme.panel_border)
+                    .child(sidebar),
+            )
+            .child(
+                col()
+                    .key("main")
+                    .w(0.0)
+                    .min_w(0.0)
+                    .grow(1.0)
+                    .h_full()
+                    .child(main),
+            )
+    }
+}
+
+fn main() {
+    mm_gui::run::<Player>();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn args() {
+        let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        let a = parse_args(&v("m.3mm --seek 4:29 --paused --smooth"));
+        assert_eq!(a.movie, Some(PathBuf::from("m.3mm")));
+        assert_eq!(a.seek, Some((4, 29)));
+        assert!(a.paused && a.smooth && a.errors.is_empty());
+        let a = parse_args(&v("--seek x --seek-time"));
+        assert_eq!(a.errors.len(), 2);
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(fmt_time(102_775.0), "1:42.8");
+        assert_eq!(fmt_time(5_000.0), "0:05.0");
+    }
+}

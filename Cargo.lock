@@ -1980,6 +1980,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "movie-player"
+version = "0.1.0"
+dependencies = [
+ "mm-content",
+ "mm-gui",
+ "mm-image",
+ "mm-movie",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
