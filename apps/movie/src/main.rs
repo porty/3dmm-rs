@@ -3,12 +3,13 @@
 //! * `info`: title, scenes, actors, text boxes, sounds, pauses and the playback timeline.
 //! * `dump`: the whole decoded structure as text or JSON.
 //! * `render`: PNG frames + an ffmpeg concat timeline, events, and the sounds used.
-//! * `video`: an mp4 (or anything ffmpeg writes) with the mixed WAVE sounds.
+//! * `video`: an mp4 (or anything ffmpeg writes) with the movie's sound.
+//! * `audio`: the movie's sound as a WAVE file.
 
+mod audio;
 mod dump;
 mod info;
 mod media;
-mod midi;
 mod output;
 mod proc;
 mod synth;
@@ -49,6 +50,15 @@ struct Cli {
     content: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+/// How `video` makes its audio track.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum AudioEngine {
+    /// Built-in mixer and SoundFont synthesizer (mm-audio)
+    Native,
+    /// ffmpeg filter graphs, MIDI through FluidSynth
+    Ffmpeg,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -131,15 +141,17 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Play the movie and encode a video with ffmpeg (sounds mixed in)
+    /// Play the movie and encode a video with ffmpeg (sound mixed in)
     ///
     /// Needs ffmpeg on PATH (or FFMPEG=path). The sounds are mixed with their volumes,
-    /// loops, cut-offs and the end-of-movie fade into an audio track. MIDI music is
-    /// synthesized with FluidSynth (on PATH, or FLUIDSYNTH=path) and a General MIDI
-    /// SoundFont (--soundfont, MM_SOUNDFONT, or found in /usr/share/soundfonts and other
-    /// usual places); without them it is left out, and with --work DIR it is kept as
-    /// standard MIDI files in DIR/sounds/. If mixing fails the video is made silent.
-    /// Selection options are as for `render`.
+    /// loops, cut-offs and the end-of-movie fade into an audio track, by the built-in
+    /// engine (default) or by ffmpeg (--audio-engine ffmpeg). MIDI music needs a General
+    /// MIDI SoundFont (--soundfont, MM_SOUNDFONT, or found in /usr/share/soundfonts and
+    /// other usual places; see scripts/get-soundfont.sh); the ffmpeg engine also needs
+    /// FluidSynth (on PATH, or FLUIDSYNTH=path). Without them the music is left out
+    /// (the reason is printed), and with --work DIR it is kept as standard MIDI files in
+    /// DIR/sounds/. If mixing fails the video is made silent. Selection options are as
+    /// for `render`.
     Video {
         #[command(flatten)]
         args: RenderArgs,
@@ -160,7 +172,24 @@ enum Cmd {
         /// x264 quality (CRF, lower is better)
         #[arg(long, default_value_t = 18)]
         crf: u32,
-        /// General MIDI SoundFont (.sf2/.sf3) for the MIDI music
+        /// General MIDI SoundFont (.sf2; .sf3 with the ffmpeg engine) for the MIDI music
+        #[arg(long, value_name = "FILE")]
+        soundfont: Option<PathBuf>,
+        /// What mixes the audio track
+        #[arg(long, value_enum, default_value_t = AudioEngine::Native)]
+        audio_engine: AudioEngine,
+    },
+    /// Play the movie and write its sound as a WAVE file (44.1 kHz, 16-bit stereo)
+    ///
+    /// The built-in engine's mix, as in `video`: exactly as long as the selection.
+    /// Selection options are as for `render` (rendering options are ignored).
+    Audio {
+        #[command(flatten)]
+        args: RenderArgs,
+        /// Output WAVE file
+        #[arg(short, long)]
+        output: PathBuf,
+        /// General MIDI SoundFont (.sf2) for the MIDI music
         #[arg(long, value_name = "FILE")]
         soundfont: Option<PathBuf>,
     },
@@ -221,6 +250,7 @@ fn run(cli: Cli) -> Res<()> {
             no_audio,
             crf,
             soundfont,
+            audio_engine,
         } => {
             if !(1.0..=240.0).contains(&fps) {
                 return Err(format!("--fps {fps}: must be between 1 and 240"));
@@ -234,8 +264,18 @@ fn run(cli: Cli) -> Res<()> {
                 audio: !no_audio,
                 crf,
                 soundfont,
+                engine: audio_engine,
             };
             media::video_cmd(movie, &args, &output, &v)
+        }
+        Cmd::Audio {
+            args,
+            output,
+            soundfont,
+        } => {
+            let lib = library(cli.content.as_deref())?;
+            let movie = load_movie(&lib, &args.movie)?;
+            audio::audio_cmd(movie, &args, &output, soundfont.as_deref())
         }
     }
 }

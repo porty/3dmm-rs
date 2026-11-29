@@ -21,7 +21,7 @@ use mm_movie::sound::SoundKind;
 use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, Transition};
 
 use crate::info::{first_line, seconds};
-use crate::{ModeArg, RenderArgs, Res, midi, out};
+use crate::{ModeArg, RenderArgs, Res, out};
 
 /// Most pictures a movie may play (about 46 hours at 6 frames a second).
 pub const MAX_PICTURES: usize = 1_000_000;
@@ -379,7 +379,7 @@ pub fn write_sounds(spans: &[CueSpan], dir: &Path, tsv: &Path) -> Res<BTreeMap<S
         let raw = dir.join(format!("{base}.{ext}"));
         std::fs::write(&raw, &data).map_err(|e| format!("{}: {e}", raw.display()))?;
         let smf = if matches!(info.kind, Some(SoundKind::Midi)) {
-            let (smf, _) = midi::mids_to_smf(&data);
+            let (smf, _) = mm_audio::mids::to_smf(&data);
             let p = dir.join(format!("{base}.mid"));
             std::fs::write(&p, smf).map_err(|e| format!("{}: {e}", p.display()))?;
             Some(p)

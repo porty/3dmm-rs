@@ -317,10 +317,10 @@ fn video_with_audio() {
     assert_eq!(kinds, ["audio", "video"], "{s}");
     assert!(d.join("work/audio.wav").is_file());
     assert!(d.join("work/events.txt").is_file());
-    // MIDI is synthesized (FluidSynth and a SoundFont installed) or left out with a note.
+    // MIDI is synthesized (a SoundFont installed) or left out with a note.
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("MIDI music is not in the video")
-            || String::from_utf8_lossy(&out.stdout).contains("synthesized with FluidSynth")
+            || String::from_utf8_lossy(&out.stdout).contains("built-in synthesizer")
     );
     let _ = std::fs::remove_dir_all(&d);
 }
@@ -350,17 +350,116 @@ fn video_midi_music() {
         err.contains("no such file") || err.contains("fluidsynth not found"),
         "{err}"
     );
-    // With MM_TEST_SOUNDFONT (a General MIDI .sf2) and fluidsynth, the music is mixed.
-    if let Some(sf) = std::env::var_os("MM_TEST_SOUNDFONT")
-        && Command::new("fluidsynth")
-            .arg("--version")
-            .output()
-            .is_ok_and(|o| o.status.success())
-    {
+    // The ffmpeg engine needs FluidSynth as well.
+    let out = bin()
+        .args([
+            "video",
+            "--scene",
+            "7",
+            "--fps",
+            "5",
+            "--audio-engine",
+            "ffmpeg",
+        ])
+        .args(["--soundfont", "/nonexistent/font.sf2", "-o"])
+        .arg(d.join("f.mp4"))
+        .arg(&h)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("MIDI music is not in the video"));
+    // With MM_TEST_SOUNDFONT (a General MIDI .sf2) the music is mixed, by both engines
+    // (the ffmpeg one with fluidsynth).
+    if let Some(sf) = std::env::var_os("MM_TEST_SOUNDFONT") {
         let out = run(Path::new(&sf));
         assert!(out.status.success());
         let o = String::from_utf8_lossy(&out.stdout);
-        assert!(o.contains("synthesized with FluidSynth"), "{o}");
+        assert!(o.contains("built-in synthesizer"), "{o}");
+        if Command::new("fluidsynth")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            let out = bin()
+                .args([
+                    "video",
+                    "--scene",
+                    "7",
+                    "--fps",
+                    "5",
+                    "--audio-engine",
+                    "ffmpeg",
+                ])
+                .arg("--soundfont")
+                .arg(&sf)
+                .arg("-o")
+                .arg(d.join("f.mp4"))
+                .arg(&h)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let o = String::from_utf8_lossy(&out.stdout);
+            assert!(o.contains("synthesized with FluidSynth"), "{o}");
+        }
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// RIFF WAVE `(channels, rate, frames)`.
+fn wav_shape(path: &Path) -> (u16, u32, usize) {
+    let d = std::fs::read(path).unwrap();
+    assert_eq!(&d[..4], b"RIFF");
+    let ch = u16::from_le_bytes([d[22], d[23]]);
+    let rate = u32::from_le_bytes([d[24], d[25], d[26], d[27]]);
+    let len = u32::from_le_bytes([d[40], d[41], d[42], d[43]]) as usize;
+    (ch, rate, len / 2 / usize::from(ch))
+}
+
+#[test]
+fn audio_export() {
+    let Some(h) = hospital() else { return };
+    if !has_content() {
+        return;
+    }
+    let d = tmp("audio");
+    let wav = d.join("s7.wav");
+    let out = bin()
+        .args([
+            "audio",
+            "--scene",
+            "7",
+            "--soundfont",
+            "/nonexistent/font.sf2",
+            "-o",
+        ])
+        .arg(&wav)
+        .arg(&h)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Exactly as long as the scene plays, at 44.1 kHz stereo.
+    let (ms, _) = played_ms(&h, |f| f.scene == 7);
+    let (ch, rate, frames) = wav_shape(&wav);
+    assert_eq!((ch, rate), (2, 44100));
+    assert_eq!(frames, (ms * 44.1).round() as usize);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("MIDI music is not in the audio"));
+    // The whole movie, with sounds in it.
+    let all = d.join("all.wav");
+    let out = bin()
+        .arg("audio")
+        .arg("-o")
+        .arg(&all)
+        .arg(&h)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let (total, _) = played_ms(&h, |_| true);
+    assert_eq!(wav_shape(&all).2, (total * 44.1).round() as usize);
+    let data = std::fs::read(&all).unwrap();
+    assert!(data[44..].iter().any(|&b| b != 0));
     let _ = std::fs::remove_dir_all(&d);
 }

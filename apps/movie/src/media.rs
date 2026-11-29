@@ -1,6 +1,8 @@
-//! `video`: encode the played pictures with ffmpeg, with the WAVE sounds mixed in.
+//! `video`: encode the played pictures with ffmpeg, with the sound mixed in.
 //!
-//! The audio is mixed first, in separate ffmpeg runs, into `audio.wav` (44.1 kHz
+//! The audio track comes from the built-in engine ([`crate::audio`], the default) or,
+//! with `--audio-engine ffmpeg`, from ffmpeg itself: the audio is mixed first, in
+//! separate ffmpeg runs, into `audio.wav` (44.1 kHz
 //! stereo, exactly as long as the video): each cue is trimmed to when it is heard
 //! (`atrim`, looping inputs with `-stream_loop -1`), scaled (`volume`), delayed
 //! (`adelay`) and summed (`amix`, not normalised), then the end-of-movie fade is
@@ -43,6 +45,7 @@ pub struct VideoOptions {
     pub crf: u32,
     /// SoundFont for MIDI music (else `$MM_SOUNDFONT` or the usual places).
     pub soundfont: Option<PathBuf>,
+    pub engine: crate::AudioEngine,
 }
 
 fn ffmpeg() -> Res<PathBuf> {
@@ -169,6 +172,9 @@ pub struct MixInput {
     pub start_ms: f64,
     pub duration_ms: f64,
     pub volume: f32,
+    /// A WAVE sound: mixed down to mono and played on both sides at full level, as
+    /// 3DMM's mono mixer did (`aformat` to stereo alone would lower it by 3 dB).
+    pub mono: bool,
 }
 
 /// The mixable cues of `spans`, and notes about the ones left out. A looping cue whose
@@ -213,6 +219,7 @@ pub fn mix_inputs(
             start_ms: sp.start,
             duration_ms: sp.end - sp.start,
             volume: sp.cue.volume,
+            mono: f.wave,
         });
     }
     notes.dedup();
@@ -274,9 +281,14 @@ pub fn mix_args(
             format!("[{d}:a]")
         };
         let delay = ((m.start_ms / 1000.0) * RATE).round() as i64;
+        let layout = if m.mono {
+            "channel_layouts=mono,pan=stereo|c0=c0|c1=c0"
+        } else {
+            "channel_layouts=stereo"
+        };
         graph.push(format!(
             "{src}atrim=start={}:duration={},asetpts=PTS-STARTPTS,\
-             aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,\
+             aformat=sample_fmts=fltp:sample_rates=44100:{layout},\
              volume={:.4},adelay=delays={delay}S:all=1[a{i}]",
             sec(m.offset_ms),
             sec(m.duration_ms),
@@ -341,6 +353,7 @@ pub fn mix_plan(
                 start_ms: 0.0,
                 duration_ms: total_ms,
                 volume: 1.0,
+                mono: false,
             });
         }
         level = next;
@@ -512,7 +525,7 @@ fn synthesize_midi(
         // Cut a second after the last moment heard (the release tail), and never past
         // MAX_MIDI_MS whatever the stream's time stamps say.
         let limit = (heard + 1000.0).clamp(0.0, MAX_MIDI_MS) as u64;
-        let cut = crate::midi::mids_to_smf_until(&raw, Some(limit));
+        let cut = mm_audio::mids::to_smf_until(&raw, Some(limit));
         if cut.truncated && heard.is_infinite() {
             eprintln!(
                 "mmmovie: warning: MIDI sound \"{}\" is longer than {} minutes; cut there",
@@ -584,7 +597,26 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
     let mut midi_left_out = 0usize;
     let mut audio: Option<PathBuf> = None;
     let mut mixed = 0usize;
-    if v.audio {
+    if v.audio && v.engine == crate::AudioEngine::Native {
+        let mix = crate::audio::mix(&plan, v.soundfont.as_deref())?;
+        crate::audio::report(&mix, "video");
+        if mix.midi_missing.is_some() {
+            midi_left_out = midi_names.len();
+            if v.work.is_some() {
+                eprintln!("mmmovie: (converted .mid files are in the work directory's sounds/)");
+            }
+        }
+        mixed = mix.mixed();
+        if mixed == 0 {
+            eprintln!("mmmovie: no sounds in the selection; video without audio");
+        } else {
+            let p = work_path.join("audio.wav");
+            match crate::audio::write_wav(&mix, &p) {
+                Ok(()) => audio = Some(p),
+                Err(e) => eprintln!("mmmovie: warning: {e}; making the video without audio"),
+            }
+        }
+    } else if v.audio {
         if !midi_names.is_empty() {
             match synthesize_midi(&spans, &mut files, v.soundfont.as_deref()) {
                 Ok(n) => out!("MIDI: {n} sound(s) synthesized with FluidSynth"),
@@ -725,6 +757,7 @@ mod tests {
             start_ms: start,
             duration_ms: 500.0,
             volume: 1.0,
+            mono: true,
         }
     }
 
