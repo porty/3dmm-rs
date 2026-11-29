@@ -1,10 +1,12 @@
 # Movie editing: `mm-edit`
 
 `mm-edit` holds a movie being edited and saves it the way 3D Movie Maker 1.0 saves. It is
-milestones M1 and M2 of the [editor design](editor-design.md): the working document, the
+milestones M1 to M3 of the [editor design](editor-design.md): the working document, the
 retail-order rewrite and the semantic diff (M1); commands with multi-level undo, the scene
-operations, thumbnails drawn as retail draws them, and the `mmedit` command line (M2).
-Actor, sound and text-box editing come with M3 and later. The crate does no I/O and builds
+operations, thumbnails drawn as retail draws them, and the `mmedit` command line (M2);
+actors and props: placing, actions, costumes, rotation, size, squash and stretch,
+freezing, leaving the stage, deleting, and the roll call (M3). Path recording, sound and
+text-box editing come with M4 and later. The crate does no I/O and builds
 for wasm32 (the thumbnails need its `render` feature). Source references are to
 `Microsoft-3D-Movie-Maker/` (`SRC/ENGINE`, `SRC/STUDIO`, `kauai/SRC`).
 
@@ -162,7 +164,7 @@ is at, retail's `_nfrmCur`: new frame events go after the events already at that
 | `set_transition`, `set_scene_name` | `SetTransitionCore`, `SetNameCore` | |
 | `set_pause(i, frame, wait)` | `FPauseCore` | Sets, replaces or (`Wait::None`) removes the pause at `frame`. The Studio offers "until click" and "until the sounds end". |
 | `extend_scene(i, frame)` | `SCEN::FGotoFrm` | Past the last frame: the scene ends there. Before the first: the first frame moves back and takes its camera change with it (`_MoveBackFirstFrame`). |
-| `chop` / `chop_back(i, frame)` | `FChopCore`, `FChopBackCore` | The scene ends (starts) at `frame`; frame events after (before) it go, except that chopping back keeps the latest camera change, moved to `frame`; text boxes that start after (end before) the cut go, the others last to the end (start at the cut). Refused while an actor lives across the cut: `ACTR::DeleteFwdCore` comes with the actor port (M3). |
+| `chop` / `chop_back(i, frame)` | `FChopCore`, `FChopBackCore` | The scene ends (starts) at `frame`; frame events after (before) it go, except that chopping back keeps the latest camera change, moved to `frame`; text boxes that start after (end before) the cut go, the others last to the end (start at the cut). These scene-level functions refuse while an actor lives across the cut; `ActorOp::Chop` (below) chops actors too. Chopping back across actors (`ACTR::DeleteBackCore`) is not ported yet. |
 | `insert_scene`, `remove_scene(at)` | `FInsScenCore`, `FRemScenCore` | Later scenes move; the scene's actors are counted in (out of) the roll call (`FAddActrsToRollCall`, `RemActrsFromRollCall`). Entries left at `cactRef` 0 are dropped when saving. |
 | `duplicate_scene(i, at)` | | A copy (`origin` none), its actors counted again. Retail has no such command. |
 | `move_scene(from, to)` | the scene sorter, `FSetCmvi` | Only the chids change: the scenes stay stored. |
@@ -202,6 +204,66 @@ machine does `FAddScen` + `FChangeCam`), `Remove`, `Duplicate`, `Move`,
 and `Title`. `check_camera` refuses a camera the background doesn't have (`FChangeCam`
 builds the `CAM` child's tag).
 
+## Actor operations
+
+`actor.rs` runs the actor operations of the Studio. Each one is the port of the retail
+`ACTR` method in `mm-movie` (`play::actor`, the editing half in `play/actor_edit.rs`),
+working on the same state machine that plays the actor. Every edit in 3DMM is relative
+to where the actor is at the current frame (`_rtelCur`, `_iaevCur`, `_iaevFrmMin`,
+`_xfrm`, ...), so an operation plays the actor to the frame (`ACTR::FGotoFrame`), runs
+the method, and writes the actor back as `ACTR::FWrite` does: the lifetime is recomputed
+by `_FComputeLifetime` when the edit made it dirty, which also rewrites every event's
+`nfrm`. The defines of the shipped build (`INC/SOCDEF.H`: `BUG1870`, `BUG1899`, `BUG1932`,
+...) are followed. `ActorEnv` holds what the operations read from the content: templates
+(`TMPL`, cached), the backgrounds' cameras, and the sounds' default volume and type.
+
+| `ActorOp` | Original | Events it makes |
+|---|---|---|
+| `Add { template, place }` | `MVIE::FInsActr`, `SCEN::FAddActrCore`, `ACTR::FAddOnStageCore`, `_GetNewOrigin`, `_FAddAevFromLater` | A new `ACTR` (arid `_aridLim++`) whose start event goes first; a route node, `Add` (offset = the placement point, on the floor, or 1 meter up for 3-D text; `ya` = `BKGD::BraRotYCamera`), `Actn 0/0`, `Freeze 1`, `Step 0`. |
+| `AddFromRollCall { arid, place }` | `SCEN::FAddActr` with a roll-call actor | The same with that arid; `cactRef` + 1. |
+| `AddOnStage { arid, place }` | `ACTR::FAddOnStage` | A new subroute at the frame: the rest of the old one is deleted (`_DeleteFwdCore`), a node is inserted (`_FInsertGgRpt`, `_AdjustAevForRteIns`), and the latest action, costumes, size, squash and forward rotation of the previous subroute are copied (`_FAddAevFromPrev`), pruning same-frame events of it. |
+| `Action { anid, cel, freeze }` | `FSetActionCore`, `_PrepActnFill`, `_FRemoveAevMm`, `_FAddAevDefMm` | `Actn`, then `Freeze 0` or `1`, and `Step kdwrNil` for a moving action in the middle of a static segment; the old action's motion-matched sounds go and the template's go in. |
+| `Costume { Custom(cmid) \| Generic { set, material } }` | `FSetCostumeCore`, `_PrepCostFill` | `Cost`; later costume events of the set that repeat the replaced one, then the new one, are removed. A `CMTL` names its own set. |
+| `Rotate { x, y, z, forward }` | `FRotate`, `_PrepXfrmFill` | `RotF` (the path orientation backed out of the current matrix when the actor stands) or `RotH` (this frame's segment only). |
+| `Size { factor }` / `Stretch { x, y, z }` | `FScale` / `FPull` | `Size` (at most a factor of 10 per call, 0.25..10; changes the step, so tweaks go and the lifetime is recomputed) / `Pull` (0.25..4). |
+| `Normalize { size, rotate }` | `FNormalizeCore` | `RotF` identity; `Pull 1,1,1` and `Size 1`. |
+| `Freeze { frozen }` | `_FFreeze`, `_FUnfreeze` | `Freeze`. |
+| `RemoveFromStage` | `FRemFromStageCore`, `_FDeleteEntireSubrte` | `Rem`; if the actor entered at this frame, that whole subroute goes instead. |
+| `DeleteForward { all }` | `ACTR::FDelete`, `DeleteFwdCore`, `_DeleteFwdCore`, `_TruncateSubRte`, `_DelAddFrame` | The path and events from the frame on (this subroute, or all of them); the previous frame ends with `Freeze 1` + `Step 0`. An actor with nothing left leaves the scene. |
+| `Delete` | `SCEN::FRemActr`, `RemActrCore` | The actor leaves the scene; `cactRef` − 1 (entries at 0 are dropped on save). |
+| `Rename { name }` | `MVIE::FNameActr` | The roll-call name. |
+| `Chop` | `SCEN::FChopCore` | Every actor gets `DeleteFwdCore(fTrue)` at the frame (one left with nothing is removed), then the scene is chopped as above. |
+
+New roll-call entries are named after the template (`TMPL::GetName`, the `TMPL` chunk
+name; retail does not number duplicates) with `grfbrws` prop and 3-D text flags, and
+`cactRef` counts the scenes that use the actor. Actors are named by arid.
+
+**Placement.** `Place::Point(i)` is the camera's placement point `i` (0 is `apos`, which
+`BKGD::GetActorPlacePoint` hands out first; retail cycles through them as actors are
+added in a session), `Place::At { x, z }` a point on the floor. The camera is the one in
+effect at the frame. A background without placement points puts actors in front of the
+camera (`_GetNewOrigin`'s fallback).
+
+**Exact arithmetic.** Distances, positions and steps are 16.16 as in playback. Matrices
+are computed as BRender computes them: `mm_math::brmatrix` ports `BrFixedSin`/`Cos` and
+`BrFixedATan2` (the `fixed386.asm` tables and their 8-bit interpolation), `BrFixedMac3`,
+the `BrMatrix34` multiply, rotate and scale functions and `BrMatrix34ToEuler`. Playback
+keeps the actor's rotation state in that arithmetic too (`bmat34Fwd`, `bmat34Cur`, the
+path angles, with `_CalcRteOrient`/`_ApplyRotFromVec` in fixed point), next to the `f32`
+matrices it draws with, so a `RotF` or `RotH` stores what 3DMM would store. The camera's
+yaw (`BKGD::_FSetCamera`: `a + c` of the `BR_EULER_YXY_R` angles) equals the stored `ya`
+of 109 of the samples' 210 single-point `Add` events exactly, and none of the others is
+within 3 units of a camera's yaw (they were turned after placement).
+
+**Event order.** Kauai's `GG` appends each new entry's data, so an actor's `GGAE` keeps the
+insertion order of its events in the data area. Each event carries its insertion number,
+and merges that replace a variable part in place (`_pggaev->Put`) keep it, so the saved
+group has retail's layout, not only its index.
+
+`ActorCommand { env, scene, frame, op }` runs an operation as an undoable `Command`
+(the scene and the movie-level parts are snapshotted, like retail's `AUND`), sets the
+cursor to the scene and frame, and returns `Effect::Actor { scene, arid }`.
+
 ## Thumbnails
 
 `thumb.rs` (feature `render`) draws a scene's thumbnail as `SCEN::_UpdateThumbnail` does
@@ -236,7 +298,19 @@ mmedit run script.txt                        # new/open, scene ..., title, undo/
 mmedit info street.3mm [--json]
 mmedit check street.3mm                      # play to the end: pictures, warnings, digest
 mmedit thumbs street.3mm thumbs/ [--redraw]  # the thumbnails as PNG
+mmedit actor street.3mm add 0 Charlie --frame 1 [--at X,Z | --point N]   # prints the arid
+mmedit actor street.3mm action 0 0 "Walk Slowly" [--cel N] [--freeze]   # name or number
+mmedit actor street.3mm costume 0 0 --cmid 8       # or --material NAME|CNO --set N
+mmedit actor street.3mm rotate 0 0 --y 45 [--hold] # degrees about x, y, z
+mmedit actor street.3mm size 0 0 1.5               # also: stretch X Y Z, normalize
+mmedit actor street.3mm freeze 0 0 --frame 10      # also: unfreeze, exit, cut [--all], del
+mmedit actor street.3mm enter 0 0 --frame 20       # on stage again; roll: from the roll call
+mmedit actor street.3mm rename 0 "Charles"
 ```
+
+Actor commands need the content. `--frame` defaults to the actor's first frame (the
+scene's for `add`); `info` lists each scene's actors. With the content, `scene chop` also
+cuts the actors' paths.
 
 Backgrounds are found by their `BKGD` name in the content or by chunk number. Each save
 redraws the thumbnails of the changed scenes when the content is available, checks that
@@ -283,15 +357,34 @@ children, `GGAE` data order and stored rich text, MTRL garbage collection, roll-
 cleaning, the sound purge, title-only saves, and that rewriting the last scene twice is a
 fixed point.
 
+M3 adds these tests (they need `MM_CONTENT_DIR`; the sample ones also `MM_MOVIES_DIR`):
+
+| Test | Checks |
+|---|---|
+| `tests/actors.rs` | A new movie with an actor and a prop: every operation (add, action, both costume kinds, both rotations, size, squash, freeze, unfreeze, normalize, leaving and entering the stage, deleting forward, renaming, deleting, bringing in from the roll call, chopping) undoes and redoes to the same bytes and keeps the invariants; the result decodes and plays without warnings, reopens to the same bytes, and rewrites to the same movie; failing operations change nothing. |
+| `tests/actor_samples.rs` | Placement yaws against the samples (above). Rebuilding placed sample actors from the operations their events record: 7 of the 12 single-node actors whose events these operations can express come out byte for byte, data order included (placing, action, costumes, size, squash, leaving the stage, the terminating events `FDelete` leaves); the others were made by tools not ported yet (a recording that stayed on one point leaves `Freeze 0` where the port's `FSetActionCore` leaves `Freeze 1`). Edits on the first two actors of a scene of every sample (209 edits): each undoes and redoes by bytes, adds no invariant problems, and the movie decodes, reopens unchanged, plays with no new warnings, and undoes back to the original file. |
+| `apps/edit/tests/cli.rs` | A script making a movie with two actors and most operations: it decodes, plays 35 pictures without warnings, and equals the movie made by the same one-shot `mmedit actor` commands. Bad actor edits leave the file alone. |
+
+`BONGO.3MM` itself breaks an invariant: its actor has one `Freeze` out of route order
+(retail wrote it so). Edits are checked for new problems only.
+
 ## Limits
 
 - Retail's real numbering depends on the order in which the user visited the scenes.
   Retail also rewrites the scene open at Save even when it is unchanged. The model here is
   one cycle per dirty scene, in index order.
-- `ACTF.nfrmLast` comes from the decoded actor. Retail recomputes it when the lifetime is
-  dirty (`_FComputeLifetime`, which also rewrites every event's `nfrm`). That arrives with
-  the actor edits in M3. An old 40-byte `ACTF` would be written with `knfrmInvalid`. None of
-  the samples has one.
+- `ACTF.nfrmLast` of an actor no command changed comes from the decoded actor; edited
+  actors get it from `_FComputeLifetime` when the edit made the lifetime dirty. An old
+  40-byte `ACTF` would be written with `knfrmInvalid`. None of the samples has one.
+- Retail updates events' `nfrm` whenever it plays an actor, so the stored values of
+  events after the last frame the user visited can be stale. An operation here plays the
+  actor only to its frame, so the same holds.
+- Not ported yet: path recording and moving (`FBeginRecord`/`FRecordMove`/`FEndRecord`,
+  `FMoveRoute`, `FTweakRoute`; M4), actor sounds (`FSetSnd`; M5), chopping back across
+  actors (`DeleteBackCore`), copy and paste, sooner/later, and new 3-D text actors.
+- The placement point cycle (`GetActorPlacePoint`) is session state in retail; here the
+  caller chooses the point. Library sounds' `AEVSND.chid` (uninitialised stack in retail)
+  is written as 0.
 - Thumbnails are redrawn only by `thumb::redraw_thumbnails` (with the content); without
   it a dirty scene keeps its stored thumbnail, and a new scene has none.
 - Retail writes a new scene at once (`FInsScenCore` calls `SCEN::FWrite`) and again when
@@ -299,8 +392,6 @@ fixed point.
   in its save cycle.
 - `MVIE::FAddScen` reuses the current scene instead of adding one when it is empty
   (`FIsEmpty`); `add_scene` always adds.
-- Chopping a scene with actors across the cut, actors' `nfrm`s and roll-call names wait for
-  the actor port (M3).
 - The source list is the file's own. Retail writes the session's merged list
   (`TAGM::PgstSource`).
 - Only little-endian (Windows) output, as everywhere in the editor.
