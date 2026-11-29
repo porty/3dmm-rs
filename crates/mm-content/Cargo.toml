@@ -6,9 +6,17 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+# Content from zip archives (`archive::ZipFiles`): pure Rust, deflate via miniz_oxide.
+zip = ["dep:zip", "dep:flate2"]
+
 [dependencies]
 mm-core = { path = "../mm-core" }
 mm-chunky = { path = "../mm-chunky" }
+zip = { version = "9.9", optional = true, default-features = false, features = ["deflate-flate2"] }
+# zip's deflate through flate2's pure-Rust backend (miniz_oxide).
+flate2 = { version = "1.1", optional = true, default-features = false, features = ["rust_backend"] }
 
 [dev-dependencies]
 mm-model = { path = "../mm-model" }

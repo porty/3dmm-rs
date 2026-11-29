@@ -359,3 +359,44 @@ fn real_content() {
     }
     assert!(unresolved.is_empty());
 }
+
+#[test]
+fn real_content_from_memory() {
+    let Some(dir) = std::env::var_os("MM_CONTENT_DIR") else {
+        eprintln!("MM_CONTENT_DIR not set; skipping");
+        return;
+    };
+    let disk = Library::open_dir(&dir).unwrap();
+    // As a zip or a browser folder pick delivers them: under the folder's own name, with
+    // the videos and other files too.
+    let files: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let keep = mm_content::memory::is_content_file(&name);
+            let bytes = if keep {
+                std::fs::read(e.path()).unwrap()
+            } else {
+                Vec::new()
+            };
+            (format!("content-files/{name}"), bytes)
+        })
+        .collect();
+    let mem = Library::from_files(files).unwrap();
+    assert_eq!(mem.products().len(), 1);
+    let (d, m) = (&disk.products()[0], &mem.products()[0]);
+    assert_eq!(m.sid, SID_3DMM);
+    let names = |p: &mm_content::Product| {
+        p.files()
+            .map(|(n, _)| n.to_lowercase())
+            .filter(|n| mm_content::memory::is_content_file(n))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(m), names(d));
+    assert_eq!(mem.entries().len(), disk.entries().len());
+    let alex = mem.find_template("alexander").unwrap();
+    assert!(mem.open_entry(alex).is_ok());
+    assert_eq!(mem.thumbnails().len(), disk.thumbnails().len());
+}

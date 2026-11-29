@@ -62,6 +62,13 @@ impl ContentSource for MemorySource {
     }
 }
 
+/// Product directory names of 3D Movie Maker (`"3D Movie Maker/3DMOVIE"`,
+/// the long and short names `TAGM` accepts).
+pub(crate) const PRODUCT_3DMM: [&str; 2] = ["3D Movie Maker", "3DMOVIE"];
+
+/// Names of the directory holding the products (`Microsoft Kids`, short `MSKIDS`).
+pub(crate) const KIDS_DIR: [&str; 2] = ["Microsoft Kids", "MSKIDS"];
+
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use fs::{DirSource, find_product_dirs};
 
@@ -71,7 +78,7 @@ mod fs {
 
     use mm_core::{Error, Result};
 
-    use super::ContentSource;
+    use super::{ContentSource, KIDS_DIR, PRODUCT_3DMM};
     use crate::FileKind;
 
     /// A directory of content files.
@@ -149,10 +156,6 @@ mod fs {
         })
     }
 
-    /// Product directory names of 3D Movie Maker (`"3D Movie Maker/3DMOVIE"`,
-    /// the long and short names `TAGM` accepts).
-    pub const PRODUCT_3DMM: [&str; 2] = ["3D Movie Maker", "3DMOVIE"];
-
     /// Find product directories under `root`, accepting:
     ///
     /// * a product directory itself (contains `*.3cn` / `*.3th`);
@@ -175,7 +178,7 @@ mod fs {
                 .unwrap_or_default();
             return Ok(vec![(name, root.to_path_buf())]);
         }
-        let kids = child_named(root, &["Microsoft Kids", "MSKIDS"]).unwrap_or(root.to_path_buf());
+        let kids = child_named(root, &KIDS_DIR).unwrap_or(root.to_path_buf());
         let mut out = Vec::new();
         if let Some(p) = child_named(&kids, &PRODUCT_3DMM)
             && has_content(&p)

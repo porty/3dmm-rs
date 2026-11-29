@@ -23,6 +23,9 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "zip")]
+pub mod archive;
+pub mod memory;
 mod source;
 mod sources;
 mod thumbs;
@@ -32,6 +35,7 @@ use std::sync::{Arc, OnceLock};
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ChunkNumber, ChunkTag, Error, Result};
 
+pub use memory::OnceSource;
 pub use source::{ContentSource, MemorySource};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use source::{DirSource, find_product_dirs};
@@ -444,13 +448,57 @@ impl Library {
         let root = path.as_ref();
         let dirs = find_product_dirs(root)?;
         let direct = dirs.len() == 1 && dirs[0].1 == root;
-        let mut lib = Library::new();
-        let mut next_local = SID_UNREGISTERED_BASE;
-        for (name, dir) in dirs {
+        let products = dirs.into_iter().map(|(name, dir)| {
             let dir_name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let source: Box<dyn ContentSource> = Box::new(DirSource::new(dir));
+            (name, dir_name, source)
+        });
+        Self::assemble(products, direct, table)
+    }
+
+    /// Open a content tree held in memory: `(relative path, bytes)` pairs, for example the
+    /// files of a zip archive or of a folder picked in a browser. Product directories are
+    /// found as [`open_dir`](Self::open_dir) finds them (see [`memory::product_dirs`]),
+    /// with the [`SourceTable::builtin`] registrations overridden by a `products.tsv` at the
+    /// tree's top. Files are handed over to the library when first opened, so the bytes are
+    /// not held twice. Only content, thumbnail and application files are kept
+    /// ([`memory::is_content_file`]); movies and anything else are dropped.
+    pub fn from_files(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Self> {
+        let files: Vec<(String, Vec<u8>)> = files.into_iter().collect();
+        let mut table = SourceTable::builtin();
+        if let Some(text) = memory::top_manifest(&files) {
+            table = table.overridden_by(&SourceTable::parse_tsv(&text)?);
+        }
+        Self::from_files_with(files, &table)
+    }
+
+    /// [`from_files`](Self::from_files) with explicit registrations.
+    pub fn from_files_with(
+        files: impl IntoIterator<Item = (String, Vec<u8>)>,
+        table: &SourceTable,
+    ) -> Result<Self> {
+        let (groups, direct) = memory::group_products(files)?;
+        let products = groups.into_iter().map(|g| {
+            let source: Box<dyn ContentSource> = Box::new(g.source);
+            (g.name, g.dir_name, source)
+        });
+        Self::assemble(products, direct, table)
+    }
+
+    /// Give each product directory its sid (see [`open_dir_with`](Self::open_dir_with)):
+    /// `(product name, directory name, source)` in search order; `direct` when the tree
+    /// is a single product directory.
+    fn assemble(
+        products: impl IntoIterator<Item = (String, String, Box<dyn ContentSource>)>,
+        direct: bool,
+        table: &SourceTable,
+    ) -> Result<Self> {
+        let mut lib = Library::new();
+        let mut next_local = SID_UNREGISTERED_BASE;
+        for (name, dir_name, source) in products {
             let registered = table
                 .sid_of_dir(&dir_name)
                 .filter(|&sid| lib.product_index(sid, None).is_none());
@@ -468,7 +516,7 @@ impl Library {
                 Some(s) if registered.is_some() => s.long.clone(),
                 _ => name,
             };
-            lib.push_product(sid, name, dir_name, Box::new(DirSource::new(dir)))?;
+            lib.push_product(sid, name, dir_name, source)?;
         }
         Ok(lib)
     }
