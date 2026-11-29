@@ -50,7 +50,9 @@ jobs:
         run: >
           scripts/web-site.sh _site
           --content "$MM_CONTENT_DIR"
+          --content-license "$MM_CONTENT_LICENSE"
           --samples "$MM_MOVIES_DIR"
+          --samples-license "$MM_MOVIES_LICENSE"
           --soundfont "$RUNNER_TEMP/soundfont/GeneralUser-GS.sf2"
           --soundfont-license "$RUNNER_TEMP/soundfont-LICENSE.txt"
           --notes web/data-README.txt

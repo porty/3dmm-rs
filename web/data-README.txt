@@ -5,12 +5,12 @@ content/    The original 3D Movie Maker content files (*.3cn, *.3th), from
             3DMMForever (https://github.com/foone/3DMMForever), commit
             0dc9f73f0ef6ce94babb5fe359ab01f8fdd9fd6a, folder content-files/.
             3DMMForever continues Microsoft's open source release of 3D Movie Maker.
-            License: MIT (Copyright (c) Microsoft Corporation).
+            License: MIT (Copyright (c) Microsoft Corporation), content/LICENSE.txt.
 
 samples/    The 16 sample movies of the 3D Movie Maker CD (cd3/SAMPLES), from
             https://github.com/microsoft/Microsoft-3D-Movie-Maker, commit
             104b2653e68046c2f6373186169f281006db35b1.
-            License: MIT (Copyright (c) Microsoft Corporation).
+            License: MIT (Copyright (c) Microsoft Corporation), samples/LICENSE.txt.
 
 soundfont/  GeneralUser GS v2.0.3, a General MIDI SoundFont by S. Christian Collins,
             from https://github.com/mrbumpy409/GeneralUser-GS, commit

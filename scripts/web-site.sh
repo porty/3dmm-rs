@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Build the web apps and assemble the static site (GitHub Pages; any static host works).
 #
-# Usage: scripts/web-site.sh OUT [--content DIR] [--samples DIR] [--soundfont FILE]
+# Usage: scripts/web-site.sh OUT [--content DIR] [--content-license FILE]
+#                                [--samples DIR] [--samples-license FILE] [--soundfont FILE]
 #                                [--soundfont-license FILE] [--notes FILE]
 #                                [--apps "movie-player actor-viewer bkgd-viewer"] [--dev]
 #
 #   OUT/index.html            landing page (web/index.html)
 #   OUT/player/ ...           one folder per app (Rune's web build, our web/app.html)
 #   OUT/data/content/         --content: the content files (*.3cn, *.3th, *.chk) + files.tsv
+#                             (+ LICENSE.txt from --content-license)
 #   OUT/data/samples/         --samples: sample movies (*.3mm) + files.tsv
+#                             (+ LICENSE.txt from --samples-license)
 #   OUT/data/soundfont/       --soundfont: a General MIDI SoundFont + files.tsv
 #                             (+ LICENSE.txt from --soundfont-license)
 #   OUT/data/README.txt       --notes: where the data comes from
@@ -21,14 +24,16 @@
 # Cargo.lock, python3, and (optional) wasm-opt. See docs/web.md.
 set -euo pipefail
 
-usage="usage: scripts/web-site.sh OUT [--content DIR] [--samples DIR] [--soundfont FILE] [--soundfont-license FILE] [--notes FILE] [--apps LIST] [--dev]"
+usage="usage: scripts/web-site.sh OUT [--content DIR] [--content-license FILE] [--samples DIR] [--samples-license FILE] [--soundfont FILE] [--soundfont-license FILE] [--notes FILE] [--apps LIST] [--dev]"
 out=${1:?$usage}
 shift
-content= samples= soundfont= sf_license= notes= dev=
+content= samples= soundfont= sf_license= content_license= samples_license= notes= dev=
 apps="movie-player actor-viewer bkgd-viewer"
 while (($#)); do
     case "$1" in
         --content) content=${2:?}; shift 2 ;;
+        --content-license) content_license=${2:?}; shift 2 ;;
+        --samples-license) samples_license=${2:?}; shift 2 ;;
         --samples) samples=${2:?}; shift 2 ;;
         --soundfont) soundfont=${2:?}; shift 2 ;;
         --soundfont-license) sf_license=${2:?}; shift 2 ;;
@@ -128,6 +133,8 @@ PY
 [[ -n $samples ]] && data_set samples "$samples" '.*\.3mm'
 [[ -n $soundfont ]] && data_set soundfont "$soundfont" '.*\.sf[23]'
 [[ -n $sf_license ]] && cp "$sf_license" "$out/data/soundfont/LICENSE.txt"
+[[ -n $content_license ]] && cp "$content_license" "$out/data/content/LICENSE.txt"
+[[ -n $samples_license ]] && cp "$samples_license" "$out/data/samples/LICENSE.txt"
 [[ -n $notes ]] && mkdir -p "$out/data" && cp "$notes" "$out/data/README.txt"
 
 du -sh "$out"
