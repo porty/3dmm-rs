@@ -8,6 +8,7 @@ use mm_core::{ByteOrder, ByteReader, ChildId, ChunkNumber, ChunkTag, Error, Resu
 
 use crate::codec;
 use crate::group::{Group, List};
+use crate::warning::Warning;
 
 /// Size of the file header (`CFP`).
 pub const HEADER_SIZE: usize = 128;
@@ -21,6 +22,8 @@ pub const CRPSM_SIZE: usize = 20;
 pub const KID_SIZE: usize = 12;
 /// Largest name blob Kauai accepts (`kcbMaxDataStn`).
 pub const MAX_NAME_BYTES: usize = 2 + (255 + 2) * 2;
+/// Longest pre-version-3 (zero-terminated) name Kauai keeps (`size(SZS) - 1`).
+pub const MAX_OLD_NAME_BYTES: usize = 255;
 /// Version written by the last Kauai (`kcvnCur`).
 pub const VERSION_CUR: i16 = 5;
 /// Oldest reader version able to read current files (`kcvnBack`).
@@ -155,6 +158,41 @@ pub struct Chunk {
     pub kids: Vec<Kid>,
 }
 
+/// Resource limits for [`ChunkyFile::from_bytes_with_limits`].
+///
+/// The index of a well-formed file can only describe as many chunks and child references as
+/// fit in it, so memory use is proportional to the file; these caps bound it further for
+/// untrusted input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParseLimits {
+    /// Most chunks (index entries) accepted.
+    pub max_chunks: usize,
+    /// Most child references accepted, summed over all chunks.
+    pub max_total_kids: usize,
+}
+
+impl Default for ParseLimits {
+    /// 1 Mi chunks and 4 Mi child references (the largest 3DMM file, `tmpls.3cn`, has about
+    /// 17 000 chunks).
+    fn default() -> Self {
+        Self {
+            max_chunks: 1 << 20,
+            max_total_kids: 1 << 22,
+        }
+    }
+}
+
+impl ParseLimits {
+    /// No caps beyond what the file's size implies.
+    pub fn unlimited() -> Self {
+        Self {
+            max_chunks: usize::MAX,
+            max_total_kids: usize::MAX,
+        }
+    }
+}
+
 /// A parsed chunky file.
 #[derive(Debug, Clone)]
 pub struct ChunkyFile {
@@ -164,7 +202,9 @@ pub struct ChunkyFile {
     lookup: HashMap<ChunkId, usize>,
     parents: Vec<Vec<(usize, ChildId)>>,
     free_map: Vec<(u32, u32)>,
-    warnings: Vec<String>,
+    warnings: Vec<Warning>,
+    /// Offset of each index entry in the index group's data area.
+    index_bv: Vec<usize>,
 }
 
 trait InsertFirst {
@@ -265,6 +305,11 @@ impl ChunkyFile {
     /// entries) are errors. Graph-level inconsistencies that Kauai would also
     /// reject (see [`ChunkyFile::validate`]) are reported as warnings.
     pub fn from_bytes(data: impl Into<Vec<u8>>) -> Result<Self> {
+        Self::from_bytes_with_limits(data, &ParseLimits::default())
+    }
+
+    /// [`ChunkyFile::from_bytes`] with explicit resource limits.
+    pub fn from_bytes_with_limits(data: impl Into<Vec<u8>>, limits: &ParseLimits) -> Result<Self> {
         let data = data.into();
         let (mut header, _) = parse_header(&data)?;
         let ix_start = header.index_offset as usize;
@@ -280,12 +325,22 @@ impl ChunkyFile {
             n => return Err(bad(format!("chunky index: unsupported entry size {n}"))),
         };
         let order = gg.order;
+        if gg.len() > limits.max_chunks {
+            return Err(Error::too_large(format!(
+                "chunky index: {} chunks exceed the limit of {}",
+                gg.len(),
+                limits.max_chunks
+            )));
+        }
+        let mut kids_left = limits.max_total_kids;
         let mut warnings = Vec::new();
         let mut chunks = Vec::with_capacity(gg.len());
+        let mut index_bv = Vec::with_capacity(gg.len());
         for i in 0..gg.len() {
             let e = gg
                 .get(i)
                 .ok_or_else(|| bad(format!("chunky index: entry {i} is free")))?;
+            index_bv.push(gg.location(i).map_or(0, |(bv, _)| bv));
             let mut r = ByteReader::new(e.fixed, order);
             let tag = ChunkTag(r.u32()?);
             let number = ChunkNumber(r.u32()?);
@@ -319,6 +374,12 @@ impl ChunkyFile {
                 .checked_mul(KID_SIZE)
                 .filter(|&n| n <= e.var.len())
                 .ok_or_else(|| bad(format!("chunky index: entry {i} claims {ckid} kids")))?;
+            kids_left = kids_left.checked_sub(ckid).ok_or_else(|| {
+                Error::too_large(format!(
+                    "chunky index: more than {} child references",
+                    limits.max_total_kids
+                ))
+            })?;
             let name_bytes = &e.var[kid_bytes..];
             if name_bytes.len() > MAX_NAME_BYTES {
                 return Err(bad(format!("chunky index: entry {i} name too long")));
@@ -335,14 +396,18 @@ impl ChunkyFile {
                 });
             }
             flags &= !(ChunkFlags::ON_EXTRA | ChunkFlags::MARK_T);
+            let id = ChunkId { tag, number };
             if ref_count == 0 && flags & ChunkFlags::LONER == 0 {
                 if header.index_format == IndexFormat::Small {
-                    warnings.push(format!("{tag}/{number}: parentless chunk not marked loner"));
+                    warnings.push(Warning::ParentlessNotLoner(id));
                 }
                 flags |= ChunkFlags::LONER;
             }
-            let id = ChunkId { tag, number };
             let name = if name_bytes.is_empty() {
+                None
+            } else if old_names && name_bytes.len() > MAX_OLD_NAME_BYTES {
+                // CFL::_FReadIndex: "just nuke the name"
+                warnings.push(Warning::OldNameTooLong(id));
                 None
             } else if old_names {
                 let end = name_bytes
@@ -354,11 +419,14 @@ impl ChunkyFile {
                 match stn::decode_stn(name_bytes) {
                     Ok((s, n)) if n == name_bytes.len() => Some(s.text),
                     Ok(_) => {
-                        warnings.push(format!("{id}: trailing bytes after name; name dropped"));
+                        warnings.push(Warning::NameTrailingBytes(id));
                         None
                     }
                     Err(err) => {
-                        warnings.push(format!("{id}: bad name ({err}); name dropped"));
+                        warnings.push(Warning::BadName {
+                            id,
+                            reason: err.to_string(),
+                        });
                         None
                     }
                 }
@@ -367,9 +435,9 @@ impl ChunkyFile {
             if size > 0 {
                 let end = offset as u64 + size as u64;
                 if end > data.len() as u64 {
-                    warnings.push(format!("{id}: data extends past end of file"));
+                    warnings.push(Warning::DataPastEnd(id));
                 } else if (offset as usize) < HEADER_SIZE || end > header.index_offset as u64 {
-                    warnings.push(format!("{id}: data lies outside the chunk heap"));
+                    warnings.push(Warning::DataOutsideHeap(id));
                 }
             }
             chunks.push(Chunk {
@@ -383,12 +451,37 @@ impl ChunkyFile {
             });
         }
 
+        // Overlapping data (never written by Kauai) would let a small file
+        // expand into far more output when every chunk is extracted.
+        let mut spans: Vec<(u32, u32, usize)> = chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.size > 0)
+            .map(|(i, c)| (c.offset, c.size, i))
+            .collect();
+        spans.sort_unstable();
+        let mut reach: Option<(u64, usize)> = None;
+        for &(off, size, i) in &spans {
+            if let Some((end, j)) = reach
+                && (off as u64) < end
+            {
+                warnings.push(Warning::DataOverlap {
+                    id: chunks[i].id,
+                    other: chunks[j].id,
+                });
+            }
+            let e = off as u64 + size as u64;
+            if reach.is_none_or(|(end, _)| e > end) {
+                reach = Some((e, i));
+            }
+        }
+
         let mut lookup = HashMap::with_capacity(chunks.len());
         for (i, c) in chunks.iter().enumerate() {
             // Keep the first of any duplicates (Kauai's binary search would
             // find an arbitrary one; first is at least deterministic).
             if lookup.try_insert_first(c.id, i) {
-                warnings.push(format!("{}: duplicate index entry", c.id));
+                warnings.push(Warning::DuplicateEntry(c.id));
             }
         }
         let mut parents = vec![Vec::new(); chunks.len()];
@@ -396,7 +489,10 @@ impl ChunkyFile {
             for k in &c.kids {
                 match lookup.get(&k.id) {
                     Some(&ci) => parents[ci].push((pi, k.chid)),
-                    None => warnings.push(format!("{}: child {} does not exist", c.id, k.id)),
+                    None => warnings.push(Warning::MissingChild {
+                        parent: c.id,
+                        child: k.id,
+                    }),
                 }
             }
         }
@@ -416,7 +512,7 @@ impl ChunkyFile {
                     }
                 }
             } else {
-                warnings.push("free map is unreadable (ignored)".into());
+                warnings.push(Warning::FreeMapUnreadable);
             }
         }
 
@@ -428,7 +524,16 @@ impl ChunkyFile {
             parents,
             free_map,
             warnings,
+            index_bv,
         })
+    }
+
+    /// Where index entry `i` (the chunk at `chunks()[i]`) is stored in the index group's data
+    /// area. Kauai lays the area out in insertion order, so this preserves the order in which
+    /// the chunks were created; [`crate::ChunkyWriter::from_file`] uses it to reproduce the
+    /// original layout.
+    pub fn index_entry_offset(&self, i: usize) -> Option<usize> {
+        self.index_bv.get(i).copied()
     }
 
     /// The file header.
@@ -457,7 +562,7 @@ impl ChunkyFile {
     }
 
     /// Non-fatal problems found while parsing.
-    pub fn warnings(&self) -> &[String] {
+    pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
 
@@ -556,12 +661,12 @@ impl ChunkyFile {
 
     /// Check the chunk graph the way Kauai's `CFL::_TValidIndex` (and the
     /// debug `AssertValid`) would. Returns a list of problems; empty when
-    /// the file is consistent.
-    pub fn validate(&self) -> Vec<String> {
+    /// the file is consistent. Includes the parse [`ChunkyFile::warnings`].
+    pub fn validate(&self) -> Vec<Warning> {
         let mut issues = self.warnings.clone();
         for w in self.chunks.windows(2) {
             if w[0].id >= w[1].id {
-                issues.push(format!("index not sorted at {} / {}", w[0].id, w[1].id));
+                issues.push(Warning::IndexNotSorted(w[0].id, w[1].id));
             }
         }
         let mut total_refs = 0u64;
@@ -570,28 +675,28 @@ impl ChunkyFile {
             total_refs += c.ref_count as u64;
             total_kids += c.kids.len() as u64;
             if self.parents[i].len() as u64 != c.ref_count as u64 {
-                issues.push(format!(
-                    "{}: stored parent count {} but {} references found",
-                    c.id,
-                    c.ref_count,
-                    self.parents[i].len()
-                ));
+                issues.push(Warning::RefCountMismatch {
+                    id: c.id,
+                    stored: c.ref_count,
+                    found: self.parents[i].len(),
+                });
             }
             for w in c.kids.windows(2) {
                 let key = |k: &Kid| (k.chid, k.id);
                 if key(&w[0]) >= key(&w[1]) {
-                    issues.push(format!("{}: children not sorted/unique", c.id));
+                    issues.push(Warning::KidsNotSorted(c.id));
                     break;
                 }
             }
         }
         if total_refs != total_kids {
-            issues.push(format!(
-                "total parent counts {total_refs} != total child references {total_kids}"
-            ));
+            issues.push(Warning::TotalRefMismatch {
+                refs: total_refs,
+                kids: total_kids,
+            });
         }
         if let Some(c) = self.find_cycle() {
-            issues.push(format!("chunk graph has a cycle through {c}"));
+            issues.push(Warning::Cycle(c));
         }
         issues
     }

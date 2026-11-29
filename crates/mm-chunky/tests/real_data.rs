@@ -34,6 +34,19 @@ fn files() -> Vec<PathBuf> {
     out
 }
 
+/// File offsets of the padding bytes after each index entry.
+fn index_padding(f: &ChunkyFile) -> std::collections::HashSet<usize> {
+    let h = f.header();
+    let ix = &f.bytes()[h.index_offset as usize..(h.index_offset + h.index_size) as usize];
+    let gg = mm_chunky::group::Group::parse_gg(ix).unwrap();
+    let base = h.index_offset as usize + 20;
+    (0..gg.len())
+        .filter_map(|i| gg.location(i))
+        .filter(|&(_, cb)| cb > 0)
+        .flat_map(|(bv, cb)| (base + bv + cb)..(base + (bv + cb).next_multiple_of(4)))
+        .collect()
+}
+
 #[test]
 fn real_files_parse_decompress_and_roundtrip() {
     let files = files();
@@ -42,6 +55,7 @@ fn real_files_parse_decompress_and_roundtrip() {
         return;
     }
     let (mut nchunks, mut npacked, mut same_kcdc, mut same_kcd2) = (0usize, 0usize, 0usize, 0usize);
+    let (mut identical, mut near_identical) = (0usize, 0usize);
     let reencode = std::env::var_os("MM_REENCODE").is_some();
     for path in &files {
         let f = ChunkyFile::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
@@ -89,6 +103,23 @@ fn real_files_parse_decompress_and_roundtrip() {
         }
         // round trip
         let bytes = ChunkyWriter::from_file(&f).unwrap().finish().unwrap();
+        let orig = std::fs::read(path).unwrap();
+        if bytes == orig {
+            identical += 1;
+        } else if f.free_map().is_empty() && bytes.len() == orig.len() {
+            // Without a free map Kauai's layout is reproduced exactly, except for
+            // the version (older files) and the index's padding bytes, which
+            // Kauai leaves uninitialized.
+            let pad = index_padding(&f);
+            for (i, (a, b)) in orig.iter().zip(&bytes).enumerate() {
+                assert!(
+                    a == b || (8..10).contains(&i) || pad.contains(&i),
+                    "{}: byte {i:#x} differs outside padding",
+                    path.display()
+                );
+            }
+            near_identical += 1;
+        }
         let g = ChunkyFile::from_bytes(bytes).unwrap();
         assert_eq!(f.len(), g.len(), "{}", path.display());
         for (a, b) in f.chunks().iter().zip(g.chunks()) {
@@ -109,5 +140,8 @@ fn real_files_parse_decompress_and_roundtrip() {
     eprintln!(
         "{} files, {nchunks} chunks, {npacked} packed; byte-identical re-encodes: KCDC {same_kcdc}, KCD2 {same_kcd2}",
         files.len()
+    );
+    eprintln!(
+        "rewritten files: {identical} byte-identical, {near_identical} identical but for index padding/version"
     );
 }

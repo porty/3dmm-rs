@@ -19,8 +19,10 @@ pub mod codec;
 pub mod file;
 pub mod forest;
 pub mod group;
+pub mod warning;
 pub mod writer;
 
 pub use codec::Format;
-pub use file::{Chunk, ChunkFlags, ChunkId, ChunkyFile, Header, IndexFormat, Kid};
+pub use file::{Chunk, ChunkFlags, ChunkId, ChunkyFile, Header, IndexFormat, Kid, ParseLimits};
+pub use warning::Warning;
 pub use writer::{ChunkData, ChunkyWriter};

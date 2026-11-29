@@ -3,7 +3,7 @@
 use mm_chunky::codec::{self, Format};
 use mm_chunky::forest;
 use mm_chunky::group::{AnyGroup, GroupKind};
-use mm_chunky::{ChunkData, ChunkyFile, ChunkyWriter, IndexFormat};
+use mm_chunky::{ChunkData, ChunkId, ChunkyFile, ChunkyWriter, IndexFormat, ParseLimits, Warning};
 use mm_core::{ByteOrder, ChildId, ChunkTag};
 use proptest::prelude::*;
 
@@ -173,6 +173,10 @@ proptest! {
 /// Build a version-2 file by hand: big index with four flag bytes instead
 /// of `grfcrp` and raw (pre-STN) chunk names.
 fn old_v2_file() -> Vec<u8> {
+    old_v2_file_named(b"Old name")
+}
+
+fn old_v2_file_named(name: &[u8]) -> Vec<u8> {
     use mm_core::ByteWriter;
     let order = ByteOrder::Little;
     let packed = codec::compress(Format::Kcdc, &[9u8; 500]).unwrap();
@@ -192,7 +196,7 @@ fn old_v2_file() -> Vec<u8> {
         .i32(0)
         .bytes(&[0, 1, 0, 0]);
     let mut va = ByteWriter::new(order);
-    va.u32(SCEN.0).u32(2).u32(7).bytes(b"Old name");
+    va.u32(SCEN.0).u32(2).u32(7).bytes(name);
     let mut fb = ByteWriter::new(order);
     fb.u32(SCEN.0)
         .u32(2)
@@ -240,4 +244,76 @@ fn reads_pre_v4_layout() {
     let g = ChunkyFile::from_bytes(ChunkyWriter::from_file(&f).unwrap().finish().unwrap()).unwrap();
     assert_eq!(g.header().version, 5);
     assert_eq!(g.get(MVIE, 1).unwrap().name.as_deref(), Some("Old name"));
+}
+
+#[test]
+fn pre_v3_names_of_256_bytes_are_dropped() {
+    let f = ChunkyFile::from_bytes(old_v2_file_named(&[b'n'; 255])).unwrap();
+    assert_eq!(
+        f.get(MVIE, 1).unwrap().name.as_deref().map(str::len),
+        Some(255)
+    );
+    assert!(f.warnings().is_empty());
+    let f = ChunkyFile::from_bytes(old_v2_file_named(&[b'n'; 256])).unwrap();
+    assert_eq!(f.get(MVIE, 1).unwrap().name, None);
+    let id = ChunkId::new(MVIE, 1);
+    assert_eq!(f.warnings(), &[Warning::OldNameTooLong(id)]);
+    assert_eq!(
+        f.warnings()[0].to_string(),
+        "MVIE/0x00000001: old-style name too long; name dropped"
+    );
+}
+
+#[test]
+fn oversized_chunks_need_the_big_index_opt_in() {
+    let mut w = ChunkyWriter::new(ChunkTag::new(b"TEST"));
+    w.add(MVIE, 0, ChunkData::Raw(vec![0; 0x0100_0000]))
+        .unwrap();
+    let e = w.finish().unwrap_err();
+    assert!(e.to_string().contains("big index"), "{e}");
+    w.set_index_format(Some(IndexFormat::Big));
+    assert!(w.finish().is_err(), "explicit big index is not an opt-in");
+    w.set_big_index_fallback(true);
+    let f = ChunkyFile::from_bytes(w.finish().unwrap()).unwrap();
+    assert_eq!(f.header().index_format, IndexFormat::Big);
+    w.set_index_format(None);
+    let f = ChunkyFile::from_bytes(w.finish().unwrap()).unwrap();
+    assert_eq!(f.header().index_format, IndexFormat::Big);
+    w.set_index_format(Some(IndexFormat::Small));
+    assert!(w.finish().is_err());
+}
+
+#[test]
+fn kid_budget_is_enforced() {
+    let b = fixture(ByteOrder::Little, None);
+    let mut l = ParseLimits::default();
+    assert!(ChunkyFile::from_bytes_with_limits(b.clone(), &l).is_ok());
+    l.max_total_kids = 4;
+    assert!(ChunkyFile::from_bytes_with_limits(b.clone(), &l).is_err());
+    l = ParseLimits::default();
+    l.max_chunks = 4;
+    assert!(ChunkyFile::from_bytes_with_limits(b, &l).is_err());
+}
+
+#[test]
+fn overlapping_chunk_data_is_reported() {
+    let mut w = ChunkyWriter::new(ChunkTag::new(b"TEST"));
+    w.add(MVIE, 0, ChunkData::Raw(b"aaaa".to_vec())).unwrap();
+    w.add(MVIE, 1, ChunkData::Raw(b"bbbb".to_vec())).unwrap();
+    let mut b = w.finish().unwrap();
+    let f = ChunkyFile::from_bytes(b.clone()).unwrap();
+    assert!(f.warnings().is_empty());
+    // point chunk 1 at chunk 0's data
+    let fp0 = f.chunks()[0].offset;
+    let at = f.header().index_offset as usize + 20 + f.index_entry_offset(1).unwrap() + 8;
+    b[at..at + 4].copy_from_slice(&fp0.to_le_bytes());
+    let f = ChunkyFile::from_bytes(b).unwrap();
+    assert_eq!(&*f.data_of(MVIE, 1).unwrap(), b"aaaa");
+    assert!(
+        f.warnings()
+            .iter()
+            .any(|w| matches!(w, Warning::DataOverlap { .. })),
+        "{:?}",
+        f.warnings()
+    );
 }
