@@ -2,10 +2,68 @@
 //!
 //! - [`CpalOut`] (feature `cpal`): the default output device through `cpal`
 //!   (WASAPI, CoreAudio, ALSA, WebAudio). Its callback runs [`Renderer::fill`], which
-//!   never blocks.
+//!   never blocks or allocates. When the device goes away it reports itself
+//!   [`lost`](CpalOut::lost); the caller reopens one, retrying with a [`Backoff`].
 //! - [`CaptureOut`]: a virtual device pumped by the caller's clock, keeping what it
 //!   produced, for checking real-time playback without a sound card
 //!   (`movie-player --audio-capture FILE`).
+
+/// When to try again to open an output after a failure: after 0.5 s, then twice as
+/// long each time, up to 30 s. Times are the caller's clock, in seconds.
+#[derive(Debug, Clone, Default)]
+pub struct Backoff {
+    /// Next try (`None`: now).
+    next: Option<f64>,
+    delay: f64,
+}
+
+impl Backoff {
+    pub const FIRST_S: f64 = 0.5;
+    pub const MAX_S: f64 = 30.0;
+
+    /// Whether to try at `now`.
+    pub fn due(&self, now: f64) -> bool {
+        self.next.is_none_or(|t| now >= t)
+    }
+
+    /// A try at `now` failed.
+    pub fn failed(&mut self, now: f64) {
+        self.delay = if self.delay == 0.0 {
+            Self::FIRST_S
+        } else {
+            (self.delay * 2.0).min(Self::MAX_S)
+        };
+        self.next = Some(now + self.delay);
+    }
+
+    /// Seconds until the next try.
+    pub fn delay(&self) -> f64 {
+        self.delay
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Backoff;
+
+    #[test]
+    fn backoff_doubles_up_to_the_cap() {
+        let mut b = Backoff::default();
+        assert!(b.due(0.0));
+        b.failed(0.0);
+        assert!(!b.due(0.4) && b.due(0.5));
+        let mut t = 0.5;
+        let mut delays = Vec::new();
+        for _ in 0..10 {
+            b.failed(t);
+            delays.push(b.delay());
+            t += b.delay();
+            assert!(b.due(t) && !b.due(t - 0.01));
+        }
+        assert_eq!(&delays[..4], &[1.0, 2.0, 4.0, 8.0]);
+        assert_eq!(delays[9], Backoff::MAX_S);
+    }
+}
 
 /// A running audio output.
 pub trait AudioOut {
@@ -22,6 +80,7 @@ pub use self::cpal_out::CpalOut;
 
 #[cfg(feature = "cpal")]
 mod cpal_out {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -35,45 +94,99 @@ mod cpal_out {
         _stream: cpal::Stream,
         rate: u32,
         description: String,
+        /// The device it plays on, if the backend names it.
+        device: Option<cpal::DeviceId>,
         error: Arc<Mutex<Option<String>>>,
+        /// The stream stopped for good (device unplugged, server gone): reopen.
+        lost: Arc<AtomicBool>,
     }
 
+    /// Frames of the conversion buffer for non-`f32` devices (larger callbacks are
+    /// converted in pieces).
+    const SCRATCH_FRAMES: usize = 16384;
+
+    /// The callback's latency: until playback, plus half the buffer.
+    fn latency_ms(info: &OutputCallbackInfo, samples: usize, channels: usize, rate: f64) -> f64 {
+        let ts = info.timestamp();
+        let lat = ts.playback.duration_since(ts.callback).as_secs_f64() * 1000.0;
+        lat + samples as f64 / channels as f64 * 1000.0 / rate / 2.0
+    }
+
+    fn on_error(
+        error: Arc<Mutex<Option<String>>>,
+        lost: Arc<AtomicBool>,
+    ) -> impl FnMut(cpal::Error) {
+        move |e: cpal::Error| {
+            use cpal::ErrorKind as K;
+            let fatal = matches!(
+                e.kind(),
+                K::DeviceNotAvailable
+                    | K::HostUnavailable
+                    | K::StreamInvalidated
+                    | K::BackendError
+                    | K::Other
+            );
+            if fatal {
+                lost.store(true, Ordering::Release);
+                if let Ok(mut g) = error.try_lock() {
+                    *g = Some(e.to_string());
+                }
+            }
+        }
+    }
+
+    /// An `f32` device: rendered straight into its buffer.
+    fn build_f32(
+        device: &cpal::Device,
+        config: StreamConfig,
+        mut r: Renderer,
+        error: Arc<Mutex<Option<String>>>,
+        lost: Arc<AtomicBool>,
+    ) -> Result<cpal::Stream, String> {
+        let channels = usize::from(config.channels);
+        let rate = f64::from(config.sample_rate);
+        device
+            .build_output_stream(
+                config,
+                move |data: &mut [f32], info: &OutputCallbackInfo| {
+                    r.set_latency_ms(latency_ms(info, data.len(), channels, rate));
+                    r.fill(data, channels);
+                },
+                on_error(error, lost),
+                None,
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    /// Another sample format: rendered into a buffer allocated here, never in the
+    /// callback, and converted (larger callbacks in pieces).
     fn build<T>(
         device: &cpal::Device,
         config: StreamConfig,
         mut r: Renderer,
         error: Arc<Mutex<Option<String>>>,
+        lost: Arc<AtomicBool>,
     ) -> Result<cpal::Stream, String>
     where
         T: SizedSample + FromSample<f32>,
     {
         let channels = usize::from(config.channels);
         let rate = f64::from(config.sample_rate);
-        // Grown once to the largest callback size seen (allocation only then).
-        let mut scratch: Vec<f32> = Vec::with_capacity(16384);
+        let mut scratch: Vec<f32> = vec![0.0; SCRATCH_FRAMES * channels];
         device
             .build_output_stream(
                 config,
                 move |data: &mut [T], info: &OutputCallbackInfo| {
-                    let ts = info.timestamp();
-                    let lat = ts.playback.duration_since(ts.callback).as_secs_f64() * 1000.0;
-                    r.set_latency_ms(
-                        lat + data.len() as f64 / channels as f64 * 1000.0 / rate / 2.0,
-                    );
-                    if scratch.len() < data.len() {
-                        scratch.resize(data.len(), 0.0);
-                    }
-                    let s = &mut scratch[..data.len()];
-                    r.fill(s, channels);
-                    for (d, &v) in data.iter_mut().zip(s.iter()) {
-                        *d = T::from_sample(v);
+                    r.set_latency_ms(latency_ms(info, data.len(), channels, rate));
+                    for d in data.chunks_mut(scratch.len()) {
+                        let s = &mut scratch[..d.len()];
+                        r.fill(s, channels);
+                        for (d, &v) in d.iter_mut().zip(s.iter()) {
+                            *d = T::from_sample(v);
+                        }
                     }
                 },
-                move |e| {
-                    if let Ok(mut g) = error.lock() {
-                        *g = Some(e.to_string());
-                    }
-                },
+                on_error(error, lost),
                 None,
             )
             .map_err(|e| e.to_string())
@@ -104,14 +217,15 @@ mod cpal_out {
             );
             let (c, r) = channel_pair(rate);
             let error = Arc::new(Mutex::new(None));
-            let e = error.clone();
+            let lost = Arc::new(AtomicBool::new(false));
+            let (e, l) = (error.clone(), lost.clone());
             let stream = match format {
-                SampleFormat::F32 => build::<f32>(&device, config, r, e),
-                SampleFormat::I16 => build::<i16>(&device, config, r, e),
-                SampleFormat::U16 => build::<u16>(&device, config, r, e),
-                SampleFormat::I32 => build::<i32>(&device, config, r, e),
-                SampleFormat::F64 => build::<f64>(&device, config, r, e),
-                SampleFormat::U8 => build::<u8>(&device, config, r, e),
+                SampleFormat::F32 => build_f32(&device, config, r, e, l),
+                SampleFormat::I16 => build::<i16>(&device, config, r, e, l),
+                SampleFormat::U16 => build::<u16>(&device, config, r, e, l),
+                SampleFormat::I32 => build::<i32>(&device, config, r, e, l),
+                SampleFormat::F64 => build::<f64>(&device, config, r, e, l),
+                SampleFormat::U8 => build::<u8>(&device, config, r, e, l),
                 f => Err(format!("unsupported sample format {f}")),
             }?;
             stream.play().map_err(|e| e.to_string())?;
@@ -120,10 +234,31 @@ mod cpal_out {
                     _stream: stream,
                     rate,
                     description,
+                    device: device.id().ok(),
                     error,
+                    lost,
                 },
                 c,
             ))
+        }
+
+        /// Whether the stream stopped for good (the device went away): drop this output
+        /// and [`open`](Self::open) another (see [`super::Backoff`]).
+        pub fn lost(&self) -> bool {
+            self.lost.load(Ordering::Acquire)
+        }
+
+        /// Whether the system's default output is now another device (the stream stays
+        /// on the old one; reopen to follow). Asks the audio host: call it now and then,
+        /// not every frame.
+        pub fn default_changed(&self) -> bool {
+            let Some(mine) = &self.device else {
+                return false;
+            };
+            cpal::default_host()
+                .default_output_device()
+                .and_then(|d| d.id().ok())
+                .is_some_and(|d| &d != mine)
         }
     }
 
@@ -144,11 +279,13 @@ pub use self::capture::CaptureOut;
 
 mod capture {
     use super::AudioOut;
-    use crate::realtime::{Controller, Renderer, channel_pair};
+    use crate::realtime::{Controller, Renderer, channel_pair_manual};
 
     /// A virtual device driven by the caller's clock: [`pump`](Self::pump) renders up to
-    /// a time, as a device would have consumed it. With the UI's (possibly virtual)
-    /// clock this records exactly what the player would have played.
+    /// a time, as a device would have consumed it, each period time-stamped with its own
+    /// time on that clock. With the UI's (possibly virtual) clock this records exactly
+    /// what the player would have played. Pump before updating the controller: the
+    /// periods up to now were played before the UI tick that happens now.
     pub struct CaptureOut {
         rate: u32,
         renderer: Renderer,
@@ -164,7 +301,7 @@ mod capture {
     impl CaptureOut {
         /// A stereo capture at `rate` Hz.
         pub fn open(rate: u32) -> (CaptureOut, Controller) {
-            let (c, renderer) = channel_pair(rate);
+            let (c, renderer) = channel_pair_manual(rate);
             (
                 CaptureOut {
                     rate,
@@ -181,10 +318,14 @@ mod capture {
         pub fn pump(&mut self, seconds: f64) {
             let due = (seconds.max(0.0) * f64::from(self.rate)) as u64;
             while self.frames + PERIOD as u64 <= due {
+                self.renderer
+                    .set_clock(self.frames as f64 / f64::from(self.rate));
                 self.renderer.fill(&mut self.buf, 2);
                 self.pending.extend_from_slice(&self.buf);
                 self.frames += PERIOD as u64;
             }
+            // Commands sent from now on are stamped with now.
+            self.renderer.set_clock(seconds.max(0.0));
         }
 
         /// Frames rendered so far.

@@ -122,27 +122,45 @@ A release bundle could ship GeneralUser GS or FluidR3_GM next to the executable
 ## Real-time playback
 
 `mm_audio::realtime` splits playback in two: a `Controller` on the UI thread and a
-`Renderer` in the audio callback, joined by an `mpsc` channel (`try_recv` in the callback)
-and atomics for the position, volume, mute and latency. A replaced mixer is sent back to
-the UI thread to be freed. The callback never locks or waits; it allocates only when a
-MIDI stream starts (a small catch-up list).
+`Renderer` in the audio callback, joined by two preallocated lock-free rings (`rtrb`:
+commands one way, objects to free the other) and atomics for the position, volume, mute,
+latency and drift correction. The callback never locks, waits, allocates or frees
+(`tests/realtime_alloc.rs` checks it with a counting allocator across a mixer swap, a
+seek, a speed change and MIDI stream changes): a replaced mixer, or the MIDI synthesizer
+a seek replaced, goes back to the UI thread to be freed, and the UI thread makes the
+spare synthesizer the next seek will switch to. If the return ring is full, the commands
+that would add to it wait for a later callback.
 
 - **Clock.** The UI's movie clock is the master. Every tick the player calls
-  `Controller::update(position, playing, speed)`; commands go out only on a change, or
-  when the audio is more than 150 ms (+ latency) away from the picture (a seek, a skipped
-  click pause, or clock drift between the sound card and the system clock), and then the
-  audio jumps there. What is rendered is heard after the output latency (cpal's callback
-  and playback timestamps), so the renderer starts that much ahead.
+  `Controller::update(position, playing, speed)`. Navigation (scrubber, frame steps,
+  scene jumps, rewind, ending a click pause) calls `Controller::seek()` first, so the
+  new position is sent however close it is. Otherwise commands go out only on a change,
+  or when the audio is more than 150 ms (+ latency) away from the picture, and then the
+  audio jumps there. Commands are time-stamped (the system's monotonic clock; a capture's
+  own clock): the renderer applies one at its next callback advanced by the time that
+  passed since, and leads by the output latency (cpal's callback and playback
+  timestamps), so what is heard lines up with what is shown. On `wasm32-unknown-unknown`
+  there is no clock in `std`; commands are then applied as they arrive.
+- **Drift.** The controller compares the last callback's time-stamped position with the
+  picture (smoothed over UI ticks). A steady difference of more than 4 ms (the sound
+  card's clock against the system's) is corrected by reading the mix up to 0.5 % faster
+  or slower until it is gone, not by a jump.
 - **Speed.** At ½×, 2× and 4× the mix is read at `speed` frames per output frame (linear
   interpolation): the sound stays in sync with the picture and plays slower or faster,
   pitch included, like a tape. The mute button (M) silences it. At 1× the output is the
-  mixer's, sample for sample.
+  mixer's, sample for sample (back on whole frames once a drift correction ends).
 - **Pause** outputs silence and keeps the position; **seek** and frame steps move it.
 - **Volume** (slider) and **mute** ramp over one callback.
 - "Wait for sound" pauses come from the timing model, which uses the sounds' true lengths
   (header lengths, which agree with the decoded ones).
 - `AudioOut` backends: `CpalOut` (feature `cpal`: WASAPI, CoreAudio, ALSA/PulseAudio,
   WebAudio on wasm) and `CaptureOut`, a virtual device pumped by the caller's clock.
+  `CpalOut` renders straight into `f32` device buffers and converts other formats
+  through a buffer allocated when the stream is built. When the device goes away
+  (`CpalOut::lost`) or the default output changes (`default_changed`, checked every 2 s),
+  the player drops the stream and opens the default device again, retrying after
+  0.5 s, 1 s, 2 s … up to 30 s (`output::Backoff`); the movie's mixer is remade at the new
+  device's rate and the sound resumes at the current position.
   `movie-player --audio-capture OUT.wav` uses the latter: it records exactly what the
   player would play, also in headless runs, whose clock is virtual.
 
@@ -150,7 +168,9 @@ MIDI stream starts (a small catch-up list).
 
 - `cargo test -p mm-audio`: decoders (unit tests, proptest on malformed WAVE and MIDS),
   MIDI arbitration, the fade steps, the real-time path against the offline mix (odd
-  callback sizes, mono and 4-channel devices, pause, seek, 2×, mute), and a golden hash
+  callback sizes, mono and 4-channel devices, pause, seek, small seeks while playing,
+  time-stamp compensation, drift slewing, 2×, mute), MIDI after a seek independent of
+  what was rendered before, an allocation-free callback, and a golden hash
   of the mix of synthetic cues (two rates, overlap, offset, loop, volume, saturation,
   fade) plus "any range renders the same".
 - With `MM_CONTENT_DIR` and `MM_MOVIES_DIR` (and optionally `MM_SOUNDFONT`),
