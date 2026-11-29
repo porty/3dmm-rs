@@ -15,7 +15,7 @@
 
 use mm_bkgd::View;
 use mm_core::{Error, Result};
-use mm_image::{IndexedImage, Palette, Zbmp};
+use mm_image::{IndexedImage, Palette, RgbaImage, Zbmp};
 use mm_math::{Mat34, Vec3};
 
 use crate::camera::Camera;
@@ -41,6 +41,12 @@ pub struct Backdrop {
     pub image: IndexedImage,
     /// `ZBMP` words (`image` sized; may be empty = everything far).
     pub depth: Zbmp,
+    /// Truecolor targets: the picture already resampled (e.g. upscaled with
+    /// [`mm_image::scale`]) to any size, used for colour instead of `image` (sampled
+    /// nearest, so at the target's size, or a whole fraction of it, pixel for pixel).
+    /// Coverage and depth still come from `image` and `depth`, nearest, so actors are
+    /// hidden by the scenery exactly as at the original size.
+    pub color: Option<std::sync::Arc<RgbaImage>>,
 }
 
 impl Backdrop {
@@ -49,6 +55,29 @@ impl Backdrop {
         Backdrop {
             image: view.indexed(),
             depth: view.depth.clone(),
+            color: None,
+        }
+    }
+
+    /// The picture in the palette's colours (holes transparent), for resampling into
+    /// [`color`](Self::color).
+    pub fn to_rgba(&self, palette: &Palette) -> RgbaImage {
+        let (w, h) = (self.image.width, self.image.height);
+        let n = (w as usize) * (h as usize);
+        let mut rgba = Vec::with_capacity(n * 4);
+        for i in 0..n {
+            match self.image.pixels.get(i) {
+                Some(&p) if self.image.is_opaque(i) => {
+                    let c = palette.get(p);
+                    rgba.extend_from_slice(&[c[0], c[1], c[2], 255]);
+                }
+                _ => rgba.extend_from_slice(&[0, 0, 0, 0]),
+            }
+        }
+        RgbaImage {
+            width: w,
+            height: h,
+            rgba,
         }
     }
 
@@ -289,8 +318,20 @@ impl Renderer {
         let cols: Vec<u32> = (0..w)
             .map(|x| ((x as u64 * bw as u64) / w as u64) as u32)
             .collect();
+        // A resampled colour picture (truecolor only).
+        let color = bg
+            .and_then(|b| b.color.as_deref())
+            .filter(|c| !indexed && c.width > 0 && c.height > 0)
+            .filter(|c| c.rgba.len() >= (c.width as usize) * (c.height as usize) * 4);
+        let ccols: Vec<usize> = match color {
+            Some(c) => (0..w)
+                .map(|x| ((x as u64 * c.width as u64) / w as u64) as usize)
+                .collect(),
+            None => Vec::new(),
+        };
         for y in 0..h {
             let by = ((y as u64 * bh as u64) / h as u64) as u32;
+            let crow = color.map(|c| ((y as u64 * c.height as u64) / h as u64) as usize);
             let (by, bw) = (by as u64, bw as u64);
             for x in 0..w {
                 let i = (y * w + x) as usize;
@@ -318,12 +359,17 @@ impl Renderer {
                         }
                     }
                 } else {
-                    t.rgba[i] = match px {
-                        Some(p) => {
+                    t.rgba[i] = match (px, color, crow) {
+                        (Some(_), Some(c), Some(cy)) => {
+                            let ci = (cy * c.width as usize + ccols[x as usize]) * 4;
+                            let p = &c.rgba[ci..ci + 3];
+                            [p[0], p[1], p[2], 255]
+                        }
+                        (Some(p), _, _) => {
                             let c = self.palette.get(p);
                             [c[0], c[1], c[2], 255]
                         }
-                        None => fill.1,
+                        (None, _, _) => fill.1,
                     };
                 }
             }

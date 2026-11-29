@@ -260,6 +260,7 @@ fn backdrop_depth_occludes() {
     let bd = Backdrop {
         image: img,
         depth: z,
+        color: None,
     };
     let mesh = cube(1);
     let (solid, _) = materials();
@@ -614,6 +615,7 @@ fn invalid_faces_and_short_buffers_do_not_panic() {
             z.depth.truncate(10);
             z
         },
+        color: None,
     };
     draw_one(&r, &tri_at(3.0), &m, Some(&bd));
 }
@@ -652,4 +654,43 @@ fn target_mode_must_match_the_options() {
     assert!(Renderer::default().render(&scene, &mut t).is_err());
     let mut t = Target::new(8, 8, ColorMode::Indexed).unwrap();
     assert!(Renderer::default().render(&scene, &mut t).is_ok());
+}
+
+#[test]
+fn resampled_backdrop_colour_keeps_coverage_and_depth() {
+    // A 4x2 backdrop with a hole, drawn at 8x4 with a resampled colour picture: colour
+    // from the picture, holes and depth from the indexed image, nearest.
+    let mut image = IndexedImage::new(4, 2, 7).unwrap();
+    image.opaque = Some(vec![true, true, true, false, true, true, true, true]);
+    let mut color = mm_image::RgbaImage {
+        width: 8,
+        height: 4,
+        rgba: Vec::new(),
+    };
+    for y in 0..4u8 {
+        for x in 0..8u8 {
+            color.rgba.extend_from_slice(&[x * 30, y * 60, 9, 255]);
+        }
+    }
+    let bd = Backdrop {
+        image,
+        depth: Zbmp::new(4, 2).unwrap(),
+        color: Some(std::sync::Arc::new(color)),
+    };
+    let r = Renderer::new(Palette::studio(), RenderOptions::smooth());
+    let scene = SceneDesc {
+        camera: camera(8, 4),
+        background: Some(&bd),
+        clear: Clear::Rgba([1, 2, 3, 255]),
+        lights: &[],
+        objects: &[],
+    };
+    let mut t = Target::new(8, 4, ColorMode::TrueColor).unwrap();
+    r.render(&scene, &mut t).unwrap();
+    let px = t.rgba_pixels().unwrap();
+    assert_eq!(px[0], [0, 0, 9, 255]);
+    assert_eq!(px[3 * 8 + 5], [150, 180, 9, 255]);
+    // Source pixel 3 (top right) is a hole: output pixels 6, 7 of rows 0, 1.
+    assert_eq!(px[6], [1, 2, 3, 255]);
+    assert_eq!(px[8 + 7], [1, 2, 3, 255]);
 }
