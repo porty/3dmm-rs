@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod brfixed;
+pub mod brmatrix;
 
 use std::ops::{Add, Mul, Neg, Sub};
 
