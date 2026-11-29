@@ -80,7 +80,10 @@ card's or Microsoft's GS wavetable synthesizer). `mm-audio` uses
 [`rustysynth`](https://github.com/sinshu/rustysynth) (MIT, pure Rust, builds for wasm;
 it has two small `unsafe` slice casts in its file reader) with a General MIDI SoundFont, reverb and chorus on. Its level
 (`synth::MIDI_GAIN`) matches `mmmovie`'s FluidSynth path (`-g 0.6`); the Windows
-synthesizer's level relative to the waves is not known. `rustysynth` reads SF2 only: SF3
+synthesizer's level relative to the waves is not known. A SoundFont is checked before `rustysynth` reads it (`soundfont::validate`): `rustysynth`
+allocates every chunk at its declared size first, so a corrupt length would abort the
+process on a failed allocation; every length is checked against the file, and the
+preset, instrument and bag indices against their tables. `rustysynth` reads SF2 only: SF3
 (Vorbis-compressed) fonts are skipped by the search, and still usable with the FluidSynth
 engine.
 

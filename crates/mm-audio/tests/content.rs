@@ -106,8 +106,9 @@ fn movies() -> Option<(mm_content::Library, Vec<PathBuf>)> {
 #[test]
 fn every_movie_sound_decodes_and_mixes() {
     let Some((lib, list)) = movies() else { return };
+    // A SoundFont given must load (and pass `soundfont::validate`).
     let font = std::env::var_os("MM_SOUNDFONT")
-        .and_then(|p| mm_audio::soundfont::load(Path::new(&p)).ok());
+        .map(|p| mm_audio::soundfont::load(Path::new(&p)).expect("MM_SOUNDFONT"));
     for path in &list {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         // The movie's own sounds (user sounds).
