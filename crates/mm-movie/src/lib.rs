@@ -38,6 +38,7 @@ pub mod render;
 pub mod sound;
 pub mod tdt;
 pub mod text;
+pub mod winfont;
 
 pub use file::{
     ActorEvent, ActorEventKind, ActorFile, ActorSound, MovieFile, RollCallEntry, SceneEvent,
@@ -46,7 +47,7 @@ pub use file::{
 pub use load::{Body, LoadedBackground, Movie, ResolvedSound, Source};
 pub use play::{
     ActorFrame, FramePart, FrameState, PartMaterial, Player, PlayerOptions, ShotKind, SoundCue,
-    SoundStop, TextBoxFrame, TextMeasure, Timeline, timeline,
+    SoundStop, TextBoxFrame, TextMeasure, Timeline, WindowsMeasure, timeline,
 };
 pub use sound::SoundInfo;
 pub use text::RichText;

@@ -2,14 +2,11 @@
 //! screen. No GUI types; the app drives it with a movie clock in milliseconds.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use mm_image::RgbaImage;
-use mm_movie::render::{DrawnTextMeasure, FrameRenderer, RenderSettings, transition_frame};
-use mm_movie::{
-    FrameState, Movie, Player, PlayerOptions, RichText, ShotKind, SoundType, TextMeasure,
-    Transition, Wait,
-};
+use mm_movie::render::{FrameRenderer, RenderSettings, transition_frame};
+use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, SoundType, Transition, Wait};
 
 /// How long a "wait for a click" pause lasts if nobody clicks.
 pub const CLICK_PAUSE_MS: f64 = 3000.0;
@@ -82,36 +79,12 @@ pub struct Session {
     pub problems: Vec<String>,
 }
 
-/// [`DrawnTextMeasure`] with a memo: the player measures a credits box again for every pixel
-/// it scrolls (1260 times for Venus31's credits, ~0.4 s uncached), and seeking replays them.
-#[derive(Default)]
-struct CachedMeasure {
-    memo: Mutex<Vec<(i32, RichText, i32)>>,
-}
-
-impl TextMeasure for CachedMeasure {
-    fn natural_height(&self, text: &RichText, width: i32) -> i32 {
-        let Ok(mut memo) = self.memo.lock() else {
-            return DrawnTextMeasure.natural_height(text, width);
-        };
-        if let Some(&(_, _, h)) = memo.iter().find(|(w, t, _)| *w == width && t == text) {
-            return h;
-        }
-        let h = DrawnTextMeasure.natural_height(text, width);
-        if memo.len() >= 64 {
-            memo.remove(0);
-        }
-        memo.push((width, text.clone(), h));
-        h
-    }
-}
-
-/// Player options; `measure` is shared by every player of a session.
-fn options(measure: &Arc<CachedMeasure>) -> PlayerOptions {
+/// Player options (the default text measure lays credits out as 3DMM does).
+fn options() -> PlayerOptions {
     PlayerOptions {
         click_pause_ms: CLICK_PAUSE_MS,
-        measure: measure.clone(),
         pose: true,
+        ..PlayerOptions::default()
     }
 }
 
@@ -161,14 +134,13 @@ impl Session {
         settings: RenderSettings,
     ) -> Result<Session, String> {
         let movie = Arc::new(Movie::load_bytes(lib, bytes).map_err(|e| format!("{name}: {e}"))?);
-        let measure = Arc::new(CachedMeasure::default());
         // Timeline: one pose-less pass.
         let mut pics = Vec::new();
         let mut timing = Player::new(
             movie.clone(),
             PlayerOptions {
                 pose: false,
-                ..options(&measure)
+                ..options()
             },
         );
         while let Some(f) = timing.next_frame() {
@@ -207,7 +179,7 @@ impl Session {
                 }
             })
             .collect();
-        let mut player = Player::new(movie.clone(), options(&measure));
+        let mut player = Player::new(movie.clone(), options());
         let cur = player
             .next_frame()
             .ok_or_else(|| format!("{name}: the movie has no pictures"))?;
@@ -305,13 +277,8 @@ impl Session {
             return;
         };
         if with_prev {
-            let base_actors = f.actors.clone();
-            let base = (f.scene, f.frame);
             match self.pull() {
-                Some(mut next) => {
-                    if (next.scene, next.frame) == base && next.kind != ShotKind::Frame {
-                        next.actors = base_actors;
-                    }
+                Some(next) => {
                     self.prev = Some(f);
                     self.cur = next;
                 }
@@ -332,43 +299,8 @@ impl Session {
 
     /// The state of picture `k`, posed, leaving the player just after it.
     fn fetch(&mut self, k: usize) -> Option<FrameState> {
-        let p = self.pics[k];
-        // The movie frame this picture belongs to (text and scroll pictures follow it).
-        let base = (0..=k)
-            .rev()
-            .find(|&j| {
-                self.pics[j].kind == ShotKind::Frame
-                    && (self.pics[j].scene, self.pics[j].frame) == (p.scene, p.frame)
-            })
-            .or_else(|| {
-                (0..=k)
-                    .rev()
-                    .find(|&j| self.pics[j].kind == ShotKind::Frame)
-            });
-        let Some(base) = base else {
-            // No movie frame before it: replay from the start.
-            self.player.rewind();
-            loop {
-                let f = self.pull()?;
-                if f.index as usize >= k {
-                    return Some(f);
-                }
-            }
-        };
-        if self.produced >= base as u64 {
-            self.player.rewind();
-        }
-        let bp = self.pics[base];
-        let mut f = self.player.seek(bp.scene, bp.frame)?;
+        let f = self.player.seek_picture(k as u64)?;
         self.produced = f.index;
-        let actors = f.actors.clone();
-        let key = (f.scene, f.frame);
-        while (f.index as usize) < k {
-            f = self.pull()?;
-            if (f.scene, f.frame) == key && f.kind != ShotKind::Frame {
-                f.actors = actors.clone();
-            }
-        }
         Some(f)
     }
 

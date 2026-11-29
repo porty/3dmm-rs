@@ -4,8 +4,9 @@
 //! `docs/rendering.md`): the background's pre-rendered view and depth for the frame's
 //! camera, its lights and palette, and every posed body part. Text boxes are an
 //! **approximation**: 3DMM draws them with GDI in Windows fonts (usually Comic Sans MS);
-//! here they are laid out with [`crate::layout`] (the fonts' real line heights) and drawn
-//! with the bundled Inter font (SIL OFL 1.1, `assets/Inter-LICENSE.txt`).
+//! here they are laid out exactly as 3DMM lays them out ([`crate::layout`], with the
+//! Windows fonts' metrics), and each character is drawn in its place with the bundled
+//! Inter font (SIL OFL 1.1, `assets/Inter-LICENSE.txt`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -20,10 +21,10 @@ use mm_render::{
 };
 
 use crate::file::Transition;
-use crate::layout::{self, Advances, FontInfo};
+use crate::layout::LayoutCache;
 use crate::load::Movie;
 use crate::play::{FrameState, PartMaterial, text_area};
-use crate::text::{Acr, Justify, RichText, style};
+use crate::text::{Acr, RichText, style};
 
 /// The stage size 3DMM renders at.
 pub const STAGE: (u32, u32) = (544, 306);
@@ -82,6 +83,7 @@ pub struct FrameRenderer {
     materials: HashMap<MatKey, Material>,
     default_material: Material,
     font: Option<FontRef<'static>>,
+    layouts: LayoutCache,
     /// Problems met (missing views, textures).
     pub errors: Vec<String>,
 }
@@ -115,6 +117,7 @@ impl FrameRenderer {
             materials: HashMap::new(),
             default_material: Material::brender_default(),
             font: FontRef::try_from_slice(INTER).ok(),
+            layouts: LayoutCache::default(),
             errors: Vec::new(),
         }
     }
@@ -354,47 +357,35 @@ impl FrameRenderer {
         let area = text_area(rect);
         let [l, t, r, b] = area;
         let clip = [(bl + 5) * s, (bt + 5) * s, (br - 5) * s, (bb - 5) * s];
-        let adv = InterAdvances { font };
-        let lines = layout::layout(text, r - l, &adv);
-        let chars: Vec<char> = text.text.chars().collect();
+        let lines = self.layouts.get(text, r - l);
         let run_at = |cp: usize| text.runs.iter().find(|x| cp >= x.start && cp < x.end);
-        for line in &lines {
+        let sf = s as f32;
+        for line in lines.iter() {
             let y_top = t.saturating_add(line.top).saturating_sub(scroll);
             if y_top > b || y_top.saturating_add(line.height) < t - 5 {
                 continue;
             }
-            let x0 = match line.justify {
-                Justify::Left => l as f32,
-                Justify::Right => r as f32 - line.width,
-                Justify::Center => l as f32 + ((r - l) as f32 - line.width) / 2.0,
-            };
-            let mut x = x0;
-            let baseline = (y_top + line.ascent) as f32;
-            let span = line.start.min(chars.len())..line.end.min(chars.len());
-            for (cp, &ch) in chars[span.clone()]
-                .iter()
-                .enumerate()
-                .map(|(i, c)| (i + span.start, c))
-            {
-                let Some(run) = run_at(cp) else { continue };
+            let baseline = y_top.saturating_add(line.ascent) as f32;
+            for g in &line.glyphs {
+                let Some(run) = run_at(g.cp) else { continue };
                 let p = &run.props;
-                let a = adv.advance(&p.font, p.size, ch);
-                if ch.is_whitespace() || ch.is_control() {
-                    x += a;
-                    continue;
-                }
+                let x = l.saturating_add(g.x) as f32;
+                let a = g.advance as f32;
                 if let Some(bg) = p.back.rgb(&colors) {
                     fill_clipped(
                         img,
                         [
-                            (x * s as f32) as i32,
+                            (x * sf) as i32,
                             y_top * s,
-                            ((x + a) * s as f32) as i32,
-                            (y_top + line.height) * s,
+                            ((x + a) * sf) as i32,
+                            y_top.saturating_add(line.height) * s,
                         ],
                         bg,
                         clip,
                     );
+                }
+                if g.ch.is_whitespace() || g.ch.is_control() {
+                    continue;
                 }
                 // Black text is drawn yellow (TBXG::_FetchChp).
                 let fore = p.shown_fore();
@@ -402,28 +393,34 @@ impl FrameRenderer {
                     Acr::Clear => None,
                     _ => Some([255, 255, 0]),
                 }) else {
-                    x += a;
                     continue;
                 };
                 if p.size <= 0 || p.size * s > 2048 {
-                    x += a;
                     continue;
                 }
-                let px = em_scale(font, p.size as f32 * s as f32);
-                let gid = font.glyph_id(ch);
-                let g = gid.with_scale_and_position(
+                // Inter in the Windows font's cell: centred, narrowed if too wide.
+                let em = p.size as f32 * sf;
+                let mut px = em_scale(font, em);
+                let gid = font.glyph_id(g.ch);
+                let inter_adv = font.as_scaled(px).h_advance(gid);
+                let cell = a * sf;
+                if inter_adv > cell && inter_adv > 0.0 {
+                    px.x *= (cell / inter_adv).max(0.6);
+                }
+                let w = font.as_scaled(px).h_advance(gid);
+                let gx = x * sf + (cell - w) / 2.0;
+                let glyph = gid.with_scale_and_position(
                     px,
-                    ab_glyph::point(x * s as f32, (baseline - p.offset as f32) * s as f32),
+                    ab_glyph::point(gx, (baseline - p.offset as f32) * sf),
                 );
                 let bold = p.style & style::BOLD != 0;
                 let italic = p.style & style::ITALIC != 0;
-                if let Some(o) = font.outline_glyph(g) {
+                if let Some(o) = font.outline_glyph(glyph) {
                     let bb = o.px_bounds();
-                    let em = p.size as f32 * s as f32;
                     o.draw(|gx, gy, cov| {
                         let yy = bb.min.y as i32 + gy as i32;
                         let shear = if italic {
-                            ((baseline * s as f32 - yy as f32) * 0.2) as i32
+                            ((baseline * sf - yy as f32) * 0.2) as i32
                         } else {
                             0
                         };
@@ -438,41 +435,19 @@ impl FrameRenderer {
                     let uy = (baseline as i32 + 2) * s;
                     fill_clipped(
                         img,
-                        [
-                            (x * s as f32) as i32,
-                            uy,
-                            ((x + a) * s as f32) as i32,
-                            uy + s.max(1),
-                        ],
+                        [(x * sf) as i32, uy, ((x + a) * sf) as i32, uy + s.max(1)],
                         fg,
                         clip,
                     );
                 }
-                x += a;
             }
         }
     }
 }
 
-/// Glyph advances from Inter, scaled so the average character is as wide as the font
-/// 3DMM would have used.
-struct InterAdvances<'a> {
-    font: &'a FontRef<'static>,
-}
-
 fn em_scale(font: &FontRef<'_>, em_px: f32) -> PxScale {
     let upem = font.units_per_em().unwrap_or(2048.0);
     PxScale::from(em_px * font.height_unscaled() / upem)
-}
-
-impl Advances for InterAdvances<'_> {
-    fn advance(&self, name: &str, size: i32, ch: char) -> f32 {
-        let size_f = size.max(1) as f32;
-        let sf = self.font.as_scaled(em_scale(self.font, size_f));
-        let inter_avg = 0.55 * size_f; // Inter's xAvgCharWidth is about 0.55 em
-        let want = FontInfo::for_name(name).avg_width * size_f;
-        sf.h_advance(self.font.glyph_id(ch)) * want / inter_avg
-    }
 }
 
 fn fill(img: &mut RgbaImage, r: [i32; 4], c: [u8; 3]) {
@@ -580,21 +555,6 @@ fn hash01(mut x: u32) -> f32 {
     x = x.wrapping_mul(0x846c_a68b);
     x ^= x >> 16;
     (x >> 8) as f32 / (1u32 << 24) as f32
-}
-
-/// A text measure consistent with what [`FrameRenderer`] draws (same layout).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct DrawnTextMeasure;
-
-impl crate::play::TextMeasure for DrawnTextMeasure {
-    fn natural_height(&self, text: &RichText, width: i32) -> i32 {
-        match FontRef::try_from_slice(INTER) {
-            Ok(font) => {
-                layout::height(&layout::layout(text, width, &InterAdvances { font: &font }))
-            }
-            Err(_) => crate::play::EstimateMeasure.natural_height(text, width),
-        }
-    }
 }
 
 /// Whether two images are identical (used to skip duplicate video frames).

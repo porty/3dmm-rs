@@ -51,7 +51,7 @@ fn played_ms(path: &Path, keep: impl Fn(&mm_movie::FrameState) -> bool) -> (f64,
     let lib = mm_content::Library::from_env().unwrap();
     let m = Arc::new(mm_movie::Movie::load_bytes(&lib, std::fs::read(path).unwrap()).unwrap());
     let opts = mm_movie::PlayerOptions {
-        measure: Arc::new(mm_movie::render::DrawnTextMeasure),
+        measure: Arc::new(mm_movie::WindowsMeasure),
         pose: false,
         ..Default::default()
     };
@@ -141,7 +141,7 @@ fn info_and_dump() {
         assert!(out.status.success());
         let s = String::from_utf8_lossy(&out.stdout);
         assert!(s.contains("Content:  resolved"));
-        assert!(s.contains("Timeline: 136.500 s total"), "{s}");
+        assert!(s.contains("Timeline: 136.517 s total"), "{s}");
         assert!(s.contains("\"Alexander\" [2:TMPL:0x2010]"));
     }
 }

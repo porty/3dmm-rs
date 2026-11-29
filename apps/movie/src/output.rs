@@ -18,7 +18,7 @@ use mm_movie::load::show_tag;
 use mm_movie::play::sound::SoundCue;
 use mm_movie::render::{FrameRenderer, Mode, RenderSettings, same_image, transition_frame};
 use mm_movie::sound::SoundKind;
-use mm_movie::{ActorFrame, FrameState, Movie, Player, PlayerOptions, ShotKind, Transition};
+use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, Transition};
 
 use crate::info::{first_line, seconds};
 use crate::{ModeArg, RenderArgs, Res, midi, out};
@@ -55,7 +55,7 @@ pub fn player_options(args: &RenderArgs) -> Res<PlayerOptions> {
     }
     Ok(PlayerOptions {
         click_pause_ms: args.click_pause * 1000.0,
-        measure: Arc::new(mm_movie::render::DrawnTextMeasure),
+        measure: Arc::new(mm_movie::WindowsMeasure),
         pose: true,
     })
 }
@@ -196,11 +196,8 @@ pub fn play(
     let (w, h) = renderer.size();
     let mut player = Player::new(movie.clone(), plan.opts.clone());
     let first_state = &plan.all[plan.first];
-    let mut next = if plan.first == 0 {
-        player.next_frame()
-    } else {
-        player.seek(first_state.scene, first_state.frame)
-    };
+    // Every picture comes posed, text and scroll pictures included.
+    let mut next = player.seek_picture(first_state.index);
     let mut co = Coalescer {
         sink,
         pending: None,
@@ -208,30 +205,15 @@ pub fn play(
         written: 0,
     };
     let mut prev: Option<RgbaImage> = None;
-    let mut cache: Option<(usize, i32, Vec<ActorFrame>)> = None;
     let mut played = 0u64;
     let mut steps = 0u64;
     let total = (plan.last - plan.first + 1) as u64;
-    while let Some(mut f) = next.take() {
+    while let Some(f) = next.take() {
         let idx = f.index as usize;
         if idx > plan.last {
             break;
         }
         if idx >= plan.first {
-            // Text and scroll pictures repeat the 3-D picture of their frame; ones queued
-            // while seeking (unposed) take the poses of that frame.
-            let unposed = !f.actors.is_empty() && f.actors.iter().all(|a| a.parts.is_empty());
-            match &cache {
-                Some((s, fr, actors))
-                    if unposed && f.kind != ShotKind::Frame && *s == f.scene && *fr == f.frame =>
-                {
-                    f.actors = actors.clone();
-                }
-                _ => {}
-            }
-            if !unposed {
-                cache = Some((f.scene, f.frame, f.actors.clone()));
-            }
             let img = renderer.render(&f);
             if let Some(t) = f.transition
                 && t.duration_ms > 0.0

@@ -130,7 +130,7 @@ pub fn info(path: &Path, bytes: Vec<u8>, lib: Option<&Library>, no_lib: Option<&
     );
     let timeline = movie.as_ref().map(|m| {
         let opts = PlayerOptions {
-            measure: Arc::new(mm_movie::render::DrawnTextMeasure),
+            measure: Arc::new(mm_movie::WindowsMeasure),
             ..PlayerOptions::default()
         };
         mm_movie::timeline(m.clone(), opts)

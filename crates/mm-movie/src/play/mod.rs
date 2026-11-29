@@ -48,18 +48,14 @@ pub trait TextMeasure: Send + Sync {
     fn natural_height(&self, text: &RichText, width: i32) -> i32;
 }
 
-/// Layout with [`crate::layout::AverageAdvances`]: real line heights of the fonts 3DMM
-/// used, approximate widths.
+/// Kauai's layout ([`crate::layout`]) with GDI's metrics of the Windows fonts 3DMM used:
+/// the height 3DMM computes, to the pixel for the font sizes whose hinted widths are known.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct EstimateMeasure;
+pub struct WindowsMeasure;
 
-impl TextMeasure for EstimateMeasure {
+impl TextMeasure for WindowsMeasure {
     fn natural_height(&self, text: &RichText, width: i32) -> i32 {
-        crate::layout::height(&crate::layout::layout(
-            text,
-            width,
-            &crate::layout::AverageAdvances,
-        ))
+        crate::layout::height(&crate::layout::layout(text, width))
     }
 }
 
@@ -85,7 +81,7 @@ impl Default for PlayerOptions {
     fn default() -> Self {
         PlayerOptions {
             click_pause_ms: 3000.0,
-            measure: Arc::new(EstimateMeasure),
+            measure: Arc::new(WindowsMeasure),
             pose: true,
         }
     }
@@ -209,6 +205,8 @@ pub struct FrameState {
     /// Camera view index.
     pub camera: i32,
     pub actors: Vec<ActorFrame>,
+    /// Whether the actors' parts were posed ([`PlayerOptions::pose`]).
+    pub posed: bool,
     pub text_boxes: Vec<TextBoxFrame>,
     /// Sounds started at or after `time_ms` by this picture.
     pub sounds_started: Vec<SoundCue>,
@@ -473,12 +471,16 @@ pub struct Player {
     current: Option<FrameState>,
     /// While seeking: pose from this (scene, frame) on.
     pose_from: Option<(usize, i32)>,
+    /// While seeking: pose from this picture index on.
+    pose_from_index: Option<u64>,
     /// When the next frame command runs (sounds start, pauses begin).
     next_cmd: f64,
     index: u64,
     done: bool,
     started: bool,
     warnings: Vec<String>,
+    /// Natural heights of credits boxes by (scene, text box, width).
+    heights: std::collections::HashMap<(usize, usize, i32), i32>,
 }
 
 impl std::fmt::Debug for Player {
@@ -504,11 +506,15 @@ impl Player {
             pending: VecDeque::new(),
             current: None,
             pose_from: None,
-            next_cmd: 0.0,
+            pose_from_index: None,
+            // MVIE::Play starts the clock and sets an alarm of 0, which CLOK makes one
+            // tick: the first frame command runs 1/60 s after the first picture.
+            next_cmd: TICK_MS,
             index: 0,
             done: false,
             started: false,
             warnings: Vec::new(),
+            heights: std::collections::HashMap::new(),
         }
     }
 
@@ -688,11 +694,14 @@ impl Player {
         transition: Option<TransitionIn>,
     ) -> FrameState {
         let movie = self.movie.clone();
+        let mut posed = false;
         let (scene, frame, camera, actors, text_boxes, background) = match self.scene.as_ref() {
             Some(s) => {
                 let sf = &movie.data.scenes[s.index];
-                let pose =
-                    self.opts.pose || self.pose_from.is_some_and(|p| (s.index, s.nfrm_cur) >= p);
+                let pose = self.opts.pose
+                    || self.pose_from.is_some_and(|p| (s.index, s.nfrm_cur) >= p)
+                    || self.pose_from_index.is_some_and(|k| self.index >= k);
+                posed = pose;
                 let actors = actor_frames(s, pose, &mut self.warnings);
                 let text_boxes = s
                     .tboxes
@@ -727,6 +736,7 @@ impl Player {
             background,
             camera,
             actors,
+            posed,
             text_boxes,
             sounds_started: std::mem::take(&mut self.sim.started),
             sounds_stopped: std::mem::take(&mut self.sim.stopped),
@@ -797,7 +807,6 @@ impl Player {
         let mut t = cmd;
 
         // Credits scrolling (TBOX::FNeedToScroll: a non-story box at its first frame).
-        let measure = self.opts.measure.clone();
         let mut step = 0u32;
         while let Some(s) = self.scene.as_mut() {
             let sf = &movie.data.scenes[s.index];
@@ -808,7 +817,13 @@ impl Player {
                     continue;
                 }
                 let [l, top, r, b] = text_area(tb.rect);
-                if measure.natural_height(&tb.text, r - l) > (b - top) + *scroll {
+                // Measured once per box: the scroll loop asks for every pixel.
+                let measure = &self.opts.measure;
+                let natural = *self
+                    .heights
+                    .entry((s.index, *ti, r - l))
+                    .or_insert_with(|| measure.natural_height(&tb.text, r - l));
+                if natural > (b - top) + *scroll {
                     *scroll += 1;
                     any = true;
                 }
@@ -952,24 +967,38 @@ impl Player {
 
     /// Restart from the beginning.
     pub fn rewind(&mut self) {
+        let heights = std::mem::take(&mut self.heights);
         *self = Player::new(self.movie.clone(), self.opts.clone());
+        self.heights = heights;
+    }
+
+    /// The pictures made but not returned yet, in order.
+    fn queued(&self) -> impl Iterator<Item = &FrameState> {
+        self.pending.iter().chain(self.current.iter())
     }
 
     /// Play (without posing) until the next picture is of scene `scene` at or after
-    /// `frame`, and return it. `None` if the movie ends first.
+    /// `frame`, and return it (posed if [`PlayerOptions::pose`]). Pictures after it are
+    /// posed too. Rewinds only when that picture was returned already or was made
+    /// unposed. `None` if the movie ends first.
     pub fn seek(&mut self, scene: usize, frame: i32) -> Option<FrameState> {
         let target = (scene, frame);
-        // The next picture to be returned; anything at or past the target was posed
-        // (or not) already, so start over.
-        let next = self
-            .pending
-            .front()
-            .or(self.current.as_ref())
-            .map(|f| (f.scene, f.frame));
-        if self.started && next.is_none_or(|n| n >= target) {
+        let pose = self.opts.pose;
+        let past = match self.queued().next() {
+            None => true,
+            Some(n) => {
+                let at = (n.scene, n.frame);
+                at > target
+                    || (at == target && n.kind != ShotKind::Frame)
+                    || (pose
+                        && self
+                            .queued()
+                            .any(|f| (f.scene, f.frame) >= target && !f.posed))
+            }
+        };
+        if self.started && past {
             self.rewind();
         }
-        let pose = self.opts.pose;
         self.opts.pose = false;
         self.pose_from = pose.then_some(target);
         let found = loop {
@@ -984,6 +1013,34 @@ impl Player {
         self.opts.pose = pose;
         self.pose_from = None;
         found
+    }
+
+    /// Play (without posing) up to picture `k` (its [`FrameState::index`]) and return it,
+    /// posed if [`PlayerOptions::pose`] — whatever its kind: text and scroll pictures
+    /// carry the poses of their frame. Pictures after it are posed too. Rewinds only
+    /// when picture `k` was returned already or was made unposed. `None` if the movie
+    /// has fewer pictures.
+    pub fn seek_picture(&mut self, k: u64) -> Option<FrameState> {
+        let pose = self.opts.pose;
+        let past = match self.queued().next() {
+            None => true,
+            Some(n) => n.index > k || (pose && self.queued().any(|f| f.index >= k && !f.posed)),
+        };
+        if self.started && past {
+            self.rewind();
+        }
+        self.opts.pose = false;
+        self.pose_from_index = pose.then_some(k);
+        let found = loop {
+            match self.next_frame() {
+                Some(f) if f.index >= k => break Some(f),
+                Some(_) => continue,
+                None => break None,
+            }
+        };
+        self.opts.pose = pose;
+        self.pose_from_index = None;
+        found.filter(|f| f.index == k)
     }
 }
 
