@@ -34,18 +34,219 @@ use std::time::{Duration, Instant};
 use mm_image::RgbaImage;
 use mm_movie::Movie;
 
-use crate::output::{self, CueSpan, PictureSink, SoundFile};
+use crate::export::{self, FrameSink};
+use crate::output::{self, CueSpan, SoundFile};
 use crate::proc::{self, Limits, allowance, arg_path};
-use crate::{RenderArgs, Res, out};
+use crate::{CodecArg, Preset, RenderArgs, Res, out};
+use clap::ValueEnum as _;
 
+/// `video`'s options beyond the selection and render settings ([`RenderArgs`]).
+#[derive(Debug, Clone)]
 pub struct VideoOptions {
-    pub fps: f64,
+    /// Defaults for everything not given.
+    pub preset: Option<Preset>,
+    /// Output frame rate (default: the preset's, else 30).
+    pub fps: Option<f64>,
+    /// Smooth motion (default: the preset's, else off).
+    pub smooth: Option<bool>,
+    pub codec: Option<CodecArg>,
+    /// Quality (CRF or the encoder's equivalent; lower is better).
+    pub crf: Option<u32>,
+    pub pix_fmt: Option<String>,
+    /// Write `output` as a directory of PNG frames (and `audio.wav`) instead of a video.
+    pub png_sequence: bool,
+    /// Render threads (0: all cores, within a memory budget).
+    pub threads: usize,
     pub work: Option<PathBuf>,
     pub audio: bool,
-    pub crf: u32,
     /// SoundFont for MIDI music (else `$MM_SOUNDFONT` or the usual places).
     pub soundfont: Option<PathBuf>,
     pub engine: crate::AudioEngine,
+}
+
+impl Default for VideoOptions {
+    fn default() -> Self {
+        VideoOptions {
+            preset: None,
+            fps: None,
+            smooth: None,
+            codec: None,
+            crf: None,
+            pix_fmt: None,
+            png_sequence: false,
+            threads: 0,
+            work: None,
+            audio: true,
+            soundfont: None,
+            engine: crate::AudioEngine::Native,
+        }
+    }
+}
+
+impl VideoOptions {
+    /// Frame rate, smooth motion and codec after the preset.
+    pub fn resolved(&self) -> (f64, bool, CodecArg) {
+        let (fps, smooth, codec) = crate::preset_video(self.preset);
+        (
+            self.fps.unwrap_or(fps),
+            self.smooth.unwrap_or(smooth),
+            self.codec.unwrap_or(codec),
+        )
+    }
+}
+
+/// An ffmpeg video encoder and how to drive it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Encoder {
+    pub name: &'static str,
+    /// Encoder arguments (quality, speed), `-c:v` included.
+    pub args: Vec<String>,
+    pub pix_fmt: String,
+    /// A note printed when an option does not apply (e.g. CRF for lossless FFV1).
+    pub note: Option<String>,
+}
+
+/// The ffmpeg encoders a codec can use, best first.
+pub fn encoder_names(c: CodecArg) -> &'static [&'static str] {
+    match c {
+        CodecArg::H264 => &["libx264"],
+        CodecArg::H265 => &["libx265"],
+        CodecArg::Vp9 => &["libvpx-vp9"],
+        CodecArg::Av1 => &["libsvtav1", "libaom-av1", "librav1e"],
+        CodecArg::Prores => &["prores_ks", "prores"],
+        CodecArg::Ffv1 => &["ffv1"],
+    }
+}
+
+/// The video encoders `ffmpeg -encoders` lists.
+pub fn list_encoders(ff: &Path) -> Res<Vec<String>> {
+    let out = Command::new(ff)
+        .args(["-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("running {} -encoders: {e}", ff.display()))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            let flags = w.next()?;
+            let name = w.next()?;
+            (flags.len() == 6 && flags.starts_with('V')).then(|| name.to_string())
+        })
+        .collect())
+}
+
+/// Pick the encoder for `codec` among `available` and build its arguments. `crf`,
+/// `pix_fmt`: the user's, else the codec's defaults.
+pub fn encoder(
+    codec: CodecArg,
+    available: &[String],
+    crf: Option<u32>,
+    pix_fmt: Option<&str>,
+    container: &str,
+) -> Res<Encoder> {
+    let names = encoder_names(codec);
+    let Some(name) = names
+        .iter()
+        .find(|n| available.iter().any(|a| a == *n))
+        .copied()
+    else {
+        return Err(format!(
+            "--codec {}: this ffmpeg has none of the encoders {} (see `ffmpeg -encoders`)",
+            codec
+                .to_possible_value()
+                .map(|v| v.get_name().to_string())
+                .unwrap_or_default(),
+            names.join(", ")
+        ));
+    };
+    let mut args: Vec<String> = vec!["-c:v".into(), name.into()];
+    let mut note = None;
+    let mut push = |v: &[&str]| args.extend(v.iter().map(|s| s.to_string()));
+    let default_pix = match codec {
+        CodecArg::Prores => "yuv422p10le",
+        CodecArg::Ffv1 => "yuv444p",
+        _ => "yuv420p",
+    };
+    match name {
+        "libx264" => {
+            let q = crf.unwrap_or(18).min(51).to_string();
+            push(&["-preset", "medium", "-crf", &q]);
+        }
+        "libx265" => {
+            let q = crf.unwrap_or(20).min(51).to_string();
+            push(&[
+                "-preset",
+                "medium",
+                "-crf",
+                &q,
+                "-x265-params",
+                "log-level=error",
+            ]);
+            if matches!(container, "mp4" | "mov" | "m4v") {
+                // QuickTime and Apple players want the hvc1 tag.
+                push(&["-tag:v", "hvc1"]);
+            }
+        }
+        "libvpx-vp9" => {
+            let q = crf.unwrap_or(31).min(63).to_string();
+            push(&["-crf", &q, "-b:v", "0", "-row-mt", "1", "-deadline", "good"]);
+        }
+        "libsvtav1" => {
+            let q = crf.unwrap_or(30).min(63).to_string();
+            push(&["-crf", &q, "-preset", "8"]);
+        }
+        "libaom-av1" => {
+            let q = crf.unwrap_or(30).min(63).to_string();
+            push(&["-crf", &q, "-b:v", "0", "-cpu-used", "6", "-row-mt", "1"]);
+        }
+        "librav1e" => {
+            // rav1e's quantizer is 0-255; CRF-like 0-63 maps onto it.
+            let q = (crf.unwrap_or(30).min(63) * 4).to_string();
+            push(&["-qp", &q, "-speed", "6"]);
+        }
+        "prores_ks" | "prores" => {
+            push(&["-profile:v", "3"]);
+            if crf.is_some() {
+                note = Some("--crf does not apply to ProRes (422 HQ profile used)".into());
+            }
+        }
+        "ffv1" => {
+            push(&["-level", "3", "-g", "1", "-slicecrc", "1"]);
+            if crf.is_some() {
+                note = Some("--crf does not apply to FFV1 (lossless)".into());
+            }
+        }
+        _ => {}
+    }
+    Ok(Encoder {
+        name,
+        args,
+        pix_fmt: pix_fmt.unwrap_or(default_pix).to_string(),
+        note,
+    })
+}
+
+/// The audio codec for a container (and video codec).
+pub fn audio_codec(container: &str, codec: CodecArg) -> &'static [&'static str] {
+    match (container, codec) {
+        ("webm", _) => &["-c:a", "libopus", "-b:a", "160k"],
+        ("mkv", CodecArg::Ffv1) => &["-c:a", "flac"],
+        ("mov", CodecArg::Prores) => &["-c:a", "pcm_s16le"],
+        _ => &["-c:a", "aac", "-b:a", "192k"],
+    }
+}
+
+/// A progress report of `video`.
+#[derive(Debug, Clone, Copy)]
+pub enum VideoProgress {
+    /// Mixing the audio track.
+    Audio,
+    /// Frames rendered and written.
+    Frames(crate::export::Progress),
+    /// The encoder is finishing.
+    Finishing,
 }
 
 fn ffmpeg() -> Res<PathBuf> {
@@ -367,25 +568,17 @@ pub fn mix_plan(
 
 struct VideoSink {
     stdin: Option<ChildStdin>,
-    fps: f64,
     frames: u64,
     /// When the current write to ffmpeg began (for the stall watchdog).
     busy: Arc<Mutex<Option<Instant>>>,
 }
 
-impl VideoSink {
-    fn frame_at(&self, ms: f64) -> i64 {
-        (ms * self.fps / 1000.0).round() as i64
-    }
-}
-
-impl PictureSink for VideoSink {
-    fn picture(&mut self, img: &RgbaImage, start: f64, end: f64) -> Res<()> {
-        let n = self.frame_at(end) - self.frame_at(start);
+impl FrameSink for VideoSink {
+    fn frames(&mut self, img: &RgbaImage, count: u64) -> Res<()> {
         let Some(w) = self.stdin.as_mut() else {
             return Err("ffmpeg input closed".into());
         };
-        for _ in 0..n.max(0) {
+        for _ in 0..count {
             proc::check_interrupt()?;
             if let Ok(mut b) = self.busy.lock() {
                 *b = Some(Instant::now());
@@ -399,6 +592,47 @@ impl PictureSink for VideoSink {
         }
         Ok(())
     }
+}
+
+/// PNG frames `frame_000000.png`... (a repeated picture is encoded once and copied).
+struct PngSequence {
+    dir: PathBuf,
+    frames: u64,
+}
+
+impl FrameSink for PngSequence {
+    fn frames(&mut self, img: &RgbaImage, count: u64) -> Res<()> {
+        let mut first: Option<PathBuf> = None;
+        for _ in 0..count {
+            proc::check_interrupt()?;
+            let p = self.dir.join(format!("frame_{:06}.png", self.frames));
+            match &first {
+                None => {
+                    mm_image::png::save_rgba(&p, img)
+                        .map_err(|e| format!("{}: {e}", p.display()))?;
+                    first = Some(p);
+                }
+                Some(f) => {
+                    std::fs::copy(f, &p).map_err(|e| format!("{}: {e}", p.display()))?;
+                }
+            }
+            self.frames += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Make `dir` for a PNG sequence: new, or an existing one without earlier frames.
+fn prepare_png_dir(dir: &Path) -> Res<()> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for e in rd.flatten() {
+        let n = e.file_name().to_string_lossy().into_owned();
+        if n.starts_with("frame_") && n.ends_with(".png") {
+            std::fs::remove_file(e.path()).map_err(|e| format!("{n}: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// How long one write of a picture to the encoder may block before it is killed.
@@ -557,10 +791,70 @@ fn synthesize_midi(
     Ok(n)
 }
 
-pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoOptions) -> Res<()> {
+/// What `video` made.
+#[derive(Debug, Clone)]
+pub struct VideoReport {
+    pub frames: u64,
+    pub fps: f64,
+    pub timeline_ms: f64,
+    pub audio: bool,
+    pub stats: export::FrameStats,
+}
+
+/// `mmmovie video` (and movie-player's Export): play the selection, mix its audio, render
+/// constant-rate frames (in parallel) and encode them with ffmpeg, or write PNG frames.
+/// Cancel by [`proc::request_interrupt`].
+pub fn video_cmd(
+    movie: Arc<Movie>,
+    args: &RenderArgs,
+    output: &Path,
+    v: &VideoOptions,
+    progress: &mut dyn FnMut(VideoProgress),
+) -> Res<VideoReport> {
     let started = Instant::now();
-    let ff = ffmpeg()?;
+    let (fps, smooth, codec) = v.resolved();
+    if !(1.0..=240.0).contains(&fps) {
+        return Err(format!("--fps {fps}: must be between 1 and 240"));
+    }
+    let settings = args.settings(v.preset);
+    settings
+        .validate()
+        .map_err(|e| format!("render settings: {e}"))?;
+    let container = output
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    // ffmpeg and its encoder are needed for a video (not for a PNG sequence).
+    let (ff, enc) = if v.png_sequence {
+        (None, None)
+    } else {
+        let ff = ffmpeg()?;
+        let available = list_encoders(&ff)?;
+        let enc = match encoder(codec, &available, v.crf, v.pix_fmt.as_deref(), &container) {
+            Ok(e) => e,
+            // The 4K preset's H.265, without libx265: H.264 instead.
+            Err(_) if v.codec.is_none() && codec == CodecArg::H265 => {
+                eprintln!("mmmovie: libx265 not found; using H.264");
+                encoder(
+                    CodecArg::H264,
+                    &available,
+                    v.crf,
+                    v.pix_fmt.as_deref(),
+                    &container,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
+        if let Some(n) = &enc.note {
+            eprintln!("mmmovie: note: {n}");
+        }
+        (Some(ff), Some(enc))
+    };
+    if v.png_sequence {
+        prepare_png_dir(output)?;
+    }
     proc::install_interrupt_handler();
+    progress(VideoProgress::Audio);
     let plan = output::plan(&movie, args)?;
     let work = match &v.work {
         Some(p) => {
@@ -640,7 +934,11 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
             eprintln!("mmmovie: {n}");
         }
         mixed = inputs.len();
-        match mix_audio(&ff, &plan, &inputs, &work_path) {
+        let ffa = match &ff {
+            Some(f) => f.clone(),
+            None => ffmpeg()?,
+        };
+        match mix_audio(&ffa, &plan, &inputs, &work_path) {
             Ok(Some(p)) => audio = Some(p),
             Ok(None) => eprintln!("mmmovie: no sounds in the selection; video without audio"),
             Err(e) => {
@@ -650,86 +948,130 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
         }
     }
 
-    let settings = output::settings(args);
-    let (w, h) = (
-        mm_movie::render::STAGE.0 * settings.scale,
-        mm_movie::render::STAGE.1 * settings.scale,
-    );
-    let mut cmd = Command::new(&ff);
-    cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
-        .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
-        .arg(format!("{w}x{h}"))
-        .arg("-r")
-        .arg(format!("{}", v.fps))
-        .args(["-i", "-"]);
-    if let Some(a) = &audio {
-        cmd.args(["-f", "wav", "-i"])
-            .arg(arg_path(a))
-            .args(["-map", "0:v", "-map", "1:a"]);
-        cmd.args(["-c:a", "aac", "-b:a", "192k"]);
-    }
-    cmd.args([
-        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium",
-    ])
-    .arg("-crf")
-    .arg(v.crf.min(51).to_string())
-    .args(["-movflags", "+faststart"])
-    .arg(arg_path(output))
-    .stdin(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("starting {}: {e}", ff.display()))?;
-    let busy = Arc::new(Mutex::new(None));
-    let mut sink = VideoSink {
-        stdin: child.stdin.take(),
-        fps: v.fps,
-        frames: 0,
-        busy: busy.clone(),
+    let (w, h) = {
+        let l = settings.layout();
+        (l.width, l.height)
     };
-    let child = Arc::new(Mutex::new(child));
-    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watchdog = stall_watchdog(child.clone(), busy, stop.clone());
-    let res = output::play(
-        &movie,
-        &plan,
-        settings,
-        args.transition_fps.unwrap_or(v.fps).clamp(1.0, 240.0),
-        &mut sink,
-        output::progress_printer("video"),
-    );
-    drop(sink.stdin.take());
-    stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    let stalled = watchdog.join().unwrap_or(false);
-    // The encoder still has to flush; allow for slow presets at large scales.
-    let px = f64::from(settings.scale * settings.scale);
-    let limits = Limits::time(allowance(120.0, plan.total_ms, 2.0 * px));
-    let done = match child.lock() {
-        Ok(mut c) => proc::wait(&mut c, &limits, "video encoder").and_then(|st| {
-            if st.success() {
-                Ok(())
-            } else {
-                Err(format!("video: ffmpeg failed ({st})"))
-            }
-        }),
-        Err(_) => Err("video encoder: lost".into()),
+    let frame_opts = export::FrameOptions {
+        fps,
+        smooth,
+        threads: v.threads,
     };
-    if stalled {
-        return Err(format!(
-            "video encoder: ffmpeg accepted no input for {} s; stopped",
-            MAX_STALL.as_secs()
-        ));
+    let mut on_frames = |p: &export::Progress| progress(VideoProgress::Frames(*p));
+    let (stats, frames) = if v.png_sequence {
+        let mut sink = PngSequence {
+            dir: output.to_path_buf(),
+            frames: 0,
+        };
+        let stats = export::render_frames(
+            &movie,
+            &plan,
+            settings,
+            frame_opts,
+            &mut sink,
+            &mut on_frames,
+        )?;
+        if let Some(a) = &audio {
+            let dst = output.join("audio.wav");
+            std::fs::copy(a, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+        }
+        (stats, sink.frames)
+    } else {
+        let (Some(ff), Some(enc)) = (ff, enc) else {
+            return Err("no encoder".into());
+        };
+        let mut cmd = Command::new(&ff);
+        cmd.args(["-hide_banner", "-loglevel", "error", "-y"])
+            .args(["-f", "rawvideo", "-pix_fmt", "rgba", "-s"])
+            .arg(format!("{w}x{h}"))
+            .arg("-r")
+            .arg(format!("{fps}"))
+            .args(["-i", "-"]);
+        if let Some(a) = &audio {
+            cmd.args(["-f", "wav", "-i"])
+                .arg(arg_path(a))
+                .args(["-map", "0:v", "-map", "1:a"]);
+            cmd.args(audio_codec(&container, codec));
+        }
+        cmd.args(&enc.args).args(["-pix_fmt", &enc.pix_fmt]);
+        if matches!(container.as_str(), "mp4" | "mov" | "m4v") {
+            cmd.args(["-movflags", "+faststart"]);
+        }
+        cmd.arg(arg_path(output)).stdin(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("starting {}: {e}", ff.display()))?;
+        let busy = Arc::new(Mutex::new(None));
+        let mut sink = VideoSink {
+            stdin: child.stdin.take(),
+            frames: 0,
+            busy: busy.clone(),
+        };
+        let child = Arc::new(Mutex::new(child));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watchdog = stall_watchdog(child.clone(), busy, stop.clone());
+        let res = export::render_frames(
+            &movie,
+            &plan,
+            settings,
+            frame_opts,
+            &mut sink,
+            &mut on_frames,
+        );
+        drop(sink.stdin.take());
+        progress(VideoProgress::Finishing);
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let stalled = watchdog.join().unwrap_or(false);
+        // The encoder still has to flush; allow for slow encoders at large sizes.
+        let px = f64::from(w) * f64::from(h) / (544.0 * 306.0);
+        let limits = Limits::time(allowance(120.0, plan.total_ms, 2.0 * px * fps / 30.0));
+        let done = match child.lock() {
+            Ok(mut c) => proc::wait(&mut c, &limits, "video encoder").and_then(|st| {
+                if st.success() {
+                    Ok(())
+                } else {
+                    Err(format!("video: ffmpeg failed ({st})"))
+                }
+            }),
+            Err(_) => Err("video encoder: lost".into()),
+        };
+        if stalled {
+            return Err(format!(
+                "video encoder: ffmpeg accepted no input for {} s; stopped",
+                MAX_STALL.as_secs()
+            ));
+        }
+        proc::check_interrupt()?;
+        let stats = res?;
+        done?;
+        out!(
+            "encoder: {} ({}), {}x{} at {fps} fps",
+            enc.name,
+            enc.pix_fmt,
+            w,
+            h
+        );
+        (stats, sink.frames)
+    };
+    for e in &stats.render_errors {
+        eprintln!("mmmovie: render: {e}");
     }
-    proc::check_interrupt()?;
-    let stats = res?;
-    done?;
-    output::report_play(&stats);
+    for w in &stats.warnings {
+        eprintln!("mmmovie: play: {w}");
+    }
+    let held: Vec<String> = stats
+        .sample
+        .held
+        .iter()
+        .map(|(k, n)| format!("{n} {}", k.name()))
+        .collect();
     out!(
-        "{}: {} pictures played, {} video frames at {} fps ({:.3} s, timeline {:.3} s){} -> {}",
+        "{}: {} pictures played, {} frames at {} fps ({:.3} s, timeline {:.3} s){} -> {}",
         movie.title(),
         stats.played,
-        sink.frames,
-        v.fps,
-        sink.frames as f64 / v.fps,
+        frames,
+        fps,
+        frames as f64 / fps,
         plan.total_ms / 1000.0,
         match &audio {
             Some(_) => format!(", audio: {mixed} cues mixed"),
@@ -737,12 +1079,40 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
         },
         output.display()
     );
+    if smooth {
+        out!(
+            "smooth motion: {} steps blended ({} in-between frames), held: {}; {} teleports, {} flips held",
+            stats.sample.steps_blended,
+            stats.sample.blend_frames,
+            if held.is_empty() {
+                "none".to_string()
+            } else {
+                held.join(", ")
+            },
+            stats.sample.actors_teleported,
+            stats.sample.parts_snapped
+        );
+    }
+    out!(
+        "rendered {} images on {} threads in {:.1} s: {:.1} images/s, {:.1} frames/s",
+        stats.images,
+        stats.threads,
+        stats.elapsed.as_secs_f64(),
+        stats.images_per_s(),
+        stats.fps()
+    );
     if midi_left_out > 0 && audio.is_some() {
         out!("note: {midi_left_out} MIDI sound(s) left out of the audio");
     }
     out!("took {:.1} s", started.elapsed().as_secs_f64());
     drop(work);
-    Ok(())
+    Ok(VideoReport {
+        frames,
+        fps,
+        timeline_ms: plan.total_ms,
+        audio: audio.is_some(),
+        stats,
+    })
 }
 
 #[cfg(test)]

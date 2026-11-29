@@ -27,7 +27,18 @@ pub fn install_interrupt_handler() {
     });
 }
 
-/// Whether Ctrl-C was pressed.
+/// Ask the running export to stop (as Ctrl-C does): the render loop and child watchdogs
+/// see it, clean up and return an "interrupted" error.
+pub fn request_interrupt() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Clear a request, before starting another export in the same process.
+pub fn clear_interrupt() {
+    INTERRUPTED.store(false, Ordering::SeqCst);
+}
+
+/// Whether Ctrl-C was pressed (or [`request_interrupt`] called).
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }

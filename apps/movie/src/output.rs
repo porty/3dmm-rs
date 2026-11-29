@@ -16,12 +16,12 @@ use std::time::Instant;
 use mm_image::RgbaImage;
 use mm_movie::load::show_tag;
 use mm_movie::play::sound::SoundCue;
-use mm_movie::render::{FrameRenderer, Mode, RenderSettings, same_image, transition_frame};
+use mm_movie::render::{FrameRenderer, RenderSettings, same_image, transition_frame};
 use mm_movie::sound::SoundKind;
 use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, Transition};
 
 use crate::info::{first_line, seconds};
-use crate::{ModeArg, RenderArgs, Res, out};
+use crate::{RenderArgs, Res, out};
 
 /// Most pictures a movie may play (about 46 hours at 6 frames a second).
 pub const MAX_PICTURES: usize = 1_000_000;
@@ -164,19 +164,6 @@ impl Coalescer<'_> {
             self.written += 1;
         }
         Ok(())
-    }
-}
-
-pub fn settings(args: &RenderArgs) -> RenderSettings {
-    RenderSettings {
-        scale: args.scale,
-        mode: match args.mode {
-            ModeArg::Faithful => Mode::Faithful,
-            ModeArg::Smooth => Mode::Smooth,
-        },
-        supersample: args.supersample,
-        text: !args.no_text,
-        ..RenderSettings::default()
     }
 }
 
@@ -625,14 +612,14 @@ impl PictureSink for PngSink {
     }
 }
 
-pub fn progress_printer(label: &'static str) -> impl FnMut(u64, u64) {
+pub fn progress_printer(label: &'static str, unit: &'static str) -> impl FnMut(u64, u64) {
     let start = Instant::now();
     let mut last = Instant::now();
     move |done, total| {
         if last.elapsed().as_secs_f64() >= 2.0 || done == total {
             last = Instant::now();
             eprint!(
-                "\r{label}: {done}/{total} pictures ({:.0} s)   ",
+                "\r{label}: {done}/{total} {unit} ({:.0} s)   ",
                 start.elapsed().as_secs_f64()
             );
             if done == total {
@@ -680,10 +667,10 @@ pub fn render_cmd(movie: Arc<Movie>, args: &RenderArgs, out_dir: &Path) -> Res<(
     let stats = play(
         &movie,
         &plan,
-        settings(args),
+        args.settings(None),
         args.transition_fps.unwrap_or(15.0).clamp(1.0, 240.0),
         &mut sink,
-        progress_printer("render"),
+        progress_printer("render", "pictures"),
     )?;
     report_play(&stats);
     if let Some(n) = &sink.last_name {

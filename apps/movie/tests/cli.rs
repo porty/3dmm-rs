@@ -463,3 +463,69 @@ fn audio_export() {
     assert!(data[44..].iter().any(|&b| b != 0));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Smooth motion at 24 fps at another size: every picture's first frame is exactly the
+/// frame without smooth motion, and the in-between frames differ.
+#[test]
+fn smooth_png_sequence_keeps_exact_frames() {
+    let Some(h) = hospital() else { return };
+    if !has_content() {
+        return;
+    }
+    let d = tmp("smooth");
+    let run = |dir: &str, smooth: &str| {
+        let out = bin()
+            .args([
+                "video",
+                "--scene",
+                "2",
+                "--from",
+                "12",
+                "--to",
+                "14",
+                "--fps",
+                "24",
+                "--size",
+                "320x240",
+                "--mode",
+                "smooth",
+                "--png-sequence",
+                "--no-audio",
+                "--threads",
+                "3",
+                smooth,
+                "-o",
+            ])
+            .arg(d.join(dir))
+            .arg(&h)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut v: Vec<Vec<u8>> = Vec::new();
+        for k in 0.. {
+            match std::fs::read(d.join(dir).join(format!("frame_{k:06}.png"))) {
+                Ok(b) => v.push(b),
+                Err(_) => break,
+            }
+        }
+        v
+    };
+    let held = run("held", "--no-smooth");
+    let smooth = run("smooth", "--smooth");
+    // Three pictures of 1/6 s: 12 frames.
+    assert_eq!(held.len(), 12);
+    assert_eq!(smooth.len(), 12);
+    for k in 0..12 {
+        if k % 4 == 0 {
+            assert_eq!(held[k], smooth[k], "frame {k}");
+        } else {
+            assert_eq!(held[k], held[k - k % 4], "held frame {k}");
+        }
+    }
+    assert!((0..12).any(|k| k % 4 != 0 && held[k] != smooth[k]));
+    let _ = std::fs::remove_dir_all(&d);
+}
