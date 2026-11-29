@@ -128,49 +128,43 @@ impl Viewer {
 
     /// Show the actors and props of `lib` (`name` says where it came from).
     fn open_library(&mut self, lib: Arc<Library>, name: &str) {
-        {
-            {
-                let mut items: Vec<Item> = lib
-                    .entries()
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, e)| matches!(e.kind, EntryKind::Actor | EntryKind::Prop))
-                    .map(|(i, e)| Item {
-                        name: e.name.clone(),
-                        kind: e.kind,
-                        entry: i,
-                    })
-                    .collect();
-                items.sort_by(|a, b| {
-                    (a.kind, a.name.to_lowercase()).cmp(&(b.kind, b.name.to_lowercase()))
-                });
-                let stage = lib
-                    .default_product()
-                    .and_then(|p| p.file("bkgds.3cn").ok())
-                    .and_then(|f| {
-                        Background::load_all(&f).ok().map(|b| Stage {
-                            file: f,
-                            backgrounds: b,
-                            selected: 0,
-                            cam: 0,
-                            place: 0,
-                            cached: None,
-                        })
-                    });
-                self.status = format!(
-                    "{name}: {} actors and props, {} backgrounds",
-                    items.len(),
-                    stage.as_ref().map_or(0, |s| s.backgrounds.len())
-                );
-                self.items = items;
-                self.lib = Some(lib);
-                self.stage = stage;
-                self.selected = None;
-                self.loaded = None;
-                if !self.items.is_empty() {
-                    self.select(0);
-                }
-            }
+        let mut items: Vec<Item> = lib
+            .entries()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e.kind, EntryKind::Actor | EntryKind::Prop))
+            .map(|(i, e)| Item {
+                name: e.name.clone(),
+                kind: e.kind,
+                entry: i,
+            })
+            .collect();
+        items.sort_by_key(|a| (a.kind, a.name.to_lowercase()));
+        let stage = lib
+            .default_product()
+            .and_then(|p| p.file("bkgds.3cn").ok())
+            .and_then(|f| {
+                Background::load_all(&f).ok().map(|b| Stage {
+                    file: f,
+                    backgrounds: b,
+                    selected: 0,
+                    cam: 0,
+                    place: 0,
+                    cached: None,
+                })
+            });
+        self.status = format!(
+            "{name}: {} actors and props, {} backgrounds",
+            items.len(),
+            stage.as_ref().map_or(0, |s| s.backgrounds.len())
+        );
+        self.items = items;
+        self.lib = Some(lib);
+        self.stage = stage;
+        self.selected = None;
+        self.loaded = None;
+        if !self.items.is_empty() {
+            self.select(0);
         }
         self.redraw = true;
     }
