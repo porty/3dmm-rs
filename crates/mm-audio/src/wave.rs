@@ -216,8 +216,11 @@ pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
         t => return Err(WaveError::Unsupported(t)),
     };
     // A fact chunk gives the exact length of compressed data (the last block is padded).
+    // Some writers leave it 0 or stale: it is only believed when it ends within the last
+    // block, never when it would cut off whole blocks of decoded sound.
     if f.effective_tag() != format::PCM
         && let Some(n) = w.fact
+        && fact_plausible(n, samples.len(), samples_per_block(f))
     {
         samples.truncate(n as usize);
     }
@@ -225,6 +228,30 @@ pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
         rate: f.rate,
         samples,
     })
+}
+
+/// Samples (per channel) a full block of a block-based codec decodes to.
+fn samples_per_block(f: &WaveFormat) -> usize {
+    let ch = usize::from(f.channels).max(1);
+    let align = usize::from(f.block_align);
+    match f.effective_tag() {
+        format::MS_ADPCM => {
+            let full = 2 + align.saturating_sub(7 * ch) * 2 / ch;
+            match f.extra.get(2..4) {
+                Some(b) => usize::from(u16::from_le_bytes([b[0], b[1]])).clamp(2, full.max(2)),
+                None => full,
+            }
+        }
+        format::IMA_ADPCM => 1 + align.saturating_sub(4 * ch) / (4 * ch) * 8,
+        _ => 1,
+    }
+}
+
+/// Whether a `fact` length of `fact` samples fits `decoded` samples in blocks of
+/// `per_block`: not 0, and not short of the last block.
+fn fact_plausible(fact: u32, decoded: usize, per_block: usize) -> bool {
+    let fact = fact as usize;
+    fact > 0 && fact + per_block.max(1) > decoded
 }
 
 /// Mix `ch` interleaved channels of a frame down to one sample.
@@ -593,6 +620,31 @@ pub(crate) mod tests {
         block.extend([0; 4 + 2]); // second group: left, then half of right
         let p = decode(&riff(0x11, 2, 22050, 64, 4, &[2, 0, 57, 0], &block)).unwrap();
         assert_eq!(p.samples.len(), 1 + 8 + 4);
+    }
+
+    #[test]
+    fn fact_is_ignored_when_implausible() {
+        let mut block = Vec::new();
+        block.extend(1000i16.to_le_bytes());
+        block.extend([0, 0, 0, 0, 0, 0]);
+        let with_fact = |n: u32| {
+            let mut w = riff(0x11, 1, 22050, 8, 4, &[2, 0, 9, 0], &block);
+            let data = w.len() - 8 - block.len();
+            let mut fact = b"fact".to_vec();
+            fact.extend(4u32.to_le_bytes());
+            fact.extend(n.to_le_bytes());
+            w.splice(data..data, fact);
+            decode(&w).unwrap().samples.len()
+        };
+        // Within the last block: the exact length.
+        assert_eq!(with_fact(5), 5);
+        // 0 (some writers) or past the data: everything decoded.
+        assert_eq!(with_fact(0), 9);
+        assert_eq!(with_fact(1000), 9);
+        // Two blocks, fact short of the second one: not believed.
+        assert!(fact_plausible(1500, 2024, 1012));
+        assert!(!fact_plausible(1000, 2024, 1012));
+        assert!(!fact_plausible(0, 2024, 1012));
     }
 
     #[test]

@@ -143,9 +143,19 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
             None => break,
         }
     }
-    let (format, channels, rate, avg, _align) =
+    let (format, channels, rate, avg, align) =
         fmt.ok_or_else(|| Error::invalid("WAVE without fmt"))?;
     let bytes = data_len.ok_or_else(|| Error::invalid("WAVE without data"))?;
+    // A `fact` of 0, or one ending more than a block before the data does, is a writer's
+    // mistake: the length then comes from the data (as `mm_audio::wave` decodes it).
+    let fact = fact.filter(|&n| {
+        n > 0
+            && (avg == 0
+                || rate == 0
+                || f64::from(n) * 1000.0 / f64::from(rate)
+                    + f64::from(align) * 1000.0 / f64::from(avg)
+                    > bytes as f64 * 1000.0 / f64::from(avg))
+    });
     let ms = match (format, fact) {
         (1, _) | (_, None) => {
             if avg == 0 {
@@ -275,6 +285,32 @@ mod tests {
         v.extend_from_slice(&u32::MAX.to_le_bytes());
         v.extend_from_slice(&w[12..]);
         assert!(wave_info(&v).is_err());
+    }
+
+    #[test]
+    fn wave_fact_zero_or_stale_is_ignored() {
+        // MS ADPCM, 11025 Hz mono, 256-byte blocks of 500 samples: 4 blocks, 2000 samples.
+        let wave = |fact: u32| {
+            let mut w = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+            w.extend_from_slice(&16u32.to_le_bytes());
+            w.extend_from_slice(&2u16.to_le_bytes());
+            w.extend_from_slice(&1u16.to_le_bytes());
+            w.extend_from_slice(&11025u32.to_le_bytes());
+            w.extend_from_slice(&5644u32.to_le_bytes());
+            w.extend_from_slice(&256u16.to_le_bytes());
+            w.extend_from_slice(&4u16.to_le_bytes());
+            w.extend_from_slice(b"fact");
+            w.extend_from_slice(&4u32.to_le_bytes());
+            w.extend_from_slice(&fact.to_le_bytes());
+            w.extend_from_slice(b"data");
+            w.extend_from_slice(&1024u32.to_le_bytes());
+            w.extend(std::iter::repeat_n(0u8, 1024));
+            wave_info(&w).unwrap().1
+        };
+        assert!((wave(1990) - 1990.0 * 1000.0 / 11025.0).abs() < 1e-9);
+        let by_bytes = 1024.0 * 1000.0 / 5644.0;
+        assert!((wave(0) - by_bytes).abs() < 1e-9);
+        assert!((wave(100) - by_bytes).abs() < 1e-9);
     }
 
     proptest! {
