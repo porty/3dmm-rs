@@ -75,6 +75,19 @@ pub fn fetch_content_file<S: 'static>(
     fetch_set_file("content", Some(name.to_string()), progress, on);
 }
 
+/// Whether file `name` of the site's original content is in the browser's cache already
+/// (then [`fetch_content_file`] downloads nothing).
+pub async fn content_file_cached(name: &str) -> bool {
+    let Ok(m) = manifest("content").await else {
+        return false;
+    };
+    let cache = cache_name("content", &m);
+    match m.files.iter().find(|f| f.name.eq_ignore_ascii_case(name)) {
+        Some(f) => web::is_cached(&data_url(&format!("content/{}", f.name)), &cache).await,
+        None => false,
+    }
+}
+
 /// File `name` (case-insensitive; the first when `None`) of data set `set`, cached.
 fn fetch_set_file<S: 'static>(
     set: &'static str,

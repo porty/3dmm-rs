@@ -18,7 +18,8 @@
 mod content;
 #[cfg(target_arch = "wasm32")]
 pub use content::{
-    Content, MovieItem, MovieSrc, data_url, fetch_content_file, fetch_data, fetch_soundfont,
+    Content, MovieItem, MovieSrc, content_file_cached, data_url, fetch_content_file, fetch_data,
+    fetch_soundfont,
 };
 
 use mm_content::memory::is_content_file;

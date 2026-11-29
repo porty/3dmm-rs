@@ -2,7 +2,9 @@
 //! pre-rendered picture (or its depth buffer) with the right palette, and the palette itself.
 //!
 //! The file comes from `MM_BKGD_FILE`, else `$MM_CONTENT_DIR/bkgds.3cn`, or the Open button.
-//! In a browser the site's original `bkgds.3cn` is downloaded (and cached) at start.
+//! In a browser the site's original `bkgds.3cn` (30 MB) is downloaded, and cached, when
+//! "Load original backgrounds" is pressed; at start only when it is cached already (or
+//! the page asks, `?content=original`).
 //! Keys: Left/Right camera, Up/Down background (when the list isn't focused), D depth,
 //! P palette. Headless: `bkgd-viewer --snap docs/img/bkgd-viewer.png --size 1200x720`.
 
@@ -92,6 +94,23 @@ impl Viewer {
             Err(e) => self.status = format!("{name}: {e}"),
         }
         self.redraw = true;
+    }
+
+    /// Download the site's `bkgds.3cn` (or take it from the browser's cache).
+    #[cfg(target_arch = "wasm32")]
+    fn download_original(&mut self) {
+        if self.download.is_some() {
+            return;
+        }
+        let progress = mm_gui::web::Progress::new();
+        self.download = Some(progress.clone());
+        mm_web::fetch_content_file::<Viewer>("bkgds.3cn", progress, |s, r| {
+            s.download = None;
+            match r {
+                Ok((name, bytes)) => s.load_bytes(name, None, bytes),
+                Err(e) => s.status = format!("{e} (Open… a bkgds.3cn instead)"),
+            }
+        });
     }
 
     fn current(&self) -> Option<&Background> {
@@ -237,13 +256,14 @@ impl App for Viewer {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            let progress = mm_gui::web::Progress::new();
-            v.download = Some(progress.clone());
-            mm_web::fetch_content_file::<Viewer>("bkgds.3cn", progress, |s, r| {
-                s.download = None;
-                match r {
-                    Ok((name, bytes)) => s.load_bytes(name, None, bytes),
-                    Err(e) => s.status = format!("{e} (Open… a bkgds.3cn instead)"),
+            v.status = "Load the original backgrounds (30 MB), or Open… a bkgds.3cn".into();
+            let asked = mm_gui::web::query("content").is_some_and(|c| c == "original");
+            mm_gui::web::spawn::<Viewer, _, _>(async move {
+                let cached = mm_web::content_file_cached("bkgds.3cn").await;
+                move |s: &mut Viewer| {
+                    if (cached || asked) && s.file.is_none() {
+                        s.download_original();
+                    }
                 }
             });
         }
@@ -377,6 +397,13 @@ impl App for Viewer {
                     |s: &mut Viewer| s.show_palette = !s.show_palette,
                 ),
                 spacer(),
+                #[cfg(target_arch = "wasm32")]
+                button(
+                    theme,
+                    "original",
+                    "Load original backgrounds",
+                    |s: &mut Viewer| s.download_original(),
+                ),
                 files::open_file_button(
                     theme,
                     "open",
