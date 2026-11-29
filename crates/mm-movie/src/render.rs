@@ -269,17 +269,21 @@ impl FileIds {
     }
 }
 
+/// A view being made or made (`None`: it cannot be). The first thread to need it makes
+/// it; the others wait for it rather than upscaling the same picture again.
+type ViewSlot = Arc<std::sync::OnceLock<Option<Arc<View>>>>;
+
 /// Camera views (background picture, depth, upscaled colour, lights), shared by a
 /// renderer and its [forks](FrameRenderer::fork). Upscaled pictures are large (32 MB at
-/// 4K), so only the most recently made [`VIEW_CACHE`] are kept.
+/// 4K), so only the most recently requested [`VIEW_CACHE`] are kept.
 #[derive(Default)]
 struct ViewCache {
-    map: HashMap<(Tag, i32), Option<Arc<View>>>,
+    map: HashMap<(Tag, i32), ViewSlot>,
     order: std::collections::VecDeque<(Tag, i32)>,
 }
 
 /// Views kept by [`ViewCache`].
-const VIEW_CACHE: usize = 8;
+pub const VIEW_CACHE: usize = 8;
 
 /// Draws frames of one movie, caching backgrounds, meshes and materials.
 pub struct FrameRenderer {
@@ -380,26 +384,42 @@ impl FrameRenderer {
 
     fn view(&mut self, tag: Tag, camera: i32) -> Option<Arc<View>> {
         let key = (tag, camera);
-        if let Ok(c) = self.views.lock()
-            && let Some(v) = c.map.get(&key)
-        {
-            return v.clone();
-        }
-        // Made outside the lock (upscaling takes a while); a view another thread made
-        // meanwhile wins.
-        let v = self.make_view(tag, camera).map(Arc::new);
-        let mut c = self.views.lock().ok()?;
-        if let Some(v) = c.map.get(&key) {
-            return v.clone();
-        }
-        c.map.insert(key, v.clone());
-        c.order.push_back(key);
-        while c.order.len() > VIEW_CACHE {
-            if let Some(old) = c.order.pop_front() {
-                c.map.remove(&old);
+        let slot: ViewSlot = {
+            let mut c = self.views.lock().ok()?;
+            match c.map.get(&key) {
+                Some(s) => s.clone(),
+                None => {
+                    let s = ViewSlot::default();
+                    c.map.insert(key, s.clone());
+                    c.order.push_back(key);
+                    while c.order.len() > VIEW_CACHE {
+                        if let Some(old) = c.order.pop_front() {
+                            c.map.remove(&old);
+                        }
+                    }
+                    s
+                }
             }
+        };
+        // Made outside the cache's lock (upscaling takes a while); threads needing the
+        // same view wait on its slot.
+        slot.get_or_init(|| self.make_view(tag, camera).map(Arc::new))
+            .clone()
+    }
+
+    /// Bytes a view's colour picture takes, and the most the upscaling takes meanwhile
+    /// (intermediate pictures), with these settings.
+    pub fn view_bytes(settings: &RenderSettings) -> (u64, u64) {
+        let l = settings.layout();
+        let stage = u64::from(l.stage_width) * u64::from(l.stage_height) * 4;
+        if settings.mode != Mode::Smooth || settings.upscale == Upscale::Nearest {
+            return (0, 0);
         }
-        v
+        let src = (STAGE.0, STAGE.1);
+        let temp =
+            mm_image::scale::resize_bytes(src, (l.stage_width, l.stage_height), settings.upscale)
+                .unwrap_or(u64::MAX / 4);
+        (stage, temp)
     }
 
     fn make_view(&mut self, tag: Tag, camera: i32) -> Option<View> {
@@ -428,12 +448,18 @@ impl FrameRenderer {
         let l = self.settings.layout();
         if self.settings.mode == Mode::Smooth && self.settings.upscale != Upscale::Nearest {
             let rgba = backdrop.to_rgba(renderer.palette());
-            backdrop.color = Some(Arc::new(mm_image::scale::resize(
+            match mm_image::scale::resize(
                 &rgba,
                 l.stage_width,
                 l.stage_height,
                 self.settings.upscale,
-            )));
+            ) {
+                Ok(c) => backdrop.color = Some(Arc::new(c)),
+                // Drawn from the palette pixels instead (nearest).
+                Err(e) => self
+                    .errors
+                    .push(format!("upscaling camera {camera}'s view: {e}")),
+            }
         }
         Some(View {
             backdrop,

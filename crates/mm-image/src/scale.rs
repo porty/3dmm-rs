@@ -12,9 +12,16 @@
 //! with Lanczos-3.
 //!
 //! All filters work on straight (not premultiplied) 8-bit channels in sRGB space, are
-//! deterministic and need no platform maths beyond `f64` arithmetic.
+//! deterministic and need no platform maths beyond `f64` arithmetic. Fully transparent
+//! pixels (a background's holes) are first given the colours of the opaque pixels next to
+//! them ([`bleed`]), so the filters, which mix neighbouring pixels, never darken the edge
+//! of a hole with the black the hole holds. Sizes are checked ([`checked_area`]): the
+//! functions return an error, never panic, on sizes too large or pictures too short.
+
+use mm_core::{Error, Result};
 
 use crate::RgbaImage;
+use crate::image::checked_area;
 
 /// A resampling filter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -42,34 +49,153 @@ impl Filter {
     }
 }
 
-/// `img` resampled to `w × h` (at least 1×1).
-pub fn resize(img: &RgbaImage, w: u32, h: u32, filter: Filter) -> RgbaImage {
+/// The source pixels of `img`, checked: its size within the limits and its data long
+/// enough. `None` for an empty picture.
+fn source(img: &RgbaImage) -> Result<Option<usize>> {
+    if img.width == 0 || img.height == 0 {
+        return Ok(None);
+    }
+    let n = checked_area(img.width, img.height)?;
+    if img.rgba.len() / 4 < n {
+        return Err(Error::invalid(format!(
+            "{}x{} picture with {} bytes of pixels",
+            img.width,
+            img.height,
+            img.rgba.len()
+        )));
+    }
+    Ok(Some(n))
+}
+
+/// The xBRZ factor [`resize`] uses for `src → dst`, or `None` (Lanczos alone).
+fn xbrz_factor(src: (u32, u32), dst: (u32, u32)) -> Option<u32> {
+    let k = (f64::from(dst.0) / f64::from(src.0.max(1)))
+        .max(f64::from(dst.1) / f64::from(src.1.max(1)))
+        .ceil();
+    (k >= 2.0).then(|| (k.min(6.0)) as u32)
+}
+
+/// `img` resampled to `w × h` (at least 1×1). Fails if either size is beyond
+/// [`checked_area`]'s limits or `img`'s pixel data is short.
+pub fn resize(img: &RgbaImage, w: u32, h: u32, filter: Filter) -> Result<RgbaImage> {
     let (w, h) = (w.max(1), h.max(1));
-    if img.width == 0 || img.height == 0 || img.rgba.len() < (img.width * img.height * 4) as usize {
-        return RgbaImage {
+    let out = checked_area(w, h)?;
+    if source(img)?.is_none() {
+        return Ok(RgbaImage {
             width: w,
             height: h,
-            rgba: vec![0; (w as usize) * (h as usize) * 4],
-        };
+            rgba: vec![0; out * 4],
+        });
     }
     if w == img.width && h == img.height {
-        return img.clone();
+        return Ok(img.clone());
     }
-    match filter {
+    let bled;
+    let img = if filter != Filter::Nearest && img.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 0)
+    {
+        bled = bleed(img, BLEED);
+        &bled
+    } else {
+        img
+    };
+    Ok(match filter {
         Filter::Nearest => nearest(img, w, h),
         Filter::Bilinear => bilinear(img, w, h),
         Filter::Lanczos3 => lanczos(img, w, h),
-        Filter::Xbrz => {
-            let k = (f64::from(w) / f64::from(img.width))
-                .max(f64::from(h) / f64::from(img.height))
-                .ceil();
-            if k < 2.0 {
-                return lanczos(img, w, h);
+        Filter::Xbrz => match xbrz_factor((img.width, img.height), (w, h)) {
+            None => lanczos(img, w, h),
+            Some(k) => lanczos(&xbrz(img, k)?, w, h),
+        },
+    })
+}
+
+/// The most memory [`resize`] takes for a `src → dst` resize besides its input
+/// (intermediate pictures and the result), in bytes; `None` if a size is out of range.
+pub fn resize_bytes(src: (u32, u32), dst: (u32, u32), filter: Filter) -> Option<u64> {
+    let area = |w: u32, h: u32| checked_area(w, h).ok().map(|n| n as u64);
+    let s = area(src.0, src.1)?;
+    let out = area(dst.0.max(1), dst.1.max(1))? * 4;
+    // A copy with the holes bled, then the filter's own pictures.
+    let bleed = s * 4;
+    let lanczos = |sh: u32| u64::from(dst.0.max(1)) * u64::from(sh) * 16 + out;
+    let own = match filter {
+        Filter::Nearest => out,
+        Filter::Bilinear => out,
+        Filter::Lanczos3 => lanczos(src.1),
+        Filter::Xbrz => match xbrz_factor(src, dst) {
+            None => lanczos(src.1),
+            Some(k) => s * u64::from(k * k) * 4 + lanczos(src.1.checked_mul(k)?),
+        },
+    };
+    Some(bleed + own)
+}
+
+/// Passes of [`bleed`] before resampling: enough for every filter's reach when
+/// enlarging (Lanczos-3: 3 source pixels; xBRZ: 2, then Lanczos at the larger size).
+const BLEED: usize = 4;
+
+/// `img` with each fully transparent pixel next to a coloured one (8-connected) given the
+/// average colour of those neighbours, `passes` times outwards; alpha is kept. Pixels
+/// further from any opaque one keep their colour.
+pub fn bleed(img: &RgbaImage, passes: usize) -> RgbaImage {
+    let (w, h) = (img.width as usize, img.height as usize);
+    let n = w * h;
+    let mut out = img.clone();
+    if out.rgba.len() < n * 4 {
+        return out;
+    }
+    // Pixels with a colour to give: opaque (any alpha), then those filled.
+    let mut known: Vec<bool> = out.rgba.as_chunks::<4>().0[..n]
+        .iter()
+        .map(|p| p[3] != 0)
+        .collect();
+    let mut frontier: Vec<usize> = Vec::new();
+    for _ in 0..passes {
+        frontier.clear();
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                if known[i] {
+                    continue;
+                }
+                let mut acc = [0u32; 3];
+                let mut cnt = 0u32;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                        if (dx, dy) == (0, 0)
+                            || nx < 0
+                            || ny < 0
+                            || nx >= w as i64
+                            || ny >= h as i64
+                        {
+                            continue;
+                        }
+                        let j = ny as usize * w + nx as usize;
+                        if known[j] {
+                            for c in 0..3 {
+                                acc[c] += u32::from(out.rgba[j * 4 + c]);
+                            }
+                            cnt += 1;
+                        }
+                    }
+                }
+                if let Some(d) = std::num::NonZeroU32::new(cnt) {
+                    for c in 0..3 {
+                        out.rgba[i * 4 + c] = ((acc[c] + cnt / 2) / d) as u8;
+                    }
+                    frontier.push(i);
+                }
             }
-            let up = xbrz(img, (k as u32).min(6));
-            lanczos(&up, w, h)
+        }
+        if frontier.is_empty() {
+            break;
+        }
+        for &i in &frontier {
+            known[i] = true;
         }
     }
+    out
 }
 
 fn nearest(img: &RgbaImage, w: u32, h: u32) -> RgbaImage {
@@ -314,13 +440,16 @@ fn corner_of(dx: i32, dy: i32) -> usize {
 }
 
 /// xBRZ-style upscaling by an integer `factor` (clamped to 2..=6). Alpha is copied from
-/// the nearest source pixel.
-pub fn xbrz(img: &RgbaImage, factor: u32) -> RgbaImage {
+/// the nearest source pixel. An empty picture gives an empty one; fails if the result
+/// would be beyond [`checked_area`]'s limits or `img`'s pixel data is short.
+pub fn xbrz(img: &RgbaImage, factor: u32) -> Result<RgbaImage> {
     let n = factor.clamp(2, 6);
-    let (w, h) = (img.width as i32, img.height as i32);
-    if w == 0 || h == 0 || img.rgba.len() < (w * h * 4) as usize {
-        return RgbaImage::default();
+    if source(img)?.is_none() {
+        return Ok(RgbaImage::default());
     }
+    checked_area(img.width.saturating_mul(n), img.height.saturating_mul(n))?;
+    // Both sides are at most MAX_DIMENSION / 2 now, so every product below fits.
+    let (w, h) = (img.width as i32, img.height as i32);
     let src: Vec<u32> = img
         .rgba
         .as_chunks::<4>()
@@ -401,7 +530,7 @@ pub fn xbrz(img: &RgbaImage, factor: u32) -> RgbaImage {
         })
         .collect();
     let (ow, oh) = (w as u32 * n, h as u32 * n);
-    let mut out = vec![0u8; (ow * oh * 4) as usize];
+    let mut out = vec![0u8; ow as usize * oh as usize * 4];
     let mut block = vec![[0f32; 3]; (n * n) as usize];
     let rgb = |c: u32| {
         [
@@ -479,11 +608,11 @@ pub fn xbrz(img: &RgbaImage, factor: u32) -> RgbaImage {
             }
         }
     }
-    RgbaImage {
+    Ok(RgbaImage {
         width: ow,
         height: oh,
         rgba: out,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -535,7 +664,7 @@ mod tests {
             Filter::Lanczos3,
             Filter::Xbrz,
         ] {
-            let out = resize(&src, 31, 17, f);
+            let out = resize(&src, 31, 17, f).unwrap();
             assert_eq!((out.width, out.height), (31, 17));
             assert!(
                 out.rgba.chunks(4).all(|p| p == [10, 200, 30, 255]),
@@ -548,7 +677,7 @@ mod tests {
     #[test]
     fn nearest_is_exact_at_integer_scales() {
         let src = img(4, 3, |x, y| [(x * 50) as u8, (y * 80) as u8, 7, 255]);
-        let out = resize(&src, 12, 9, Filter::Nearest);
+        let out = resize(&src, 12, 9, Filter::Nearest).unwrap();
         for y in 0..9 {
             for x in 0..12 {
                 let o = ((y * 12 + x) * 4) as usize;
@@ -568,7 +697,7 @@ mod tests {
                 [0, 0, 0, 255]
             }
         });
-        let out = xbrz(&src, 4);
+        let out = xbrz(&src, 4).unwrap();
         assert_eq!((out.width, out.height), (32, 32));
         // Some output pixels are blends (neither black nor white) along the edge, and
         // the far corners keep their colours.
@@ -585,5 +714,65 @@ mod tests {
             &[255, 255, 255]
         );
         assert_eq!(&out.rgba[last..last + 3], &[0, 0, 0]);
+    }
+
+    #[test]
+    fn holes_do_not_darken_edges() {
+        // Red on the left, a transparent (black) hole on the right: after resampling,
+        // no visible pixel is darker than the red (no black fringe at the hole).
+        let src = img(8, 6, |x, _| {
+            if x < 4 {
+                [200, 0, 0, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
+        for f in [Filter::Bilinear, Filter::Lanczos3, Filter::Xbrz] {
+            let out = resize(&src, 40, 30, f).unwrap();
+            for (i, p) in out.rgba.chunks(4).enumerate() {
+                if p[3] > 0 {
+                    assert!(
+                        p[0] >= 199 && p[1] <= 1 && p[2] <= 1,
+                        "{}: pixel {} is {p:?}",
+                        f.name(),
+                        i
+                    );
+                }
+            }
+        }
+        // Bleeding fills the hole's first columns with the edge's colour, keeps alpha.
+        let b = bleed(&src, 2);
+        assert_eq!(&b.rgba[4 * 4..4 * 4 + 4], &[200, 0, 0, 0]);
+        assert_eq!(&b.rgba[5 * 4..5 * 4 + 4], &[200, 0, 0, 0]);
+        assert_eq!(&b.rgba[6 * 4..6 * 4 + 4], &[0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn sizes_are_checked() {
+        let src = img(4, 4, |_, _| [1, 2, 3, 255]);
+        // Too large an output, a short picture, a huge xBRZ result: errors, no panic.
+        assert!(resize(&src, 100_000, 100_000, Filter::Lanczos3).is_err());
+        assert!(resize(&src, u32::MAX, 2, Filter::Xbrz).is_err());
+        let short = RgbaImage {
+            width: 1000,
+            height: 1000,
+            rgba: vec![0; 16],
+        };
+        assert!(resize(&short, 10, 10, Filter::Bilinear).is_err());
+        assert!(xbrz(&short, 2).is_err());
+        let wide = RgbaImage {
+            width: u32::MAX,
+            height: u32::MAX,
+            rgba: Vec::new(),
+        };
+        assert!(resize(&wide, 10, 10, Filter::Nearest).is_err());
+        assert!(xbrz(&wide, 6).is_err());
+        let big = img(5000, 1, |_, _| [0, 0, 0, 255]);
+        assert!(xbrz(&big, 6).is_err());
+        assert_eq!(xbrz(&RgbaImage::default(), 3).unwrap().width, 0);
+        // The memory estimate covers the xBRZ intermediate.
+        let m = resize_bytes((544, 306), (3840, 2160), Filter::Xbrz).unwrap();
+        assert!(m > 544 * 306 * 36 * 4 + 3840 * 2160 * 4);
+        assert!(resize_bytes((544, 306), (u32::MAX, 1), Filter::Xbrz).is_none());
     }
 }
