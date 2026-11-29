@@ -58,6 +58,11 @@ fn exercise(bytes: &[u8]) {
         if let Ok(w) = ChunkyWriter::from_file(&f) {
             let _ = w.finish();
         }
+        let doc = mm_chunky::ChunkyDoc::from_file(&f);
+        let _ = doc.validate();
+        if let Ok(b) = doc.to_bytes() {
+            ChunkyFile::from_bytes(b).expect("a saved document parses");
+        }
     }
 }
 

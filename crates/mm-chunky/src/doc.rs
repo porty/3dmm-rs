@@ -1,0 +1,826 @@
+//! An editable chunky file: load, change chunks and links, save.
+//!
+//! [`ChunkyDoc`] is the mutable counterpart of [`ChunkyFile`], modelled on the
+//! editing half of Kauai's `CFL` (`kauai/SRC/CHUNK.CPP`): [`ChunkyDoc::add`]
+//! picks a free chunk number like `CFL::FAdd`, [`ChunkyDoc::adopt_child`],
+//! [`ChunkyDoc::delete_child`], [`ChunkyDoc::delete`] and
+//! [`ChunkyDoc::move_chunk`] follow `FAdoptChild`, `DeleteChild`, `Delete` and
+//! `Move`, including their reference-count driven cascades.
+//!
+//! Loading is tolerant: duplicate index entries and child references to
+//! missing chunks are kept as they are and written back on save, so a file
+//! with such damage survives a load/save cycle unchanged (see
+//! [`ChunkyDoc::validate`] to find them). Saving preserves the order of the
+//! data heap and the index layout of loaded chunks, so an unmodified
+//! document saves (nearly) byte-identically; new chunks go at the end.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+
+use mm_core::{ByteOrder, ChildId, ChunkNumber, ChunkTag, Error, Result, stn};
+
+use crate::codec;
+use crate::file::{ChunkId, ChunkyFile, IndexFormat, Kid};
+use crate::warning::Warning;
+use crate::writer::{ChunkData, FileOptions, OutEntry, find_cycle, write_entries};
+
+/// One chunk of a [`ChunkyDoc`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocChunk {
+    data: Vec<u8>,
+    packed: bool,
+    /// `fcrpLoner`: the chunk may exist without a parent. Chunks without
+    /// parents are always saved as loners.
+    pub loner: bool,
+    /// `fcrpForest`: the data is an embedded chunk forest.
+    pub forest: bool,
+    name: Option<String>,
+    /// Child references in stored order. Edit them through [`ChunkyDoc`] to keep them sorted
+    /// and acyclic; editing directly is allowed (they are saved as given).
+    pub kids: Vec<Kid>,
+    heap_rank: u64,
+    index_rank: u64,
+}
+
+impl DocChunk {
+    fn new(data: ChunkData, id: ChunkId) -> Result<Self> {
+        let (data, packed) = stored(data, id)?;
+        Ok(Self {
+            data,
+            packed,
+            loner: false,
+            forest: false,
+            name: None,
+            kids: Vec::new(),
+            heap_rank: u64::MAX,
+            index_rank: u64::MAX,
+        })
+    }
+
+    /// The bytes as stored (compressed if [`DocChunk::packed`]).
+    pub fn raw_data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Whether the stored bytes are compressed.
+    pub fn packed(&self) -> bool {
+        self.packed
+    }
+
+    /// The data, decompressed if packed.
+    pub fn data(&self) -> Result<Cow<'_, [u8]>> {
+        if self.packed {
+            codec::decompress(&self.data).map(Cow::Owned)
+        } else {
+            Ok(Cow::Borrowed(&self.data))
+        }
+    }
+
+    /// The chunk's name, if any.
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+}
+
+fn stored(data: ChunkData, id: ChunkId) -> Result<(Vec<u8>, bool)> {
+    let (data, packed) = match data {
+        ChunkData::Raw(d) => (d, false),
+        ChunkData::Packed(d) => {
+            let h = codec::parse_header(&d)?;
+            if h.unpacked_len == 0 {
+                return Err(Error::invalid(format!("{id}: packed data with zero size")));
+            }
+            (d, true)
+        }
+        ChunkData::Compress(d, f) => match codec::compress(f, &d) {
+            Some(c) => (c, true),
+            None => (d, false),
+        },
+    };
+    if data.len() > i32::MAX as usize {
+        return Err(Error::too_large(format!("{id}: chunk data too large")));
+    }
+    Ok((data, packed))
+}
+
+fn sort_key(k: &Kid) -> (ChildId, ChunkId) {
+    (k.chid, k.id)
+}
+
+/// An editable chunky file. See the [module docs](self).
+///
+/// ```
+/// use mm_chunky::{ChunkData, ChunkyDoc, ChunkyFile};
+/// use mm_core::ChunkTag;
+/// let (mvie, scen) = (ChunkTag::new(b"MVIE"), ChunkTag::new(b"SCEN"));
+/// let mut doc = ChunkyDoc::new(ChunkTag::new(b"CHMP"));
+/// let m = doc.add(mvie, ChunkData::Raw(b"movie".to_vec())).unwrap();
+/// let s = doc.add(scen, ChunkData::Raw(b"scene".to_vec())).unwrap();
+/// doc.set_loner(m, true).unwrap();
+/// doc.adopt_child(m, s, 0).unwrap();
+/// doc.set_name(m, "My movie").unwrap();
+/// let f = ChunkyFile::from_bytes(doc.to_bytes().unwrap()).unwrap();
+/// assert_eq!(f.get_id(m).unwrap().name.as_deref(), Some("My movie"));
+/// // deleting the movie deletes the scene it alone referenced
+/// doc.delete(m).unwrap();
+/// assert!(doc.is_empty());
+/// ```
+#[derive(Debug, Clone)]
+pub struct ChunkyDoc {
+    creator: ChunkTag,
+    order: ByteOrder,
+    index_format: Option<IndexFormat>,
+    big_fallback: bool,
+    chunks: BTreeMap<ChunkId, DocChunk>,
+    /// Second and later index entries with an id already in `chunks`.
+    duplicates: Vec<(ChunkId, DocChunk)>,
+}
+
+impl ChunkyDoc {
+    /// A new, empty document created by `creator` (e.g. `CHMP` for 3DMM).
+    pub fn new(creator: ChunkTag) -> Self {
+        Self {
+            creator,
+            order: ByteOrder::Little,
+            index_format: None,
+            big_fallback: false,
+            chunks: BTreeMap::new(),
+            duplicates: Vec::new(),
+        }
+    }
+
+    /// Load every chunk of `file`, keeping duplicates and dangling child references.
+    pub fn from_file(file: &ChunkyFile) -> Self {
+        let mut doc = Self::new(file.header().creator);
+        doc.order = file.header().index_order;
+        for (i, c) in file.chunks().iter().enumerate() {
+            let chunk = DocChunk {
+                data: file.raw_data(c).map(<[u8]>::to_vec).unwrap_or_default(),
+                packed: c.flags.packed() && c.size > 0,
+                loner: c.flags.loner(),
+                forest: c.flags.forest(),
+                name: c.name.clone(),
+                kids: c.kids.clone(),
+                heap_rank: c.offset as u64,
+                index_rank: file.index_entry_offset(i).unwrap_or(usize::MAX) as u64,
+            };
+            match doc.chunks.entry(c.id) {
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    doc.duplicates.push((c.id, chunk))
+                }
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(chunk);
+                }
+            }
+        }
+        doc
+    }
+
+    /// Parse and load a chunky file held in memory.
+    pub fn from_bytes(data: impl Into<Vec<u8>>) -> Result<Self> {
+        Ok(Self::from_file(&ChunkyFile::from_bytes(data)?))
+    }
+
+    /// Read and load a chunky file from disk.
+    pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        Ok(Self::from_file(&ChunkyFile::open(path)?))
+    }
+
+    /// The creator tag written into the header.
+    pub fn creator(&self) -> ChunkTag {
+        self.creator
+    }
+
+    /// Change the creator tag.
+    pub fn set_creator(&mut self, creator: ChunkTag) -> &mut Self {
+        self.creator = creator;
+        self
+    }
+
+    /// Byte order used when saving (that of the loaded file, else little endian).
+    pub fn byte_order(&self) -> ByteOrder {
+        self.order
+    }
+
+    /// Change the byte order used when saving.
+    pub fn set_byte_order(&mut self, order: ByteOrder) -> &mut Self {
+        self.order = order;
+        self
+    }
+
+    /// Force an index format (default: small); see [`crate::ChunkyWriter::set_index_format`].
+    pub fn set_index_format(&mut self, f: Option<IndexFormat>) -> &mut Self {
+        self.index_format = f;
+        self
+    }
+
+    /// Allow chunks the shipped game rejects; see
+    /// [`crate::ChunkyWriter::set_big_index_fallback`].
+    pub fn set_big_index_fallback(&mut self, allow: bool) -> &mut Self {
+        self.big_fallback = allow;
+        self
+    }
+
+    /// Number of distinct chunks (duplicates not counted).
+    pub fn len(&self) -> usize {
+        self.chunks.len()
+    }
+
+    /// Whether there are no chunks.
+    pub fn is_empty(&self) -> bool {
+        self.chunks.is_empty()
+    }
+
+    /// Whether a chunk exists.
+    pub fn contains(&self, id: ChunkId) -> bool {
+        self.chunks.contains_key(&id)
+    }
+
+    /// A chunk.
+    pub fn get(&self, id: ChunkId) -> Option<&DocChunk> {
+        self.chunks.get(&id)
+    }
+
+    /// A chunk, mutably (flags and kids can be edited directly).
+    pub fn get_mut(&mut self, id: ChunkId) -> Option<&mut DocChunk> {
+        self.chunks.get_mut(&id)
+    }
+
+    fn chunk_mut(&mut self, id: ChunkId) -> Result<&mut DocChunk> {
+        self.chunks
+            .get_mut(&id)
+            .ok_or_else(|| Error::not_found(format!("chunk {id}")))
+    }
+
+    /// All chunks, sorted by id.
+    pub fn iter(&self) -> impl Iterator<Item = (ChunkId, &DocChunk)> {
+        self.chunks.iter().map(|(id, c)| (*id, c))
+    }
+
+    /// All chunk ids, sorted.
+    pub fn ids(&self) -> impl Iterator<Item = ChunkId> + '_ {
+        self.chunks.keys().copied()
+    }
+
+    /// Chunks with the given tag, by number.
+    pub fn chunks_with_tag(&self, tag: ChunkTag) -> impl Iterator<Item = (ChunkId, &DocChunk)> {
+        self.chunks
+            .range(ChunkId::new(tag, 0)..=ChunkId::new(tag, u32::MAX))
+            .map(|(id, c)| (*id, c))
+    }
+
+    /// Index entries that repeat an id (kept from a damaged file; saved after the first).
+    pub fn duplicates(&self) -> &[(ChunkId, DocChunk)] {
+        &self.duplicates
+    }
+
+    /// Drop the duplicate index entries.
+    pub fn clear_duplicates(&mut self) {
+        self.duplicates.clear();
+    }
+
+    /// The decompressed data of a chunk.
+    pub fn data(&self, id: ChunkId) -> Result<Cow<'_, [u8]>> {
+        self.get(id)
+            .ok_or_else(|| Error::not_found(format!("chunk {id}")))?
+            .data()
+    }
+
+    /// The lowest unused number for `tag` (`CFL::_GetUniqueCno`: 0 if free, else the first
+    /// gap in the run 0, 1, 2, ...).
+    pub fn free_number(&self, tag: ChunkTag) -> ChunkNumber {
+        let mut next = 0u32;
+        for (id, _) in self.chunks_with_tag(tag) {
+            if id.number.0 != next {
+                break;
+            }
+            next = next.wrapping_add(1);
+        }
+        ChunkNumber(next)
+    }
+
+    /// Add a chunk under the first free number for `tag` (`CFL::FAdd`). The new chunk has no
+    /// parents and is not a loner: give it a parent, or [`ChunkyDoc::set_loner`].
+    pub fn add(&mut self, tag: ChunkTag, data: ChunkData) -> Result<ChunkId> {
+        let id = ChunkId::new(tag, self.free_number(tag));
+        if self.chunks.contains_key(&id) {
+            return Err(Error::too_large(format!("no free chunk number for {tag}")));
+        }
+        self.insert(id, data)?;
+        Ok(id)
+    }
+
+    /// Add a chunk with a given id; fails if it exists (`CFL::FPutPv` on a new chunk).
+    pub fn insert(&mut self, id: ChunkId, data: ChunkData) -> Result<()> {
+        if self.chunks.contains_key(&id) {
+            return Err(Error::invalid(format!("duplicate chunk {id}")));
+        }
+        let c = DocChunk::new(data, id)?;
+        self.chunks.insert(id, c);
+        Ok(())
+    }
+
+    /// Replace a chunk's data, keeping its name, flags and links (`CFL::FPut`).
+    pub fn replace_data(&mut self, id: ChunkId, data: ChunkData) -> Result<()> {
+        let (data, packed) = stored(data, id)?;
+        let c = self.chunk_mut(id)?;
+        c.data = data;
+        c.packed = packed;
+        // changed data goes to the end of the heap, as Kauai appends rewritten chunks
+        c.heap_rank = u64::MAX;
+        Ok(())
+    }
+
+    /// Set (or clear, with an empty string) a chunk's name (`CFL::FSetName`).
+    pub fn set_name(&mut self, id: ChunkId, name: &str) -> Result<()> {
+        if !name.is_empty() {
+            stn::encode_stn(name)?;
+        }
+        let c = self.chunk_mut(id)?;
+        c.name = (!name.is_empty()).then(|| name.to_string());
+        Ok(())
+    }
+
+    /// Set or clear the loner flag. Unlike `CFL::SetLoner`, clearing it never deletes the
+    /// chunk; [`ChunkyDoc::delete`] does that.
+    pub fn set_loner(&mut self, id: ChunkId, loner: bool) -> Result<()> {
+        self.chunk_mut(id)?.loner = loner;
+        Ok(())
+    }
+
+    /// Set or clear the forest flag.
+    pub fn set_forest(&mut self, id: ChunkId, forest: bool) -> Result<()> {
+        self.chunk_mut(id)?.forest = forest;
+        Ok(())
+    }
+
+    /// Number of references to `id` from other chunks (`ccrpRef`).
+    pub fn parent_count(&self, id: ChunkId) -> usize {
+        self.all_entries()
+            .map(|(_, c)| c.kids.iter().filter(|k| k.id == id).count())
+            .sum()
+    }
+
+    /// The parents of a chunk with the child id of each edge.
+    pub fn parents(&self, id: ChunkId) -> Vec<(ChunkId, ChildId)> {
+        self.chunks
+            .iter()
+            .flat_map(|(pid, c)| {
+                c.kids
+                    .iter()
+                    .filter(move |k| k.id == id)
+                    .map(move |k| (*pid, k.chid))
+            })
+            .collect()
+    }
+
+    fn all_entries(&self) -> impl Iterator<Item = (ChunkId, &DocChunk)> {
+        self.chunks
+            .iter()
+            .map(|(id, c)| (*id, c))
+            .chain(self.duplicates.iter().map(|(id, c)| (*id, c)))
+    }
+
+    /// Whether `id` is `of` or reachable from it through child links.
+    pub fn is_descendant(&self, id: ChunkId, of: ChunkId) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let mut todo = vec![of];
+        while let Some(n) = todo.pop() {
+            if n == id {
+                return true;
+            }
+            if seen.insert(n)
+                && let Some(c) = self.chunks.get(&n)
+            {
+                todo.extend(c.kids.iter().map(|k| k.id));
+            }
+        }
+        false
+    }
+
+    /// Make `child` a child of `parent` with child id `chid` (`CFL::FAdoptChild`). Both must
+    /// exist; adopting an existing edge again is a no-op; an edge that would close a cycle is
+    /// refused. The edge is inserted in (chid, tag, number) order.
+    pub fn adopt_child(
+        &mut self,
+        parent: ChunkId,
+        child: ChunkId,
+        chid: impl Into<ChildId>,
+    ) -> Result<()> {
+        let kid = Kid {
+            id: child,
+            chid: chid.into(),
+        };
+        if !self.chunks.contains_key(&child) {
+            return Err(Error::not_found(format!("child chunk {child}")));
+        }
+        let p = self
+            .chunks
+            .get(&parent)
+            .ok_or_else(|| Error::not_found(format!("chunk {parent}")))?;
+        if p.kids.contains(&kid) {
+            return Ok(());
+        }
+        if self.is_descendant(parent, child) {
+            return Err(Error::invalid(format!(
+                "adopting {child} under {parent} would create a cycle"
+            )));
+        }
+        let p = self.chunk_mut(parent)?;
+        let at = p.kids.partition_point(|k| sort_key(k) < sort_key(&kid));
+        p.kids.insert(at, kid);
+        Ok(())
+    }
+
+    /// Remove the edge `parent → child (chid)` only; returns whether it existed. The child
+    /// stays even if nothing references it any more (see [`ChunkyDoc::delete_child`]).
+    pub fn remove_kid(
+        &mut self,
+        parent: ChunkId,
+        child: ChunkId,
+        chid: impl Into<ChildId>,
+    ) -> bool {
+        let kid = Kid {
+            id: child,
+            chid: chid.into(),
+        };
+        match self.chunks.get_mut(&parent) {
+            Some(p) => match p.kids.iter().position(|k| *k == kid) {
+                Some(i) => {
+                    p.kids.remove(i);
+                    true
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Remove the edge `parent → child (chid)` and, if the child is then unreferenced and not
+    /// a loner, delete it and the subtree only it kept alive (`CFL::DeleteChild`).
+    pub fn delete_child(
+        &mut self,
+        parent: ChunkId,
+        child: ChunkId,
+        chid: impl Into<ChildId>,
+    ) -> Result<()> {
+        if !self.remove_kid(parent, child, chid) {
+            return Err(Error::not_found(format!(
+                "{child} is not a child of {parent}"
+            )));
+        }
+        if self.parent_count(child) == 0 && self.chunks.get(&child).is_some_and(|c| !c.loner) {
+            self.cascade_delete(child);
+        }
+        Ok(())
+    }
+
+    /// Delete a chunk the way `CFL::Delete` does: clear its loner flag; if it still has
+    /// parents nothing else happens. Otherwise it is removed, and so is every descendant whose
+    /// last reference that removes, unless it is a loner.
+    pub fn delete(&mut self, id: ChunkId) -> Result<()> {
+        let c = self.chunk_mut(id)?;
+        c.loner = false;
+        if self.parent_count(id) == 0 {
+            self.cascade_delete(id);
+        }
+        Ok(())
+    }
+
+    fn cascade_delete(&mut self, root: ChunkId) {
+        let mut refs: HashMap<ChunkId, usize> = HashMap::new();
+        for (_, c) in self.all_entries() {
+            for k in &c.kids {
+                *refs.entry(k.id).or_default() += 1;
+            }
+        }
+        let mut todo = vec![root];
+        while let Some(id) = todo.pop() {
+            let Some(c) = self.chunks.remove(&id) else {
+                continue;
+            };
+            for k in c.kids {
+                let r = refs.entry(k.id).or_default();
+                *r = r.saturating_sub(1);
+                if *r == 0 && self.chunks.get(&k.id).is_some_and(|c| !c.loner) {
+                    todo.push(k.id);
+                }
+            }
+        }
+    }
+
+    /// Remove a chunk outright, and every reference to it; returns it. No cascade.
+    pub fn remove(&mut self, id: ChunkId) -> Option<DocChunk> {
+        let c = self.chunks.remove(&id)?;
+        for p in self.chunks.values_mut() {
+            p.kids.retain(|k| k.id != id);
+        }
+        Some(c)
+    }
+
+    /// Give a chunk a new id, updating every reference to it (`CFL::Move`). Fails if `to`
+    /// exists.
+    pub fn move_chunk(&mut self, from: ChunkId, to: ChunkId) -> Result<()> {
+        if from == to {
+            return Ok(());
+        }
+        if self.chunks.contains_key(&to) {
+            return Err(Error::invalid(format!("chunk {to} already exists")));
+        }
+        let c = self
+            .chunks
+            .remove(&from)
+            .ok_or_else(|| Error::not_found(format!("chunk {from}")))?;
+        self.chunks.insert(to, c);
+        for p in self.chunks.values_mut() {
+            if p.kids.iter().any(|k| k.id == from) {
+                for k in &mut p.kids {
+                    if k.id == from {
+                        k.id = to;
+                    }
+                }
+                p.kids.sort_by_key(sort_key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Change the child id of an edge (`CFL::ChangeChid`).
+    pub fn change_chid(
+        &mut self,
+        parent: ChunkId,
+        child: ChunkId,
+        old: impl Into<ChildId>,
+        new: impl Into<ChildId>,
+    ) -> Result<()> {
+        let (old, new) = (old.into(), new.into());
+        let p = self.chunk_mut(parent)?;
+        if p.kids.contains(&Kid {
+            id: child,
+            chid: new,
+        }) {
+            return Err(Error::invalid(format!(
+                "{child} #{} is already a child",
+                new.0
+            )));
+        }
+        let k = p
+            .kids
+            .iter_mut()
+            .find(|k| k.id == child && k.chid == old)
+            .ok_or_else(|| Error::not_found(format!("{child} is not a child of {parent}")))?;
+        k.chid = new;
+        p.kids.sort_by_key(sort_key);
+        Ok(())
+    }
+
+    /// Problems Kauai would object to: duplicate entries, dangling child references,
+    /// unsorted or repeated children, and cycles.
+    pub fn validate(&self) -> Vec<Warning> {
+        let mut out: Vec<Warning> = self
+            .duplicates
+            .iter()
+            .map(|(id, _)| Warning::DuplicateEntry(*id))
+            .collect();
+        for (id, c) in &self.chunks {
+            for k in &c.kids {
+                if !self.chunks.contains_key(&k.id) {
+                    out.push(Warning::MissingChild {
+                        parent: *id,
+                        child: k.id,
+                    });
+                }
+            }
+            if c.kids
+                .windows(2)
+                .any(|w| sort_key(&w[0]) >= sort_key(&w[1]))
+            {
+                out.push(Warning::KidsNotSorted(*id));
+            }
+        }
+        let index: HashMap<ChunkId, usize> = self
+            .chunks
+            .keys()
+            .enumerate()
+            .map(|(i, id)| (*id, i))
+            .collect();
+        let graph: Vec<Vec<usize>> = self
+            .chunks
+            .values()
+            .map(|c| {
+                c.kids
+                    .iter()
+                    .filter_map(|k| index.get(&k.id).copied())
+                    .collect()
+            })
+            .collect();
+        if let Some(i) = find_cycle(&graph) {
+            out.push(Warning::Cycle(
+                *self.chunks.keys().nth(i).expect("in range"),
+            ));
+        }
+        out
+    }
+
+    /// Serialize. Damage kept from loading (duplicates, dangling references) is written back
+    /// as is; nothing is checked except the size limits of the format.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let mut entries: Vec<OutEntry<'_>> = self
+            .chunks
+            .iter()
+            .map(|(id, c)| out_entry(*id, c))
+            .collect();
+        if !self.duplicates.is_empty() {
+            // each duplicate right after the entries with the same id, in load order
+            for (id, c) in &self.duplicates {
+                let at = entries.partition_point(|e| e.id <= *id);
+                entries.insert(at, out_entry(*id, c));
+            }
+        }
+        write_entries(
+            &FileOptions {
+                creator: self.creator,
+                order: self.order,
+                index_format: self.index_format,
+                big_fallback: self.big_fallback,
+            },
+            &entries,
+        )
+    }
+
+    /// Serialize and write to `path`.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        std::fs::write(path, self.to_bytes()?)?;
+        Ok(())
+    }
+}
+
+fn out_entry(id: ChunkId, c: &DocChunk) -> OutEntry<'_> {
+    OutEntry {
+        id,
+        data: &c.data,
+        packed: c.packed,
+        loner: c.loner,
+        forest: c.forest,
+        name: c.name.as_deref(),
+        kids: &c.kids,
+        heap_rank: c.heap_rank,
+        index_rank: c.index_rank,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MVIE: ChunkTag = ChunkTag::new(b"MVIE");
+    const SCEN: ChunkTag = ChunkTag::new(b"SCEN");
+    const GST: ChunkTag = ChunkTag::new(b"GST ");
+
+    fn raw(b: &[u8]) -> ChunkData {
+        ChunkData::Raw(b.to_vec())
+    }
+
+    #[test]
+    fn free_numbers_like_cfl_fadd() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        assert_eq!(d.add(SCEN, raw(b"a")).unwrap(), ChunkId::new(SCEN, 0));
+        assert_eq!(d.add(SCEN, raw(b"b")).unwrap(), ChunkId::new(SCEN, 1));
+        d.insert(ChunkId::new(SCEN, 3), raw(b"d")).unwrap();
+        assert_eq!(d.add(SCEN, raw(b"c")).unwrap(), ChunkId::new(SCEN, 2));
+        assert_eq!(d.free_number(SCEN), ChunkNumber(4));
+        assert_eq!(d.free_number(MVIE), ChunkNumber(0));
+        assert!(d.insert(ChunkId::new(SCEN, 3), raw(b"x")).is_err());
+    }
+
+    #[test]
+    fn links_and_cascading_delete() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        let s0 = d.add(SCEN, raw(b"s0")).unwrap();
+        let s1 = d.add(SCEN, raw(b"s1")).unwrap();
+        let g = d.add(GST, raw(b"g")).unwrap();
+        d.set_loner(m, true).unwrap();
+        d.adopt_child(m, s1, 1).unwrap();
+        d.adopt_child(m, s0, 0).unwrap();
+        d.adopt_child(m, s0, 0).unwrap(); // no-op
+        d.adopt_child(s0, g, 0).unwrap();
+        d.adopt_child(s1, g, 0).unwrap();
+        assert_eq!(
+            d.get(m)
+                .unwrap()
+                .kids
+                .iter()
+                .map(|k| k.id)
+                .collect::<Vec<_>>(),
+            [s0, s1]
+        );
+        assert!(d.adopt_child(g, m, 0).is_err(), "cycle");
+        assert!(d.adopt_child(m, ChunkId::new(SCEN, 9), 0).is_err());
+        assert_eq!(d.parent_count(g), 2);
+        assert!(d.validate().is_empty(), "{:?}", d.validate());
+
+        // removing s0's edge deletes s0 but not the GST that s1 still references
+        d.delete_child(m, s0, 0).unwrap();
+        assert!(!d.contains(s0) && d.contains(g));
+        assert_eq!(d.parent_count(g), 1);
+        // deleting the root takes everything it alone kept
+        d.delete(m).unwrap();
+        assert!(d.is_empty(), "{:?}", d.ids().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn delete_keeps_loners_and_referenced_chunks() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        let s = d.add(SCEN, raw(b"s")).unwrap();
+        d.adopt_child(m, s, 0).unwrap();
+        d.set_loner(s, true).unwrap();
+        // s has a parent: delete only clears its loner flag
+        d.delete(s).unwrap();
+        assert!(d.contains(s) && !d.get(s).unwrap().loner);
+        d.set_loner(s, true).unwrap();
+        d.delete(m).unwrap();
+        assert!(!d.contains(m) && d.contains(s), "loner child survives");
+    }
+
+    #[test]
+    fn move_and_change_chid_update_references() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        let a = d.add(SCEN, raw(b"a")).unwrap();
+        let b = d.add(SCEN, raw(b"b")).unwrap();
+        d.adopt_child(m, a, 0).unwrap();
+        d.adopt_child(m, b, 0).unwrap();
+        let z = ChunkId::new(SCEN, 50);
+        d.move_chunk(a, z).unwrap();
+        assert!(!d.contains(a) && d.contains(z));
+        assert_eq!(
+            d.get(m)
+                .unwrap()
+                .kids
+                .iter()
+                .map(|k| k.id)
+                .collect::<Vec<_>>(),
+            [b, z]
+        );
+        assert!(d.move_chunk(b, z).is_err());
+        d.change_chid(m, z, 0, 7).unwrap();
+        assert_eq!(d.parents(z), [(m, ChildId(7))]);
+        assert!(d.change_chid(m, b, 0, 0).is_err());
+        assert!(d.validate().is_empty());
+    }
+
+    #[test]
+    fn save_roundtrip_with_names_and_data() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"CHMP"));
+        let m = d.add(MVIE, raw(b"movie")).unwrap();
+        d.set_loner(m, true).unwrap();
+        d.set_name(m, "Caf\u{e9}").unwrap();
+        let s = d
+            .add(
+                SCEN,
+                ChunkData::Compress(vec![3; 4000], codec::Format::Kcd2),
+            )
+            .unwrap();
+        d.adopt_child(m, s, 2).unwrap();
+        let f = ChunkyFile::from_bytes(d.to_bytes().unwrap()).unwrap();
+        assert!(f.validate().is_empty(), "{:?}", f.validate());
+        assert_eq!(&*f.data_of(SCEN, 0).unwrap(), &[3u8; 4000][..]);
+        let back = ChunkyDoc::from_file(&f);
+        assert_eq!(back.get(m).unwrap().name(), Some("Caf\u{e9}"));
+        assert_eq!(&*back.data(s).unwrap(), &[3u8; 4000][..]);
+        d.replace_data(s, raw(b"new")).unwrap();
+        assert_eq!(&*d.data(s).unwrap(), b"new");
+        assert!(!d.get(s).unwrap().packed());
+    }
+
+    #[test]
+    fn tolerant_load_keeps_dangling_kids_and_duplicates() {
+        // hand-build: MVIE 0 -> SCEN 9 (missing); MVIE 0 twice
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        d.get_mut(m).unwrap().kids.push(Kid {
+            id: ChunkId::new(SCEN, 9),
+            chid: ChildId(0),
+        });
+        let mut dup = d.get(m).unwrap().clone();
+        dup.data = b"second".to_vec();
+        d.duplicates.push((m, dup));
+        let bytes = d.to_bytes().unwrap();
+        let f = ChunkyFile::from_bytes(bytes.clone()).unwrap();
+        assert_eq!(f.len(), 2);
+        assert!(f.warnings().contains(&Warning::DuplicateEntry(m)));
+        let e = d.validate();
+        assert!(e.contains(&Warning::DuplicateEntry(m)));
+        assert!(e.contains(&Warning::MissingChild {
+            parent: m,
+            child: ChunkId::new(SCEN, 9)
+        }));
+        // load/save cycle keeps both
+        let again = ChunkyDoc::from_file(&f);
+        assert_eq!(again.duplicates().len(), 1);
+        assert_eq!(again.get(m).unwrap().kids.len(), 1);
+        assert_eq!(again.to_bytes().unwrap(), bytes);
+    }
+}

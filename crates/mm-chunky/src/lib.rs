@@ -4,6 +4,8 @@
 //! * [`ChunkyFile`] parses a file: header, index, names, child links, flags,
 //!   with transparent decompression via [`ChunkyFile::data`].
 //! * [`ChunkyWriter`] builds files that Kauai can load.
+//! * [`ChunkyDoc`] is an editable file: load (tolerating damage), add,
+//!   replace, delete, rename and re-link chunks like Kauai's `CFL`, save.
 //! * [`codec`] implements the `KCDC` / `KCD2` compressors.
 //! * [`group`] parses the generic Kauai group payloads (GL, AL, GG, AG, GST, AST).
 //! * [`forest`] parses embedded chunk forests.
@@ -16,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod codec;
+pub mod doc;
 pub mod file;
 pub mod forest;
 pub mod group;
@@ -23,6 +26,7 @@ pub mod warning;
 pub mod writer;
 
 pub use codec::Format;
+pub use doc::{ChunkyDoc, DocChunk};
 pub use file::{Chunk, ChunkFlags, ChunkId, ChunkyFile, Header, IndexFormat, Kid, ParseLimits};
 pub use warning::Warning;
 pub use writer::{ChunkData, ChunkyWriter};

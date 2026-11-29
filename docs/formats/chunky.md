@@ -84,8 +84,13 @@ chunk forest).
 KID (12 bytes): child ctg, child cno, chid — in the index's byte order.
 
 Name: the remaining variable bytes. Version >= 3: a serialized STN (below) that must fill
-the remainder exactly, else Kauai drops the name. Version < 3: raw single-byte characters.
-`kcbMaxDataStn` bounds the name size.
+the remainder exactly, else Kauai drops the name. Version < 3: raw single-byte characters
+up to the first NUL; names of 256 bytes or more are dropped. `kcbMaxDataStn` bounds the
+name size.
+
+The shipped (non-`CHUNK_BIG_INDEX`) reader also refuses a `CRPBG` entry with `cb >
+0xFFFFFF` or more than 65 535 kids or parents, so `ChunkyWriter` / `ChunkyDoc` refuse to
+write such chunks unless `set_big_index_fallback(true)`.
 
 Invariants Kauai relies on (binary searches in `_FFindCtgCno`, `_FFindChild`) and checks
 (`_TValidIndex`): entries sorted by (ctg, cno) and unique; each chunk's KIDs sorted by
@@ -116,13 +121,20 @@ returned `bo`.
 | GL | cbEntry (>0), ivMac | ivMac × cbEntry |
 | AL | cbEntry, ivMac, cvFree (< max(1, ivMac)) | ivMac × cbEntry, then ⌈ivMac/8⌉ bytes of in-use bits (bit set = in use, LSB first) |
 | GG | ilocMac, bvMac, clocFree (= −1), cbFixed | bvMac data bytes, then ilocMac × LOC {bv i32, cb i32} |
-| AG | as GG, clocFree in [0, max(1, ilocMac)) | as GG; free entries have bv = −1, cb = 0 |
+| AG | as GG, clocFree in [0, ilocMac) (so never empty) | as GG; free entries have bv = −1, cb = 0 |
 | GST | cbEntry (≥4, multiple of 4), ibstMac, bstMac, cbstFree (= −1) | bstMac string bytes, then ibstMac × cbEntry |
 | AST | as GST, cbstFree in [0, max(1, ibstMac)) | as GST; free entries have bst = −1 |
 
-The total size must match the header exactly. A GG LOC's `cb` includes the fixed part;
-entries need not be contiguous or in order (original 3DMM indexes contain slack, so a
-re-saved file is not byte-identical even though every entry and the data heap are). A
+The total size must match the header exactly. A GG LOC's `cb` includes the fixed part.
+`GG::FInsert` gives each entry `CbRoundToLong(cb)` bytes of the data area (so entries
+start 4-aligned and the area is followed by up to 3 bytes of uninitialized padding) while
+`LOC.cb` keeps the exact size; an empty entry gets `bv = 0`. The data area is in
+insertion order, not index order. `mm_chunky::group::write_gg` pads the same way (with
+zeros) and `ChunkyWriter::from_file` / `ChunkyDoc` keep the original data-area and heap
+order, so the original files rewrite byte-identically or differ only in those padding
+bytes (and the version field of v4 files). Kauai's reader does not check LOCs; its debug
+`AssertValid` requires the rounded entries to tile `bvMac`. We refuse overlapping entries,
+which would let a small group describe quadratic amounts of data. A
 GST entry is `bst` (offset into the string bytes) followed by `cbEntry − 4` bytes of
 "extra" data; strings are `ST`s: a length (u8 for single-byte osks, u16 for Unicode)
 followed by the characters, no terminator. `GSTB::FWrite` stores the osk as `koskWin`/
@@ -203,8 +215,11 @@ for all 51,935 packed chunks in the 115 original files tested.
 
 `mm-chunky` treats all input as hostile: every read is bounds checked, sizes and counts
 are validated against the bytes actually present before allocating, the decompressed size
-is capped (ratio ≤ 1058:1 implied by the bit costs, and 256 MiB by default), graph walks are
-iterative, and `mmchunk extract` derives file names only from sanitized tags (`[A-Za-z0-9_%-]`,
+is capped (ratio ≤ 1058:1 implied by the bit costs, and 256 MiB by default), overlapping
+GG entries are refused, GST text is budgeted against the string area, chunk and child
+counts are capped (`ParseLimits`), overlapping chunk data is reported, graph walks are
+iterative, and `mmchunk extract` caps its total output (`--max-output`), refuses to write
+through symlinks, and derives file names only from sanitized tags (`[A-Za-z0-9_%-]`,
 Windows device names and case collisions avoided) while `pack` refuses manifest paths that
 leave the directory. Fuzz targets live in `crates/mm-chunky/fuzz` (`cargo +nightly fuzz run
 chunky_file`; also `codec_decode`, `codec_roundtrip`, `groups`).
