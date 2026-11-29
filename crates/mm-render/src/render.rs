@@ -54,10 +54,10 @@ impl Backdrop {
     /// Background depth at stage pixel `(x, y)` in the renderer's normalised space.
     #[inline]
     fn depth_at(&self, x: u32, y: u32) -> f32 {
-        match self.depth.get(x, y) {
-            Some(z) if z < 0x8000 => z as f32 / 32768.0,
-            _ => f32::INFINITY,
-        }
+        self.depth
+            .get(x, y)
+            .and_then(mm_image::Zbmp::ndc_of)
+            .unwrap_or(f32::INFINITY)
     }
 }
 

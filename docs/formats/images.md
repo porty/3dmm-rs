@@ -140,8 +140,15 @@ then dxp × dyp u16 depths, row-major
 
 `PzbmpRead` requires the chunk to be exactly `12 + 2·dxp·dyp` bytes. It never byte-swaps
 the header or the pixels (`kbomZbmpf` exists but is unused). We honour `bo` for both.
-Values are BRender Z-buffer depths. Smaller values are nearer, and `0xFFFF` is the far plane:
-`PzbmpNew` clears to `0xFF` bytes. Backgrounds are 544×306, the size of the stage view.
+Values are BRender Z-buffer words, **non-linear in distance**: for a point `d` units in
+front of the camera, `word = floor(32768 · ndc_z)` with `ndc_z = A − B/d`,
+`A = (yon+hither)/(yon−hither)`, `B = 2·yon·hither/(yon−hither)` (the fixed-point
+`PERSP_DIV_Z` 1.31 fraction's top 16 bits; BRender's float build would use 32767). That is
+−32768 at hither, 0 at ≈ 2 units, 0x7FFF at yon; smaller is nearer (compared unsigned).
+`0xFFFF` (`Zbmp::EMPTY`, what `PzbmpNew` clears to) is an *empty* sentinel, not the far
+plane. All shipped values lie in 14775..=32660. `Zbmp::depth_for(d, hither, yon)`,
+`Zbmp::distance_for(word, hither, yon)` and `zbmp::depth_constants` convert; mm-render's
+`Camera` uses the same functions (see `docs/rendering.md`). Backgrounds are 544×306, the size of the stage view.
 `BWLD` copies them into the working Z buffer before rendering actors, so actors are hidden
 behind scenery. In "half" modes, `BWLD::FSetBackground` squeezes them with `SqueezePb`.
 `Zbmp::to_gray` maps near to bright and far to black.

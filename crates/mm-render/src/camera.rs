@@ -143,9 +143,7 @@ impl Camera {
 
     /// `(A, B)` of the depth mapping `z' = A − B/d` (see the module docs).
     pub fn depth_constants(&self) -> (f32, f32) {
-        let (h, y) = (self.hither as f64, self.yon as f64);
-        let span = (y - h).max(1e-9);
-        (((y + h) / span) as f32, (2.0 * y * h / span) as f32)
+        mm_image::zbmp::depth_constants(self.hither, self.yon)
     }
 
     /// The normalised depth `A − B/d` (−1 at hither, +1 at yon) of a point `d` units in front
@@ -156,14 +154,15 @@ impl Camera {
     }
 
     /// The distance in front of the camera of a `ZBMP` / Z-buffer word, or `None` for the
-    /// empty value (≥ 0x8000; BRender clears to 0xFFFF).
+    /// empty value (≥ 0x8000; BRender clears to 0xFFFF). [`mm_image::Zbmp::distance_for`].
     pub fn distance_of_zbuffer(&self, z: u16) -> Option<f32> {
-        if z >= 0x8000 {
-            return None;
-        }
-        let (a, b) = self.depth_constants();
-        let den = a - z as f32 / 32768.0;
-        (den > 1e-9).then(|| b / den)
+        mm_image::Zbmp::distance_for(z, self.hither, self.yon)
+    }
+
+    /// The Z-buffer word BRender stores for a point `d` units in front of the camera.
+    /// [`mm_image::Zbmp::depth_for`].
+    pub fn zbuffer_of_distance(&self, d: f32) -> Option<u16> {
+        mm_image::Zbmp::depth_for(d, self.hither, self.yon)
     }
 
     /// Projects a world point to `(x, y, depth)` on a `width × height` target (pixel centres
