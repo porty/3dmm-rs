@@ -1,0 +1,21 @@
+[package]
+name = "actor-viewer"
+description = "GUI viewer for 3D Movie Maker actors and props: actions, costumes, animation, BRender-faithful or truecolor rendering, optionally placed in a background"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mm-gui = { path = "../../crates/mm-gui" }
+mm-chunky = { path = "../../crates/mm-chunky" }
+mm-math = { path = "../../crates/mm-math" }
+mm-image = { path = "../../crates/mm-image" }
+mm-bkgd = { path = "../../crates/mm-bkgd" }
+mm-model = { path = "../../crates/mm-model" }
+mm-content = { path = "../../crates/mm-content" }
+mm-render = { path = "../../crates/mm-render" }
+
+[lints]
+workspace = true
