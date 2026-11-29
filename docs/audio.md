@@ -87,7 +87,10 @@ it has two small `unsafe` slice casts in its file reader) with a General MIDI So
 synthesizer's level relative to the waves is not known. A SoundFont is checked before `rustysynth` reads it (`soundfont::validate`): `rustysynth`
 allocates every chunk at its declared size first, so a corrupt length would abort the
 process on a failed allocation; every length is checked against the file, and the
-preset, instrument and bag indices against their tables. `rustysynth` reads SF2 only: SF3
+preset, instrument and bag indices against their tables. A font that loads can still
+make `rustysynth` panic while rendering (fuzzing found an absurd sample rate stepping
+its oscillator past the sample data): the mixer catches it and silences MIDI from then
+on (`Mixer::midi_failed`; `mmmovie` says so) instead of the audio thread dying. `rustysynth` reads SF2 only: SF3
 (Vorbis-compressed) fonts are skipped by the search, and still usable with the FluidSynth
 engine.
 

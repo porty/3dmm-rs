@@ -127,7 +127,12 @@ pub fn write_wav(mix: &mut NativeMix, path: &Path) -> Res<()> {
         w.append(piece).map_err(err)?;
         done += n as u64;
     }
-    w.into_inner().into_inner().map_err(|e| err(e.into_error()))?;
+    w.into_inner()
+        .into_inner()
+        .map_err(|e| err(e.into_error()))?;
+    if mix.mixer.midi_failed() {
+        eprintln!("mmmovie: the MIDI synthesizer failed on this SoundFont; MIDI was cut off");
+    }
     Ok(())
 }
 

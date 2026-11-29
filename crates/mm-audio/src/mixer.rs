@@ -38,6 +38,8 @@ pub struct Mixer {
     pub midi_notice: Option<String>,
     /// The frame after the last one rendered.
     next: Option<u64>,
+    /// The synthesizer panicked (a bad SoundFont): MIDI is silent from then on.
+    midi_failed: bool,
 }
 
 impl Mixer {
@@ -91,6 +93,7 @@ impl Mixer {
             midi,
             midi_notice,
             next: None,
+            midi_failed: false,
         }
     }
 
@@ -104,6 +107,11 @@ impl Mixer {
         if let Some(m) = self.midi.as_mut() {
             m.set_realtime(true);
         }
+    }
+
+    /// Whether the MIDI synthesizer failed (panicked on its SoundFont) and was silenced.
+    pub fn midi_failed(&self) -> bool {
+        self.midi_failed
     }
 
     /// The MIDI bus, if MIDI is played.
@@ -147,8 +155,16 @@ impl Mixer {
                 f[0] = v;
                 f[1] = v;
             }
-            if let Some(m) = self.midi.as_mut() {
-                m.render(&tl, a, block, !first, &gain);
+            if let Some(m) = self.midi.as_mut()
+                && !self.midi_failed
+            {
+                // rustysynth can panic on a SoundFont that loads (an index past the
+                // sample data, e.g. for an absurd sample rate): MIDI then goes silent
+                // rather than the audio thread dying.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    m.render(&tl, a, block, !first, &gain)
+                }));
+                self.midi_failed = r.is_err();
             }
             first = false;
             done += len;

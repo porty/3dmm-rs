@@ -261,3 +261,22 @@ fn midi_from_a_start_does_not_depend_on_history() {
     m.render(from, &mut got);
     assert_ne!(got, want);
 }
+
+#[test]
+fn a_synthesizer_panic_silences_midi_instead_of_unwinding() {
+    // The test font with its sample's rate set to ~16.8 MHz (found by fuzzing): it loads,
+    // but rustysynth's oscillator then steps past its 48-sample loop and panics.
+    let mut f = mm_audio::soundfont::test_font();
+    let at = f.windows(4).position(|w| w == b"shdr").unwrap() + 8 + 20 + 16;
+    f[at..at + 4].copy_from_slice(&0x0100_5622u32.to_le_bytes());
+    let font = mm_audio::soundfont::parse(&f).unwrap();
+    let mut m = Mixer::new(midi_timeline(), 44100, Some(&font));
+    let mut out = vec![0f32; 2 * 4096];
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    m.render(0, &mut out);
+    m.render(4096, &mut out);
+    std::panic::set_hook(hook);
+    assert!(m.midi_failed());
+    assert!(out.iter().all(|v| v.is_finite()));
+}
