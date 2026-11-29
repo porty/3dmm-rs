@@ -6,8 +6,10 @@
 //! * [`tmpl`] — the raw chunks below a `TMPL`: `TMPLF`, `ACTN`, `GGCL`
 //!   cels, `GLXF` matrices, `GLPI` parents, `GLBS` part sets, `GGCM` costumes.
 //! * [`ActorTemplate`] — a whole template decoded, with
-//!   [`ActorTemplate::pose`] composing the body part hierarchy exactly as
-//!   `BODY`/`TMPL` do.
+//!   [`ActorTemplate::pose`] composing the body part hierarchy of a fresh body.
+//! * [`Body`] — the persistent per-actor body state (`BODY`): cels, costumes (CMTL or
+//!   generic MTRL per set, [`Outfit`]) and placement applied incrementally, models kept
+//!   across `chidNil` cels, materials and models inherited down the tree as BRender does.
 //! * [`mesh::Mesh`] / [`Model::prepare`] — BRender's model preparation: face planes and
 //!   smoothing-group vertex normals (`BrModelUpdate`), for renderers and exporters.
 //! * [`tdf::Font`] — `TDF ` 3-D fonts.
@@ -18,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bmdl;
+pub mod body;
 pub mod math;
 pub mod mesh;
 pub mod mtrl;
@@ -27,6 +30,7 @@ pub mod tmpl;
 pub mod util;
 
 pub use bmdl::{Face, Model, Vertex};
+pub use body::{Body, BodyPart, Outfit, PartMaterial, PartModel, PartSetMaterial};
 pub use math::{Mat34, Vec3};
 pub use mesh::{Mesh, MeshFace, MeshVertex, Triangle};
 pub use mtrl::{CostumePart, CustomMaterial, Material, MaterialRecord, TextureTransform};

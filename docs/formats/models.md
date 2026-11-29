@@ -127,10 +127,26 @@ if the CMTL has one. That model replaces the part's model, which makes it an acc
 `FBsetIsAccessory` calls a set an accessory set when its default CMTL has a `BMDL` with
 chid 0. There are 21 such sets in the shipped data.
 
-`ActorTemplate::pose` reproduces this for a freshly created body: default costume first,
-then the cel. The original body is stateful. A `chidNil` part keeps whatever model an
-earlier cel or action left on it. A fresh body only has the costume's accessory model there,
-or no model at all.
+`SetPartSetMtrl(ibset, mtrl)` (an `AEVCOST` with `fCmtl == false`, a generic material from
+the material browser) puts one `MTRL` on every part of the set and leaves the models alone.
+Either call first removes whatever CMTL or MTRL the set had (`_RemoveMaterial`). A part that
+ends up with no material, or no model, is drawn with its parent's: BRender's renderer passes
+`ap->material ? ap->material : material` (and the same for `model`) down the actor tree
+(`zb/zbrendr.c`), ending at its default material (white, `ka` 0.1, `kd` 0.7, palette range
+0..63) at the top.
+
+The original body is stateful. A `chidNil` part keeps whatever model an earlier cel, action
+or costume left on it. `mm_model::Body` models exactly that state: `Body::new` (=
+`TMPL::PbodyCreate`, default costume), `set_action_cel` (`FSetActnCel`, all-or-nothing),
+`set_part_set_cmtl`, `set_part_set_mtrl`, `remove_material`, `set_default_costume`, `wear`
+(an `Outfit`: per set `PartSetMaterial::{None, Cmtl(cmid), Mtrl(M)}`, `M` being the
+caller's handle for a generic material) and `locate` (`LocateOrient`). `Body::parts` yields
+the posed parts with world matrices and BRender's model/material inheritance resolved. After
+creation nothing allocates. `ActorTemplate::pose` / `pose_with` pose a *fresh* body (default
+or given costume, then the cel): a `chidNil` part there has only the costume's accessory
+model, or no model at all. `pose_into` is the same into reusable buffers. In the shipped
+templates no `chidNil` part ever differs between the two, because only accessory parts are
+`chidNil`, but movies change costumes and actions in any order.
 
 ## `BMDL`: models (`MODL.CPP`, `BREN/INC/MODEL.H`)
 

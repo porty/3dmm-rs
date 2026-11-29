@@ -162,3 +162,70 @@ fn every_model_chunk_decodes_and_every_cel_poses() {
     }
     assert!(failures.is_empty(), "{} failures", failures.len());
 }
+
+/// A [`mm_model::Body`] posed for its first cel matches the stateless (fresh body)
+/// `pose_with`, and playing every action through one persistent body works. Also counts
+/// how often a `chidNil` part keeps a model from an earlier cel (what `pose_with` cannot
+/// show).
+#[test]
+fn persistent_body_matches_fresh_pose_and_plays_every_cel() {
+    let files = content_files();
+    if files.is_empty() {
+        return;
+    }
+    let (mut templates, mut kept) = (0usize, 0usize);
+    for path in &files {
+        let f = ChunkyFile::open(path).expect("open");
+        for c in f.chunks().iter().filter(|c| c.id.tag == tag(b"TMPL")) {
+            let Ok(t) = ActorTemplate::load(&f, c.id.number) else {
+                continue;
+            };
+            templates += 1;
+            let mut scratch = mm_model::template::PoseScratch::default();
+            let mut out = Vec::new();
+            let mut played: mm_model::Body = mm_model::Body::new(&t).unwrap();
+            for a in 0..t.actions.len() {
+                for cel in 0..t.actions[a].cels.len() as i64 {
+                    let mut fresh: mm_model::Body = mm_model::Body::new(&t).unwrap();
+                    fresh.set_action_cel(&t, a, cel).unwrap();
+                    t.pose_into(
+                        a,
+                        cel,
+                        &t.default_costume(),
+                        &mm_model::Mat34::IDENTITY,
+                        &mut scratch,
+                        &mut out,
+                    )
+                    .unwrap();
+                    let stateless = t
+                        .pose_with(a, cel, &t.default_costume(), &mm_model::Mat34::IDENTITY)
+                        .unwrap();
+                    assert_eq!(out.len(), stateless.len());
+                    let body: Vec<_> = fresh
+                        .parts(&t)
+                        .unwrap()
+                        .filter(|p| !p.model_inherited)
+                        .collect();
+                    assert_eq!(body.len(), out.len(), "{} action {a} cel {cel}", t.name);
+                    for (b, p) in body.iter().zip(&out) {
+                        assert_eq!((b.part, b.model_chunk), (p.part, p.model_chunk));
+                        assert_eq!(b.world, p.world);
+                        assert_eq!(
+                            b.material.custom().map(|m| m.cno),
+                            p.material.map(|m| m.cno)
+                        );
+                    }
+                    played.set_action_cel(&t, a, cel).unwrap();
+                    for p in played.parts(&t).unwrap() {
+                        let fresh_model = fresh.part_model(p.part);
+                        if !p.model_inherited && fresh_model != Some(p.model_ref) {
+                            kept += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("{templates} templates; {kept} part-cels keep a model from an earlier cel");
+    assert!(templates > 60);
+}

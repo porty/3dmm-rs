@@ -304,8 +304,15 @@ impl ActorTemplate {
         self.pose_with(action, cel, &self.default_costume(), &Mat34::IDENTITY)
     }
 
-    /// Pose with an explicit costume and root matrix (the body's root
-    /// BRender actor, e.g. the actor's placement in the scene).
+    /// Pose a *fresh* body (as just created by `TMPL::PbodyCreate` with `costume` applied)
+    /// for one cel, with an explicit root matrix (the body's root BRender actor, e.g. the
+    /// actor's placement in the scene).
+    ///
+    /// Stateless: a `chidNil` part shows the costume's accessory model (or nothing), never
+    /// a model installed by an earlier cel, and generic materials cannot be expressed. To
+    /// play an actor frame after frame use [`crate::Body`], which keeps state exactly as
+    /// `BODY` does. For repeated calls without allocating use
+    /// [`pose_into`](Self::pose_into).
     pub fn pose_with(
         &self,
         action: usize,
@@ -313,6 +320,32 @@ impl ActorTemplate {
         costume: &Costume,
         root: &Mat34,
     ) -> Result<Vec<PosedPart<'_>>> {
+        let mut out = Vec::new();
+        self.pose_into(
+            action,
+            cel,
+            costume,
+            root,
+            &mut PoseScratch::default(),
+            &mut out,
+        )?;
+        Ok(out)
+    }
+
+    /// [`pose_with`](Self::pose_with) into reusable buffers: `out` is cleared and filled,
+    /// and nothing is allocated once `scratch` and `out` have grown to the template's size.
+    /// The body part tree is not revalidated (it was at [`load`](Self::load)); a
+    /// hand-built template with a bad tree still gets an error, not a hang.
+    pub fn pose_into<'a>(
+        &'a self,
+        action: usize,
+        cel: i64,
+        costume: &Costume,
+        root: &Mat34,
+        scratch: &mut PoseScratch,
+        out: &mut Vec<PosedPart<'a>>,
+    ) -> Result<()> {
+        out.clear();
         let act = self
             .actions
             .get(action)
@@ -322,23 +355,23 @@ impl ActorTemplate {
             .ok_or_else(|| Error::invalid(format!("action {action} has no cels")))?;
         let c = &act.cels[icel];
         let n = self.part_count();
-        if c.parts.len() < n {
+        if c.parts.len() < n || self.part_sets.len() < n {
             return Err(Error::invalid(format!(
                 "action {action} cel {icel}: {} CPS for {n} body parts",
                 c.parts.len()
             )));
         }
 
-        // Materials and accessory models from the costume.
-        let mut material: Vec<Option<&Material>> = vec![None; n];
-        let mut accessory: Vec<Option<&(ChunkId, Model)>> = vec![None; n];
+        // Costume slot (cmid, index within the CMTL) of every part.
+        scratch.slot.clear();
+        scratch.slot.resize(n, None);
         for set in 0..self.set_count {
-            let Some(cm) = costume
+            let Some((cmid, cm)) = costume
                 .cmids
                 .get(set)
                 .copied()
                 .flatten()
-                .and_then(|cmid| self.custom_materials.get(&cmid))
+                .and_then(|cmid| Some((cmid, self.custom_materials.get(&cmid)?)))
             else {
                 continue;
             };
@@ -348,19 +381,15 @@ impl ActorTemplate {
             };
             let mut k = 0usize;
             for i in 0..n {
-                if self.part_sets[i] as usize == target {
-                    if let Some(p) = cm.parts.get(k) {
-                        material[i] = p.material.as_ref();
-                        accessory[i] = p.model.as_ref();
-                    }
+                if usize::try_from(self.part_sets[i]) == Ok(target) {
+                    scratch.slot[i] = Some((cmid, k));
                     k += 1;
                 }
             }
         }
 
-        // Local matrices and models.
-        let mut local = Vec::with_capacity(n);
-        let mut model: Vec<Option<&(ChunkId, Model)>> = Vec::with_capacity(n);
+        // Local matrices; models are checked here and looked up again below.
+        scratch.local.clear();
         for (i, cps) in c.parts.iter().take(n).enumerate() {
             let m = usize::try_from(cps.matrix)
                 .ok()
@@ -372,38 +401,64 @@ impl ActorTemplate {
                         act.matrices.len()
                     ))
                 })?;
-            local.push(*m);
-            if cps.model == CHID_MODEL_NIL {
-                model.push(accessory[i]);
-            } else {
-                // `_PmodlFetch(cps.chidModl)` sign-extends the short to a CHID.
-                let chid = i32::from(cps.model) as u32;
-                let mm = self.models.get(&chid).ok_or_else(|| {
-                    Error::not_found(format!(
-                        "action {action} cel {icel} part {i}: no BMDL with chid {chid}"
-                    ))
-                })?;
-                model.push(Some(mm));
+            scratch.local.push(*m);
+            if cps.model != CHID_MODEL_NIL && !self.models.contains_key(&model_chid(cps.model)) {
+                return Err(Error::not_found(format!(
+                    "action {action} cel {icel} part {i}: no BMDL with chid {}",
+                    model_chid(cps.model)
+                )));
             }
         }
 
-        let world = compose(&self.parents, &local, root)?;
-        let mut out = Vec::with_capacity(n);
+        compose_into(
+            &self.parents,
+            &scratch.local,
+            root,
+            &mut scratch.world,
+            &mut scratch.done,
+            &mut scratch.stack,
+        )?;
         for i in 0..n {
-            if let Some((cid, m)) = model[i] {
+            let slot = scratch.slot[i].and_then(|(cmid, k)| {
+                self.custom_materials
+                    .get(&cmid)
+                    .and_then(|cm| cm.parts.get(k))
+            });
+            let cps = c.parts[i];
+            let model = if cps.model == CHID_MODEL_NIL {
+                slot.and_then(|p| p.model.as_ref())
+            } else {
+                self.models.get(&model_chid(cps.model))
+            };
+            if let Some((cid, m)) = model {
                 out.push(PosedPart {
                     part: i,
                     part_set: self.part_sets[i] as usize,
                     model_chunk: *cid,
                     model: m,
-                    local: local[i],
-                    world: world[i],
-                    material: material[i],
+                    local: scratch.local[i],
+                    world: scratch.world[i],
+                    material: slot.and_then(|p| p.material.as_ref()),
                 });
             }
         }
-        Ok(out)
+        Ok(())
     }
+}
+
+/// `_PmodlFetch(cps.chidModl)` sign-extends the short to a CHID.
+fn model_chid(m: i16) -> u32 {
+    i32::from(m) as u32
+}
+
+/// Reusable buffers for [`ActorTemplate::pose_into`].
+#[derive(Debug, Clone, Default)]
+pub struct PoseScratch {
+    slot: Vec<Option<(u32, usize)>>,
+    local: Vec<Mat34>,
+    world: Vec<Mat34>,
+    done: Vec<bool>,
+    stack: Vec<usize>,
 }
 
 fn load_action(file: &ChunkyFile, id: ChunkId, anid: u32) -> Result<Action> {
@@ -457,30 +512,101 @@ pub fn check_tree(parents: &[i16]) -> std::result::Result<(), String> {
 /// with `root` as the parent of the top-level parts.
 pub fn compose(parents: &[i16], local: &[Mat34], root: &Mat34) -> Result<Vec<Mat34>> {
     check_tree(parents).map_err(Error::invalid)?;
-    if local.len() < parents.len() {
+    let mut world = Vec::new();
+    compose_into(
+        parents,
+        local,
+        root,
+        &mut world,
+        &mut Vec::new(),
+        &mut Vec::new(),
+    )?;
+    Ok(world)
+}
+
+/// [`compose`] into reusable buffers, in O(n) without validating the tree first: a bad
+/// parent index or a cycle is reported when the walk meets it.
+pub fn compose_into(
+    parents: &[i16],
+    local: &[Mat34],
+    root: &Mat34,
+    world: &mut Vec<Mat34>,
+    done: &mut Vec<bool>,
+    stack: &mut Vec<usize>,
+) -> Result<()> {
+    let n = parents.len();
+    if local.len() < n {
         return Err(Error::invalid("fewer matrices than body parts"));
     }
-    let n = parents.len();
-    let mut world: Vec<Option<Mat34>> = vec![None; n];
+    world.clear();
+    world.resize(n, *root);
+    done.clear();
+    done.resize(n, false);
     for start in 0..n {
-        // Walk up to the first resolved ancestor, then back down.
-        let mut chain = Vec::new();
+        if done[start] {
+            continue;
+        }
+        // Walk up to the first resolved ancestor (or the root), then back down.
+        stack.clear();
         let mut cur = Some(start);
         while let Some(i) = cur {
-            if world[i].is_some() {
+            if done[i] {
                 break;
             }
-            chain.push(i);
-            cur = usize::try_from(parents[i]).ok();
+            if stack.len() >= n {
+                return Err(Error::invalid(format!(
+                    "body part {start} has a cyclic ancestry"
+                )));
+            }
+            stack.push(i);
+            cur = match parents[i] {
+                -1 => None,
+                p if p >= 0 && (p as usize) < n => Some(p as usize),
+                p => return Err(Error::invalid(format!("body part {i} has parent {p}"))),
+            };
         }
-        let mut acc = match cur {
-            Some(i) => world[i].unwrap_or(*root),
-            None => *root,
-        };
-        for &i in chain.iter().rev() {
+        let mut acc = cur.map_or(*root, |i| world[i]);
+        while let Some(i) = stack.pop() {
             acc = local[i].then(&acc);
-            world[i] = Some(acc);
+            world[i] = acc;
+            done[i] = true;
         }
     }
-    Ok(world.into_iter().map(|w| w.unwrap_or(*root)).collect())
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compose_into_is_linear_and_reports_bad_trees() {
+        let mut t = Mat34::IDENTITY;
+        t.m[3] = [1.0, 0.0, 0.0];
+        // A deep chain given leaf first.
+        let n = 500;
+        let parents: Vec<i16> = (0..n)
+            .map(|i| if i == n - 1 { -1 } else { i + 1 })
+            .collect();
+        let local = vec![t; n as usize];
+        let (mut w, mut d, mut s) = (Vec::new(), Vec::new(), Vec::new());
+        compose_into(&parents, &local, &Mat34::IDENTITY, &mut w, &mut d, &mut s).unwrap();
+        assert_eq!(w[0].m[3], [n as f32, 0.0, 0.0]);
+        assert_eq!(compose(&parents, &local, &Mat34::IDENTITY).unwrap(), w);
+        let cyclic = [1i16, 2, 0];
+        assert!(compose_into(&cyclic, &local, &Mat34::IDENTITY, &mut w, &mut d, &mut s).is_err());
+        let bad = [-1i16, 7];
+        assert!(compose_into(&bad, &local, &Mat34::IDENTITY, &mut w, &mut d, &mut s).is_err());
+        assert!(
+            compose_into(
+                &[-1, 0],
+                &local[..1],
+                &Mat34::IDENTITY,
+                &mut w,
+                &mut d,
+                &mut s
+            )
+            .is_err()
+        );
+    }
 }
