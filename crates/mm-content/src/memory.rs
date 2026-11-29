@@ -95,6 +95,39 @@ pub fn components(path: &str) -> Option<Vec<&str>> {
     Some(out)
 }
 
+/// Deepest path taken from a tree, in components (`a/b/c.3cn` is 3). Real content trees are
+/// 2–4 deep (`Microsoft Kids/3D Movie Maker/x.3cn` in a zip's top folder); deeper paths
+/// are refused, so nothing walks an unbounded tree.
+pub const MAX_PATH_DEPTH: usize = 16;
+
+/// Most files taken from a tree (the original content is a few dozen; an installed
+/// product a few hundred).
+pub const MAX_FILES: usize = 20_000;
+
+/// The components of `path`, refusing paths deeper than [`MAX_PATH_DEPTH`]. `Ok(None)`
+/// for paths that leave the tree (`..`), which loaders skip.
+pub fn checked_components(path: &str) -> Result<Option<Vec<&str>>> {
+    match components(path) {
+        Some(parts) if parts.len() > MAX_PATH_DEPTH => Err(Error::invalid(format!(
+            "{}…: nested deeper than {MAX_PATH_DEPTH} folders",
+            path.chars().take(80).collect::<String>()
+        ))),
+        parts => Ok(parts),
+    }
+}
+
+/// Check a tree's paths before building it: at most [`MAX_FILES`] files, none deeper than
+/// [`MAX_PATH_DEPTH`].
+pub fn check_paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+    for (n, p) in paths.into_iter().enumerate() {
+        if n >= MAX_FILES {
+            return Err(Error::too_large(format!("more than {MAX_FILES} files")));
+        }
+        checked_components(p)?;
+    }
+    Ok(())
+}
+
 /// A directory of the tree: its files (name → bytes) and sub-directories.
 #[derive(Default)]
 struct Dir {
@@ -103,10 +136,12 @@ struct Dir {
 }
 
 impl Dir {
-    fn build(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Dir {
+    /// The tree of `files`; paths deeper than [`MAX_PATH_DEPTH`] are an error, so the
+    /// tree (and every walk of it, including its drop) stays shallow.
+    fn build(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Dir> {
         let mut root = Dir::default();
         for (path, bytes) in files {
-            let Some(parts) = components(&path) else {
+            let Some(parts) = checked_components(&path)? else {
                 continue;
             };
             let Some((name, dirs)) = parts.split_last() else {
@@ -121,7 +156,7 @@ impl Dir {
             }
             d.files.insert((*name).to_string(), bytes);
         }
-        root
+        Ok(root)
     }
 
     fn has_content(&self) -> bool {
@@ -130,8 +165,17 @@ impl Dir {
             .any(|n| matches!(FileKind::of(n), FileKind::Content | FileKind::Thumbnails))
     }
 
+    /// Whether this directory or one below it holds content (an explicit stack, not
+    /// recursion).
     fn has_content_below(&self) -> bool {
-        self.has_content() || self.dirs.values().any(Dir::has_content_below)
+        let mut stack = vec![self];
+        while let Some(d) = stack.pop() {
+            if d.has_content() {
+                return true;
+            }
+            stack.extend(d.dirs.values());
+        }
+        false
     }
 
     /// The path of the tree's top, skipping wrapper directories (no content or manifest
@@ -205,7 +249,7 @@ fn product(name: String, dir_name: String, dir: Dir) -> ProductFiles {
 pub fn group_products(
     files: impl IntoIterator<Item = (String, Vec<u8>)>,
 ) -> Result<(Vec<ProductFiles>, bool)> {
-    let mut root = Dir::build(files);
+    let mut root = Dir::build(files)?;
     let path = root.top_path();
     let top = root.at_mut(&path);
     let top_name = path.last().cloned().unwrap_or_default();
@@ -238,11 +282,11 @@ pub fn group_products(
 }
 
 /// The text of a `products.tsv` at the tree's top (after wrapper directories) or at its
-/// very top, if there is one.
+/// very top, if there is one (`None` too for a tree [`group_products`] refuses).
 pub fn top_manifest(files: &[(String, Vec<u8>)]) -> Option<String> {
     let tops: Vec<Vec<String>> = {
         let names = files.iter().map(|(p, _)| (p.clone(), Vec::new()));
-        vec![Vec::new(), Dir::build(names).top_path()]
+        vec![Vec::new(), Dir::build(names).ok()?.top_path()]
     };
     files.iter().find_map(|(p, bytes)| {
         let parts = components(p)?;
@@ -338,5 +382,37 @@ mod tests {
         assert_eq!(top_manifest(&f).as_deref(), Some("3\tPlaydo/Playdo\n"));
         let f = files(&["w/x/products.tsv", "w/MSKIDS/3DMOVIE/a.3cn"]);
         assert_eq!(top_manifest(&f), None);
+    }
+
+    fn nested(depth: usize, file: &str) -> String {
+        let mut p = "d/".repeat(depth);
+        p.push_str(file);
+        p
+    }
+
+    #[test]
+    fn deep_trees_are_refused_not_walked() {
+        // At the limit: fine (the file is one component).
+        let ok = nested(MAX_PATH_DEPTH - 1, "tmpls.3cn");
+        let (g, direct) = group_products(vec![(ok, vec![1])]).unwrap();
+        assert!(direct && g[0].source.list().unwrap() == ["tmpls.3cn"]);
+        // One deeper: a clean error.
+        let deep = nested(MAX_PATH_DEPTH, "tmpls.3cn");
+        let e = group_products(vec![(deep.clone(), vec![1])]).err().unwrap();
+        assert!(e.to_string().contains("deeper than"), "{e}");
+        assert!(check_paths([deep.as_str()]).is_err());
+        assert_eq!(top_manifest(&[(deep, vec![])]), None);
+        // Far deeper (a stack overflow before the limit): still just an error, quickly.
+        let very = nested(200_000, "products.tsv");
+        assert!(group_products(vec![(very.clone(), vec![])]).is_err());
+        assert_eq!(top_manifest(&[(very, vec![])]), None);
+    }
+
+    #[test]
+    fn too_many_files_are_refused() {
+        let names: Vec<String> = (0..=MAX_FILES).map(|i| format!("{i}.3cn")).collect();
+        assert!(check_paths(names.iter().map(String::as_str).take(MAX_FILES)).is_ok());
+        let e = check_paths(names.iter().map(String::as_str)).unwrap_err();
+        assert!(e.to_string().contains("more than"), "{e}");
     }
 }

@@ -468,6 +468,7 @@ impl Library {
     /// ([`memory::is_content_file`]); movies and anything else are dropped.
     pub fn from_files(files: impl IntoIterator<Item = (String, Vec<u8>)>) -> Result<Self> {
         let files: Vec<(String, Vec<u8>)> = files.into_iter().collect();
+        memory::check_paths(files.iter().map(|(p, _)| p.as_str()))?;
         let mut table = SourceTable::builtin();
         if let Some(text) = memory::top_manifest(&files) {
             table = table.overridden_by(&SourceTable::parse_tsv(&text)?);
