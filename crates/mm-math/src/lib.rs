@@ -7,6 +7,7 @@
 //! * [`Fixed`] — `br_scalar` (16.16), with exact raw access and `f32` conversion.
 //! * [`Angle`] — `br_angle` (0x10000 = 360°).
 //! * [`Vec3`] / [`Mat34`] / [`Mat23`] — `f32` working types.
+//! * [`brfixed`] — bit-exact BRender x86 fixed-point routines (`BR_LENGTH3`, `BrsDiv`, ...).
 //! * [`FixedVec3`] / [`FixedMat34`] / [`FixedMat23`] — exact on-disk forms (`br_vector3`,
 //!   `br_matrix34`, `br_matrix23`), readable/writable with [`mm_core::ByteReader`] /
 //!   [`mm_core::ByteWriter`] in either byte order.
@@ -17,6 +18,8 @@
 //! BRender's coordinate system is right-handed with +Y up; cameras look down −Z.
 
 #![forbid(unsafe_code)]
+
+pub mod brfixed;
 
 use std::ops::{Add, Mul, Neg, Sub};
 
