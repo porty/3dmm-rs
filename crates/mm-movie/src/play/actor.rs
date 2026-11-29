@@ -31,7 +31,10 @@ use mm_model::tmpl::{FACTN_ROTATE_X, FACTN_ROTATE_Y, FACTN_STATIC};
 
 #[path = "actor_edit.rs"]
 mod edit;
-pub use edit::{EditLookup, NoSounds, Normalize, Placement, SoundFacts};
+pub use edit::{
+    EditLookup, MoveScope, NoSounds, Normalize, Placement, RECORD_HOLD_MS, RECORD_START_DISTANCE,
+    RecordStep, SoundFacts,
+};
 
 const AET_ADD: i32 = 0;
 const AET_ACTN: i32 = 1;
@@ -195,6 +198,11 @@ pub struct ActorPlay {
     pub cel_error: Option<String>,
     /// The body's root matrix as last positioned (`BODY::LocateOrient`).
     pub root: Mat34,
+    /// `_fModeRecord`: a path is being recorded (events are not run while playing,
+    /// and the lifetime is not recomputed until the recording ends).
+    mode_record: bool,
+    /// The rest of a recording session's state.
+    rec: edit::RecordState,
 }
 
 impl ActorPlay {
@@ -259,6 +267,8 @@ impl ActorPlay {
             state,
             cel_error: None,
             root: Mat34::IDENTITY,
+            mode_record: false,
+            rec: edit::RecordState::default(),
         };
         s.wear = vec![Wear::Nothing; s.body.template.set_count];
         s.set_default_costume();
@@ -485,9 +495,13 @@ impl ActorPlay {
         self.use_bmat34_cur =
             dwr == 0 || (xyz_old.x == self.xyz_cur.x && xyz_old.z == self.xyz_cur.z);
 
-        // Add events whose frame has come (executed by time, not by place).
+        // Add events whose frame has come (executed by time, not by place). While
+        // recording, no events run.
         let mut search = self.iaev_cur;
-        while let Some(i) = self.find_next(AET_ADD, search) {
+        while let Some(i) = self
+            .find_next(AET_ADD, search)
+            .filter(|_| !self.mode_record)
+        {
             if !self.is_add_now(i, sink) {
                 break;
             }
@@ -498,7 +512,7 @@ impl ActorPlay {
         }
 
         let mut iaev = self.iaev_cur;
-        while iaev < self.events.len() {
+        while iaev < self.events.len() && !self.mode_record {
             let aet = self.events[iaev].aet;
             let ertel = self.events[iaev].rtel;
             if aet == AET_ADD {
@@ -838,6 +852,9 @@ impl ActorPlay {
             rtel.offset = rtel.offset.wrapping_add(dwr_step);
         }
         rtel.dnfrm = 0;
+        if self.mode_record {
+            return false;
+        }
         // Ordinarily the actor displays at the end of the step; Action and Step events
         // inside the step pull it back to the event's location.
         for e in self.events.iter().skip(iaev_cur) {
@@ -1028,6 +1045,11 @@ impl ActorPlay {
     /// `_FComputeLifetime`: walk the whole event list frame by frame to find the last
     /// frame and update every event's frame number. Returns the last frame.
     pub fn compute_lifetime(&mut self, sink: &mut dyn ActorSink) -> i32 {
+        // While recording, the lifetime waits for the end of the recording.
+        if self.mode_record {
+            self.life_dirty = true;
+            return self.nfrm_last;
+        }
         let n = self.events.len();
         let Some(_) = (0..n).rev().find(|&i| self.events[i].aet == AET_ADD) else {
             self.nfrm_last = self.nfrm_first;

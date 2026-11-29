@@ -1535,3 +1535,313 @@ impl ActorPlay {
 fn sound_queue(sty: SoundType) -> i32 {
     sty.raw()
 }
+
+// ---- path recording and moving ------------------------------------------------------
+//
+// `ACTOR.CPP`: `FIsRecordValid`, `FBeginRecord`, `FRecordMove`, `FEndRecord` (replace
+// mode: recording replaces the rest of the subroute), `_FGetDwrRecord`, `FTweakRoute`,
+// `FMoveRoute`. The Studio's record tool (`MVU::_MouseDown`/`_MouseDrag`/`_MouseUp`,
+// `toolRecordSameAction`) drives them; `mm_edit` has that driver.
+
+/// `kdtsThreshRte`: how long (ms) the mouse may rest before recording stands still or
+/// starts in place.
+pub const RECORD_HOLD_MS: u32 = 750;
+/// `kdwrThreshRte`: how far the mouse must move before a drag becomes a recording.
+pub const RECORD_START_DISTANCE: Brs = 2 * ONE;
+
+/// What a recording session keeps between mouse events (`_tsInsert`, `_dxyzRaw`,
+/// `_dnfrmGap`; `_fPathInserted` and `_rtelInsert` only matter when rejoining).
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct RecordState {
+    ts_insert: u32,
+    dxyz_raw: Xyz,
+    dnfrm_gap: i32,
+}
+
+/// What one [`ActorPlay::record_move`] did (`*pfStepFrm`, `*pfStepRte`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordStep {
+    /// The scene went on by a frame.
+    pub frame: bool,
+    /// A route node was added.
+    pub route: bool,
+}
+
+/// What [`ActorPlay::move_route`] moves (`FMoveRoute`'s `grfmaf`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveScope {
+    /// From this frame on, in this subroute: an `aetMove` event.
+    FromHere,
+    /// The whole subroute (`fmafEntireSubrte`): the `Add` event's offset.
+    Subroute,
+    /// Every subroute (`fmafEntireScene`): the actor's origin (`_dxyzFullRte`).
+    Scene,
+}
+
+impl ActorPlay {
+    /// `_FGetDwrRecord`: the recording step, the current cel's distance times the size.
+    pub fn record_step(&self) -> Option<Brs> {
+        let d = self.dwr_actn_cel(self.anid_cur, self.celn_cur)?;
+        Some(fixed::mul(d, self.xfrm.scale_step))
+    }
+
+    /// Whether a path is being recorded (`FIsModeRecord`).
+    pub fn is_recording(&self) -> bool {
+        self.mode_record
+    }
+
+    /// Where the actor is, in world coordinates (`_xyzCur` + `_dxyzRte`).
+    pub fn route_position(&self) -> Xyz {
+        self.xyz_cur.plus(self.dxyz_rte)
+    }
+
+    /// The route node the actor is at or after (`_rtelCur.irpt`), in world
+    /// coordinates.
+    pub fn node_position(&self) -> Xyz {
+        self.rpt(self.rtel_cur.irpt).xyz.plus(self.dxyz_rte)
+    }
+
+    /// `SetTsInsert`: the time of the mouse press.
+    pub fn set_ts_insert(&mut self, ts: u32) {
+        self.rec.ts_insert = ts;
+    }
+
+    /// `FIsRecordValid`: has the mouse moved far enough (`d`, the world motion since
+    /// the press) or been down long enough to record rather than motion fill?
+    pub fn is_record_valid(&self, d: Xyz, ts: u32) -> bool {
+        if self.mode_record {
+            return true;
+        }
+        let dwr = brfixed::length3(d.x, d.y, d.z);
+        !(dwr < RECORD_START_DISTANCE && ts.wrapping_sub(self.rec.ts_insert) < RECORD_HOLD_MS)
+    }
+
+    /// `FBeginRecord(fReplace = fTrue)`: start recording at the current location (a
+    /// node is inserted there if the actor is between two). The caller then deletes
+    /// the rest of the subroute (`DeleteFwdCore(fFalse)`, see
+    /// [`ActorPlay::delete_rest_of_subroute`]), as the Studio does.
+    pub fn begin_record(&mut self, sink: &mut dyn ActorSink) -> Result<()> {
+        self.check_on_stage()?;
+        if self.record_step().is_none_or(|d| d <= 0) {
+            return Err(Error::invalid(format!(
+                "action {} of {} does not move",
+                self.anid_cur,
+                self.body.name()
+            )));
+        }
+        let mut rpt = self.rpt(self.rtel_cur.irpt);
+        // Recording must go on from the current point: insert it.
+        if self.rtel_cur.offset != 0 {
+            let dwr_cur = self.rtel_cur.offset;
+            rpt.xyz = self.xyz_from_rtel(&self.rtel_cur);
+            self.rtel_cur.irpt += 1;
+            self.rtel_cur.offset = 0;
+            self.rtel_cur.dnfrm = 0;
+            let irpt = self.rtel_cur.irpt;
+            self.insert_rpt(irpt as usize, rpt, dwr_cur);
+            self.xyz_cur = self.xyz_from_rtel(&self.rtel_cur);
+            self.adjust_aev_for_rte_ins(irpt, 0);
+        }
+        // The gaps between this subroute and the later ones.
+        self.rec.dnfrm_gap = 0;
+        if self.life_dirty {
+            self.compute_lifetime(sink);
+        }
+        let mut closest = true;
+        for iaev in self.iaev_cur..self.events.len() {
+            if self.events[iaev].aet != AET_ADD {
+                continue;
+            }
+            let nfrm_add = self.events[iaev].nfrm;
+            let nfrm_prev = if closest {
+                closest = false;
+                self.nfrm_cur
+            } else {
+                self.events[iaev - 1].nfrm
+            };
+            self.rec.dnfrm_gap -= nfrm_add.wrapping_sub(nfrm_prev);
+        }
+        self.mode_record = true;
+        self.rec.dxyz_raw = Xyz::default();
+        Ok(())
+    }
+
+    /// `DeleteFwdCore(fFalse)`: delete the rest of this subroute after this frame and
+    /// end it here (`Freeze 1`, `Step 0`). Returns whether anything of the actor is
+    /// left.
+    pub fn delete_rest_of_subroute(&mut self, sink: &mut dyn ActorSink) -> bool {
+        self.delete_fwd_core(false, None, sink)
+    }
+
+    /// `FRecordMove`: the mouse moved by `d` (world units) since the last node; `freeze`
+    /// is `fmafFreeze` (Shift: the cel stays), `ground` `fmafGround`, `ts` the time in
+    /// ms. When the smoothed motion reaches the recording step a node is added one step
+    /// along it and the scene goes on a frame; when the mouse rests long enough the
+    /// actor stands for a frame.
+    pub fn record_move(
+        &mut self,
+        d: Xyz,
+        freeze: bool,
+        ground: bool,
+        ts: u32,
+        sink: &mut dyn ActorSink,
+    ) -> Result<RecordStep> {
+        let mut step = RecordStep::default();
+        if !self.mode_record {
+            return Ok(step);
+        }
+        let raw = d;
+        // Smooth the raw mouse movement (BR_CONST_DIV truncates toward zero).
+        let smooth = |r: Brs, v: Brs| r.wrapping_add(v.wrapping_mul(2)) / 3;
+        let d = Xyz::new(
+            smooth(self.rec.dxyz_raw.x, d.x),
+            smooth(self.rec.dxyz_raw.y, d.y),
+            smooth(self.rec.dxyz_raw.z, d.z),
+        );
+        if self.frozen && !freeze {
+            self.add_freeze(false, sink);
+        }
+        if !self.frozen && freeze {
+            self.add_freeze(true, sink);
+        }
+        let irpt = self.rtel_cur.irpt;
+        let mut rpt_cur = self.rpt(irpt);
+        let mouse = rpt_cur.xyz.plus(d);
+        let dwr_mouse = brfixed::length3(d.x, d.y, d.z);
+        let dwr_cur = self.record_step().filter(|&s| s > 0).ok_or_else(|| {
+            Error::invalid(format!(
+                "action {} of {} does not move",
+                self.anid_cur,
+                self.body.name()
+            ))
+        })?;
+        if dwr_mouse < dwr_cur {
+            if ts.wrapping_sub(self.rec.ts_insert) < RECORD_HOLD_MS {
+                // Not far enough, not long enough.
+                return Ok(step);
+            }
+            // Standing still.
+            if self.dwr_step != 0 {
+                self.set_step(0, sink);
+            }
+            step.frame = true;
+            let next = self.nfrm_cur + 1;
+            self.goto_frame(next, sink);
+            return Ok(step);
+        }
+        self.rec.ts_insert = ts;
+        self.rec.dxyz_raw = raw;
+        // A new node, one step along the motion.
+        let fract = brfixed::brs_div(dwr_cur, dwr_mouse);
+        let on_line = |p: Brs, q: Brs| fixed::mul(fract, q.wrapping_sub(p)).wrapping_add(p);
+        let mut rpt_new = RoutePoint {
+            xyz: Xyz::new(
+                on_line(rpt_cur.xyz.x, mouse.x),
+                on_line(rpt_cur.xyz.y, mouse.y),
+                on_line(rpt_cur.xyz.z, mouse.z),
+            ),
+            dwr: 0,
+        };
+        // Coming down from above the ground stops at it (the dwr is kept, by design).
+        if ground
+            && rpt_cur.xyz.y.wrapping_add(self.dxyz_rte.y) >= 0
+            && rpt_new.xyz.y.wrapping_add(self.dxyz_rte.y) < 0
+        {
+            rpt_new.xyz.y = self.dxyz_rte.y.wrapping_neg();
+        }
+        let at = (irpt + 1) as usize;
+        self.route.insert(at.min(self.route.len()), rpt_new);
+        if self.dwr_step != DWR_NIL {
+            self.set_step(DWR_NIL, sink);
+        }
+        rpt_cur.dwr = dwr_cur;
+        if let Some(r) = usize::try_from(irpt)
+            .ok()
+            .and_then(|i| self.route.get_mut(i))
+        {
+            *r = rpt_cur;
+        }
+        self.adjust_aev_for_rte_ins(irpt + 1, self.iaev_cur);
+        step.frame = true;
+        step.route = true;
+        self.rec.dnfrm_gap += 1;
+        if self.rec.dnfrm_gap > 0 {
+            self.nfrm_last += 1;
+        }
+        let next = self.nfrm_cur + 1;
+        self.goto_frame(next, sink);
+        Ok(step)
+    }
+
+    /// `FEndRecord(fReplace = fTrue)` (mouse up): a recording ends the subroute here
+    /// (`Freeze 1`, `Step 0`); a press that never became a recording (motion fill)
+    /// puts back the end-of-path freeze if the actor is at the end of its subroute.
+    pub fn end_record(&mut self, sink: &mut dyn ActorSink) {
+        if self.mode_record {
+            let cur = self.iaev_cur;
+            self.delete_fwd_core_raw(false, Some(cur));
+            self.add_freeze(true, sink);
+            self.set_step(0, sink);
+        } else if self.is_done_aev_sub(self.iaev_cur, self.rtel_cur) {
+            self.add_freeze(true, sink);
+        }
+        self.life_dirty = true;
+        self.mode_record = false;
+    }
+
+    /// `FTweakRoute`: show the actor moved by `d` from where it is, at this route
+    /// location only (`aetTweak`); `ground` keeps it from going below the floor.
+    pub fn tweak_route(&mut self, d: Xyz, ground: bool, sink: &mut dyn ActorSink) -> Result<()> {
+        self.check_on_stage()?;
+        let mut xyz = self.xyz_cur.plus(d);
+        if ground
+            && self.xyz_cur.y.wrapping_add(self.dxyz_rte.y) >= 0
+            && xyz.y.wrapping_add(self.dxyz_rte.y) < 0
+        {
+            xyz.y = self.dxyz_rte.y.wrapping_neg();
+        }
+        self.add_do_aev(ActorEventKind::Tweak(xyz), sink);
+        self.position_body(xyz);
+        Ok(())
+    }
+
+    /// `FMoveRoute` (the Compose tool, without `fmafOrient`): translate the path by `d`.
+    /// Returns whether it moved.
+    pub fn move_route(
+        &mut self,
+        mut d: Xyz,
+        scope: MoveScope,
+        ground: bool,
+        sink: &mut dyn ActorSink,
+    ) -> Result<bool> {
+        if d == Xyz::default() {
+            return Ok(false);
+        }
+        if scope != MoveScope::Scene {
+            self.check_on_stage()?;
+        }
+        let yr_cur_old = self.xyz_cur.y.wrapping_add(self.dxyz_rte.y);
+        if ground && yr_cur_old >= 0 && d.y.wrapping_add(yr_cur_old) < 0 {
+            d.y = yr_cur_old.wrapping_neg();
+        }
+        match scope {
+            MoveScope::Scene => self.dxyz_full_rte = self.dxyz_full_rte.plus(d),
+            MoveScope::FromHere => self.add_do_aev(ActorEventKind::Move(d), sink),
+            MoveScope::Subroute => {
+                let add = self.iaev_add_cur.expect("checked on stage");
+                self.dxyz_sub_rte = self.dxyz_sub_rte.plus(d);
+                if let ActorEventKind::Add { offset, rotation } = self.events[add].kind {
+                    let offset = offset.plus(d);
+                    self.put_var(add, ActorEventKind::Add { offset, rotation });
+                }
+            }
+        }
+        self.update_xyz_rte();
+        let moved = d != Xyz::default();
+        if moved {
+            let xyz = self.xyz_cur;
+            self.position_body(xyz);
+        }
+        Ok(moved)
+    }
+}

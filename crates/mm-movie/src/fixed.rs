@@ -11,6 +11,9 @@
 /// A 16.16 fixed-point scalar.
 pub type Brs = i32;
 
+/// `BR_LENGTH3`, as the editing code measures route distances.
+pub use mm_math::brfixed::length3;
+
 /// `rOne`.
 pub const ONE: Brs = 0x1_0000;
 /// `BR_SCALAR_MAX`.
