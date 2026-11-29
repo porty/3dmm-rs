@@ -1,0 +1,19 @@
+[package]
+name = "mm-gui"
+description = "Thin GUI helpers over the Rune framework for 3dmm-rs apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Pinned to a commit of Rune's `dev` branch. Every Rune line (this one and each entry of the
+# workspace root's [patch.crates-io]) must use the same URL and rev. See docs/rune.md.
+rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }
+
+# Native Open/Save dialogs: rfd on macOS/Windows, the XDG desktop portal on Linux. Not on web.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04", features = ["native-file-dialog"] }
+
+[lints]
+workspace = true

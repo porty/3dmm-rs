@@ -1,0 +1,262 @@
+//! Small widgets and layout helpers built from Rune primitives, styled by [`Theme`].
+//!
+//! Every handler takes plain `Fn(&mut S, ..)` closures over the app state, so app code doesn't
+//! touch Rune's `Tx`.
+
+use std::borrow::Cow;
+use std::rc::Rc;
+
+use rune::{Drag, El, GrowthSpec, Key, Phase, ScrollSpec, col, el, row, text};
+
+use crate::theme::Theme;
+
+/// Height of a list row in points.
+pub const ROW_HEIGHT: f32 = 26.0;
+
+/// A text label.
+pub fn label(theme: &Theme, s: impl Into<String>) -> El {
+    text(s.into()).font(theme.body).color(theme.text)
+}
+
+/// Secondary (dimmed) text.
+pub fn caption(theme: &Theme, s: impl Into<String>) -> El {
+    text(s.into()).font(theme.label).color(theme.text_dim)
+}
+
+/// A small upper-case section heading.
+pub fn heading(theme: &Theme, s: impl Into<String>) -> El {
+    text(s.into().to_uppercase())
+        .font(theme.section)
+        .color(theme.text_dim)
+}
+
+/// A push button. `key` must be unique among its siblings.
+pub fn button<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    styled_button(key, label, theme.track, theme.hover, theme.text, theme)
+        .on_press(on_press)
+        .focusable(true)
+}
+
+/// A button drawn in the accent colour while `on` (play/pause, tool toggles).
+pub fn toggle_button<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    on: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let b = if on {
+        styled_button(
+            key,
+            label,
+            theme.accent,
+            theme.accent,
+            theme.on_accent,
+            theme,
+        )
+    } else {
+        styled_button(key, label, theme.track, theme.hover, theme.text, theme)
+    };
+    b.checked(on).on_press(on_press).focusable(true)
+}
+
+/// A button whose handler gets Rune's `Tx` (for dialogs, clipboard, window actions).
+pub fn button_tx(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    on_press: impl Fn(&mut rune::Tx) + 'static,
+) -> El {
+    styled_button(key, label, theme.track, theme.hover, theme.text, theme)
+        .on_press_tx_any(on_press)
+        .focusable(true)
+}
+
+fn styled_button(
+    key: &str,
+    label: &str,
+    fill: rune::Color,
+    hover: rune::Color,
+    ink: rune::Color,
+    theme: &Theme,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .h(28.0)
+        .px(12.0)
+        .radius(6.0)
+        .center()
+        .fill(fill)
+        .hover_fill(hover)
+        .press_fill(theme.press)
+        .cursor(rune::Cursor::Pointer)
+        .child(text(label.to_string()).font(theme.label).color(ink))
+}
+
+/// A horizontal slider over `min..=max`, `width` points wide. `on_change` gets the new value
+/// on press and while dragging.
+pub fn slider<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    width: f32,
+    on_change: impl Fn(&mut S, f32) + 'static,
+) -> El {
+    let (h, knob, bar) = (20.0, 14.0, 4.0);
+    let travel = width - knob;
+    let span = if max > min { max - min } else { 1.0 };
+    let u = ((value - min) / span).clamp(0.0, 1.0);
+    let to_value = move |x: f32| min + ((x - knob / 2.0) / travel).clamp(0.0, 1.0) * span;
+    el().key(key)
+        .role("slider")
+        .size(width, h)
+        .cursor(rune::Cursor::Pointer)
+        .on_drag(move |s: &mut S, d: &mut Drag, tx| match d.phase {
+            Phase::Down | Phase::Move => {
+                on_change(s, to_value(d.x));
+                tx.instant();
+            }
+            Phase::Up => {}
+        })
+        .child(
+            el().size(width, bar)
+                .absolute(0.0, (h - bar) / 2.0)
+                .radius(bar / 2.0)
+                .fill(theme.track),
+        )
+        .child(
+            el().size(knob / 2.0 + u * travel, bar)
+                .absolute(0.0, (h - bar) / 2.0)
+                .radius(bar / 2.0)
+                .fill(theme.accent),
+        )
+        .child(
+            el().size(knob, knob)
+                .absolute(u * travel, (h - knob) / 2.0)
+                .radius(knob / 2.0)
+                .fill(theme.knob),
+        )
+}
+
+/// A scrolling, virtualized list of `count` text rows with single selection. Only the rows in
+/// view are built, so it handles thousands of items. Up/Down move the selection while the list
+/// has keyboard focus (click it, or Tab to it).
+pub fn list<S: 'static>(
+    theme: &Theme,
+    key: &'static str,
+    count: usize,
+    selected: Option<usize>,
+    row_label: impl Fn(&S, usize) -> String + 'static,
+    on_select: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    let theme = *theme;
+    let on_select = Rc::new(on_select);
+    let select_row = on_select.clone();
+    let rows = col()
+        .key(key)
+        .w_full()
+        .growth(GrowthSpec::default())
+        .virtual_rows(
+            count,
+            ROW_HEIGHT,
+            move |_: &S, i| Cow::Owned(row_key(key, i)),
+            move |s: &S, i| {
+                let picked = selected == Some(i);
+                let on_select = select_row.clone();
+                el().w_full()
+                    .h(ROW_HEIGHT)
+                    .px(10.0)
+                    .radius(5.0)
+                    .center_y()
+                    .role("option")
+                    .checked(picked)
+                    .fill(if picked {
+                        theme.accent
+                    } else {
+                        rune::Color::TRANSPARENT
+                    })
+                    .hover_fill(if picked { theme.accent } else { theme.hover })
+                    .on_press(move |s: &mut S| on_select(s, i))
+                    .child(
+                        text(row_label(s, i))
+                            .font(theme.body)
+                            .color(if picked { theme.on_accent } else { theme.text })
+                            .max_lines(1),
+                    )
+            },
+        );
+    col()
+        .key(format!("{key}-scroll").as_str())
+        .role("listbox")
+        .scroll(ScrollSpec::default())
+        .grow(1.0)
+        .w_full()
+        .focusable(true)
+        .on_key(move |s: &mut S, e, tx| {
+            let next = match (&e.key, selected) {
+                (Key::Down, Some(i)) if i + 1 < count => i + 1,
+                (Key::Down, None) if count > 0 => 0,
+                (Key::Up, Some(i)) if i > 0 => i - 1,
+                (Key::Home, _) if count > 0 => 0,
+                (Key::End, _) if count > 0 => count - 1,
+                _ => return false,
+            };
+            on_select(s, next);
+            tx.scroll_into_view(row_key(key, next));
+            true
+        })
+        .child(rows)
+}
+
+fn row_key(list: &str, i: usize) -> String {
+    format!("{list}-row-{i}")
+}
+
+/// The standard window layout: a fixed-width sidebar on the left, `main` filling the rest.
+pub fn sidebar_layout(theme: &Theme, sidebar_width: f32, sidebar: El, main: El) -> El {
+    row()
+        .w_full()
+        .h_full()
+        .fill(theme.bg)
+        .child(
+            col()
+                .key("sidebar")
+                .w(sidebar_width)
+                .h_full()
+                .padding(10.0)
+                .gap(8.0)
+                .fill(theme.panel)
+                .border(1.0, theme.panel_border)
+                .child(sidebar),
+        )
+        .child(col().key("main").grow(1.0).h_full().child(main))
+}
+
+/// A horizontal bar of controls with standard spacing.
+pub fn toolbar(theme: &Theme, children: impl IntoIterator<Item = El>) -> El {
+    let mut bar = row()
+        .key("toolbar")
+        .w_full()
+        .h(44.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(theme.panel);
+    for c in children {
+        bar = bar.child(c);
+    }
+    bar
+}
+
+/// A flexible gap that pushes following toolbar items to the far end.
+pub fn spacer() -> El {
+    el().grow(1.0)
+}
