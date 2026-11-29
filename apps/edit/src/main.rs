@@ -3,6 +3,8 @@
 //! * `new`: a new movie, optionally with a first scene.
 //! * `scene`: one scene operation on a file (add, del, dup, move, set-bkgd, cam,
 //!   transition, pause, extend, chop, chop-back, rename).
+//! * `actor`: one actor operation on a file (add, roll, enter, action, costume, rotate,
+//!   size, stretch, normalize, freeze, unfreeze, exit, cut, del, rename).
 //! * `title`: set the title.
 //! * `run`: a script of commands, with undo and redo.
 //! * `info`: a summary; `check`: play to the end; `thumbs`: the scene thumbnails as PNG.
@@ -14,7 +16,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use mm_content::Library;
 use mm_edit::{MovieDoc, SaveOptions, SceneCommand};
-use mm_edit_cli::{Fail, Op, Result, Session, info_json, info_text, play_check};
+use mm_edit_cli::{ActorArg, Fail, Op, Result, Session, info_json, info_text, play_check};
 
 #[derive(Parser)]
 #[command(
@@ -61,6 +63,16 @@ enum Cmd {
         #[command(subcommand)]
         op: Op,
     },
+    /// Change actors and props of a movie (needs the content)
+    Actor {
+        /// The movie (.3mm), changed in place unless --out is given
+        movie: PathBuf,
+        /// Write the result here instead
+        #[arg(short, long, global = true)]
+        out: Option<PathBuf>,
+        #[command(subcommand)]
+        op: ActorArg,
+    },
     /// Set the title
     Title {
         movie: PathBuf,
@@ -70,7 +82,8 @@ enum Cmd {
     },
     /// Run a script (one command per line; "-" reads standard input)
     ///
-    /// Commands: new [TITLE] | open FILE | scene OP ARGS... | title TITLE | undo [N] |
+    /// Commands: new [TITLE] | open FILE | scene OP ARGS... | actor OP ARGS... |
+    /// title TITLE | undo [N] |
     /// redo [N] | save FILE [--purge-sounds] | info. `#` starts a comment; quote words
     /// with spaces in "double quotes". Example:
     ///
@@ -78,6 +91,8 @@ enum Cmd {
     ///   scene add --bkgd "HH-Exterior Background" --cam 2
     ///   scene extend 0 30
     ///   scene pause 0 10 click
+    ///   actor add 0 Charlie --frame 1
+    ///   actor action 0 0 Walk
     ///   save my.3mm
     Run {
         script: PathBuf,
@@ -144,6 +159,12 @@ fn run(cli: Cli) -> Result<()> {
         Cmd::Scene { movie, out, op } => {
             s.open(&movie)?;
             s.scene_op(&op)?;
+            s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
+        }
+        Cmd::Actor { movie, out, op } => {
+            s.open(&movie)?;
+            let arid = s.actor_op(&op)?;
+            println!("actor {arid}");
             s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
         }
         Cmd::Title { movie, title, out } => {

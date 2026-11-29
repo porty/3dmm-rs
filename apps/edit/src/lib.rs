@@ -10,8 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use mm_content::EntryKind;
 use mm_content::Library;
-use mm_edit::{BackgroundInfo, Editor, MovieDoc, SaveOptions, SceneCommand, check_camera};
+use mm_edit::{
+    ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Costume, Editor, MovieDoc, Place, SaveOptions,
+    SceneCommand, check_camera,
+};
 use mm_movie::Movie;
 use mm_movie::file::{SceneEventKind, Transition, Wait};
 
@@ -95,7 +99,7 @@ pub enum Op {
     },
     /// Extend the scene to a frame (after its end, or before its start)
     Extend { scene: usize, frame: i32 },
-    /// End the scene at a frame (scene events and text boxes; not actors yet)
+    /// End the scene at a frame (actors' paths are cut too, with the content)
     Chop { scene: usize, frame: i32 },
     /// Start the scene at a frame
     ChopBack { scene: usize, frame: i32 },
@@ -147,6 +151,181 @@ impl From<WaitArg> for Wait {
     }
 }
 
+/// Where a new actor goes (default: the camera's first placement point).
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct PlaceArgs {
+    /// On the floor at world X,Z (meters are 10 units), e.g. `--at 2.5,-20`
+    #[arg(long, value_name = "X,Z", conflicts_with = "point")]
+    pub at: Option<String>,
+    /// The camera's placement point N (0 is the default one)
+    #[arg(long)]
+    pub point: Option<usize>,
+}
+
+/// An actor operation. Actors are named by their arid (`mmedit info` lists them);
+/// `--frame` defaults to the actor's first frame (for `add`, the scene's).
+#[derive(Subcommand, Debug, Clone)]
+pub enum ActorArg {
+    /// Add an actor or prop from the library (`MVIE::FInsActr`), facing the camera
+    Add {
+        scene: usize,
+        /// Template name (as in the content, case-insensitive) or TMPL chunk number
+        template: String,
+        #[arg(long)]
+        frame: Option<i32>,
+        #[command(flatten)]
+        place: PlaceArgs,
+    },
+    /// Bring an actor of the roll call (from another scene) into a scene
+    Roll {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        frame: Option<i32>,
+        #[command(flatten)]
+        place: PlaceArgs,
+    },
+    /// Bring an actor of the scene on stage again (a new path)
+    Enter {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        frame: Option<i32>,
+        #[command(flatten)]
+        place: PlaceArgs,
+    },
+    /// Choose an action (by number or name)
+    Action {
+        scene: usize,
+        arid: i32,
+        action: String,
+        /// Starting cel
+        #[arg(long, default_value_t = 0)]
+        cel: i32,
+        /// Stay on the starting cel
+        #[arg(long)]
+        freeze: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Change a costume: a custom material of the template (--cmid), or a generic
+    /// material (--material, by name or MTRL chunk number) on a body part set (--set)
+    Costume {
+        scene: usize,
+        arid: i32,
+        #[arg(long, conflicts_with = "material")]
+        cmid: Option<i32>,
+        #[arg(long, requires = "set")]
+        material: Option<String>,
+        #[arg(long)]
+        set: Option<i32>,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Rotate (degrees, about x, then y, then z), from here on or (--hold) for this
+    /// frame only
+    Rotate {
+        scene: usize,
+        arid: i32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        x: f64,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        y: f64,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        z: f64,
+        #[arg(long)]
+        hold: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Resize by a factor (the size stays within 0.25..10)
+    Size {
+        scene: usize,
+        arid: i32,
+        factor: f64,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Squash or stretch by factors along the actor's x, y and z
+    Stretch {
+        scene: usize,
+        arid: i32,
+        x: f64,
+        y: f64,
+        z: f64,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Undo rotations and/or sizes from here on (both by default)
+    Normalize {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        size: bool,
+        #[arg(long)]
+        rotate: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Stop advancing cels from here
+    Freeze {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Advance cels again from here
+    Unfreeze {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Leave the stage at a frame
+    Exit {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Delete the path from a frame on (this entrance, or everything with --all)
+    Cut {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Remove the actor from the scene
+    Del { scene: usize, arid: i32 },
+    /// Rename the actor in the roll call
+    Rename { arid: i32, name: String },
+}
+
+fn brs(v: f64) -> i32 {
+    (v * 65536.0).round() as i32
+}
+
+/// Degrees to a `br_angle`.
+fn angle(deg: f64) -> u16 {
+    (deg.rem_euclid(360.0) * 65536.0 / 360.0).round() as i64 as u16
+}
+
+fn place(p: &PlaceArgs) -> Result<Place> {
+    if let Some(at) = &p.at {
+        let (x, z) = at
+            .split_once(',')
+            .and_then(|(x, z)| Some((x.trim().parse::<f64>().ok()?, z.trim().parse::<f64>().ok()?)))
+            .ok_or_else(|| Fail(format!("--at {at}: expected X,Z")))?;
+        return Ok(Place::At {
+            x: brs(x),
+            z: brs(z),
+        });
+    }
+    Ok(Place::Point(p.point.unwrap_or(0)))
+}
+
 /// One line of a script.
 #[derive(Parser, Debug)]
 #[command(no_binary_name = true, disable_help_flag = true)]
@@ -170,6 +349,11 @@ pub enum ScriptCmd {
     Scene {
         #[command(subcommand)]
         op: Op,
+    },
+    /// An actor operation
+    Actor {
+        #[command(subcommand)]
+        op: ActorArg,
     },
     /// Set the title
     Title { title: String },
@@ -301,12 +485,302 @@ impl Session {
                 wait: wait.into(),
             },
             Op::Extend { scene, frame } => SceneCommand::Extend { scene, frame },
-            Op::Chop { scene, frame } => SceneCommand::Chop { scene, frame },
+            Op::Chop { scene, frame } => {
+                // With actors, SCEN::FChopCore also cuts their paths (needs the content).
+                let has_actors = !self.editor()?.doc().scene_arids(scene)?.is_empty();
+                if has_actors && let Some(lib) = self.lib.clone() {
+                    let env = ActorEnv::new(&lib)?;
+                    let mut cmd = ActorCommand::new(&env, scene, frame, ActorOp::Chop);
+                    self.editor()?.run(&mut cmd)?;
+                    return Ok(());
+                }
+                SceneCommand::Chop { scene, frame }
+            }
             Op::ChopBack { scene, frame } => SceneCommand::ChopBack { scene, frame },
             Op::Rename { scene, name } => SceneCommand::Rename { scene, name },
         };
         self.editor()?.run(&mut cmd)?;
         Ok(())
+    }
+
+    /// The frame an actor operation happens at: the given one, or the actor's first
+    /// frame (the scene's for a new actor).
+    fn actor_frame(&mut self, scene: usize, arid: Option<i32>, frame: Option<i32>) -> Result<i32> {
+        if let Some(f) = frame {
+            return Ok(f);
+        }
+        let first = self.first_frame(scene)?;
+        let Some(arid) = arid else { return Ok(first) };
+        let doc = self.editor()?.doc();
+        let from_scene = doc
+            .scene(scene)
+            .and_then(|s| s.actor_index(arid).map(|i| s.actors[i].actor.first_frame));
+        Ok(match from_scene {
+            Some(f) => f,
+            None => {
+                // Decode the scene without changing the history.
+                let mut d = doc.clone();
+                let s = d.open_scene(scene)?;
+                s.actor_index(arid)
+                    .map_or(first, |i| s.actors[i].actor.first_frame)
+            }
+        })
+    }
+
+    /// Run an actor operation; returns the arid it changed.
+    pub fn actor_op(&mut self, op: &ActorArg) -> Result<i32> {
+        let lib = self.lib.clone().ok_or_else(|| {
+            Fail("actors need the content: pass --content DIR or set MM_CONTENT_DIR".into())
+        })?;
+        let env = ActorEnv::new(&lib)?;
+        let (scene, arid, frame, op) = match op.clone() {
+            ActorArg::Add {
+                scene,
+                template,
+                frame,
+                place: p,
+            } => {
+                let e = lib
+                    .find_template(&template)
+                    .ok_or_else(|| Fail(format!("no actor or prop \"{template}\"")))?;
+                let op = ActorOp::Add {
+                    template: e.tag,
+                    place: place(&p)?,
+                };
+                (scene, None, frame, op)
+            }
+            ActorArg::Roll {
+                scene,
+                arid,
+                frame,
+                place: p,
+            } => (
+                scene,
+                None,
+                frame,
+                ActorOp::AddFromRollCall {
+                    arid,
+                    place: place(&p)?,
+                },
+            ),
+            ActorArg::Enter {
+                scene,
+                arid,
+                frame,
+                place: p,
+            } => {
+                let f = match frame {
+                    Some(f) => Some(f),
+                    None => return fail("enter needs --frame"),
+                };
+                (
+                    scene,
+                    Some(arid),
+                    f,
+                    ActorOp::AddOnStage {
+                        arid,
+                        place: place(&p)?,
+                    },
+                )
+            }
+            ActorArg::Action {
+                scene,
+                arid,
+                action,
+                cel,
+                freeze,
+                frame,
+            } => {
+                let anid = match action.parse::<i32>() {
+                    Ok(n) => n,
+                    Err(_) => {
+                        let tag = self.actor_template(scene, arid)?;
+                        let body = env.body(self.editor()?.doc(), &tag)?;
+                        body.template
+                            .actions
+                            .iter()
+                            .position(|a| {
+                                // The browser marks moving actions with " *".
+                                let n = a.name.trim_end_matches(['*', ' ']);
+                                n.eq_ignore_ascii_case(action.trim())
+                            })
+                            .ok_or_else(|| {
+                                let names: Vec<_> = body
+                                    .template
+                                    .actions
+                                    .iter()
+                                    .map(|a| a.name.as_str())
+                                    .collect();
+                                Fail(format!(
+                                    "no action \"{action}\" (actions: {})",
+                                    names.join(", ")
+                                ))
+                            })? as i32
+                    }
+                };
+                (
+                    scene,
+                    Some(arid),
+                    frame,
+                    ActorOp::Action {
+                        arid,
+                        anid,
+                        cel,
+                        freeze,
+                    },
+                )
+            }
+            ActorArg::Costume {
+                scene,
+                arid,
+                cmid,
+                material,
+                set,
+                frame,
+            } => {
+                let costume = match (cmid, material) {
+                    (Some(c), None) => Costume::Custom(c),
+                    (None, Some(m)) => {
+                        let tag = match lib.find_by_name(&m, &[EntryKind::Material]).first() {
+                            Some(e) => e.tag,
+                            None => {
+                                let cno: u32 = m
+                                    .parse()
+                                    .map_err(|_| Fail(format!("no material \"{m}\"")))?;
+                                lib.find_by_cno(EntryKind::Material, cno)
+                                    .ok_or_else(|| Fail(format!("no material {cno}")))?
+                                    .tag
+                            }
+                        };
+                        Costume::Generic {
+                            set: set.unwrap_or(0),
+                            material: tag,
+                        }
+                    }
+                    _ => return fail("costume needs --cmid N or --material M --set N"),
+                };
+                (scene, Some(arid), frame, ActorOp::Costume { arid, costume })
+            }
+            ActorArg::Rotate {
+                scene,
+                arid,
+                x,
+                y,
+                z,
+                hold,
+                frame,
+            } => (
+                scene,
+                Some(arid),
+                frame,
+                ActorOp::Rotate {
+                    arid,
+                    x: angle(x),
+                    y: angle(y),
+                    z: angle(z),
+                    forward: !hold,
+                },
+            ),
+            ActorArg::Size {
+                scene,
+                arid,
+                factor,
+                frame,
+            } => (
+                scene,
+                Some(arid),
+                frame,
+                ActorOp::Size {
+                    arid,
+                    factor: brs(factor),
+                },
+            ),
+            ActorArg::Stretch {
+                scene,
+                arid,
+                x,
+                y,
+                z,
+                frame,
+            } => (
+                scene,
+                Some(arid),
+                frame,
+                ActorOp::Stretch {
+                    arid,
+                    x: brs(x),
+                    y: brs(y),
+                    z: brs(z),
+                },
+            ),
+            ActorArg::Normalize {
+                scene,
+                arid,
+                size,
+                rotate,
+                frame,
+            } => {
+                let both = !size && !rotate;
+                (
+                    scene,
+                    Some(arid),
+                    frame,
+                    ActorOp::Normalize {
+                        arid,
+                        size: size || both,
+                        rotate: rotate || both,
+                    },
+                )
+            }
+            ActorArg::Freeze { scene, arid, frame } => (
+                scene,
+                Some(arid),
+                frame,
+                ActorOp::Freeze { arid, frozen: true },
+            ),
+            ActorArg::Unfreeze { scene, arid, frame } => (
+                scene,
+                Some(arid),
+                frame,
+                ActorOp::Freeze {
+                    arid,
+                    frozen: false,
+                },
+            ),
+            ActorArg::Exit { scene, arid, frame } => {
+                (scene, Some(arid), frame, ActorOp::RemoveFromStage { arid })
+            }
+            ActorArg::Cut {
+                scene,
+                arid,
+                all,
+                frame,
+            } => (
+                scene,
+                Some(arid),
+                frame,
+                ActorOp::DeleteForward { arid, all },
+            ),
+            ActorArg::Del { scene, arid } => (scene, Some(arid), None, ActorOp::Delete { arid }),
+            ActorArg::Rename { arid, name } => {
+                let scene = self.editor()?.cursor().scene.unwrap_or(0);
+                (scene, None, None, ActorOp::Rename { arid, name })
+            }
+        };
+        let frame = self.actor_frame(scene, arid, frame)?;
+        let mut cmd = ActorCommand::new(&env, scene, frame, op);
+        self.editor()?.run(&mut cmd)?;
+        Ok(cmd.arid.unwrap_or_default())
+    }
+
+    /// The template of actor `arid` (its roll-call entry).
+    fn actor_template(&mut self, _scene: usize, arid: i32) -> Result<mm_core::Tag> {
+        Ok(self
+            .editor()?
+            .doc()
+            .roll_call_entry(arid)
+            .ok_or_else(|| Fail(format!("no actor {arid} in the roll call")))?
+            .template)
     }
 
     /// The bytes the movie saves as: thumbnails of changed scenes redrawn when the
@@ -339,6 +813,10 @@ impl Session {
             ScriptCmd::New { title } => self.new_movie(title)?,
             ScriptCmd::Open { file } => self.open(file)?,
             ScriptCmd::Scene { op } => self.scene_op(op)?,
+            ScriptCmd::Actor { op } => {
+                let arid = self.actor_op(op)?;
+                let _ = writeln!(self.out, "actor {arid}");
+            }
             ScriptCmd::Title { title } => {
                 self.editor()?
                     .run(&mut SceneCommand::Title(title.clone()))?;
@@ -486,6 +964,18 @@ pub fn info_text(doc: &MovieDoc, lib: Option<&Library>) -> Result<String> {
                 "no"
             },
         );
+        for a in sc["cast"].as_array().into_iter().flatten() {
+            let arid = a["arid"].as_i64().unwrap_or(-1);
+            let name = doc
+                .roll_call_entry(arid as i32)
+                .map(|e| e.name.clone())
+                .unwrap_or_default();
+            let _ = writeln!(
+                s,
+                "      actor {arid} \"{name}\" frames {}..={} events {} route nodes {}",
+                a["first_frame"], a["last_frame"], a["events"], a["route"]
+            );
+        }
     }
     let _ = writeln!(s, "roll call: {}", v["roll_call"]);
     let _ = writeln!(s, "sources: {}", v["sources"]);
@@ -520,6 +1010,20 @@ pub fn info_json(doc: &MovieDoc, lib: Option<&Library>) -> Result<serde_json::Va
             }
         }
         let thumb = has_thumb || !matches!(s.thumbnail, mm_edit::Thumb::None);
+        let cast: Vec<_> = s
+            .actors
+            .iter()
+            .map(|a| {
+                let a = &a.actor;
+                json!({
+                    "arid": a.arid,
+                    "first_frame": a.first_frame,
+                    "last_frame": a.last_frame,
+                    "events": a.events.len(),
+                    "route": a.route.len(),
+                })
+            })
+            .collect();
         scenes.push(json!({
             "index": i,
             "name": s.name,
@@ -531,6 +1035,7 @@ pub fn info_json(doc: &MovieDoc, lib: Option<&Library>) -> Result<serde_json::Va
             "pauses": pauses,
             "sounds": sounds,
             "actors": s.actors.len(),
+            "cast": cast,
             "text_boxes": s.tboxes.len(),
             "thumbnail": thumb,
         }));

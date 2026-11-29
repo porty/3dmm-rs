@@ -221,3 +221,112 @@ fn bad_edits_are_refused() {
         );
     }
 }
+
+const ACTOR_SCRIPT: &str = r#"
+new "Actors"
+scene add --bkgd "MY-Street Background" --cam 1
+scene extend 0 40
+actor add 0 Charlie --frame 1     # arid 0
+actor action 0 0 "Walk Slowly"
+actor costume 0 0 --cmid 8
+actor add 0 Cube --frame 5 --at 2,-15   # arid 1
+actor size 0 1 1.5
+actor stretch 0 1 1 2 0.5
+actor rotate 0 1 --y 45
+actor rotate 0 1 --x 10 --hold --frame 8
+actor freeze 0 0 --frame 10
+actor unfreeze 0 0 --frame 12
+actor exit 0 1 --frame 20
+actor enter 0 1 --frame 25 --point 0
+actor normalize 0 1 --frame 25
+actor cut 0 1 --frame 30
+actor add 0 Cube --frame 2         # arid 2
+undo
+actor rename 0 Charles
+scene chop 0 35
+save OUT
+"#;
+
+#[test]
+fn scripted_actors_save_reopen_and_play() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("actors.3mm");
+    let script = dir.path().join("actors.txt");
+    std::fs::write(
+        &script,
+        ACTOR_SCRIPT.replace("OUT", &out.display().to_string()),
+    )
+    .unwrap();
+    ok(bin().args(["--content", &c, "run"]).arg(&script));
+    let m = parse(&out);
+    let names: Vec<_> = m
+        .roll_call
+        .iter()
+        .map(|e| (e.arid, e.name.as_str()))
+        .collect();
+    assert_eq!(names, [(0, "Charles"), (1, "Cube")]);
+    let s = &m.scenes[0];
+    assert_eq!(s.last_frame, 35);
+    assert_eq!(s.actors.len(), 2);
+    assert!(s.actors.iter().all(|a| a.last_frame.unwrap() <= 35));
+    let check = ok(bin().args(["--content", &c, "check"]).arg(&out));
+    assert!(check.contains("35 pictures, 0 warnings"), "{check}");
+
+    // The same edits as one-shot commands give the same movie.
+    let one = dir.path().join("one.3mm");
+    ok(bin()
+        .args(["--content", &c, "new", "--title", "Actors"])
+        .arg(&one));
+    let scene: &[&[&str]] = &[
+        &["add", "--bkgd", "MY-Street Background", "--cam", "1"],
+        &["extend", "0", "40"],
+    ];
+    for st in scene {
+        ok(bin().args(["--content", &c, "scene"]).arg(&one).args(*st));
+    }
+    let actor: &[&[&str]] = &[
+        &["add", "0", "Charlie", "--frame", "1"],
+        &["action", "0", "0", "Walk Slowly"],
+        &["costume", "0", "0", "--cmid", "8"],
+        &["add", "0", "Cube", "--frame", "5", "--at", "2,-15"],
+        &["size", "0", "1", "1.5"],
+        &["stretch", "0", "1", "1", "2", "0.5"],
+        &["rotate", "0", "1", "--y", "45"],
+        &["rotate", "0", "1", "--x", "10", "--hold", "--frame", "8"],
+        &["freeze", "0", "0", "--frame", "10"],
+        &["unfreeze", "0", "0", "--frame", "12"],
+        &["exit", "0", "1", "--frame", "20"],
+        &["enter", "0", "1", "--frame", "25", "--point", "0"],
+        &["normalize", "0", "1", "--frame", "25"],
+        &["cut", "0", "1", "--frame", "30"],
+        &["rename", "0", "Charles"],
+    ];
+    for st in actor {
+        ok(bin().args(["--content", &c, "actor"]).arg(&one).args(*st));
+    }
+    ok(bin()
+        .args(["--content", &c, "scene"])
+        .arg(&one)
+        .args(["chop", "0", "35"]));
+    let f1 = ChunkyFile::open(&out).unwrap();
+    let f2 = ChunkyFile::open(&one).unwrap();
+    let d = mm_edit::semantic_diff(&f1, &f2).unwrap();
+    assert!(d.is_empty(), "{d:?}");
+
+    // Bad edits leave the file alone.
+    let before = std::fs::read(&one).unwrap();
+    fails(
+        bin()
+            .args(["--content", &c, "actor"])
+            .arg(&one)
+            .args(["size", "0", "9", "2"]),
+    );
+    fails(
+        bin()
+            .args(["--content", &c, "actor"])
+            .arg(&one)
+            .args(["action", "0", "0", "Moonwalk"]),
+    );
+    assert!(std::fs::read(&one).unwrap() == before);
+}
