@@ -4,6 +4,8 @@
 //!   start and frame events: camera changes, sounds, pauses), actors (template, route,
 //!   every event type), text boxes (rich text runs), user sounds. Bounds checked and
 //!   panic free; damaged parts become [`Warning`]s.
+//! * [`encode`] — the inverse of [`MovieFile`]: every structure written back as 3DMM
+//!   writes it.
 //! * [`Movie`] — a movie with its content resolved in an [`mm_content::Library`]:
 //!   templates (3-D text built from its font), backgrounds, sounds, materials.
 //! * [`Player`] — a deterministic, frame-exact reimplementation of 3DMM's playback that
@@ -31,6 +33,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod encode;
 pub mod file;
 pub mod fixed;
 pub mod layout;
