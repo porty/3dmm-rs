@@ -58,6 +58,15 @@ depth.
 test. The test is `z <= zbuffer`, so a later write wins a tie, as in BRender's PIZ2 inner
 loops.
 
+Because ties go to the later write, the draw order matters (coplanar decals, touching
+parts). BRender keeps it in its actor tree: `BrActorAdd` links a child at the *head* of its
+parent's list (`BR_SIMPLEADDHEAD`, `fw/actsupt.c`) and `ZbActorRender` draws an actor's
+model before its children. So a body's parts are drawn pre-order with siblings in reverse
+part order (`Body::draw_order`), and the world's actors from the most recently shown
+(`BODY::Show` re-adds the body) to the earliest (`ActorFrame::shown`). On McZee's Cut's
+captures of the real engine this order is closer than part/actor order on most frames
+whose pixels it changes (typically a dozen pixels per frame).
+
 No actor depth is ever negative: BRender's near clip is at the word-0 distance, not at
 hither (next section), so geometry nearer than ~2 units is clipped away, in both modes.
 
