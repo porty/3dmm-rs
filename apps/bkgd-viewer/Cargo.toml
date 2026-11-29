@@ -1,0 +1,17 @@
+[package]
+name = "bkgd-viewer"
+description = "GUI viewer for 3D Movie Maker backgrounds: every camera view, depth buffers and palettes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mm-gui = { path = "../../crates/mm-gui" }
+mm-chunky = { path = "../../crates/mm-chunky" }
+mm-image = { path = "../../crates/mm-image" }
+mm-bkgd = { path = "../../crates/mm-bkgd" }
+
+[lints]
+workspace = true
