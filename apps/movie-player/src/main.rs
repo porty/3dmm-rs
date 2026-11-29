@@ -43,11 +43,50 @@ struct MovieEntry {
     path: PathBuf,
 }
 
+/// Largest movie file opened (3DMM's own are well under 10 MB).
+const MAX_MOVIE_BYTES: u64 = 256 << 20;
+
+/// Read a movie file, refusing anything larger than [`MAX_MOVIE_BYTES`].
+fn read_movie(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut bytes = Vec::new();
+    f.take(MAX_MOVIE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if bytes.len() as u64 > MAX_MOVIE_BYTES {
+        return Err(format!(
+            "{}: larger than {} MB; not a movie",
+            path.display(),
+            MAX_MOVIE_BYTES >> 20
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Where a movie to load comes from.
+enum LoadSource {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+impl LoadSource {
+    fn read(self) -> Result<Vec<u8>, String> {
+        match self {
+            LoadSource::Path(p) => read_movie(&p),
+            LoadSource::Bytes(b) => Ok(b),
+        }
+    }
+}
+
 /// A movie being loaded (off the UI thread where there are threads).
 struct Loading {
     name: String,
     /// Which load this is (a newer one supersedes it).
     id: u64,
+    /// Set when a newer load supersedes this one: the thread drops its result.
+    #[cfg(not(target_arch = "wasm32"))]
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     rx: std::sync::mpsc::Receiver<Result<Session, String>>,
     /// Without threads: the bytes, loaded on the next tick (after "Loading…" is shown).
@@ -58,6 +97,9 @@ struct Loading {
 struct Player {
     lib: Option<Arc<Library>>,
     loading: Option<Loading>,
+    /// The newest load requested while another was still running: started when that one
+    /// ends, so at most one load thread runs and stale ones never pile up.
+    pending: Option<(String, u64, LoadSource)>,
     loads: u64,
     movies: Vec<MovieEntry>,
     selected_movie: Option<usize>,
@@ -230,22 +272,54 @@ impl Player {
 
     /// Start loading a movie; the UI keeps running and shows "Loading…".
     fn open_bytes(&mut self, name: String, bytes: Vec<u8>) {
-        let Some(lib) = self.lib.clone() else {
+        self.open_source(name, LoadSource::Bytes(bytes));
+    }
+
+    /// Start loading a movie from `src` (read on the loading thread). A load still running
+    /// is superseded: its result will be dropped, and this one starts when it ends.
+    fn open_source(&mut self, name: String, src: LoadSource) {
+        if self.lib.is_none() {
             self.no_library(&name);
             return;
-        };
+        }
         self.loads += 1;
         self.playing = false;
         self.status = format!("Loading {name}…");
         #[cfg(not(target_arch = "wasm32"))]
+        if let Some(l) = &self.loading {
+            l.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.pending = Some((name, self.loads, src));
+            return;
+        }
+        self.start_load(name, self.loads, src);
+    }
+
+    fn start_load(&mut self, name: String, id: u64, src: LoadSource) {
+        let Some(lib) = self.lib.clone() else {
+            self.no_library(&name);
+            return;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         {
+            use std::sync::atomic::{AtomicBool, Ordering};
             let (tx, rx) = std::sync::mpsc::channel();
             let settings = self.settings();
             let n = name.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let c = cancel.clone();
             let spawned = std::thread::Builder::new()
                 .name("load-movie".into())
                 .spawn(move || {
-                    let _ = tx.send(Session::open(&lib, n, bytes, settings));
+                    let r = src.read().and_then(|bytes| {
+                        if c.load(Ordering::SeqCst) {
+                            return Err("superseded".into());
+                        }
+                        Session::open(&lib, n, bytes, settings)
+                    });
+                    // A superseded load's result is dropped here, not on the UI thread.
+                    if !c.load(Ordering::SeqCst) {
+                        let _ = tx.send(r);
+                    }
                 });
             if let Err(e) = spawned {
                 self.status = format!("{name}: {e}");
@@ -253,22 +327,29 @@ impl Player {
             }
             self.loading = Some(Loading {
                 name,
-                id: self.loads,
+                id,
+                cancel,
                 rx,
             });
         }
         #[cfg(target_arch = "wasm32")]
         {
             drop(lib);
-            self.loading = Some(Loading {
-                name,
-                id: self.loads,
-                bytes: Some(bytes),
-            });
+            match src.read() {
+                Ok(bytes) => {
+                    self.loading = Some(Loading {
+                        name,
+                        id,
+                        bytes: Some(bytes),
+                    })
+                }
+                Err(e) => self.status = e,
+            }
         }
     }
 
-    /// Finish a load if it is done. Returns whether something changed.
+    /// Finish a load if it is done (and start the pending one). Returns whether something
+    /// changed.
     fn poll_loading(&mut self) -> bool {
         let Some(l) = self.loading.as_mut() else {
             return false;
@@ -296,6 +377,9 @@ impl Player {
         };
         if l.id == self.loads {
             self.opened(&l.name, r);
+        }
+        if let Some((name, id, src)) = self.pending.take() {
+            self.start_load(name, id, src);
         }
         true
     }
@@ -335,10 +419,14 @@ impl Player {
             || path.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        match std::fs::read(path) {
-            Ok(bytes) if now => self.open_bytes_now(name, bytes),
-            Ok(bytes) => self.open_bytes(name, bytes),
-            Err(e) => self.status = format!("{}: {e}", path.display()),
+        if now {
+            match read_movie(path) {
+                Ok(bytes) => self.open_bytes_now(name, bytes),
+                Err(e) => self.status = e,
+            }
+        } else {
+            // Read on the loading thread, not the UI thread.
+            self.open_source(name, LoadSource::Path(path.to_path_buf()));
         }
     }
 
@@ -576,6 +664,7 @@ impl App for Player {
         let mut p = Player {
             lib: lib.map(Arc::new),
             loading: None,
+            pending: None,
             loads: 0,
             movies: find_movies(),
             selected_movie: None,
@@ -949,5 +1038,28 @@ mod tests {
     fn times() {
         assert_eq!(fmt_time(102_775.0), "1:42.8");
         assert_eq!(fmt_time(5_000.0), "0:05.0");
+    }
+}
+
+#[cfg(test)]
+mod load_tests {
+    use super::*;
+
+    #[test]
+    fn oversized_files_are_refused() {
+        let d = std::env::temp_dir().join(format!("movie-player-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let big = d.join("big.3mm");
+        // Sparse: costs no disk space.
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(MAX_MOVIE_BYTES + 1)
+            .unwrap();
+        assert!(read_movie(&big).unwrap_err().contains("larger than"));
+        let small = d.join("small.3mm");
+        std::fs::write(&small, b"CHN2").unwrap();
+        assert_eq!(read_movie(&small).unwrap(), b"CHN2");
+        assert!(read_movie(&d.join("missing.3mm")).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

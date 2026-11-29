@@ -77,6 +77,8 @@ pub struct Session {
     pub cues: Vec<Cue>,
     /// Render or playback problems, newest last.
     pub problems: Vec<String>,
+    /// The player panicked: playback and seeking are off for this session.
+    broken: bool,
 }
 
 /// Player options (the default text measure lays credits out as 3DMM does).
@@ -200,6 +202,7 @@ impl Session {
             prev_img: None,
             cues: Vec::new(),
             problems: Vec::new(),
+            broken: false,
         };
         s.note_sounds();
         Ok(s)
@@ -251,7 +254,26 @@ impl Session {
 
     /// Take pictures from the player until the current one covers movie time `pos`. Returns
     /// whether the picture changed.
+    /// Play on to movie time `pos`. A panic in the player (a bad file) is reported in
+    /// [`problems`](Self::problems) and stops playback of this session.
     pub fn advance_to(&mut self, pos: f64) -> bool {
+        if self.broken {
+            return false;
+        }
+        match guarded("playback", || self.advance_to_inner(pos)) {
+            Ok(c) => c,
+            Err(e) => self.break_down(e),
+        }
+    }
+
+    /// Stop using a player that panicked (its state may be inconsistent).
+    fn break_down(&mut self, e: String) -> bool {
+        self.problems.push(e);
+        self.broken = true;
+        true
+    }
+
+    fn advance_to_inner(&mut self, pos: f64) -> bool {
         let mut changed = false;
         while !self.cur.last && self.cur_end() <= pos {
             let Some(next) = self.pull() else { break };
@@ -270,7 +292,17 @@ impl Session {
     }
 
     /// Put picture `k` of the timeline on screen (with its predecessor when it transitions).
+    /// Guarded like [`advance_to`](Self::advance_to).
     pub fn goto(&mut self, k: usize) {
+        if self.broken {
+            return;
+        }
+        if let Err(e) = guarded("seek", || self.goto_inner(k)) {
+            self.break_down(e);
+        }
+    }
+
+    fn goto_inner(&mut self, k: usize) {
         let k = k.min(self.pics.len() - 1);
         let with_prev = k > 0 && self.pics[k].transition;
         let first = if with_prev { k - 1 } else { k };
