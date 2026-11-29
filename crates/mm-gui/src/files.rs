@@ -3,9 +3,13 @@
 //! * [`open_file_button`] picks a file and hands over its **bytes and name** (plus its path
 //!   when it has one). It is backed by Rune's `Tx::pick_file`, so it works wherever Rune can
 //!   pick files: desktop dialogs (rfd on macOS and Windows, the XDG desktop portal on Linux),
-//!   Android's document picker, and the browser's `<input type="file">`. The bytes are read
-//!   on the UI thread when the answer arrives; in a browser that needs JSPI (Rune's blocking
-//!   reads), and without it the callback receives `Err` with Rune's explanation.
+//!   Android's document picker, and the browser's `<input type="file">`. On the desktop the
+//!   bytes are read on the UI thread when the answer arrives; in a browser they are read
+//!   asynchronously (`FileHandle::read`) and handed over a frame or so later, which works in
+//!   every browser (no JSPI).
+//! * [`open_folder_button`] picks a folder and hands over the files in it that a filter
+//!   wants, with their relative paths: `<input type="file" webkitdirectory>` in a browser,
+//!   the folder dialog (and a walk of the folder) on the desktop.
 //! * [`open_button`] / [`save_button`] hand over a path (`Tx::open_file` / `Tx::save_file`):
 //!   desktop only; on the web, and on Linux desktops without a portal, the callback receives
 //!   `Err`.
@@ -76,7 +80,8 @@ pub type OpenedResult = Result<Option<OpenedFile>, String>;
 pub const MAX_OPEN_BYTES: u64 = 1 << 30;
 
 /// A button that shows an Open dialog, reads the chosen file and hands its name and bytes to
-/// `on_result` on a later frame. Works on desktop, Android and (with JSPI) the web.
+/// `on_result` on a later frame. Works on desktop, Android and the web. `S` must be the app
+/// type given to [`crate::run`] (on the web the bytes land through it).
 pub fn open_file_button<S: 'static>(
     theme: &crate::Theme,
     key: &str,
@@ -86,13 +91,121 @@ pub fn open_file_button<S: 'static>(
 ) -> El {
     dialog_button(theme, key, label, move |tx| {
         let on_result = on_result.clone();
-        tx.pick_file(request.clone().options(), move |s: &mut S, r, _| {
-            let r = r
-                .map_err(|e| e.to_string())
-                .and_then(|h| h.map(|h| read_handle(&h)).transpose());
-            on_result(s, r)
+        tx.pick_file(request.clone().options(), move |s: &mut S, r, _| match r {
+            #[cfg(target_arch = "wasm32")]
+            Ok(Some(h)) if h.path().is_none() => {
+                crate::web::spawn::<S, _, _>(async move {
+                    let r = read_handle_async(&h).await.map(Some);
+                    move |s: &mut S| on_result(s, r)
+                });
+            }
+            r => {
+                let r = r
+                    .map_err(|e| e.to_string())
+                    .and_then(|h| h.map(|h| read_handle(&h)).transpose());
+                on_result(s, r)
+            }
         });
     })
+}
+
+/// Reads a browser-picked file without blocking (no JSPI needed), capped at
+/// [`MAX_OPEN_BYTES`].
+#[cfg(target_arch = "wasm32")]
+pub async fn read_handle_async(h: &FileHandle) -> Result<OpenedFile, String> {
+    let name = h.name().to_string();
+    let bytes = h.read().await.map_err(|e| format!("{name}: {e}"))?;
+    if bytes.len() as u64 > MAX_OPEN_BYTES {
+        return Err(format!("{name}: larger than {MAX_OPEN_BYTES} bytes"));
+    }
+    Ok(OpenedFile {
+        name,
+        path: None,
+        bytes,
+    })
+}
+
+/// Files of a folder chosen with [`open_folder_button`]: `(path relative to the folder's
+/// parent, so starting with the folder's own name, bytes)`.
+pub type FolderFiles = Vec<(String, Vec<u8>)>;
+
+/// The outcome of [`open_folder_button`]: `Ok(Some(files))`, `Ok(None)` when cancelled.
+pub type FolderResult = Result<Option<FolderFiles>, String>;
+
+/// Largest number of directory levels [`open_folder_button`] walks on the desktop.
+#[cfg(not(target_arch = "wasm32"))]
+const MAX_FOLDER_DEPTH: usize = 8;
+
+/// A button that lets the user choose a folder and hands the files in it (and below) that
+/// `want` accepts to `on_result`, with their relative paths. In a browser this is
+/// `<input type="file" webkitdirectory>` (every current browser), read asynchronously; on
+/// the desktop the folder dialog, then a walk of the folder. `S` is the app type.
+pub fn open_folder_button<S: 'static>(
+    theme: &crate::Theme,
+    key: &str,
+    label: &str,
+    title: &str,
+    want: fn(&str) -> bool,
+    on_result: impl Fn(&mut S, FolderResult) + Clone + 'static,
+) -> El {
+    let title = title.to_string();
+    dialog_button(theme, key, label, move |tx| {
+        let on_result = on_result.clone();
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (&tx, &title);
+            crate::web::spawn::<S, _, _>(async move {
+                let r = crate::web::pick_folder(want, |_, _| {}).await;
+                move |s: &mut S| on_result(s, r)
+            });
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        tx.open_folder(
+            FileRequest::new(title.clone()).options(),
+            move |s: &mut S, r, _| {
+                let r = r
+                    .map_err(|e| e.to_string())
+                    .and_then(|p| p.map(|p| read_folder(&p, want)).transpose());
+                on_result(s, r)
+            },
+        );
+    })
+}
+
+/// The files under `dir` that `want` accepts, as [`open_folder_button`] hands them over.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_folder(dir: &std::path::Path, want: fn(&str) -> bool) -> Result<FolderFiles, String> {
+    fn walk(
+        dir: &std::path::Path,
+        rel: &str,
+        depth: usize,
+        want: fn(&str) -> bool,
+        out: &mut FolderFiles,
+    ) -> Result<(), String> {
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = format!("{rel}/{name}");
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                if depth < MAX_FOLDER_DEPTH {
+                    walk(&e.path(), &path, depth + 1, want, out)?;
+                }
+            } else if want(&path) {
+                let bytes = std::fs::read(e.path()).map_err(|err| format!("{path}: {err}"))?;
+                out.push((path, bytes));
+            }
+        }
+        Ok(())
+    }
+    let top = dir
+        .file_name()
+        .map_or_else(|| ".".to_string(), |n| n.to_string_lossy().into_owned());
+    let mut out = Vec::new();
+    walk(dir, &top, 0, want, &mut out)?;
+    Ok(out)
 }
 
 /// Reads a picked file (path-backed handles are read straight from disk, capped at
@@ -183,5 +296,24 @@ mod tests {
         assert_eq!(f.path.as_deref(), Some(p.as_path()));
         std::fs::remove_file(&p).unwrap();
         assert!(read_handle(&FileHandle::from_path(&p)).is_err());
+    }
+
+    #[test]
+    fn reads_wanted_files_of_a_folder() {
+        let d = std::env::temp_dir().join(format!("mm-gui-folder-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("a.3cn"), b"a").unwrap();
+        std::fs::write(d.join("x.avi"), b"x").unwrap();
+        std::fs::write(d.join("sub/b.3mm"), b"b").unwrap();
+        let top = d.file_name().unwrap().to_string_lossy().into_owned();
+        let got = read_folder(&d, |p| !p.ends_with(".avi")).unwrap();
+        assert_eq!(
+            got,
+            [
+                (format!("{top}/a.3cn"), b"a".to_vec()),
+                (format!("{top}/sub/b.3mm"), b"b".to_vec())
+            ]
+        );
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }

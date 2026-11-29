@@ -115,5 +115,8 @@ pub fn spec<A: App>() -> AppSpec<A> {
 /// `--script`, `--video`, `--size WxH`, `--scale N`, `--scene NAME`.
 pub fn run<A: App>() {
     rune::set_app_id(A::APP_ID);
-    rune::run(spec::<A>());
+    let app = rune::App::new(spec::<A>());
+    #[cfg(target_arch = "wasm32")]
+    crate::web::set_handle(app.handle());
+    app.run();
 }

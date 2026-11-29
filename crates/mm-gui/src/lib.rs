@@ -6,7 +6,9 @@
 //! - [`App`] + [`run`]: the app shell (title, size, theme, per-frame [`App::tick`], keys).
 //! - [`widgets`]: buttons, slider, virtualized selectable list, sidebar/toolbar layout.
 //! - [`files`]: Open/Save dialogs; [`files::open_file_button`] hands over bytes + name and
-//!   works on the web too.
+//!   works on the web too (in every browser; no JSPI needed).
+//! - `web` (wasm32 only): async work landing in app state, downloads with progress and
+//!   Cache Storage, folder picks, query parameters, user activation for sound.
 //!
 //! Views are written with Rune's element builders ([`El`], [`col`], [`row`], [`text`]),
 //! re-exported here so apps depend on `mm-gui` only. See `docs/rune.md` for the design and
@@ -19,6 +21,8 @@ mod framebuffer;
 mod shell;
 mod theme;
 mod view;
+#[cfg(target_arch = "wasm32")]
+pub mod web;
 pub mod widgets;
 
 pub use framebuffer::{Framebuffer, SizeError};
