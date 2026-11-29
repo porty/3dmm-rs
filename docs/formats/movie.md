@@ -271,6 +271,79 @@ variable-length size and are skipped.
 | costume `MTRL` (`AEVCOST` with `fCmtl` false) | the product (`mtrls.3cn`) or, for sid 0, the movie |
 | sounds (`SSE`, `AEVSND`) | the product (`snds.3cn`), or for sid 0 the scene's `MSND` child with the event's chid |
 
+## Encoding
+
+`mm_movie::encode` writes every structure the decoder reads, laid out the way 3DMM 1.0
+writes it (`SCEN::FWrite`, `ACTR::FWrite`, `TBOX::FWrite`, `TXRD::FSaveToChunk`,
+`MVIE::FAutoSave`, `TDT::FWrite`). Each function takes the decoded type and returns a chunk
+payload; `Format::RETAIL` (little endian, `osk 0x0303`) is what retail writes.
+
+| Function | Chunk | Notes |
+|---|---|---|
+| `movie_header` | `MVIE` (`MFP`) | `MovieHeader::RETAIL` is `dver 2/2`. |
+| `roll_call`, `sources` | `GST` chid 0 / 1 of `MVIE` | Extra data `MACTR` (28 bytes) / `sid` (4 bytes). |
+| `scene_header`, `scene_events`, `scene` | `SCEN`, `GGFR`, `GGST` | `Wait::raw` stores `dts = 0` except for `witForTime`. |
+| `actor_header`, `route`, `actor_events`, `actor` | `ACTR`, `PATH`, `GGAE` | Always the 44-byte `ACTF`; a missing `nfrmLast` is `knfrmInvalid`. `AEVADD` is 20 bytes with 2 zero padding bytes. |
+| `template_header`, `tdt_header` | `TMPL` (3-D text), `TDT ` | `TMPLF.swPad` is written as decoded. |
+| `text_box_header`, `text_box`, `RichTextRecord` | `TBOX`, `RTXT`, `TEXT`, `GLMP`, `AGPA` | `TBOXH.chid` is 0. See below for the rich text. |
+| `sound_header` | `MSND` (`MSNDF`, 16 bytes) | |
+| `tag` | any `TAG` | `pcrf = 0`. |
+
+Booleans are written as 1 and 0, as `fTrue`/`fFalse`. Group helpers in `mm_chunky::group`
+do the GL/GG/GST framing. A GG's data area is in insertion order (`GG::FInsert`): freshly
+built groups (`Layout::Index`) have it in index order, as `SCEN::FWrite`'s temporary GGs do,
+but an actor's `GGAE` is the live group and keeps the order of its edit history (154 of the
+336 `GGAE`s in the samples; every `GGFR`/`GGST` is in index order). Readers don't care; `stored_layout` recovers a stored
+group's order so that it can be written back byte for byte.
+
+**Rich text.** The decoded `RichText` resolves properties into runs. Kauai stores a
+*property map*: `MPE {sprm << 24 | cp, lw}` entries sorted by `spcp`, each giving a value
+from a character on, plus an `AGPA` of font arguments with reference counts. Different edit
+histories store the same display differently, so `RichTextRecord` keeps the stored form
+exactly (`load`/`parse`/`encode`), and `RichTextRecord::from_rich_text` builds what Kauai
+stores for a freshly typed document: an MPE wherever a property changes, none for default
+values at cp 0, the character properties set back to their defaults at the text length
+(the document's final paragraph mark, which is not saved, keeps the default properties),
+paragraph properties at each paragraph's first character, and one font argument per
+non-default font with `cact = sprmFont << 24 | uses`. 142 of the 175 text boxes in the
+samples are stored exactly in that form; 31 of the others are in the 3DMMForever fixture
+(`textbox-acid.3mm`, which writes its own MPEs) and two retail ones keep MPEs left over from
+editing (an `lw = 0` MPE that changes nothing).
+
+**Bytes that carry no meaning.** The codec test (`tests/codec_symmetry.rs`, all 24 distinct
+sample movies) encodes every decoded chunk again and compares it with the stored bytes. It
+skips exactly these bytes, which the encoder writes as zero:
+
+| Bytes | Why they differ | In the samples |
+|---|---|---|
+| `TAG.pcrf` (in `ACTF`, `MACTR`, `AEVCOST`, `AEVSND`, `SSE`'s `TAGC`s, `sevtSetBkgd`, `TDTF`) | A run-time `PCRF` pointer, copied to disk with the rest of the tag. | 1 382 of 7 776 bytes non-zero |
+| The last 2 bytes of `AEVADD` | Struct padding after `za`, never initialised. | 413 of 826 non-zero |
+| Padding of GG entries to 4 bytes | `GG::FInsert` does not clear it. | 6 bytes, all zero |
+| `ACTF.tagTmpl.cno` of a 3-D text actor | Stale after an import; `ACTR::_FReadActor` reads the `TMPL` child instead and retail writes the child's number back, as the encoder does. | 1 actor (`SPACE.3MM`) |
+
+Start events' `SEV.nfrm` is uninitialised in retail too, but `SceneEvent::frame` keeps the
+stored value, so those bytes compare equal; new start events use 0. The rich-text font
+argument's `onn` (a run-time font number, remapped by name on load) is kept by
+`RichTextRecord` and written as 0 by `from_rich_text`. Everything else, including every
+boolean, `sty`, `SEVP.dts`, `TBOXH.chid`, the GST string areas and the `AGPA`s, matches byte
+for byte. Then the test rebuilds each movie entirely from the encoders
+(`encode::rebuild_from_decoded`: fresh group layouts, canonical rich text) and decodes it
+again; the result equals the original decode. Thumbnails (`THUM`, 132) and sound data
+(`WAVE`, 42) are not interpreted by `mm-movie` and are copied as they are.
+
+Proptest round trips (`encode::tests`) cover every event variant in both byte orders, groups
+in any data order, routes, stored rich text with free font slots and shuffled layouts, and
+whole synthetic movies written with the encoders. The `codec` fuzz target checks that any
+input that decodes rebuilds to the same decode and that its stored rich text writes back
+unchanged.
+
+**Fixed point.** Editing (milestone M3/M4) recomputes route distances with `BR_LENGTH3`
+and divides with `BrsDiv`. `mm_math::brfixed` ports BRender's x86 routines bit for bit:
+`BrFixedMul`/`Div`/`DivR`/`MulDiv`/`Rcp`/`Sqr*`, `_Sqrt64` and `BrFixedLength2/3/4` (the
+64-bit sum of squares and the shift-and-subtract root in 32-bit registers, which stops being
+the true root only above a length of about 8 192 units), and 3DMM's `BrsDiv`. Where x86
+would fault on `idiv` the result saturates. `mm_movie::fixed` (playback) agrees with it.
+
 ## What the decoder reports
 
 `MovieFile::parse` checks every size the engine checks (`SCENH` 16, `ACTF` 44/40, `TBOXH`

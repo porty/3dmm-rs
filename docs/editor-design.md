@@ -1,6 +1,6 @@
 # Movie editor design (phase 3)
 
-Status: design. Nothing here is implemented yet.
+Status: design. M0 (encoders and fixed point, §11) is done; nothing else is implemented yet.
 
 Phase 3 is a minimal movie editor whose saved `.3mm` files open, play and keep editing in the
 retail 3D Movie Maker 1.0. The **hard rule**, the same one the 3DMMForever fork keeps
@@ -485,7 +485,7 @@ Each one is sized for one agent, testable on its own, and merged with its tests 
 
 | # | Milestone | Done when |
 |---|---|---|
-| M0 | `mm-movie` encoders for every movie structure, plus a fixed-point `BR_LENGTH3`/`BrsDiv` port as needed | Codec symmetry tests (§8.1) pass on all 24 samples; the fuzz target is added. |
+| M0 ✓ | `mm-movie` encoders for every movie structure, plus a fixed-point `BR_LENGTH3`/`BrsDiv` port as needed | Codec symmetry tests (§8.1) pass on all 24 samples; the fuzz target is added. **Done 2026-11-29**: `mm_movie::encode` (every decoded chunk byte-identical except `TAG.pcrf`, `AEVADD` padding, GG padding and one stale 3-D text `cno`; `RichTextRecord` for exact rich text), `mm_math::brfixed`, `tests/codec_symmetry.rs`, fuzz target `codec`; see [formats/movie.md](formats/movie.md#encoding). |
 | M1 | `mm-edit` skeleton: `MovieDoc` open/save, lazy scenes, retail-order rewrite, GC, `semantic_diff`, `mmmovie diff` | §8.2 byte-identical untouched saves; §8.3 forced-rewrite saves equal in `semantic_diff` and `Player` output. |
 | M2 | Commands + undo framework; scene ops (new movie, add/delete/reorder scene, background with default sound, camera change, transition, pause, extend/chop); THUM generation; `mmedit` script CLI | Scripted movies reopen and play; undo/redo property test; the McZee's Cut CI plays a 3-scene fixture. |
 | M3 | `actor_edit` port: insert/merge/fill helpers, `FAddOnStageCore`, action, costume, rotate, size, pull, normalize, freeze, remove, delete; roll call | Operation goldens (§8.4), first checked against the original engine in McZee's Cut; invariants hold. |
