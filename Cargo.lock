@@ -2043,6 +2043,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-edit"
+version = "0.1.0"
+dependencies = [
+ "mm-chunky",
+ "mm-content",
+ "mm-core",
+ "mm-movie",
+ "proptest",
+]
+
+[[package]]
 name = "mm-gui"
 version = "0.1.0"
 dependencies = [

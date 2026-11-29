@@ -1,0 +1,34 @@
+//! Editing 3D Movie Maker movies (`.3mm`): the working document, saving the way
+//! 3D Movie Maker 1.0 saves, and semantic comparison of movie files.
+//!
+//! * [`MovieDoc`] mirrors retail's split between its working chunky file and the scene
+//!   open in memory (`MVIE` + `SCEN`, `SRC/ENGINE/MOVIE.CPP`), except that any scene can
+//!   be decoded on demand. Opening reads only the movie-level parts (title, roll call,
+//!   sources, scene list, user sounds); every scene stays a [`SceneSlot::Stored`] chunk
+//!   subtree until it is opened ([`MovieDoc::open_scene`]).
+//! * Saving ([`MovieDoc::to_bytes`]) writes an untouched document back exactly as loaded,
+//!   and otherwise replays what retail does: each dirty scene is rewritten by a port of
+//!   `SCEN::FWrite` (new chunks numbered by `CFL::_GetUniqueCno` while the old scene
+//!   still exists), then `MVIE::FAutoSave` writes a new roll call and source list and
+//!   deletes the old chunks, `_FDoMtrlTmplGC` collects unused embedded materials and
+//!   templates, and `CFL::FSave` lays the file out (data in index order, no free map,
+//!   the index's data area in creation order). Scenes nobody touched keep their chunks.
+//! * [`diff`] compares two movies semantically: decoded structures with chunk numbers
+//!   and child ids factored out, and the bytes of every chunk the decoder does not
+//!   interpret, found by `(ctg, chid)` paths from `MVIE`.
+//!
+//! The crate does no I/O and builds for wasm32. See `docs/editor-design.md` and
+//! `docs/edit.md`.
+
+#![forbid(unsafe_code)]
+
+pub mod diff;
+pub mod doc;
+mod save;
+
+pub use diff::{Difference, playback_diff, semantic_diff};
+pub use doc::{
+    ActorDoc, MovieDoc, Problem, SceneDoc, SceneInfo, SceneSlot, StartEvent, StartKind, TboxDoc,
+    Thumb, UserSound,
+};
+pub use save::SaveOptions;

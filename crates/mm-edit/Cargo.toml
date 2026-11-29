@@ -1,0 +1,20 @@
+[package]
+name = "mm-edit"
+description = "3D Movie Maker movie editing: the MovieDoc working document, retail-exact saving and semantic diffs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+mm-movie = { path = "../mm-movie", default-features = false }
+
+[dev-dependencies]
+mm-content = { path = "../mm-content" }
+mm-movie = { path = "../mm-movie" }
+proptest.workspace = true
+
+[lints]
+workspace = true
