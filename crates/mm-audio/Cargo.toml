@@ -1,0 +1,34 @@
+[package]
+name = "mm-audio"
+description = "3D Movie Maker sound: WAVE decoding, a deterministic mixer reproducing the engine's sound rules, SoundFont MIDI, optional real-time output"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Real-time output through cpal (not wasm-clean on its own; see docs/audio.md).
+cpal = ["dep:cpal"]
+
+[dependencies]
+mm-chunky = { path = "../mm-chunky" }
+mm-movie = { path = "../mm-movie", default-features = false }
+rustysynth = "1.3"
+cpal = { version = "0.18", optional = true }
+
+# On the web, cpal plays through WebAudio.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+cpal = { version = "0.18", optional = true, features = ["wasm-bindgen"] }
+
+[dev-dependencies]
+mm-content = { path = "../mm-content" }
+mm-core = { path = "../mm-core" }
+proptest = "1"
+
+[lints]
+workspace = true
+
+[[example]]
+name = "play"
+required-features = ["cpal"]

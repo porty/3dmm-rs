@@ -1,0 +1,609 @@
+//! RIFF WAVE decoding to mono `f32` samples.
+//!
+//! 3DMM handed WAVE chunks to AudioMan (closed source), which used the Windows ACM
+//! codecs. The formats found in the shipped content and the sample movies are MS ADPCM
+//! (`wFormatTag` 2: 22050 Hz mono in `snds.3cn`, 11025 Hz mono in movies) and 8-bit PCM
+//! (22050 Hz mono, in movies); see `docs/audio.md`. Also decoded, for sounds users
+//! imported: PCM 8/16/24/32-bit, IEEE float, IMA ADPCM (`0x11`), mono or stereo.
+//!
+//! AudioMan's mixer ran at 22050 Hz *mono* (`APPB::_FInitSound(kwav22M16)`), so stereo
+//! sounds are mixed down to mono here too.
+//!
+//! Every length and offset in the file is untrusted: decoding never panics, and stops
+//! at the end of the data (a truncated last block is decoded as far as it goes).
+
+use std::fmt;
+
+/// A decoded sound: mono samples in `[-1, 1]` at `rate`.
+#[derive(Clone, PartialEq)]
+pub struct Pcm {
+    pub rate: u32,
+    pub samples: Vec<f32>,
+}
+
+impl fmt::Debug for Pcm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pcm")
+            .field("rate", &self.rate)
+            .field("samples", &self.samples.len())
+            .finish()
+    }
+}
+
+impl Pcm {
+    /// Length in milliseconds.
+    pub fn duration_ms(&self) -> f64 {
+        if self.rate == 0 {
+            0.0
+        } else {
+            self.samples.len() as f64 * 1000.0 / f64::from(self.rate)
+        }
+    }
+}
+
+/// `wFormatTag` values.
+pub mod format {
+    pub const PCM: u16 = 1;
+    pub const MS_ADPCM: u16 = 2;
+    pub const IEEE_FLOAT: u16 = 3;
+    pub const IMA_ADPCM: u16 = 0x11;
+    pub const GSM610: u16 = 0x31;
+    pub const MPEG_LAYER3: u16 = 0x55;
+    pub const EXTENSIBLE: u16 = 0xFFFE;
+}
+
+/// Why a WAVE could not be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WaveError {
+    NotRiff,
+    NoFmt,
+    NoData,
+    BadFmt(&'static str),
+    /// A format this decoder does not know (the `wFormatTag`).
+    Unsupported(u16),
+}
+
+impl fmt::Display for WaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WaveError::NotRiff => write!(f, "not a RIFF WAVE"),
+            WaveError::NoFmt => write!(f, "WAVE without a fmt chunk"),
+            WaveError::NoData => write!(f, "WAVE without a data chunk"),
+            WaveError::BadFmt(w) => write!(f, "bad WAVE fmt: {w}"),
+            WaveError::Unsupported(t) => write!(f, "unsupported WAVE format 0x{t:04x}"),
+        }
+    }
+}
+
+impl std::error::Error for WaveError {}
+
+/// The `fmt ` chunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaveFormat {
+    pub tag: u16,
+    pub channels: u16,
+    pub rate: u32,
+    pub avg_bytes: u32,
+    pub block_align: u16,
+    pub bits: u16,
+    /// Bytes after the 16 standard ones (`cbSize` and the codec's data).
+    pub extra: Vec<u8>,
+}
+
+impl WaveFormat {
+    /// The format tag, with `WAVE_FORMAT_EXTENSIBLE` resolved to its subformat.
+    pub fn effective_tag(&self) -> u16 {
+        if self.tag == format::EXTENSIBLE && self.extra.len() >= 2 + 22 {
+            // cbSize, wValidBitsPerSample, dwChannelMask, then the GUID whose first
+            // two bytes are the format tag.
+            u16::from_le_bytes([self.extra[8], self.extra[9]])
+        } else {
+            self.tag
+        }
+    }
+
+    /// A short description ("MS ADPCM 22050 Hz mono").
+    pub fn describe(&self) -> String {
+        let name = match self.effective_tag() {
+            format::PCM => format!("PCM {}-bit", self.bits),
+            format::MS_ADPCM => "MS ADPCM".into(),
+            format::IEEE_FLOAT => format!("float {}-bit", self.bits),
+            format::IMA_ADPCM => "IMA ADPCM".into(),
+            format::GSM610 => "GSM 6.10".into(),
+            format::MPEG_LAYER3 => "MP3".into(),
+            t => format!("format 0x{t:04x}"),
+        };
+        let ch = match self.channels {
+            1 => "mono".to_string(),
+            2 => "stereo".to_string(),
+            n => format!("{n} channels"),
+        };
+        format!("{name} {} Hz {ch}", self.rate)
+    }
+}
+
+/// The chunks of a RIFF WAVE that matter.
+#[derive(Debug, Clone)]
+pub struct WaveFile<'a> {
+    pub format: WaveFormat,
+    /// `fact`: samples per channel (compressed formats).
+    pub fact: Option<u32>,
+    pub data: &'a [u8],
+}
+
+fn le16(b: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes([b[i], b[i + 1]])
+}
+
+fn le32(b: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
+}
+
+/// Split a RIFF WAVE into its chunks (lengths are clamped to the data present, as
+/// `mm_movie::sound::wave_info` does).
+pub fn parse(data: &[u8]) -> Result<WaveFile<'_>, WaveError> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err(WaveError::NotRiff);
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<WaveFormat> = None;
+    let mut fact = None;
+    let mut body_data: Option<&[u8]> = None;
+    while let Some(body_start) = pos.checked_add(8).filter(|&e| e <= data.len()) {
+        let id = &data[pos..pos + 4];
+        let len = usize::try_from(le32(data, pos + 4)).unwrap_or(usize::MAX);
+        let body_end = body_start
+            .checked_add(len)
+            .map_or(data.len(), |e| e.min(data.len()));
+        let body = &data[body_start..body_end];
+        match id {
+            b"fmt " if fmt.is_none() => {
+                if body.len() < 14 {
+                    return Err(WaveError::BadFmt("fmt chunk too short"));
+                }
+                fmt = Some(WaveFormat {
+                    tag: le16(body, 0),
+                    channels: le16(body, 2),
+                    rate: le32(body, 4),
+                    avg_bytes: le32(body, 8),
+                    block_align: le16(body, 12),
+                    bits: if body.len() >= 16 { le16(body, 14) } else { 0 },
+                    extra: body.get(16..).unwrap_or_default().to_vec(),
+                });
+            }
+            b"fact" if body.len() >= 4 => fact = Some(le32(body, 0)),
+            b"data" if body_data.is_none() => body_data = Some(body),
+            _ => {}
+        }
+        match body_start
+            .checked_add(len)
+            .and_then(|e| e.checked_add(len & 1))
+        {
+            Some(next) => pos = next,
+            None => break,
+        }
+    }
+    let format = fmt.ok_or(WaveError::NoFmt)?;
+    let data = body_data.ok_or(WaveError::NoData)?;
+    Ok(WaveFile { format, fact, data })
+}
+
+/// Most samples decoded from one sound (about 6 hours at 44.1 kHz): a guard against
+/// absurd headers, far above anything 3DMM could record.
+pub const MAX_SAMPLES: usize = 1 << 30;
+
+/// Decode a RIFF WAVE to mono samples.
+pub fn decode(data: &[u8]) -> Result<Pcm, WaveError> {
+    let w = parse(data)?;
+    decode_parsed(&w)
+}
+
+/// Decode a parsed WAVE to mono samples.
+pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
+    let f = &w.format;
+    if f.channels == 0 {
+        return Err(WaveError::BadFmt("no channels"));
+    }
+    if f.rate == 0 || f.rate > 1_000_000 {
+        return Err(WaveError::BadFmt("sample rate"));
+    }
+    let ch = usize::from(f.channels);
+    let mut samples = match f.effective_tag() {
+        format::PCM => pcm(w.data, ch, f.bits)?,
+        format::IEEE_FLOAT => float(w.data, ch, f.bits)?,
+        format::MS_ADPCM => ms_adpcm(w.data, f)?,
+        format::IMA_ADPCM => ima_adpcm(w.data, f)?,
+        t => return Err(WaveError::Unsupported(t)),
+    };
+    // A fact chunk gives the exact length of compressed data (the last block is padded).
+    if f.effective_tag() != format::PCM
+        && let Some(n) = w.fact
+    {
+        samples.truncate(n as usize);
+    }
+    Ok(Pcm {
+        rate: f.rate,
+        samples,
+    })
+}
+
+/// Mix `ch` interleaved channels of a frame down to one sample.
+fn down(frame: impl Iterator<Item = f32>, ch: usize) -> f32 {
+    frame.sum::<f32>() / ch as f32
+}
+
+fn pcm(d: &[u8], ch: usize, bits: u16) -> Result<Vec<f32>, WaveError> {
+    let bytes = match bits {
+        1..=8 => 1,
+        9..=16 => 2,
+        17..=24 => 3,
+        25..=32 => 4,
+        _ => return Err(WaveError::BadFmt("PCM bits per sample")),
+    };
+    let frame = bytes * ch;
+    let n = (d.len() / frame).min(MAX_SAMPLES);
+    let mut out = Vec::with_capacity(n);
+    for fr in d.chunks_exact(frame).take(n) {
+        let s = fr.chunks_exact(bytes).map(|b| match bytes {
+            1 => (f32::from(b[0]) - 128.0) / 128.0,
+            2 => f32::from(i16::from_le_bytes([b[0], b[1]])) / 32768.0,
+            3 => (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0,
+            _ => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f32 / 2_147_483_648.0,
+        });
+        out.push(down(s, ch));
+    }
+    Ok(out)
+}
+
+fn float(d: &[u8], ch: usize, bits: u16) -> Result<Vec<f32>, WaveError> {
+    let bytes = match bits {
+        32 => 4,
+        64 => 8,
+        _ => return Err(WaveError::BadFmt("float bits per sample")),
+    };
+    let frame = bytes * ch;
+    let n = (d.len() / frame).min(MAX_SAMPLES);
+    let mut out = Vec::with_capacity(n);
+    for fr in d.chunks_exact(frame).take(n) {
+        let s = fr.chunks_exact(bytes).map(|b| {
+            let v = if bytes == 4 {
+                f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+            } else {
+                f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f32
+            };
+            if v.is_finite() {
+                v.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        });
+        out.push(down(s, ch));
+    }
+    Ok(out)
+}
+
+/// The standard MS ADPCM coefficients (used when the fmt chunk has none).
+const MS_COEFS: [(i32, i32); 7] = [
+    (256, 0),
+    (512, -256),
+    (0, 0),
+    (192, 64),
+    (240, 0),
+    (460, -208),
+    (392, -232),
+];
+
+const MS_ADAPT: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230,
+];
+
+fn ms_adpcm(d: &[u8], f: &WaveFormat) -> Result<Vec<f32>, WaveError> {
+    let ch = usize::from(f.channels);
+    if ch > 2 {
+        return Err(WaveError::BadFmt("MS ADPCM with more than 2 channels"));
+    }
+    let align = usize::from(f.block_align);
+    let header = 7 * ch;
+    if align < header {
+        return Err(WaveError::BadFmt("MS ADPCM block align"));
+    }
+    // Coefficients from the fmt extension (cbSize, wSamplesPerBlock, wNumCoef, pairs).
+    let mut coefs: Vec<(i32, i32)> = MS_COEFS.to_vec();
+    let x = &f.extra;
+    if x.len() >= 6 {
+        let n = usize::from(le16(x, 4));
+        let have = (x.len() - 6) / 4;
+        if n > 0 && have > 0 {
+            coefs = (0..n.min(have).min(256))
+                .map(|i| {
+                    let o = 6 + 4 * i;
+                    (
+                        i32::from(le16(x, o) as i16),
+                        i32::from(le16(x, o + 2) as i16),
+                    )
+                })
+                .collect();
+        }
+    }
+    // Samples per block: from the header, else what the block holds.
+    let full = 2 + (align - header) * 2 / ch;
+    let spb = if x.len() >= 4 {
+        usize::from(le16(x, 2)).clamp(2, full)
+    } else {
+        full
+    };
+    let mut out = Vec::with_capacity((d.len() / align + 1) * spb);
+    for block in d.chunks(align) {
+        if block.len() < header || out.len() >= MAX_SAMPLES {
+            break;
+        }
+        let mut pred = [(0i32, 0i32); 2];
+        let mut delta = [0i32; 2];
+        let mut s1 = [0i32; 2];
+        let mut s2 = [0i32; 2];
+        for c in 0..ch {
+            let p = usize::from(block[c]);
+            pred[c] = *coefs.get(p).unwrap_or(&coefs[0]);
+            delta[c] = i32::from(le16(block, ch + 2 * c) as i16);
+            s1[c] = i32::from(le16(block, 3 * ch + 2 * c) as i16);
+            s2[c] = i32::from(le16(block, 5 * ch + 2 * c) as i16);
+        }
+        let mix =
+            |v: [i32; 2]| v[..ch].iter().map(|&s| s as f32).sum::<f32>() / ch as f32 / 32768.0;
+        out.push(mix(s2));
+        out.push(mix(s1));
+        // The nibbles: high one first, channels alternating.
+        let bytes = &block[header..];
+        let avail = bytes.len() * 2 / ch;
+        let n = avail.min(spb - 2);
+        let mut frame = [0i32; 2];
+        for i in 0..n * ch {
+            let b = bytes[i / 2];
+            let nib = if i % 2 == 0 { b >> 4 } else { b & 0x0F };
+            let c = i % ch;
+            let signed = i32::from(nib as i8) - if nib & 8 != 0 { 16 } else { 0 };
+            // Divided, not shifted: the Windows codec truncates toward zero.
+            let p = ((i64::from(s1[c]) * i64::from(pred[c].0)
+                + i64::from(s2[c]) * i64::from(pred[c].1))
+                / 256) as i32;
+            let s = (i64::from(p) + i64::from(signed) * i64::from(delta[c])).clamp(-32768, 32767)
+                as i32;
+            s2[c] = s1[c];
+            s1[c] = s;
+            // Bounded: valid streams stay far below; garbage must not overflow.
+            delta[c] = ((MS_ADAPT[usize::from(nib)] * delta[c]) >> 8).clamp(16, 1 << 20);
+            frame[c] = s;
+            if c == ch - 1 {
+                out.push(mix(frame));
+            }
+        }
+    }
+    Ok(out)
+}
+
+const IMA_INDEX: [i32; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+
+const IMA_STEP: [i32; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+fn ima_adpcm(d: &[u8], f: &WaveFormat) -> Result<Vec<f32>, WaveError> {
+    let ch = usize::from(f.channels);
+    if ch > 2 {
+        return Err(WaveError::BadFmt("IMA ADPCM with more than 2 channels"));
+    }
+    let align = usize::from(f.block_align);
+    let header = 4 * ch;
+    if align <= header {
+        return Err(WaveError::BadFmt("IMA ADPCM block align"));
+    }
+    let mut out = Vec::new();
+    for block in d.chunks(align) {
+        if block.len() < header || out.len() >= MAX_SAMPLES {
+            break;
+        }
+        let mut pred = [0i32; 2];
+        let mut idx = [0i32; 2];
+        for c in 0..ch {
+            pred[c] = i32::from(le16(block, 4 * c) as i16);
+            idx[c] = i32::from(block[4 * c + 2]).clamp(0, 88);
+        }
+        let mix = |v: &[i32]| v.iter().map(|&s| s as f32).sum::<f32>() / ch as f32 / 32768.0;
+        out.push(mix(&pred[..ch]));
+        let body = &block[header..];
+        // Each channel's nibbles come in 4-byte groups (8 samples), low nibble first.
+        let groups = body.len() / (4 * ch);
+        let mut buf = vec![[0i32; 8]; ch];
+        for g in 0..groups {
+            for (c, b) in buf.iter_mut().enumerate() {
+                let o = (g * ch + c) * 4;
+                for k in 0..8 {
+                    let byte = body[o + k / 2];
+                    let nib = if k % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                    let step = IMA_STEP[idx[c] as usize];
+                    let mut diff = step >> 3;
+                    if nib & 1 != 0 {
+                        diff += step >> 2;
+                    }
+                    if nib & 2 != 0 {
+                        diff += step >> 1;
+                    }
+                    if nib & 4 != 0 {
+                        diff += step;
+                    }
+                    if nib & 8 != 0 {
+                        diff = -diff;
+                    }
+                    pred[c] = (pred[c] + diff).clamp(-32768, 32767);
+                    idx[c] = (idx[c] + IMA_INDEX[usize::from(nib)]).clamp(0, 88);
+                    b[k] = pred[c];
+                }
+            }
+            for k in 0..8 {
+                let mut frame = [0i32; 2];
+                for (f, b) in frame.iter_mut().zip(&buf) {
+                    *f = b[k];
+                }
+                out.push(mix(&frame[..ch]));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// A RIFF WAVE with the given fmt fields and data.
+    pub fn riff(
+        tag: u16,
+        ch: u16,
+        rate: u32,
+        align: u16,
+        bits: u16,
+        extra: &[u8],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend(tag.to_le_bytes());
+        fmt.extend(ch.to_le_bytes());
+        fmt.extend(rate.to_le_bytes());
+        fmt.extend(rate.wrapping_mul(u32::from(align)).to_le_bytes());
+        fmt.extend(align.to_le_bytes());
+        fmt.extend(bits.to_le_bytes());
+        fmt.extend(extra);
+        let mut w = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        w.extend((fmt.len() as u32).to_le_bytes());
+        w.extend(&fmt);
+        if fmt.len() % 2 == 1 {
+            w.push(0);
+        }
+        w.extend(b"data");
+        w.extend((data.len() as u32).to_le_bytes());
+        w.extend(data);
+        w
+    }
+
+    #[test]
+    fn pcm8_and_16() {
+        let p = decode(&riff(1, 1, 11025, 1, 8, &[], &[128, 255, 0])).unwrap();
+        assert_eq!(p.samples, vec![0.0, 127.0 / 128.0, -1.0]);
+        let mut d = Vec::new();
+        for v in [0i16, 16384, -32768] {
+            d.extend(v.to_le_bytes());
+        }
+        let p = decode(&riff(1, 1, 22050, 2, 16, &[], &d)).unwrap();
+        assert_eq!(p.samples, vec![0.0, 0.5, -1.0]);
+        // Stereo is mixed down.
+        let p = decode(&riff(1, 2, 22050, 4, 16, &[], &d[..4])).unwrap();
+        assert_eq!(p.samples, vec![0.25]);
+    }
+
+    /// An MS ADPCM encoder step for tests: one mono block from 16-bit samples using
+    /// predictor 0, so decoding can be checked against a known signal.
+    fn ms_block(samples: &[i16], delta0: i16) -> Vec<u8> {
+        let mut b = vec![0u8];
+        b.extend(delta0.to_le_bytes());
+        b.extend(samples[1].to_le_bytes()); // sample1
+        b.extend(samples[0].to_le_bytes()); // sample2 (played first)
+        let (mut s1, mut s2) = (i32::from(samples[1]), i32::from(samples[0]));
+        let mut delta = i32::from(delta0);
+        let mut nibs = Vec::new();
+        for &x in &samples[2..] {
+            let p = s1;
+            let e = (i32::from(x) - p) as f64 / delta as f64;
+            let n = e.round().clamp(-8.0, 7.0) as i32;
+            let s = (p + n * delta).clamp(-32768, 32767);
+            s2 = s1;
+            s1 = s;
+            let nib = (n & 0xF) as u8;
+            delta = ((MS_ADAPT[usize::from(nib)] * delta) >> 8).max(16);
+            nibs.push(nib);
+        }
+        let _ = s2;
+        for pair in nibs.chunks(2) {
+            b.push(pair[0] << 4 | pair.get(1).copied().unwrap_or(0));
+        }
+        b
+    }
+
+    #[test]
+    fn ms_adpcm_follows_a_ramp() {
+        let src: Vec<i16> = (0..32).map(|i| (i * 300) as i16).collect();
+        let block = ms_block(&src, 64);
+        let mut extra = Vec::new();
+        extra.extend(32u16.to_le_bytes());
+        extra.extend(32u16.to_le_bytes()); // samples per block
+        extra.extend(7u16.to_le_bytes());
+        for (a, b) in MS_COEFS {
+            extra.extend((a as i16).to_le_bytes());
+            extra.extend((b as i16).to_le_bytes());
+        }
+        let w = riff(2, 1, 11025, block.len() as u16, 4, &extra, &block);
+        let p = decode(&w).unwrap();
+        assert_eq!(p.samples.len(), 32);
+        for (a, b) in p.samples.iter().zip(&src) {
+            assert!((a * 32768.0 - f32::from(*b)).abs() < 400.0, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn ima_adpcm_block() {
+        // Header: predictor 1000, index 0; 4 bytes of zero nibbles (8 samples).
+        let mut block = Vec::new();
+        block.extend(1000i16.to_le_bytes());
+        block.extend([0, 0, 0, 0, 0, 0]);
+        let p = decode(&riff(0x11, 1, 22050, 8, 4, &[2, 0, 9, 0], &block)).unwrap();
+        assert_eq!(p.samples.len(), 9);
+        // Zero nibbles still add step >> 3 = 0 at index 0: stays at 1000.
+        assert!(
+            p.samples
+                .iter()
+                .all(|&s| (s * 32768.0 - 1000.0).abs() < 1.0)
+        );
+    }
+
+    #[test]
+    fn unsupported_and_broken() {
+        assert_eq!(
+            decode(&riff(0x31, 1, 8000, 65, 0, &[], &[0; 65])).unwrap_err(),
+            WaveError::Unsupported(0x31)
+        );
+        assert_eq!(decode(b"RIFF\0\0\0\0WAVE").unwrap_err(), WaveError::NoFmt);
+        assert_eq!(decode(b"nope").unwrap_err(), WaveError::NotRiff);
+        assert!(decode(&riff(2, 1, 11025, 3, 4, &[], &[0; 10])).is_err());
+    }
+
+    proptest! {
+        #[test]
+        fn never_panics(
+            tag in prop_oneof![Just(1u16), Just(2), Just(3), Just(0x11), Just(0xFFFE), any::<u16>()],
+            ch in 0u16..4, rate in 0u32..100_000, align in 0u16..600, bits in 0u16..70,
+            extra in proptest::collection::vec(any::<u8>(), 0..80),
+            data in proptest::collection::vec(any::<u8>(), 0..2000),
+        ) {
+            let w = riff(tag, ch, rate, align, bits, &extra, &data);
+            if let Ok(p) = decode(&w) {
+                prop_assert!(p.samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+            }
+            // Truncated anywhere.
+            for cut in [0, 12, 20, 30, w.len() / 2, w.len().saturating_sub(1)] {
+                let _ = decode(&w[..cut.min(w.len())]);
+            }
+        }
+
+        #[test]
+        fn garbage_never_panics(d in proptest::collection::vec(any::<u8>(), 0..400)) {
+            let _ = decode(&d);
+            let mut w = b"RIFF\0\0\0\0WAVE".to_vec();
+            w.extend_from_slice(&d);
+            let _ = decode(&w);
+        }
+    }
+}

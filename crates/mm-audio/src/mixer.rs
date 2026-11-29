@@ -1,0 +1,199 @@
+//! The software mixer: renders a [`Timeline`] at any position, deterministically.
+//!
+//! Output is stereo interleaved `f32` at the mixer's rate, frame `n` being movie time
+//! `n / rate` seconds. Waves are a pure function of time (each voice is resampled at its
+//! exact position, [`Kernel`]), so rendering a range gives the same samples whatever
+//! was rendered before. MIDI goes through a synthesizer, which has state: rendering
+//! is continuous from a starting frame, and starting anywhere else catches the streams
+//! up as Kauai does when a stream resumes (no notes restruck; see [`crate::synth`]).
+//!
+//! The mix is mono for waves (AudioMan mixed to 22050 Hz mono), with the MIDI
+//! synthesizer's stereo on top, and saturates at full scale as the 16-bit mixer did.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rustysynth::SoundFont;
+
+use crate::resample::{Kernel, TAPS};
+use crate::synth::MidiBus;
+use crate::timeline::{Clip, Timeline};
+
+/// Frames rendered at a time internally.
+const BLOCK: usize = 512;
+
+pub struct Mixer {
+    tl: Arc<Timeline>,
+    rate: u32,
+    kernels: HashMap<u32, Kernel>,
+    /// Wave cues: (index in `tl.cues`, first frame, end frame), by first frame.
+    waves: Vec<(usize, u64, u64)>,
+    /// `max_end[i]`: the latest end among `waves[..=i]`.
+    max_end: Vec<u64>,
+    midi: Option<MidiBus>,
+    /// Why MIDI is not heard, if it isn't.
+    pub midi_notice: Option<String>,
+    /// The frame after the last one rendered.
+    next: Option<u64>,
+}
+
+impl Mixer {
+    /// A mixer for `tl` at `rate` Hz; MIDI needs a SoundFont.
+    pub fn new(tl: Arc<Timeline>, rate: u32, font: Option<&Arc<SoundFont>>) -> Mixer {
+        let rate = rate.clamp(8000, 192_000);
+        let frame = |ms: f64| (ms.max(0.0) * f64::from(rate) / 1000.0).round() as u64;
+        let mut waves: Vec<(usize, u64, u64)> = tl
+            .cues
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c.clip, Clip::Wave(_)) && c.volume > 0.0)
+            .map(|(i, c)| (i, frame(c.start_ms), frame(c.end_ms)))
+            .filter(|&(_, a, b)| b > a)
+            .collect();
+        waves.sort_by_key(|&(i, a, _)| (a, i));
+        let mut max_end = Vec::with_capacity(waves.len());
+        let mut m = 0;
+        for w in &waves {
+            m = m.max(w.2);
+            max_end.push(m);
+        }
+        let mut kernels = HashMap::new();
+        for c in &tl.cues {
+            if let Clip::Wave(p) = &c.clip {
+                kernels
+                    .entry(p.rate)
+                    .or_insert_with(|| Kernel::new(p.rate, rate));
+            }
+        }
+        let (midi, midi_notice) = if !tl.has_midi() {
+            (None, None)
+        } else {
+            match font {
+                None => (
+                    None,
+                    Some("MIDI music is not played: no SoundFont (see docs/audio.md)".into()),
+                ),
+                Some(f) => match MidiBus::new(f, rate) {
+                    Ok(b) => (Some(b), None),
+                    Err(e) => (None, Some(format!("MIDI music is not played: {e}"))),
+                },
+            }
+        };
+        Mixer {
+            tl,
+            rate,
+            kernels,
+            waves,
+            max_end,
+            midi,
+            midi_notice,
+            next: None,
+        }
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    pub fn timeline(&self) -> &Arc<Timeline> {
+        &self.tl
+    }
+
+    /// Frames in the whole movie.
+    pub fn total_frames(&self) -> u64 {
+        (self.tl.end_ms.max(0.0) * f64::from(self.rate) / 1000.0).round() as u64
+    }
+
+    /// The frame at movie time `ms`.
+    pub fn frame_at(&self, ms: f64) -> u64 {
+        (ms.max(0.0) * f64::from(self.rate) / 1000.0).round() as u64
+    }
+
+    /// Render frames `n0 ..` into `out` (stereo interleaved; overwritten).
+    pub fn render(&mut self, n0: u64, out: &mut [f32]) {
+        let continuous = self.next == Some(n0);
+        out.fill(0.0);
+        let frames = out.len() / 2;
+        let rate = f64::from(self.rate);
+        let tl = self.tl.clone();
+        let gain = |n: u64| tl.master_gain(n as f64 * 1000.0 / rate);
+        let mut done = 0;
+        let mut first = !continuous;
+        while done < frames {
+            let len = (frames - done).min(BLOCK);
+            let a = n0 + done as u64;
+            let block = &mut out[2 * done..2 * (done + len)];
+            self.mix_waves(a, block, &gain);
+            if let Some(m) = self.midi.as_mut() {
+                m.render(&tl, a, block, !first, &gain);
+            }
+            first = false;
+            done += len;
+        }
+        for s in out.iter_mut() {
+            *s = s.clamp(-1.0, 1.0);
+        }
+        self.next = Some(n0 + frames as u64);
+    }
+
+    fn mix_waves(&self, a: u64, block: &mut [f32], gain: &dyn Fn(u64) -> f32) {
+        let len = (block.len() / 2) as u64;
+        let b = a + len;
+        let rate = f64::from(self.rate);
+        // Cues starting before b, scanned back while some may still be playing at a.
+        let hi = self.waves.partition_point(|w| w.1 < b);
+        let mut g = [0f32; BLOCK];
+        for (k, v) in g.iter_mut().enumerate().take(len as usize) {
+            *v = gain(a + k as u64);
+        }
+        for j in (0..hi).rev() {
+            if self.max_end[j] <= a {
+                break;
+            }
+            let (ci, s, e) = self.waves[j];
+            if e <= a {
+                continue;
+            }
+            let c = &self.tl.cues[ci];
+            let Clip::Wave(p) = &c.clip else { continue };
+            let Some(kernel) = self.kernels.get(&p.rate) else {
+                continue;
+            };
+            let n_src = p.samples.len() as f64;
+            if n_src == 0.0 {
+                continue;
+            }
+            let from = a.max(s);
+            let to = b.min(e);
+            for n in from..to {
+                // Source position: exact for every frame (no accumulated error).
+                let t = n as f64 * 1000.0 / rate;
+                let mut x = (c.offset_ms + (t - c.start_ms)) * f64::from(p.rate) / 1000.0;
+                if c.looping {
+                    x = x.rem_euclid(n_src);
+                } else if x >= n_src + TAPS as f64 {
+                    break;
+                }
+                let v = kernel.sample(&p.samples, x, c.looping) * c.volume;
+                let k = (n - a) as usize;
+                let v = v * g[k];
+                block[2 * k] += v;
+                block[2 * k + 1] += v;
+            }
+        }
+    }
+
+    /// Render the whole movie (or `from_ms..to_ms`) to stereo interleaved samples.
+    pub fn render_range(&mut self, from_ms: f64, to_ms: f64) -> Vec<f32> {
+        let a = self.frame_at(from_ms);
+        let b = self.frame_at(to_ms).max(a);
+        let mut out = vec![0f32; 2 * (b - a) as usize];
+        let chunk = 2 * 4096;
+        let mut n = a;
+        for c in out.chunks_mut(chunk) {
+            self.render(n, c);
+            n += (c.len() / 2) as u64;
+        }
+        out
+    }
+}
