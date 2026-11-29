@@ -74,6 +74,34 @@ impl Session {
         Ok(())
     }
 
+    /// [`Session::adopt_extras`] for a rewritten `SCEN`, whose actors and text boxes are
+    /// renumbered 0, 1, 2, ...: an extra `ACTR` or `TBOX` at a chid the new scene (or
+    /// another extra) already uses moves to the lowest free chid of its tag, so that no
+    /// chid names two of them and the start events keep naming the scene's own.
+    fn adopt_scene_extras(&mut self, scen: ChunkId, kids: &[Kid]) -> Result<()> {
+        let renumbered = [tags::ACTR, tags::TBOX];
+        let mut taken: BTreeSet<(ChunkTag, u32)> = self
+            .doc
+            .get(scen)
+            .map(|c| c.kids.iter().map(|k| (k.id.tag, k.chid.0)).collect())
+            .unwrap_or_default();
+        let (keep, moved): (Vec<Kid>, Vec<Kid>) = kids.iter().partition(|k| {
+            !renumbered.contains(&k.id.tag) || taken.insert((k.id.tag, k.chid.0))
+        });
+        self.adopt_extras(scen, &keep)?;
+        for k in moved {
+            if !self.doc.contains(k.id) {
+                continue;
+            }
+            let chid = (0..=u32::MAX)
+                .find(|c| !taken.contains(&(k.id.tag, *c)))
+                .ok_or_else(|| Error::invalid(format!("{scen}: no free chid")))?;
+            taken.insert((k.id.tag, chid));
+            self.doc.adopt_child(scen, k.id, chid)?;
+        }
+        Ok(())
+    }
+
     /// The user-sound adoption of `SCEN::FWrite` and `ACTR::FWrite`: unless the scene
     /// already has an `MSND` at `chid`, adopt the one the tag names if it exists.
     fn adopt_sound(&mut self, scen: ChunkId, chid: u32, cno: ChunkNumber) -> Result<()> {
@@ -149,7 +177,7 @@ impl Session {
             Thumb::None => blank_thumbnail()?,
         };
         self.add_child(scen, 0, tags::THUM, thumb)?;
-        self.adopt_extras(scen, &s.extra_kids)?;
+        self.adopt_scene_extras(scen, &s.extra_kids)?;
         self.doc.set_name(scen, &s.name)?;
         let scenh = encode::scene_header(s.first_frame, s.last_frame, s.transition, self.fmt);
         self.doc

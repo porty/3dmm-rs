@@ -213,3 +213,64 @@ fn title_change_rewrites_only_movie_parts() {
             .collect::<Vec<_>>()
     );
 }
+
+/// A hand-made scene with a stray `ACTR` and `TBOX` at chid 0 next to its own (which the
+/// start events name): the rewrite renumbers its own actors and text boxes from 0, so
+/// the strays move to free chids instead of sharing chid 0 with them.
+#[test]
+fn stray_actors_and_text_boxes_do_not_collide() {
+    let mut cd = mm_chunky::ChunkyDoc::from_bytes(common::synthetic()).unwrap();
+    let mvie = cd.ids().find(|id| id.tag == tags::MVIE).unwrap();
+    let scen = cd
+        .get(mvie)
+        .unwrap()
+        .kids
+        .iter()
+        .find(|k| k.id.tag == tags::SCEN && k.chid.0 == 0)
+        .unwrap()
+        .id;
+    let strays = [
+        ChunkId::new(tags::ACTR, mm_core::ChunkNumber(0x7000)),
+        ChunkId::new(tags::TBOX, mm_core::ChunkNumber(0x7000)),
+    ];
+    for id in strays {
+        cd.insert(id, mm_chunky::ChunkData::Raw(b"stray".to_vec()))
+            .unwrap();
+        cd.adopt_child(scen, id, 0u32).unwrap();
+    }
+    let bytes = cd.to_bytes().unwrap();
+    let mut doc = MovieDoc::open(bytes.clone()).unwrap();
+    let s = doc.open_scene(0).unwrap();
+    assert_eq!((s.actors.len(), s.tboxes.len()), (1, 1));
+    assert!(strays.iter().all(|id| s.extra_kids.iter().any(|k| k.id == *id)));
+    doc.mark_scene_dirty(0).unwrap();
+    let out = doc.to_bytes(&SaveOptions::default()).unwrap();
+    let f = file(&out);
+    let m = mm_movie::MovieFile::parse(&f).unwrap();
+    assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+    let before = mm_movie::MovieFile::parse(&file(&bytes)).unwrap();
+    assert_eq!(m.scenes[0].actors.len(), 1);
+    assert_eq!(m.scenes[0].actors[0].arid, before.scenes[0].actors[0].arid);
+    assert_eq!(
+        m.scenes[0].text_boxes[0].text,
+        before.scenes[0].text_boxes[0].text
+    );
+    let new_scen = ChunkId::new(tags::SCEN, m.scenes[0].cno);
+    for tag in [tags::ACTR, tags::TBOX] {
+        let kids: Vec<_> = f
+            .children(new_scen)
+            .filter(|(c, _)| c.id.tag == tag)
+            .map(|(c, chid)| (chid.0, c.id))
+            .collect();
+        assert_eq!(kids.len(), 2, "{kids:?}");
+        assert_ne!(kids[0].0, kids[1].0, "two {tag:?} at one chid: {kids:?}");
+        let stray = kids.iter().find(|(_, id)| strays.contains(id)).unwrap();
+        assert_eq!(stray.0, 1, "the stray moves to the lowest free chid");
+        assert_eq!(&*f.data_of(stray.1.tag, stray.1.number).unwrap(), b"stray");
+    }
+    // reopened, the moved strays are kept where they are
+    let mut again = MovieDoc::open(out.clone()).unwrap();
+    again.mark_scene_dirty(0).unwrap();
+    let twice = file(&again.to_bytes(&SaveOptions::default()).unwrap());
+    assert!(semantic_diff(&f, &twice).unwrap().is_empty());
+}

@@ -105,7 +105,10 @@ A scene that was opened but is not dirty keeps its chunks. Retail always rewrite
 that is open at Save. In this model the last dirty scene is the open one.
 
 Unknown children (`extra_kids` of a `SCEN`, `ACTR`, `TBOX` or `RTXT`) are adopted again at
-the same chids. Retail would drop them. A scene's `MSND` children are never extra: as in
+the same chids. Retail would drop them. A scene's actors and text boxes are renumbered
+from 0 when it is written, so an extra `ACTR` or `TBOX` of a `SCEN` (one the start events
+don't name) at a chid that is now taken moves to the lowest free chid of its tag: no chid
+names two of them. A scene's `MSND` children are never extra: as in
 retail, they come from the events. The data of a kept thumbnail is copied unpacked into the
 new `THUM`, as retail writes back the `MBMP` it read (`MBMP::FWrite`). Retail never packs,
 so the 15 packed thumbnails in four samples (CITYTOUR, MESSAGE, THETHIEF, VENUS31) grow
