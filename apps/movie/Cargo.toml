@@ -17,6 +17,12 @@ mm-content = { path = "../../crates/mm-content" }
 mm-movie = { path = "../../crates/mm-movie" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
+ctrlc = "3"
+
+[dev-dependencies]
+mm-chunky = { path = "../../crates/mm-chunky" }
+mm-core = { path = "../../crates/mm-core" }
 
 [lints]
 workspace = true

@@ -10,6 +10,7 @@ mod info;
 mod media;
 mod midi;
 mod output;
+mod proc;
 mod synth;
 
 use std::path::{Path, PathBuf};
@@ -148,8 +149,9 @@ enum Cmd {
         /// Video frame rate
         #[arg(long, default_value_t = 30.0)]
         fps: f64,
-        /// Keep the extracted sounds, mixed audio and events in this directory
-        /// (default: a temporary directory, removed afterwards)
+        /// Keep the extracted sounds, mixed audio and events in this directory, which
+        /// must be new or empty (default: a private temporary directory, removed
+        /// afterwards)
         #[arg(long, value_name = "DIR")]
         work: Option<PathBuf>,
         /// No audio track

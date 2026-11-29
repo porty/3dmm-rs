@@ -113,24 +113,52 @@ pub fn soundfont(explicit: Option<&Path>) -> Result<PathBuf, String> {
     })
 }
 
-/// Render `mid` to a 44.1 kHz WAVE `wav` with FluidSynth.
-pub fn render(fluidsynth: &Path, soundfont: &Path, mid: &Path, wav: &Path) -> Result<(), String> {
-    let out = Command::new(fluidsynth)
+/// Bytes per second of FluidSynth's WAVE output (44.1 kHz, 16-bit stereo).
+const WAV_BYTES_PER_S: f64 = 44_100.0 * 4.0;
+
+/// Render `mid` (a standard MIDI file `length_ms` long, already cut to what is needed)
+/// to a 44.1 kHz WAVE `wav` with FluidSynth, under a watchdog: it is killed if it runs
+/// much longer than the music or its output grows much past the expected size.
+pub fn render(
+    fluidsynth: &Path,
+    soundfont: &Path,
+    mid: &Path,
+    wav: &Path,
+    length_ms: f64,
+) -> Result<(), String> {
+    use crate::proc::{Limits, allowance, arg_path, collect_stderr, wait};
+    let mut child = Command::new(fluidsynth)
         .args([
             "-n", "-i", "-q", "-g", "0.6", "-r", "44100", "-T", "wav", "-F",
         ])
-        .arg(wav)
-        .arg(soundfont)
-        .arg(mid)
+        .arg(arg_path(wav))
+        .arg(arg_path(soundfont))
+        .arg(arg_path(mid))
         .stdin(Stdio::null())
-        .output()
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("starting {}: {e}", fluidsynth.display()))?;
-    if !out.status.success() || !wav.is_file() {
+    let stderr = collect_stderr(&mut child);
+    // Room for the release tail FluidSynth renders after the last event.
+    let expect = (length_ms.max(0.0) / 1000.0 + 10.0) * WAV_BYTES_PER_S;
+    let limits = Limits {
+        time: allowance(30.0, length_ms, 1.0),
+        output: Some((wav.to_path_buf(), (expect * 1.5) as u64 + 16_000_000)),
+    };
+    let st = wait(
+        &mut child,
+        &limits,
+        &format!("fluidsynth on {}", mid.display()),
+    );
+    let msg = stderr.and_then(|h| h.join().ok()).unwrap_or_default();
+    let st = st.inspect_err(|_| {
+        let _ = std::fs::remove_file(wav);
+    })?;
+    if !st.success() || !wav.is_file() {
         return Err(format!(
-            "fluidsynth failed on {} ({}): {}",
-            mid.display(),
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            "fluidsynth failed on {} ({st}): {msg}",
+            mid.display()
         ));
     }
     Ok(())

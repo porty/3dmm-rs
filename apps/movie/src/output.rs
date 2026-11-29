@@ -23,9 +23,14 @@ use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, Transition};
 use crate::info::{first_line, seconds};
 use crate::{ModeArg, RenderArgs, Res, midi, out};
 
+/// Most pictures a movie may play (about 46 hours at 6 frames a second).
+pub const MAX_PICTURES: usize = 1_000_000;
+
 /// What will be played: every picture of the movie (timed without posing) and the
 /// selected span.
 pub struct Plan {
+    /// Every picture, without its actors (the plan needs times, sounds, text boxes and
+    /// pauses; [`play`] plays the selection again, posed).
     pub all: Vec<FrameState>,
     pub first: usize,
     pub last: usize,
@@ -77,7 +82,21 @@ pub fn plan(movie: &Arc<Movie>, args: &RenderArgs) -> Res<Plan> {
     }
     let mut quick = opts.clone();
     quick.pose = false;
-    let all: Vec<FrameState> = Player::new(movie.clone(), quick).collect();
+    let mut all: Vec<FrameState> = Vec::new();
+    for mut f in Player::new(movie.clone(), quick) {
+        if all.len() >= MAX_PICTURES {
+            return Err(format!(
+                "the movie plays more than {MAX_PICTURES} pictures; refusing to plan it"
+            ));
+        }
+        // Keep each record small: the actors (one entry per actor on stage, with its
+        // body) are not needed here.
+        f.actors = Vec::new();
+        f.text_boxes.shrink_to_fit();
+        f.sounds_started.shrink_to_fit();
+        f.sounds_stopped.shrink_to_fit();
+        all.push(f);
+    }
     let from = args.from.unwrap_or(i64::MIN);
     let to = args.to.unwrap_or(i64::MAX);
     let sel = |i: usize, f: &FrameState| match args.scene {
@@ -209,6 +228,7 @@ pub fn play(
     let mut steps = 0u64;
     let total = (plan.last - plan.first + 1) as u64;
     while let Some(f) = next.take() {
+        crate::proc::check_interrupt()?;
         let idx = f.index as usize;
         if idx > plan.last {
             break;
