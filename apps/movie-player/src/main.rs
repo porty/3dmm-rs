@@ -175,6 +175,14 @@ struct Web {
     audio_tried: bool,
     /// The SoundFont download, while it runs.
     font: Option<mm_gui::web::Progress>,
+    /// The SoundFont was asked for (once: when the sound plays and a movie has music).
+    font_asked: bool,
+    /// The downloaded SoundFont, parsed on a tick while the movie is paused, and whether
+    /// to play on after that (the parse blocks the page: done mid-playback the movie
+    /// clock would jump and the sound stutter).
+    font_bytes: Option<(String, Vec<u8>, bool)>,
+    /// The tick showing "loading the SoundFont" has been drawn: parse now.
+    font_shown: bool,
     /// `?movie=NAME`: open it once the content is there.
     want_movie: Option<String>,
     /// `?play`: start playing what opens.
@@ -732,8 +740,11 @@ impl Player {
     fn sound_status(&self) -> String {
         #[cfg(target_arch = "wasm32")]
         {
-            if self.audio.is_none() || mm_gui::web::audio_state() == "suspended" {
+            if self.audio.is_none() || mm_gui::web::audio_waits_for_gesture() {
                 return "🔇 click anywhere to turn the sound on".into();
+            }
+            if self.web.font_bytes.is_some() {
+                return "loading the SoundFont for the music…".into();
             }
             if let Some(p) = &self.web.font {
                 let (done, total) = p.get();
@@ -834,22 +845,64 @@ impl Player {
                     }
                     self.audio = Some(a);
                     self.audio_off.clear();
-                    let progress = mm_gui::web::Progress::new();
-                    self.web.font = Some(progress.clone());
-                    mm_web::fetch_soundfont::<Player>(progress, |s, r| {
-                        s.web.font = None;
-                        match (r, s.audio.as_mut()) {
-                            (Ok((name, bytes)), Some(a)) => a.choose_font(name, bytes),
-                            (Err(e), Some(a)) => a.notice = format!("no MIDI music: {e}"),
-                            _ => {}
-                        }
-                    });
                 }
                 Err(e) => self.audio_off = e,
             }
             changed = true;
         }
+        changed |= self.web_soundfont();
         changed
+    }
+
+    /// The site's SoundFont (32 MB): downloaded only once the sound really plays and a
+    /// movie with MIDI music is open (not at the first click, which may be "Load original
+    /// content"), and parsed while the movie stands still.
+    #[cfg(target_arch = "wasm32")]
+    fn web_soundfont(&mut self) -> bool {
+        if let Some((_, _, resume)) = &self.web.font_bytes {
+            let resume = *resume;
+            if !self.web.font_shown {
+                // Draw "loading the SoundFont" first; parse on the next tick.
+                self.web.font_shown = true;
+                return true;
+            }
+            if let (Some((name, bytes, _)), Some(a)) = (self.web.font_bytes.take(), &mut self.audio)
+            {
+                a.choose_font(name, bytes);
+            }
+            self.web.font_shown = false;
+            if resume && self.session.is_some() {
+                self.playing = true;
+                self.last_clock = None;
+            }
+            return true;
+        }
+        let wanted = !self.web.font_asked
+            && self.session.as_ref().is_some_and(|s| s.timeline.has_midi())
+            && mm_gui::web::audio_state() == "running"
+            && self
+                .audio
+                .as_ref()
+                .is_some_and(|a| !matches!(a.font_status(), Some(Ok(_))));
+        if !wanted {
+            return false;
+        }
+        self.web.font_asked = true;
+        let progress = mm_gui::web::Progress::new();
+        self.web.font = Some(progress.clone());
+        mm_web::fetch_soundfont::<Player>(progress, |s, r| {
+            s.web.font = None;
+            match (r, s.audio.as_mut()) {
+                (Ok((name, bytes)), Some(_)) => {
+                    let resume = std::mem::take(&mut s.playing);
+                    s.web.font_bytes = Some((name, bytes, resume));
+                    s.web.font_shown = false;
+                }
+                (Err(e), Some(a)) => a.notice = format!("no MIDI music: {e}"),
+                _ => {}
+            }
+        });
+        true
     }
 
     /// Present what's on screen at `pos_ms` if it differs from what was presented.
@@ -1022,8 +1075,19 @@ impl App for Player {
         let (playing, speed) = (self.playing, self.speed);
         let mut reload = None;
         if let Some(a) = self.audio.as_mut() {
-            if let Some(Ok(_)) = a.poll() {
+            if let Some(Ok(font)) = a.poll() {
                 reload = self.session.as_ref().map(|s| s.timeline.clone());
+                // The status line said what played without it.
+                if reload.as_ref().is_some_and(|t| t.has_midi())
+                    && self.status.contains(" · ♪ ")
+                    && !self.status.contains(", MIDI with ")
+                {
+                    let at = self.status.find(" · ♪ ").unwrap_or(0) + " · ♪ ".len();
+                    let end = self.status[at..]
+                        .find(" · ")
+                        .map_or(self.status.len(), |i| at + i);
+                    self.status.insert_str(end, &format!(", MIDI with {font}"));
+                }
             }
             if let Some(tl) = &reload {
                 a.reload(tl);
@@ -1208,7 +1272,7 @@ impl App for Player {
             }),
         ];
         #[cfg(target_arch = "wasm32")]
-        if self.audio.is_none() || mm_gui::web::audio_state() == "suspended" {
+        if self.audio.is_none() || mm_gui::web::audio_waits_for_gesture() {
             // Any click starts the sound; this one says so.
             options.push(button(
                 theme,

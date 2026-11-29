@@ -22,22 +22,37 @@ if (Native) {
     if (globalThis.webkitAudioContext) globalThis.webkitAudioContext = TrackedAudioContext;
 }
 
-function onGesture() {
-    activated = true;
+// Whether an AudioContext is waiting to be resumed: "suspended", or a state some browsers
+// add (iOS Safari's "interrupted", after a call or another app took the audio).
+function resumable(ctx) {
+    return ctx.state !== "running" && ctx.state !== "closed";
+}
+
+function resumeAll() {
     for (const ref of contexts) {
         const ctx = ref.deref();
-        if (ctx && ctx.state === "suspended") ctx.resume().catch(() => {});
+        if (ctx && resumable(ctx)) ctx.resume().catch(() => {});
     }
+}
+
+function onGesture() {
+    activated = true;
+    resumeAll();
 }
 for (const type of ["pointerdown", "pointerup", "keydown", "touchend", "click"]) {
     globalThis.addEventListener?.(type, onGesture, { capture: true, passive: true });
 }
+// Coming back to the tab (iOS interrupts the audio when the page goes to the background):
+// try at once; where that needs a gesture, the next one does it.
+globalThis.document?.addEventListener?.("visibilitychange", () => {
+    if (document.visibilityState === "visible" && activated) resumeAll();
+});
 
 export function userActivated() {
     return activated || !!globalThis.navigator?.userActivation?.hasBeenActive;
 }
 
-// "running", "suspended", "closed", or "none" (no AudioContext yet).
+// "running", "suspended", "interrupted" (iOS), "closed", or "none" (no AudioContext yet).
 export function audioState() {
     for (let i = contexts.length - 1; i >= 0; i--) {
         const ctx = contexts[i].deref();

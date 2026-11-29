@@ -124,10 +124,20 @@ pub fn user_activated() -> bool {
     js_user_activated()
 }
 
-/// The page's sound state: `"running"`, `"suspended"` (waiting for a click), `"closed"`,
-/// or `"none"` before any output was opened.
+/// The page's sound state: `"running"`, `"suspended"` (waiting for a click),
+/// `"interrupted"` (iOS), `"closed"`, or `"none"` before any output was opened.
 pub fn audio_state() -> String {
     js_audio_state()
+}
+
+/// Whether the page's sound output exists but is not playing until the user clicks, taps
+/// or presses a key ([`audio_state`] neither `"running"`, `"closed"` nor `"none"`).
+pub fn audio_waits_for_gesture() -> bool {
+    waits_for_gesture(&audio_state())
+}
+
+fn waits_for_gesture(state: &str) -> bool {
+    !matches!(state, "running" | "closed" | "none")
 }
 
 /// A parameter of the page's query string (`?movie=x` → `query("movie")`).
