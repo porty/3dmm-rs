@@ -237,12 +237,18 @@ mod tests {
         // Non-linear: most of the word range is spent close to the camera.
         let w10 = Zbmp::depth_for(10.0, h, y).unwrap();
         let w100 = Zbmp::depth_for(100.0, h, y).unwrap();
-        assert!(w10 > 26_000 && w100 > 32_000 && w100 < 0x7FFF, "{w10} {w100}");
+        assert!(
+            w10 > 26_000 && w100 > 32_000 && w100 < 0x7FFF,
+            "{w10} {w100}"
+        );
         for d in [3.0f32, 10.0, 30.0, 100.0, 1000.0] {
             let w = Zbmp::depth_for(d, h, y).unwrap();
             let back = Zbmp::distance_for(w, h, y).unwrap();
             let next = Zbmp::distance_for(w + 1, h, y).unwrap();
-            assert!(back <= d * 1.0001 && d <= next * 1.0001, "{d}: {back}..{next}");
+            assert!(
+                back <= d * 1.0001 && d <= next * 1.0001,
+                "{d}: {back}..{next}"
+            );
         }
         assert_eq!(Zbmp::distance_for(Zbmp::EMPTY, h, y), None);
         assert_eq!(Zbmp::ndc_of(0x8000), None);

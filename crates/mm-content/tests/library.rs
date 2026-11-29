@@ -134,12 +134,18 @@ fn memory_library_indexes_and_resolves() {
 /// A "movie" holding its own BKGD 3 (with a CAM child) that differs from the product's.
 fn movie_file() -> Arc<ChunkyFile> {
     let mut c = ChunkyWriter::new(t(b"MVIE"));
-    c.add(t(b"BKGD"), 3u32, ChunkData::Raw(vec![1, 0, 3, 3, 9, 9, 9, 9]))
+    c.add(
+        t(b"BKGD"),
+        3u32,
+        ChunkData::Raw(vec![1, 0, 3, 3, 9, 9, 9, 9]),
+    )
+    .unwrap();
+    c.add(t(b"CAM "), 0x50u32, ChunkData::Raw(vec![0; 4]))
         .unwrap();
-    c.add(t(b"CAM "), 0x50u32, ChunkData::Raw(vec![0; 4])).unwrap();
     c.add_child((t(b"BKGD"), 3u32), (t(b"CAM "), 0x50u32), 2)
         .unwrap();
-    c.add(t(b"MSND"), 0x77u32, ChunkData::Raw(vec![0; 4])).unwrap();
+    c.add(t(b"MSND"), 0x77u32, ChunkData::Raw(vec![0; 4]))
+        .unwrap();
     Arc::new(ChunkyFile::from_bytes(c.finish().unwrap()).unwrap())
 }
 
@@ -214,11 +220,19 @@ fn sids_come_from_registrations_not_directory_order() {
     // Known sids are not rebound (TAGM::FAddStnSource).
     lib.register_source(SID_3DMM, "Playdo/Playdo");
     assert_eq!(sid_of(&lib, "3DMOVIE"), Some(SID_3DMM));
-    assert!(lib.product(SID_3DMM).unwrap().describe().ends_with("3DMOVIE"));
+    assert!(
+        lib.product(SID_3DMM)
+            .unwrap()
+            .describe()
+            .ends_with("3DMOVIE")
+    );
 
     // products.tsv overrides the built-in table.
-    std::fs::write(root.join("products.tsv"), "3\tPlaydo/Playdo\n7\tN3DMM EXPANSION/N3DMMExp\n")
-        .unwrap();
+    std::fs::write(
+        root.join("products.tsv"),
+        "3\tPlaydo/Playdo\n7\tN3DMM EXPANSION/N3DMMExp\n",
+    )
+    .unwrap();
     let lib = Library::open_dir(&root).unwrap();
     assert_eq!(sid_of(&lib, "Playdo"), Some(3));
     assert_eq!(sid_of(&lib, "N3DMMExp"), Some(7));
