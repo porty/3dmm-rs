@@ -11,7 +11,8 @@ runs:
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: .mm-content
-        # Bump the key together with the pinned commits below.
+        # Bump the key together with the pinned commits below (and web/data-README.txt,
+        # which credits them on the Pages site).
         key: mm-content-0dc9f73f-104b2653
         enableCrossOsArchive: true
 

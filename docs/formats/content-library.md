@@ -106,10 +106,20 @@ the TFC is authoritative.
 
 ## `mm-content`
 
-* `ContentSource` is a trait (`describe`, `list`, `read`) with two implementations:
-  `MemorySource` (any target, including wasm) and `DirSource` (not on wasm).
-  `find_product_dirs` accepts a product directory, a directory containing `3D Movie
+* `ContentSource` is a trait (`describe`, `list`, `read`) with three implementations:
+  `MemorySource` (any target, including wasm), `OnceSource` (in memory, each file handed
+  over on its first read so the library doesn't hold it twice) and `DirSource` (not on
+  wasm). `find_product_dirs` accepts a product directory, a directory containing `3D Movie
   Maker`/`3DMOVIE`, or a `Microsoft Kids`/`MSKIDS` tree.
+* `Library::from_files` opens a tree held in memory, `(relative path, bytes)` pairs as a
+  zip archive or a browser's folder pick delivers them (`memory::group_products`). Product
+  directories are found as on disk after skipping wrapper directories: a top level holding
+  only one directory (`content-files/…`, or the picked folder's own name) is looked at from
+  inside it, unless that directory is `Microsoft Kids`/`MSKIDS`. Only content, thumbnail
+  and application files are kept; a `products.tsv` at the top applies as for `open_dir`.
+  The optional `zip` feature (`archive::ZipFiles`, pure Rust: `zip` + `flate2`'s
+  `miniz_oxide`) reads an archive entry by entry, at most 2 GiB in all. The web apps use
+  both (`docs/web.md`).
 * `SourceTable` holds `sid = "Long/Short"` registrations. `SourceTable::builtin()` has the
   ones listed above (2 is authoritative; 3–6 apply only when a directory of that name
   exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened

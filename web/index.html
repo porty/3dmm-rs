@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>3dmm-rs in your browser</title>
+<meta name="description" content="Play Microsoft 3D Movie Maker movies and browse its actors and backgrounds in the browser: a from-scratch Rust reimplementation compiled to WebAssembly.">
+<link rel="icon" href="favicon.svg">
+<style>
+:root {
+  --bg: #f6f7f9; --panel: #ffffff; --text: #1c1f26; --dim: #5b6372; --accent: #2f6fde;
+  --border: #dde1e8; --code: #eef1f5;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #16181d; --panel: #1e2128; --text: #e2e4e9; --dim: #9aa2b1; --accent: #8ab4ff;
+    --border: #2d323c; --code: #262a33; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 16px/1.55 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 32px 16px 64px; }
+h1 { font-size: 1.9rem; margin: 0 0 4px; }
+h2 { font-size: 1.2rem; margin: 40px 0 8px; }
+p, li { color: var(--text); }
+.lead { color: var(--dim); margin: 0 0 24px; }
+a { color: var(--accent); }
+.apps { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.app { display: block; padding: 16px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--panel); text-decoration: none; color: var(--text); }
+.app:hover, .app:focus-visible { border-color: var(--accent); }
+.app strong { display: block; font-size: 1.05rem; color: var(--accent); margin-bottom: 4px; }
+.app span { color: var(--dim); font-size: .93rem; }
+.app.main { grid-column: 1 / -1; }
+code { background: var(--code); padding: 1px 5px; border-radius: 4px; font-size: .9em; }
+table { border-collapse: collapse; width: 100%; font-size: .95rem; }
+th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+footer { margin-top: 48px; color: var(--dim); font-size: .9rem; }
+</style>
+<main>
+<h1>3dmm-rs in your browser</h1>
+<p class="lead">Microsoft 3D Movie Maker (1995), reimplemented from scratch in Rust and compiled to
+WebAssembly. Nothing to install: the apps run in the page, and the original content is loaded
+from this site or from your own copy.</p>
+
+<div class="apps">
+  <a class="app main" href="player/?movie=VENUS31&amp;play">
+    <strong>▶ Movie player</strong>
+    <span>Plays 3D Movie Maker movies (.3mm) with sound and music: the CD's 16 sample movies,
+    or your own. Opens with the sample “Venus 31”; first visit downloads about 85 MB
+    (content), plus 32 MB for the music once sound is on.</span>
+  </a>
+  <a class="app" href="player/">
+    <strong>Movie player (empty)</strong>
+    <span>Start without a movie: load content your way (original, a .zip or a folder), then
+    open a movie.</span>
+  </a>
+  <a class="app" href="actors/">
+    <strong>Actor viewer</strong>
+    <span>Every actor and prop, with its actions and costumes, isolated or in a background.</span>
+  </a>
+  <a class="app" href="backgrounds/">
+    <strong>Background viewer</strong>
+    <span>Every background's camera views, depth buffers and palettes (downloads 30 MB).</span>
+  </a>
+</div>
+
+<h2 id="how">How to use</h2>
+<ul>
+  <li><strong>Content.</strong> The apps need 3D Movie Maker's content files
+    (<code>*.3cn</code>, <code>*.3th</code>). In the <em>Content</em> panel, choose
+    <em>Load original content</em> (downloads the original content from this site, about 80 MB, once:
+    the browser keeps it for next time), <em>Zip…</em> (a .zip of a content folder) or
+    <em>Folder…</em> (a 3D Movie Maker install or content folder on your computer). Movies
+    (<code>*.3mm</code>) in a zip or folder are listed too. Nothing is uploaded anywhere.</li>
+  <li><strong>Movies.</strong> Pick a sample movie from the list, or <em>Open…</em> one of your
+    own. Space plays and pauses, ←/→ step a frame, PageUp/PageDown change scene, 1–4 set the
+    speed, S toggles smooth rendering, M mutes. Click the picture to end a “wait for click”
+    pause. Links can open a movie directly: <code>player/?movie=JUNGLE&amp;play</code>.</li>
+  <li><strong>Sound.</strong> Browsers start sound only after you click or press a key, so the
+    player shows <em>Turn sound on</em> until then. The music (MIDI) needs a General MIDI
+    SoundFont: the site's GeneralUser GS is downloaded (32 MB, cached) when sound is turned on,
+    or choose your own <code>.sf2</code> with <em>SoundFont…</em>.</li>
+</ul>
+
+<h2 id="browsers">Browser requirements</h2>
+<p>A current desktop browser with WebAssembly: Chrome, Edge, Firefox or Safari. The apps draw
+with WebGPU where the browser has it and fall back to drawing on the CPU (a 2D canvas)
+otherwise, so they work without WebGPU, a little slower. No JSPI, SharedArrayBuffer or special
+headers are needed; everything runs on the page's main thread.</p>
+<table>
+  <tr><th>Feature</th><th>Needs</th></tr>
+  <tr><td>Running the apps</td><td>WebAssembly, ES modules (every current browser)</td></tr>
+  <tr><td>GPU drawing</td><td>WebGPU (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows); otherwise the CPU canvas</td></tr>
+  <tr><td>Folder…</td><td><code>&lt;input webkitdirectory&gt;</code> (Chrome, Edge, Firefox, Safari on desktop)</td></tr>
+  <tr><td>Caching the downloads</td><td>Cache Storage (HTTPS); private windows may not keep it</td></tr>
+  <tr><td>Sound</td><td>Web Audio; starts after the first click or key press</td></tr>
+</table>
+<p>Memory: with the content loaded a tab uses a few hundred MB. Phones may struggle.</p>
+
+<h2 id="credits">Credits and licenses</h2>
+<ul>
+  <li><strong>3D Movie Maker</strong> © Microsoft, released as open source under the
+    <a href="https://github.com/microsoft/Microsoft-3D-Movie-Maker">MIT license</a> (2022). The
+    sample movies served here are the CD's <code>SAMPLES</code> from that release.</li>
+  <li><strong>Content files</strong> (<code>*.3cn</code>, <code>*.3th</code>) from
+    <a href="https://github.com/foone/3DMMForever">3DMMForever</a> (MIT), the community
+    continuation of the Microsoft release, at a pinned commit.</li>
+  <li><strong>GeneralUser GS</strong> SoundFont v2.0.3 by S. Christian Collins, redistributed
+    under its <a href="data/soundfont/LICENSE.txt">license</a> (free to use in software
+    projects; this site serves its own copy, as the author asks). More about it on the
+    <a href="https://www.schristiancollins.com/generaluser">author's site</a>.</li>
+  <li><strong>3dmm-rs</strong> (these apps), MIT: <a href="https://github.com/porty/3dmm-rs">github.com/porty/3dmm-rs</a>.
+    The GUI is <a href="https://github.com/anomalyco/rune">Rune</a> (MIT); MIDI is
+    <a href="https://github.com/sinshu/rustysynth">rustysynth</a> (MIT).</li>
+</ul>
+<p>The data files on this site, their sources and commits are listed in
+<a href="data/README.txt">data/README.txt</a>.</p>
+
+<footer>3dmm-rs is an independent project, not affiliated with Microsoft.</footer>
+</main>
+</html>
