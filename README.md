@@ -40,6 +40,9 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
 - `mmedit` (`apps/edit`) — create and edit movies from the command line or a script (new
   movie, add/delete/copy/move scenes, background, camera, transition, pause, undo), saved
   as 3DMM 1.0 saves; see [`docs/edit.md`](docs/edit.md).
+- `mmeditor` (`apps/editor`) — GUI movie editor: scenes from the background and camera
+  browsers, actors placed by clicking the floor, actions, costumes, rotation, size, undo,
+  saved as 3DMM 1.0 saves; see [`docs/edit.md`](docs/edit.md#the-editor-app-mmeditor).
 - `actor-viewer` — GUI viewer for actors and props, optionally in a background.
 - `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
 - `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing,

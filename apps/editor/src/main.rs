@@ -1,0 +1,2004 @@
+//! mmeditor: a movie editor for 3D Movie Maker movies (`.3mm`), on `mm-edit` (editor
+//! milestones M7a and M7b, `docs/editor-design.md` §9).
+//!
+//! * The movie: New, Open…, Save, Save As… (saved as 3D Movie Maker 1.0 saves, through a
+//!   temporary file, with the changed scenes' thumbnails redrawn), undo and redo with the
+//!   step's name, and a prompt before unsaved changes are lost.
+//! * Scenes: a strip of the scenes' thumbnails (add from the background browser with its
+//!   camera views, duplicate, delete, move), the camera view of the current frame, the
+//!   transition, and a frame timeline with play, pause, scrubbing, stepping and "+ Frame"
+//!   (extend the scene).
+//! * Actors and props: the actor browser (thumbnails of `actor.3th` and `prop.3th`);
+//!   click the floor to place one (the ray through the camera meets the floor, or the
+//!   background's depth buffer gives the surface below the click); click an actor to
+//!   select it (its posed triangles are tested); then action, costume, rotation, size,
+//!   freezing, leaving the stage and deleting through the actor panel. A lane per actor
+//!   on the timeline shows its lifetime.
+//!
+//! The stage plays the document from its saved form with the movie player's renderer, so
+//! what is shown is what would be saved.
+//!
+//! Keys: Ctrl+Z undo, Ctrl+Y (Ctrl+Shift+Z) redo, Ctrl+S save, Space play/pause,
+//! Left/Right previous/next frame, PageUp/PageDown previous/next scene, Delete deletes
+//! the selected actor, Escape cancels placing.
+//!
+//! Content comes from `MM_CONTENT_DIR` or `--content DIR`. Command line (besides Rune's
+//! headless flags): `mmeditor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]`.
+//! Headless: `mmeditor --script apps/editor/scripts/new-movie.json --snap out.png --at
+//! mark:end --size 1400x860 --scale 1`.
+
+#![forbid(unsafe_code)]
+
+mod browse;
+mod project;
+mod stage;
+
+use std::path::PathBuf;
+
+use browse::Catalog;
+use mm_content::Library;
+use mm_core::Tag;
+use mm_edit::{
+    ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Command, Costume, Cursor, Effect, Place,
+    SceneCommand,
+};
+use mm_gui::files::{FileRequest, FileResult, OpenedResult, open_file_button, save_button};
+use mm_gui::rune::ScrollSpec;
+use mm_gui::widgets::{
+    button, caption, heading, label, list, slider, spacer, tile, toggle_button, toolbar,
+};
+use mm_gui::{
+    App, Cx, El, Filter, Framebuffer, FramebufferView, Image, Key, KeyEvent, MouseButton, Scaling,
+    Theme, Ticker, ViewEvent, ViewOptions, col, el, row,
+};
+use mm_movie::{FrameState, PartMaterial, Transition};
+use project::Project;
+use stage::Preview;
+
+/// Scene thumbnails (`THUM`) are 144 × 81.
+const THUMB: (f32, f32) = (144.0, 81.0);
+/// Browser tiles.
+const TILE: (f32, f32) = (136.0, 77.0);
+/// The inspector column.
+const INSPECTOR_W: f32 = 312.0;
+
+/// What a click on the stage does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    /// Select the actor under the pointer.
+    Select,
+    /// Put a new actor or prop (this template) on the floor point under the pointer.
+    Place(Tag),
+}
+
+/// What the right-hand column shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    /// The selected actor, or the current scene.
+    Inspector,
+    /// The background browser, for a new scene or to replace the scene's background.
+    Backgrounds(BgFor),
+    /// The actor and prop browser.
+    Actors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BgFor {
+    NewScene,
+    Replace,
+}
+
+/// What waits for an answer about unsaved changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    New,
+    Open,
+    Quit,
+}
+
+/// Our own command line (Rune takes its flags first).
+#[derive(Default, Debug)]
+struct Args {
+    movie: Option<PathBuf>,
+    content: Option<PathBuf>,
+    seek: Option<(usize, i32)>,
+    errors: Vec<String>,
+}
+
+fn parse_args(argv: &[String]) -> Args {
+    let mut a = Args::default();
+    let mut it = argv.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--content" => match it.next() {
+                Some(v) => a.content = Some(PathBuf::from(v)),
+                None => a.errors.push("--content needs a folder".into()),
+            },
+            "--seek" => match it.next().and_then(|v| {
+                let (s, f) = v.split_once(':')?;
+                Some((s.parse().ok()?, f.parse().ok()?))
+            }) {
+                Some(sf) => a.seek = Some(sf),
+                None => a.errors.push("--seek SCENE:FRAME".into()),
+            },
+            s if !s.starts_with("--") && a.movie.is_none() => a.movie = Some(PathBuf::from(s)),
+            s => a.errors.push(format!("unknown argument {s:?}")),
+        }
+    }
+    a
+}
+
+/// The content library: `--content DIR`, else `MM_CONTENT_DIR`.
+#[cfg(not(target_arch = "wasm32"))]
+fn load_library(dir: Option<&std::path::Path>) -> Result<Library, String> {
+    match dir {
+        Some(d) => Library::open_dir(d).map_err(|e| format!("{}: {e}", d.display())),
+        None => Library::from_env().map_err(|e| {
+            format!("No content library (set MM_CONTENT_DIR or pass --content DIR): {e}")
+        }),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn load_library(_dir: Option<&std::path::Path>) -> Result<Library, String> {
+    Err("Load the content (left) to edit".into())
+}
+
+fn degrees(d: f64) -> u16 {
+    (d.rem_euclid(360.0) * 65536.0 / 360.0).round() as i64 as u16
+}
+
+fn fixed(v: f64) -> i32 {
+    (v * 65536.0).round() as i32
+}
+
+/// The picture shown and what it was made for.
+struct Shown {
+    generation: u64,
+    scene: usize,
+    frame: i32,
+    state: FrameState,
+}
+
+struct Studio {
+    /// The content, for the life of the app (the actor operations borrow it).
+    lib: Option<&'static Library>,
+    env: Option<ActorEnv<'static>>,
+    catalog: Catalog,
+    project: Project,
+    preview: Option<Preview>,
+    /// Why there is no preview.
+    preview_error: String,
+    shown: Option<Shown>,
+    /// `(generation, scene, frame, selection)` presented last.
+    presented: Option<(u64, usize, i32, Option<i32>)>,
+    fb: Framebuffer,
+    view: FramebufferView,
+    /// Per scene: its thumbnail, and whether it must be made again.
+    thumbs: Vec<(Option<Image>, bool)>,
+    /// The selected actor (arid) of the current scene.
+    selected: Option<i32>,
+    tool: Tool,
+    panel: Panel,
+    /// The background chosen in the background browser (its cameras are shown).
+    bg_choice: Option<Tag>,
+    /// The next placement point "Place at the camera's spot" uses (retail's cycle).
+    place_point: usize,
+    /// Where the last actor was placed.
+    last_place: Option<Place>,
+    playing: bool,
+    /// Clock time the next picture is due while playing.
+    next_at: f64,
+    prompt: Option<Pending>,
+    /// Close the window on the next tick.
+    quit: bool,
+    status: String,
+    /// The status line as last built (rebuild the view when it changes).
+    last_info: String,
+    #[cfg(target_arch = "wasm32")]
+    web: (mm_web::Content, u64),
+}
+
+impl Studio {
+    fn new(lib: Option<Library>, status: String) -> Studio {
+        let lib: Option<&'static Library> = lib.map(|l| &*Box::leak(Box::new(l)));
+        let env = lib.and_then(|l| ActorEnv::new(l).ok());
+        let catalog = lib.map(Catalog::new).unwrap_or_default();
+        let project = Project::new_movie().expect("a new movie can always be made");
+        let (w, h) = stage::stage_size();
+        Studio {
+            lib,
+            env,
+            catalog,
+            project,
+            preview: None,
+            preview_error: String::new(),
+            shown: None,
+            presented: None,
+            fb: Framebuffer::new(w, h),
+            view: FramebufferView::new(),
+            thumbs: Vec::new(),
+            selected: None,
+            tool: Tool::Select,
+            panel: Panel::Inspector,
+            bg_choice: None,
+            place_point: 0,
+            last_place: None,
+            playing: false,
+            next_at: 0.0,
+            prompt: None,
+            quit: false,
+            status,
+            last_info: String::new(),
+            #[cfg(target_arch = "wasm32")]
+            web: (mm_web::Content::new(), 0),
+        }
+    }
+
+    /// Take over a (new) content library. It is kept for the life of the app: the actor
+    /// operations borrow it.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn set_library(&mut self, lib: std::sync::Arc<Library>) {
+        let lib: &'static Library = Box::leak(Box::new(lib));
+        self.lib = Some(lib);
+        self.env = ActorEnv::new(lib).ok();
+        self.catalog = Catalog::new(lib);
+        self.preview = None;
+        self.shown = None;
+        self.presented = None;
+        self.stale_all();
+    }
+
+    fn cursor(&self) -> Cursor {
+        self.project.editor.cursor()
+    }
+
+    fn scene_count(&self) -> usize {
+        self.project.doc().scene_count()
+    }
+
+    /// The current scene's frames `(first, last)`.
+    fn frames(&self) -> Option<(i32, i32)> {
+        let s = self.cursor().scene?;
+        let i = self.project.doc().scene_info(s).ok()?;
+        Some((i.first_frame, i.last_frame))
+    }
+
+    fn modified(&self) -> bool {
+        self.project.editor.is_modified()
+    }
+
+    // ---- the document ----
+
+    fn stale_all(&mut self) {
+        for t in &mut self.thumbs {
+            t.1 = true;
+        }
+    }
+
+    /// The document changed: views refresh.
+    fn changed(&mut self, effect: Effect) {
+        self.project.touched();
+        let n = self.scene_count();
+        self.thumbs.resize_with(n, || (None, true));
+        match effect {
+            Effect::Scene(i) | Effect::Actor { scene: i, .. } => {
+                if let Some(t) = self.thumbs.get_mut(i) {
+                    t.1 = true;
+                }
+            }
+            Effect::None | Effect::Movie => {}
+            Effect::SceneList => self.stale_all(),
+        }
+        self.check_selection();
+    }
+
+    /// Run a command; failures go to the status line.
+    fn run(&mut self, cmd: &mut dyn Command) -> Option<Effect> {
+        let label = cmd.label();
+        match self.project.editor.run(cmd) {
+            Ok(e) => {
+                self.changed(e);
+                self.status = label;
+                Some(e)
+            }
+            Err(e) => {
+                self.status = format!("{label}: {e}");
+                None
+            }
+        }
+    }
+
+    /// Run an actor operation at the cursor; returns the arid it changed.
+    fn actor_op(&mut self, op: ActorOp) -> Option<i32> {
+        let (Some(env), Some(scene)) = (self.env.as_ref(), self.cursor().scene) else {
+            self.status = "Actors need the content library".into();
+            return None;
+        };
+        let frame = self.cursor().frame;
+        let label = op.label();
+        let mut cmd = ActorCommand::new(env, scene, frame, op);
+        match self.project.editor.run(&mut cmd) {
+            Ok(e) => {
+                let arid = cmd.arid;
+                self.changed(e);
+                self.status = label.to_string();
+                arid
+            }
+            Err(e) => {
+                self.status = format!("{label}: {e}");
+                None
+            }
+        }
+    }
+
+    fn undo(&mut self) {
+        self.playing = false;
+        let label = self.project.editor.undo_label().map(str::to_string);
+        if self.project.editor.undo() {
+            self.changed(Effect::SceneList);
+            self.status = format!("Undid {}", label.unwrap_or_default());
+        }
+    }
+
+    fn redo(&mut self) {
+        self.playing = false;
+        let label = self.project.editor.redo_label().map(str::to_string);
+        if self.project.editor.redo() {
+            self.changed(Effect::SceneList);
+            self.status = format!("Redid {}", label.unwrap_or_default());
+        }
+    }
+
+    /// Drop a selection that no longer names an actor of the current scene.
+    fn check_selection(&mut self) {
+        if let Some(arid) = self.selected
+            && !self.scene_arids().contains(&arid)
+        {
+            self.selected = None;
+        }
+    }
+
+    fn scene_arids(&self) -> Vec<i32> {
+        match self.cursor().scene {
+            Some(s) => self.project.doc().scene_arids(s).unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    fn replace_project(&mut self, p: Project) {
+        self.project = p;
+        self.preview = None;
+        self.shown = None;
+        self.presented = None;
+        self.selected = None;
+        self.playing = false;
+        self.tool = Tool::Select;
+        self.panel = Panel::Inspector;
+        self.thumbs = (0..self.scene_count()).map(|_| (None, true)).collect();
+    }
+
+    fn new_movie(&mut self) {
+        match Project::new_movie() {
+            Ok(p) => {
+                self.replace_project(p);
+                self.status = "New movie: add a scene (Scenes ▸ + Scene)".into();
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn open_bytes(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
+        match Project::open(name.clone(), path, bytes) {
+            Ok(p) => {
+                self.replace_project(p);
+                self.status = format!("Opened {name}: {} scenes", self.scene_count());
+            }
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn on_opened(&mut self, r: OpenedResult) {
+        self.prompt = None;
+        match r {
+            Ok(Some(f)) => self.open_bytes(f.name, f.path, f.bytes),
+            Ok(None) => {}
+            Err(e) => self.status = format!("Open: {e}"),
+        }
+    }
+
+    /// Save to the movie's file. Returns whether it saved.
+    fn save(&mut self) -> bool {
+        match self.project.path.clone() {
+            Some(p) => self.save_to(p),
+            None => {
+                self.status = "Save As… to choose where the movie goes".into();
+                false
+            }
+        }
+    }
+
+    fn save_to(&mut self, mut path: PathBuf) -> bool {
+        if path.extension().is_none() {
+            path.set_extension("3mm");
+        }
+        match self.project.save_to(&path, self.lib) {
+            Ok(notes) => {
+                self.status = format!("Saved {}", path.display());
+                if let Some(n) = notes.first() {
+                    self.status += &format!(" (thumbnail kept: {n})");
+                }
+                true
+            }
+            Err(e) => {
+                self.status = e;
+                false
+            }
+        }
+    }
+
+    fn on_save_as(&mut self, r: FileResult) {
+        match r {
+            Ok(Some(p)) => {
+                if self.save_to(p) {
+                    self.finish_pending();
+                }
+            }
+            Ok(None) => {}
+            Err(e) => self.status = format!("Save As: {e}"),
+        }
+    }
+
+    /// Ask first when there are unsaved changes.
+    fn guard(&mut self, what: Pending) -> bool {
+        if self.modified() {
+            self.prompt = Some(what);
+            false
+        } else {
+            true
+        }
+    }
+
+    /// The unsaved changes were saved or dropped: do what waited.
+    fn finish_pending(&mut self) {
+        match self.prompt.take() {
+            Some(Pending::New) => self.new_movie(),
+            Some(Pending::Quit) => self.quit = true,
+            // Open… shows its dialog from the prompt's own button.
+            Some(Pending::Open) | None => {}
+        }
+    }
+
+    // ---- navigation ----
+
+    fn goto(&mut self, scene: usize, frame: i32) {
+        if scene >= self.scene_count() {
+            return;
+        }
+        let frame = match self.project.doc().scene_info(scene) {
+            Ok(i) => frame.clamp(i.first_frame, i.last_frame),
+            Err(_) => frame,
+        };
+        if self.cursor().scene != Some(scene) {
+            self.selected = None;
+        }
+        self.project.editor.set_cursor(Cursor {
+            scene: Some(scene),
+            frame,
+        });
+    }
+
+    fn goto_scene(&mut self, scene: usize) {
+        self.playing = false;
+        if let Ok(i) = self.project.doc().scene_info(scene) {
+            self.goto(scene, i.first_frame);
+        }
+    }
+
+    fn step_scene(&mut self, d: isize) {
+        let n = self.scene_count() as isize;
+        if let Some(s) = self.cursor().scene {
+            self.goto_scene((s as isize + d).clamp(0, (n - 1).max(0)) as usize);
+        }
+    }
+
+    fn step_frame(&mut self, d: i32) {
+        self.playing = false;
+        if let Some(s) = self.cursor().scene {
+            let f = self.cursor().frame + d;
+            self.goto(s, f);
+        }
+    }
+
+    fn set_frame(&mut self, f: i32) {
+        self.playing = false;
+        if let Some(s) = self.cursor().scene {
+            self.goto(s, f);
+        }
+    }
+
+    fn toggle_play(&mut self) {
+        if self.playing {
+            self.playing = false;
+            return;
+        }
+        if self.cursor().scene.is_some() && self.preview.is_some() {
+            self.playing = true;
+            self.next_at = 0.0;
+        }
+    }
+
+    // ---- scenes ----
+
+    fn add_scene(&mut self, bkgd: Tag, camera: i32) {
+        let Some(lib) = self.lib else {
+            self.status = "Scenes need the content library".into();
+            return;
+        };
+        let background = match BackgroundInfo::from_library(lib, bkgd) {
+            Ok(b) => b,
+            Err(e) => {
+                self.status = format!("Background: {e}");
+                return;
+            }
+        };
+        let at = self.cursor().scene.map_or(self.scene_count(), |s| s + 1);
+        if self
+            .run(&mut SceneCommand::Add {
+                at,
+                background,
+                camera,
+            })
+            .is_some()
+        {
+            self.selected = None;
+            self.panel = Panel::Inspector;
+        }
+    }
+
+    fn replace_background(&mut self, bkgd: Tag) {
+        let (Some(lib), Some(scene)) = (self.lib, self.cursor().scene) else {
+            return;
+        };
+        match BackgroundInfo::from_library(lib, bkgd) {
+            Ok(background) => {
+                let frame = self.cursor().frame;
+                self.run(&mut SceneCommand::SetBackground {
+                    scene,
+                    background,
+                    frame,
+                });
+                self.panel = Panel::Inspector;
+            }
+            Err(e) => self.status = format!("Background: {e}"),
+        }
+    }
+
+    fn set_camera(&mut self, camera: i32) {
+        if let Some(scene) = self.cursor().scene {
+            let frame = self.cursor().frame;
+            self.run(&mut SceneCommand::Camera {
+                scene,
+                frame,
+                camera,
+            });
+        }
+    }
+
+    fn delete_scene(&mut self) {
+        if let Some(scene) = self.cursor().scene {
+            self.run(&mut SceneCommand::Remove { scene });
+        }
+    }
+
+    fn duplicate_scene(&mut self) {
+        if let Some(scene) = self.cursor().scene {
+            self.run(&mut SceneCommand::Duplicate {
+                scene,
+                at: scene + 1,
+            });
+        }
+    }
+
+    fn move_scene(&mut self, d: isize) {
+        if let Some(from) = self.cursor().scene {
+            let to = from as isize + d;
+            if to >= 0 && (to as usize) < self.scene_count() {
+                self.run(&mut SceneCommand::Move {
+                    from,
+                    to: to as usize,
+                });
+            }
+        }
+    }
+
+    fn extend_scene(&mut self) {
+        if let (Some(scene), Some((_, last))) = (self.cursor().scene, self.frames()) {
+            self.playing = false;
+            self.run(&mut SceneCommand::Extend {
+                scene,
+                frame: last + 1,
+            });
+        }
+    }
+
+    fn cycle_transition(&mut self) {
+        let Some(scene) = self.cursor().scene else {
+            return;
+        };
+        let cur = self
+            .project
+            .doc()
+            .scene_info(scene)
+            .map_or(Transition::Dissolve, |i| i.transition);
+        let order = [
+            Transition::Cut,
+            Transition::FadeToBlack,
+            Transition::FadeToWhite,
+            Transition::Dissolve,
+        ];
+        let i = order.iter().position(|t| *t == cur).map_or(0, |i| i + 1);
+        self.run(&mut SceneCommand::Transition {
+            scene,
+            transition: order[i % order.len()],
+        });
+    }
+
+    /// The background of the current scene (from the preview's movie).
+    fn scene_background(&self) -> Option<Tag> {
+        let s = self.cursor().scene?;
+        self.project.doc().scene_background(s).ok().flatten()
+    }
+
+    fn camera_count(&self, bkgd: &Tag) -> usize {
+        self.lib
+            .and_then(|l| BackgroundInfo::from_library(l, *bkgd).ok())
+            .map_or(0, |b| b.cameras)
+    }
+
+    // ---- actors ----
+
+    fn choose_template(&mut self, tag: Tag) {
+        self.tool = Tool::Place(tag);
+        let name = self
+            .catalog
+            .templates
+            .iter()
+            .find(|t| t.tag == tag)
+            .map_or_else(String::new, |t| t.name.clone());
+        self.status = format!("Click the floor to place {name} (Esc cancels)");
+    }
+
+    /// Add the chosen template at `place`.
+    fn place(&mut self, tag: Tag, place: Place) -> Option<i32> {
+        let arid = self.actor_op(ActorOp::Add {
+            template: tag,
+            place,
+        })?;
+        self.last_place = Some(place);
+        self.selected = Some(arid);
+        self.tool = Tool::Select;
+        self.panel = Panel::Inspector;
+        Some(arid)
+    }
+
+    /// Place at the camera's next placement point (`BKGD::GetActorPlacePoint`).
+    fn place_at_point(&mut self) {
+        let Tool::Place(tag) = self.tool else {
+            self.status = "Choose an actor or prop first".into();
+            return;
+        };
+        let i = self.place_point;
+        let r = self.place(tag, Place::Point(i));
+        if r.is_none() && i > 0 {
+            self.place_point = 0;
+            self.place(tag, Place::Point(0));
+        }
+        self.place_point += 1;
+    }
+
+    /// The camera and depth buffer of the shown picture.
+    fn shown_camera(
+        &mut self,
+    ) -> Option<(mm_render::Camera, Option<std::sync::Arc<mm_image::Zbmp>>)> {
+        let sh = self.shown.as_ref()?;
+        let (scene, camera) = (sh.scene, sh.state.camera);
+        let p = self.preview.as_mut()?;
+        let cam = p.camera(scene, camera)?;
+        Some((cam, p.depth(scene, camera)))
+    }
+
+    /// A click on the stage at stage pixel `(x, y)`.
+    fn click_stage(&mut self, x: f32, y: f32) {
+        self.playing = false;
+        self.refresh_shown();
+        let Some((cam, depth)) = self.shown_camera() else {
+            return;
+        };
+        match self.tool {
+            Tool::Place(tag) => match stage::floor_point(&cam, depth.as_deref(), x, y) {
+                Some((fx, fz)) => {
+                    self.place(
+                        tag,
+                        Place::At {
+                            x: fixed(f64::from(fx)),
+                            z: fixed(f64::from(fz)),
+                        },
+                    );
+                }
+                None => self.status = "No floor there: click lower on the stage".into(),
+            },
+            Tool::Select => {
+                let picked = self
+                    .shown
+                    .as_ref()
+                    .and_then(|s| stage::pick(&s.state, &cam, depth.as_deref(), x, y));
+                self.selected = picked;
+                self.panel = Panel::Inspector;
+                if let Some(a) = picked {
+                    self.status = format!("Selected {}", self.actor_name(a));
+                }
+            }
+        }
+    }
+
+    fn on_view(&mut self, e: ViewEvent) {
+        if let ViewEvent::DragStart {
+            button: MouseButton::Left,
+            x,
+            y,
+        } = e
+        {
+            self.click_stage(x, y);
+        }
+    }
+
+    fn actor_name(&self, arid: i32) -> String {
+        self.project
+            .doc()
+            .roll_call_entry(arid)
+            .map_or_else(|| format!("actor {arid}"), |e| e.name.clone())
+    }
+
+    fn selected_op(&mut self, f: impl FnOnce(i32) -> ActorOp) {
+        if let Some(arid) = self.selected {
+            self.actor_op(f(arid));
+        }
+    }
+
+    fn set_action(&mut self, anid: i32) {
+        self.selected_op(|arid| ActorOp::Action {
+            arid,
+            anid,
+            cel: 0,
+            freeze: false,
+        });
+    }
+
+    fn set_costume(&mut self, cmid: i32) {
+        self.selected_op(|arid| ActorOp::Costume {
+            arid,
+            costume: Costume::Custom(cmid),
+        });
+    }
+
+    fn rotate(&mut self, x: f64, y: f64) {
+        self.selected_op(|arid| ActorOp::Rotate {
+            arid,
+            x: degrees(x),
+            y: degrees(y),
+            z: 0,
+            forward: true,
+        });
+    }
+
+    fn resize(&mut self, factor: f64) {
+        self.selected_op(|arid| ActorOp::Size {
+            arid,
+            factor: fixed(factor),
+        });
+    }
+
+    fn delete_actor(&mut self) {
+        self.selected_op(|arid| ActorOp::Delete { arid });
+        self.check_selection();
+    }
+
+    /// The selected actor as shown at the current frame.
+    fn selected_frame(&self) -> Option<&mm_movie::ActorFrame> {
+        let arid = self.selected?;
+        self.shown
+            .as_ref()?
+            .state
+            .actors
+            .iter()
+            .find(|a| a.arid == arid)
+    }
+
+    // ---- the stage and thumbnails ----
+
+    /// Make the preview current. Returns whether it changed.
+    fn refresh_preview(&mut self) -> bool {
+        let generation = self.project.generation;
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.generation == generation)
+        {
+            return false;
+        }
+        let Some(lib) = self.lib else {
+            return false;
+        };
+        if self.scene_count() == 0 {
+            self.preview = None;
+            self.shown = None;
+            return true;
+        }
+        match Preview::build(lib, self.project.doc(), generation) {
+            Ok(p) => {
+                self.preview = Some(p);
+                self.preview_error.clear();
+            }
+            Err(e) => {
+                self.preview = None;
+                self.preview_error = e;
+            }
+        }
+        true
+    }
+
+    /// The picture at the cursor. Returns whether it changed.
+    fn refresh_shown(&mut self) -> bool {
+        self.refresh_preview();
+        let generation = self.project.generation;
+        let c = self.cursor();
+        let Some(scene) = c.scene else {
+            let had = self.shown.take().is_some();
+            return had;
+        };
+        if self
+            .shown
+            .as_ref()
+            .is_some_and(|s| (s.generation, s.scene, s.frame) == (generation, scene, c.frame))
+        {
+            return false;
+        }
+        let Some(p) = self.preview.as_mut() else {
+            return false;
+        };
+        self.shown = p.frame(scene, c.frame).map(|state| Shown {
+            generation,
+            scene,
+            frame: c.frame,
+            state,
+        });
+        true
+    }
+
+    /// Present the picture at the cursor if it differs from what is on screen.
+    fn present(&mut self) -> bool {
+        let changed = self.refresh_shown();
+        let Some(sh) = self.shown.as_ref() else {
+            return changed;
+        };
+        let key = (sh.generation, sh.scene, sh.frame, self.selected);
+        if self.presented == Some(key) {
+            return changed;
+        }
+        let (scene, camera) = (sh.scene, sh.state.camera);
+        let Some(p) = self.preview.as_mut() else {
+            return changed;
+        };
+        let mut img = p.render(&sh.state);
+        if let Some(arid) = self.selected
+            && let Some(cam) = p.camera(scene, camera)
+            && let Some(r) = stage::bounds(&sh.state, arid, &cam)
+        {
+            stage::draw_outline(&mut img, r, [255, 214, 10]);
+        }
+        let errors = p.take_errors();
+        if let Some(e) = errors.last() {
+            self.preview_error = e.clone();
+        }
+        if self.fb.try_resize(img.width, img.height).is_err() {
+            return changed;
+        }
+        self.fb.rgba_mut().copy_from_slice(&img.rgba);
+        self.presented = Some(key);
+        self.view.present(&mut self.fb);
+        true
+    }
+
+    /// Make at most one stale scene thumbnail. Returns whether one was made.
+    fn refresh_thumbs(&mut self) -> bool {
+        let n = self.scene_count();
+        self.thumbs.resize_with(n, || (None, true));
+        let Some(i) = self.thumbs.iter().position(|t| t.1) else {
+            return false;
+        };
+        self.thumbs[i] = (self.make_thumb(i), false);
+        true
+    }
+
+    fn make_thumb(&mut self, i: usize) -> Option<Image> {
+        let doc = self.project.doc();
+        let rendered = doc.scene(i).is_none_or(|s| s.is_dirty())
+            || matches!(
+                doc.scene(i).map(|s| &s.thumbnail),
+                Some(mm_edit::Thumb::None)
+            );
+        let stored = match doc.scene(i).map(|s| &s.thumbnail) {
+            Some(mm_edit::Thumb::Fresh(b)) => Some(b.clone()),
+            _ => doc
+                .scene_info(i)
+                .ok()
+                .and_then(|s| s.thumbnail)
+                .and_then(|id| doc.chunks().data(id).ok().map(|d| d.into_owned())),
+        };
+        let pal = mm_image::Palette::studio();
+        let from_mbmp = |data: &[u8]| {
+            let img = mm_image::Mbmp::parse(data)
+                .ok()?
+                .to_image()
+                .to_rgba_image(&pal);
+            Image::from_rgba(img.width, img.height, img.rgba)
+        };
+        let clean_stored = doc.scene(i).is_none_or(|s| !s.is_dirty());
+        if clean_stored && let Some(img) = stored.as_deref().and_then(from_mbmp) {
+            return Some(img);
+        }
+        if !rendered && stored.is_none() {
+            return None;
+        }
+        // A changed (or new) scene: its first frame reduced as `_UpdateThumbnail` does.
+        self.refresh_preview();
+        let first = self.project.doc().scene_info(i).ok()?.first_frame;
+        let p = self.preview.as_mut()?;
+        let f = p.frame(i, first)?;
+        let stage = p.render(&f);
+        p.take_errors();
+        // The stage picture was posed by the player the cursor uses: show it again.
+        self.shown = None;
+        let reduced = mm_edit::thumb::reduce(&stage).to_rgba_image(&pal);
+        Image::from_rgba(reduced.width, reduced.height, reduced.rgba)
+    }
+
+    /// Play on: show the next picture when it is due.
+    fn play_tick(&mut self, now: f64) -> bool {
+        if !self.playing {
+            return false;
+        }
+        if now < self.next_at {
+            return false;
+        }
+        self.refresh_shown();
+        let generation = self.project.generation;
+        let next = self.preview.as_mut().and_then(Preview::next_frame);
+        let Some(f) = next else {
+            self.playing = false;
+            return true;
+        };
+        let wait = f.duration_ms().max(1.0) / 1000.0;
+        self.next_at = if self.next_at == 0.0 {
+            now + wait
+        } else {
+            (self.next_at + wait).max(now)
+        };
+        if self.cursor().scene != Some(f.scene) {
+            self.selected = None;
+        }
+        self.project.editor.set_cursor(Cursor {
+            scene: Some(f.scene),
+            frame: f.frame,
+        });
+        self.shown = Some(Shown {
+            generation,
+            scene: f.scene,
+            frame: f.frame,
+            state: f,
+        });
+        true
+    }
+
+    fn info(&self) -> String {
+        let c = self.cursor();
+        let mut s = match (c.scene, self.frames()) {
+            (Some(i), Some((a, b))) => format!(
+                "scene {}/{} · frame {} ({a}–{b}) · {} actors",
+                i + 1,
+                self.scene_count(),
+                c.frame,
+                self.scene_arids().len()
+            ),
+            _ => "no scenes".into(),
+        };
+        if let Some(a) = self.selected {
+            s += &format!(" · {}", self.actor_name(a));
+        }
+        if self.modified() {
+            s += " · unsaved";
+        }
+        s
+    }
+}
+
+impl App for Studio {
+    const TITLE: &'static str = "3DMM movie editor";
+    const SIZE: (f32, f32) = (1400.0, 860.0);
+    const MIN_SIZE: (f32, f32) = (900.0, 600.0);
+    const APP_ID: &'static str = "3dmm-rs.movie-editor";
+
+    fn init() -> Self {
+        let args = parse_args(mm_gui::rune::extra_args());
+        let (lib, mut status) = match load_library(args.content.as_deref()) {
+            Ok(l) => (
+                Some(l),
+                "New movie: add a scene (Scenes ▸ + Scene)".to_string(),
+            ),
+            Err(e) => (None, e),
+        };
+        if !args.errors.is_empty() {
+            status = args.errors.join("; ");
+        }
+        let mut s = Studio::new(lib, status);
+        #[cfg(target_arch = "wasm32")]
+        s.web.0.start::<Studio>(|s| &mut s.web.0);
+        if let Some(path) = &args.movie {
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            match project::read_movie(path) {
+                Ok(bytes) => s.open_bytes(name, Some(path.clone()), bytes),
+                Err(e) => s.status = e,
+            }
+            if let Some((scene, frame)) = args.seek {
+                s.goto(scene, frame);
+            }
+        }
+        s
+    }
+
+    fn tick(&mut self, t: &mut Ticker) -> bool {
+        let mut changed = false;
+        if self.quit {
+            t.close_window();
+            return false;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.web.0.generation != self.web.1 {
+                self.web.1 = self.web.0.generation;
+                if let Some(lib) = self.web.0.lib.clone()
+                    && !self.lib.is_some_and(|l| std::ptr::eq(l, &*lib))
+                {
+                    self.set_library(lib);
+                    self.status = "Content loaded: add a scene (Scenes ▸ + Scene)".into();
+                }
+                changed = true;
+            }
+            if self.web.0.busy() {
+                t.wake_after(std::time::Duration::from_millis(100));
+            }
+        }
+        changed |= self.play_tick(t.clock());
+        // The camera views of the current scene's background, for the scene panel.
+        if let (Some(lib), Some(bg)) = (self.lib, self.scene_background())
+            && self.catalog.cameras_of(&bg).is_empty()
+        {
+            let n = self.camera_count(&bg);
+            self.catalog.cameras(lib, &bg, n);
+            changed = true;
+        }
+        if self.playing {
+            t.wake_at(self.next_at);
+        }
+        changed |= self.present();
+        if !self.playing && self.refresh_thumbs() {
+            changed = true;
+            // More may be stale: come back next frame.
+            t.next_frame();
+        }
+        let info = format!(
+            "{}|{}|{}|{:?}|{:?}",
+            self.info(),
+            self.status,
+            self.preview_error,
+            self.project.editor.undo_label(),
+            self.project.editor.redo_label()
+        );
+        if info != self.last_info {
+            self.last_info = info;
+            changed = true;
+        }
+        changed
+    }
+
+    fn key(&mut self, e: &KeyEvent) -> bool {
+        match &e.key {
+            Key::Command('z') if e.mods.shift => self.redo(),
+            Key::Command('z') => self.undo(),
+            Key::Command('y') => self.redo(),
+            Key::Command('s') => {
+                self.save();
+            }
+            Key::Left => self.step_frame(-1),
+            Key::Right => self.step_frame(1),
+            Key::PageUp => self.step_scene(-1),
+            Key::PageDown => self.step_scene(1),
+            Key::Delete | Key::Backspace => self.delete_actor(),
+            Key::Escape => {
+                self.tool = Tool::Select;
+                self.panel = Panel::Inspector;
+                self.prompt = None;
+            }
+            Key::Text(s) if s == " " => self.toggle_play(),
+            _ => return false,
+        }
+        true
+    }
+
+    fn close_requested(&mut self) -> bool {
+        self.guard(Pending::Quit)
+    }
+
+    fn view(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
+        let main = col()
+            .w_full()
+            .h_full()
+            .fill(theme.bg)
+            .child(self.toolbar(theme));
+        let main = match self.prompt {
+            Some(p) => main.child(self.prompt_bar(theme, p)),
+            None => main,
+        };
+        let stage = self.view.element(
+            cx,
+            "stage",
+            ViewOptions {
+                scaling: Scaling::Fit,
+                filter: Filter::Nearest,
+            },
+            theme.stage,
+            |s: &mut Studio, e| s.on_view(e),
+        );
+        let centre = col()
+            .key("centre")
+            .w(0.0)
+            .min_w(0.0)
+            .grow(1.0)
+            .h_full()
+            .child(stage)
+            .child(self.timeline(cx, theme));
+        let body = row()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(self.scene_strip(theme))
+            .child(centre)
+            .child(self.right_panel(theme));
+        let status = row()
+            .w_full()
+            .h(26.0)
+            .px(10.0)
+            .gap(16.0)
+            .center_y()
+            .fill(theme.panel)
+            .child(label(theme, self.info()).truncate().grow(1.0))
+            .child(caption(theme, self.preview_error.clone()).truncate())
+            .child(caption(theme, self.status.clone()).truncate_middle());
+        main.child(body).child(status)
+    }
+}
+
+/// Views.
+impl Studio {
+    fn toolbar(&self, theme: &Theme) -> El {
+        let movie_req =
+            || FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]);
+        let save_req = FileRequest::new("Save the movie")
+            .filter("3DMM movies", &["3mm"])
+            .file_name_opt(self.project.name.clone());
+        let open = if self.modified() {
+            button(theme, "open", "Open…", |s: &mut Studio| {
+                s.guard(Pending::Open);
+            })
+        } else {
+            open_file_button(
+                theme,
+                "open",
+                "Open…",
+                movie_req(),
+                |s: &mut Studio, r| s.on_opened(r),
+            )
+        };
+        let save = if self.project.path.is_some() {
+            button(theme, "save", "Save", |s: &mut Studio| {
+                s.save();
+            })
+        } else {
+            save_button(
+                theme,
+                "save",
+                "Save",
+                save_req.clone(),
+                |s: &mut Studio, r| s.on_save_as(r),
+            )
+        };
+        let undo = match self.project.editor.undo_label() {
+            Some(l) => format!("↶ Undo {l}"),
+            None => "↶ Undo".into(),
+        };
+        let redo = match self.project.editor.redo_label() {
+            Some(l) => format!("↷ Redo {l}"),
+            None => "↷ Redo".into(),
+        };
+        let items = vec![
+            button(theme, "new", "New", |s: &mut Studio| {
+                if s.guard(Pending::New) {
+                    s.new_movie();
+                }
+            }),
+            open,
+            save,
+            save_button(
+                theme,
+                "save-as",
+                "Save As…",
+                save_req,
+                |s: &mut Studio, r| s.on_save_as(r),
+            ),
+            el().w(12.0),
+            button(theme, "undo", &undo, |s: &mut Studio| s.undo()),
+            button(theme, "redo", &redo, |s: &mut Studio| s.redo()),
+            el().w(12.0),
+            toggle_button(
+                theme,
+                "play",
+                if self.playing {
+                    "❚❚ Pause"
+                } else {
+                    "▶ Play"
+                },
+                self.playing,
+                |s: &mut Studio| s.toggle_play(),
+            ),
+            el().w(12.0),
+            toggle_button(
+                theme,
+                "tool-actor",
+                "Add Actor…",
+                self.panel == Panel::Actors || matches!(self.tool, Tool::Place(_)),
+                |s: &mut Studio| {
+                    if s.panel == Panel::Actors {
+                        s.panel = Panel::Inspector;
+                        s.tool = Tool::Select;
+                    } else {
+                        s.panel = Panel::Actors;
+                    }
+                },
+            ),
+            spacer(),
+            heading(theme, self.project.title()),
+        ];
+        toolbar(theme, items)
+    }
+
+    fn prompt_bar(&self, theme: &Theme, p: Pending) -> El {
+        let what = match p {
+            Pending::New => "before starting a new movie",
+            Pending::Open => "before opening another movie",
+            Pending::Quit => "before quitting",
+        };
+        let mut items = vec![label(
+            theme,
+            format!("Save the changes to {} {what}?", self.project.name),
+        )];
+        items.push(if self.project.path.is_some() {
+            button(theme, "prompt-save", "Save", |s: &mut Studio| {
+                if s.save() {
+                    s.finish_pending();
+                }
+            })
+        } else {
+            save_button(
+                theme,
+                "prompt-save",
+                "Save As…",
+                FileRequest::new("Save the movie").filter("3DMM movies", &["3mm"]),
+                |s: &mut Studio, r| s.on_save_as(r),
+            )
+        });
+        items.push(match p {
+            Pending::Open => open_file_button(
+                theme,
+                "prompt-discard",
+                "Don't Save, Open…",
+                FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
+                |s: &mut Studio, r| s.on_opened(r),
+            ),
+            _ => button(theme, "prompt-discard", "Don't Save", |s: &mut Studio| {
+                s.finish_pending()
+            }),
+        });
+        items.push(button(
+            theme,
+            "prompt-cancel",
+            "Cancel",
+            |s: &mut Studio| s.prompt = None,
+        ));
+        row()
+            .key("prompt")
+            .w_full()
+            .h(44.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .fill(theme.hover)
+            .children(items)
+    }
+
+    fn scene_strip(&self, theme: &Theme) -> El {
+        let cur = self.cursor().scene;
+        let tools = row()
+            .gap(4.0)
+            .child(toggle_button(
+                theme,
+                "scene-add",
+                "+ Scene",
+                self.panel == Panel::Backgrounds(BgFor::NewScene),
+                |s: &mut Studio| {
+                    s.panel = Panel::Backgrounds(BgFor::NewScene);
+                    s.bg_choice = None;
+                    s.tool = Tool::Select;
+                },
+            ))
+            .child(button(theme, "scene-dup", "Dup", |s: &mut Studio| {
+                s.duplicate_scene()
+            }))
+            .child(button(theme, "scene-del", "Del", |s: &mut Studio| {
+                s.delete_scene()
+            }));
+        let order = row()
+            .gap(4.0)
+            .child(button(theme, "scene-up", "▲ Move", |s: &mut Studio| {
+                s.move_scene(-1)
+            }))
+            .child(button(theme, "scene-down", "▼ Move", |s: &mut Studio| {
+                s.move_scene(1)
+            }));
+        let mut tiles = col().gap(4.0).w_full();
+        for i in 0..self.scene_count() {
+            let name = self
+                .project
+                .doc()
+                .scene_info(i)
+                .map(|s| s.name)
+                .unwrap_or_default();
+            let caption = format!("{}. {}", i + 1, name.trim());
+            let img = self.thumbs.get(i).and_then(|t| t.0.as_ref());
+            tiles = tiles.child(tile(
+                theme,
+                &format!("scene-{i}"),
+                img,
+                &caption,
+                cur == Some(i),
+                THUMB,
+                move |s: &mut Studio| s.goto_scene(i),
+            ));
+        }
+        if self.scene_count() == 0 {
+            tiles = tiles.child(caption(theme, "No scenes yet").wrap());
+        }
+        let strip = col()
+            .key("scenes")
+            .w(THUMB.0 + 50.0)
+            .h_full()
+            .padding(8.0)
+            .gap(6.0)
+            .fill(theme.panel)
+            .border(1.0, theme.panel_border);
+        // In a browser: the content loader (the original content, a zip or a folder).
+        #[cfg(target_arch = "wasm32")]
+        let strip = strip.child(self.web.0.view::<Studio>(theme, |s| &mut s.web.0));
+        strip
+            .child(heading(theme, "Scenes"))
+            .child(tools)
+            .child(order)
+            .child(
+                col()
+                    .key("scene-list")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .child(tiles),
+            )
+    }
+
+    fn timeline(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
+        let width = cx
+            .layout_size("timeline")
+            .map_or(600.0, |[w, _]| w - 20.0)
+            .max(200.0);
+        let Some((first, last)) = self.frames() else {
+            return col()
+                .key("timeline")
+                .w_full()
+                .h(44.0)
+                .padding(10.0)
+                .fill(theme.panel)
+                .child(caption(theme, "Add a scene to start the movie"));
+        };
+        let frame = self.cursor().frame;
+        let controls = row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(button(theme, "frame-prev", "◀", |s: &mut Studio| {
+                s.step_frame(-1)
+            }))
+            .child(button(theme, "frame-next", "▶", |s: &mut Studio| {
+                s.step_frame(1)
+            }))
+            .child(button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
+                s.extend_scene()
+            }))
+            .child(label(theme, format!("Frame {frame}  ({first}–{last})")))
+            .child(spacer());
+        let slider_w = width;
+        let scrub = slider(
+            theme,
+            "scrub",
+            frame as f32,
+            first as f32,
+            (last as f32).max(first as f32 + 0.001),
+            slider_w,
+            |s: &mut Studio, v| s.set_frame(v.round() as i32),
+        );
+        // One lane per actor: its lifetime in the scene.
+        let mut lanes = col().w_full().gap(2.0);
+        let actors: Vec<(i32, i32, i32)> = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.movie.data.scenes.get(self.cursor().scene?))
+            .map(|s| {
+                s.actors
+                    .iter()
+                    .map(|a| (a.arid, a.first_frame, a.last_frame.unwrap_or(a.first_frame)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let span = (last - first).max(1) as f32;
+        let name_w = 120.0;
+        let bar_w = (slider_w - name_w - 8.0).max(50.0);
+        let at = |f: i32| ((f - first) as f32 / span).clamp(0.0, 1.0) * bar_w;
+        for (arid, a, b) in actors {
+            let picked = self.selected == Some(arid);
+            let (x0, x1) = (at(a), at(b.max(a)));
+            let color = if picked { theme.accent } else { theme.text_dim };
+            let bar = el()
+                .w(bar_w)
+                .h(12.0)
+                .radius(3.0)
+                .fill(theme.track)
+                .child(
+                    el().absolute(x0, 0.0)
+                        .size((x1 - x0).max(4.0), 12.0)
+                        .radius(3.0)
+                        .fill(color),
+                )
+                .child(
+                    el().absolute(at(frame).min(bar_w - 2.0), 0.0)
+                        .size(2.0, 12.0)
+                        .fill(theme.stage),
+                );
+            lanes = lanes.child(
+                row()
+                    .key(format!("lane-{arid}").as_str())
+                    .w_full()
+                    .h(16.0)
+                    .gap(8.0)
+                    .center_y()
+                    .cursor(mm_gui::rune::Cursor::Pointer)
+                    .on_press(move |s: &mut Studio| {
+                        s.selected = Some(arid);
+                        s.panel = Panel::Inspector;
+                        if let Some(sc) = s.cursor().scene {
+                            let f = s.cursor().frame;
+                            if f < a || f > b {
+                                s.goto(sc, a);
+                            }
+                        }
+                    })
+                    .child(caption(theme, self.actor_name(arid)).max_lines(1).w(name_w))
+                    .child(bar),
+            );
+        }
+        col()
+            .key("timeline")
+            .w_full()
+            .padding(10.0)
+            .gap(6.0)
+            .fill(theme.panel)
+            .child(controls)
+            .child(scrub)
+            .child(
+                col()
+                    .w_full()
+                    .max_h(110.0)
+                    .scroll(ScrollSpec::default())
+                    .child(lanes),
+            )
+    }
+
+    fn right_panel(&self, theme: &Theme) -> El {
+        let content = match self.panel {
+            Panel::Backgrounds(why) => self.background_browser(theme, why),
+            Panel::Actors => self.actor_browser(theme),
+            Panel::Inspector => match self.selected {
+                Some(arid) => self.actor_panel(theme, arid),
+                None => self.scene_panel(theme),
+            },
+        };
+        col()
+            .key("inspector")
+            .w(INSPECTOR_W)
+            .h_full()
+            .padding(10.0)
+            .gap(8.0)
+            .fill(theme.panel)
+            .border(1.0, theme.panel_border)
+            .child(
+                col()
+                    .key("inspector-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .gap(8.0)
+                    .scroll(ScrollSpec::default())
+                    .child(content),
+            )
+    }
+
+    /// Tiles two to a row.
+    fn grid(tiles: Vec<El>) -> El {
+        let mut out = col().w_full().gap(4.0);
+        let mut it = tiles.into_iter();
+        while let Some(a) = it.next() {
+            let mut r = row().gap(4.0).child(a);
+            if let Some(b) = it.next() {
+                r = r.child(b);
+            }
+            out = out.child(r);
+        }
+        out
+    }
+
+    fn camera_tiles(
+        &self,
+        theme: &Theme,
+        bkgd: &Tag,
+        current: Option<i32>,
+        on_pick: fn(&mut Studio, i32),
+    ) -> El {
+        let cams = self.catalog.cameras_of(bkgd);
+        let n = if cams.is_empty() {
+            self.camera_count(bkgd)
+        } else {
+            cams.len()
+        };
+        let tiles = (0..n)
+            .map(|i| {
+                let img = cams
+                    .iter()
+                    .find(|c| c.index == i)
+                    .and_then(|c| c.image.as_ref());
+                tile(
+                    theme,
+                    &format!("cam-{i}"),
+                    img,
+                    &format!("Camera {}", i + 1),
+                    current == Some(i as i32),
+                    TILE,
+                    move |s: &mut Studio| on_pick(s, i as i32),
+                )
+            })
+            .collect();
+        Self::grid(tiles)
+    }
+
+    fn background_browser(&self, theme: &Theme, why: BgFor) -> El {
+        let title = match why {
+            BgFor::NewScene => "New scene: background",
+            BgFor::Replace => "Replace the background",
+        };
+        let tiles = self
+            .catalog
+            .backgrounds
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let tag = b.tag;
+                tile(
+                    theme,
+                    &format!("bg-{i}"),
+                    b.image.as_ref(),
+                    &b.name,
+                    self.bg_choice == Some(tag),
+                    TILE,
+                    move |s: &mut Studio| s.choose_background(tag, why),
+                )
+            })
+            .collect();
+        let close = button(theme, "browser-close", "Close", |s: &mut Studio| {
+            s.panel = Panel::Inspector
+        });
+        // Step 2 of a new scene: the chosen background's camera views.
+        if why == BgFor::NewScene
+            && let Some(tag) = self.bg_choice
+        {
+            let name = self
+                .catalog
+                .background(&tag)
+                .map_or_else(String::new, |b| b.name.clone());
+            return col()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(button(
+                            theme,
+                            "bg-back",
+                            "◀ Backgrounds",
+                            |s: &mut Studio| s.bg_choice = None,
+                        ))
+                        .child(spacer())
+                        .child(close),
+                )
+                .child(heading(theme, format!("{name}: camera view")))
+                .child(caption(theme, "Click a view to add the scene.").wrap())
+                .child(self.camera_tiles(theme, &tag, None, |s, cam| {
+                    if let Some(tag) = s.bg_choice {
+                        s.add_scene(tag, cam);
+                    }
+                }));
+        }
+        let mut c = col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(heading(theme, title))
+                    .child(spacer())
+                    .child(close),
+            )
+            .child(Self::grid(tiles));
+        if self.catalog.backgrounds.is_empty() {
+            c = c.child(caption(theme, "No backgrounds: load the content library").wrap());
+        }
+        c
+    }
+
+    fn choose_background(&mut self, tag: Tag, why: BgFor) {
+        match why {
+            BgFor::Replace => self.replace_background(tag),
+            BgFor::NewScene => {
+                self.bg_choice = Some(tag);
+                if let Some(lib) = self.lib {
+                    let n = self.camera_count(&tag);
+                    self.catalog.cameras(lib, &tag, n);
+                }
+            }
+        }
+    }
+
+    fn actor_browser(&self, theme: &Theme) -> El {
+        let chosen = match self.tool {
+            Tool::Place(t) => Some(t),
+            Tool::Select => None,
+        };
+        let mut c = col().w_full().gap(8.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .child(heading(theme, "Actors and props"))
+                .child(spacer())
+                .child(button(theme, "browser-close", "Close", |s: &mut Studio| {
+                    s.panel = Panel::Inspector;
+                    s.tool = Tool::Select;
+                })),
+        );
+        if chosen.is_some() {
+            c = c
+                .child(caption(theme, "Click the floor on the stage to place it, or:").wrap())
+                .child(button(
+                    theme,
+                    "place-point",
+                    "Place at the camera's spot",
+                    |s: &mut Studio| s.place_at_point(),
+                ));
+        }
+        for (prop, title) in [(false, "Actors"), (true, "Props")] {
+            let tiles: Vec<El> = self
+                .catalog
+                .templates
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| t.prop == prop)
+                .map(|(i, t)| {
+                    let tag = t.tag;
+                    tile(
+                        theme,
+                        &format!("tmpl-{i}"),
+                        t.image.as_ref(),
+                        &t.name,
+                        chosen == Some(tag),
+                        TILE,
+                        move |s: &mut Studio| s.choose_template(tag),
+                    )
+                })
+                .collect();
+            if !tiles.is_empty() {
+                c = c.child(heading(theme, title)).child(Self::grid(tiles));
+            }
+        }
+        c
+    }
+
+    fn scene_panel(&self, theme: &Theme) -> El {
+        let Some(scene) = self.cursor().scene else {
+            return col()
+                .w_full()
+                .gap(8.0)
+                .child(heading(theme, "Movie"))
+                .child(
+                    caption(
+                        theme,
+                        "Add a scene with + Scene (left), choosing a background and a camera view.",
+                    )
+                    .wrap(),
+                );
+        };
+        let info = self.project.doc().scene_info(scene).ok();
+        let name = info.as_ref().map_or_else(String::new, |i| i.name.clone());
+        let transition = info.as_ref().map_or(Transition::Dissolve, |i| i.transition);
+        let camera = self.shown.as_ref().map(|s| s.state.camera);
+        let mut c = col()
+            .w_full()
+            .gap(8.0)
+            .child(heading(theme, format!("Scene {}", scene + 1)))
+            .child(label(theme, name.trim().to_string()))
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(button(
+                        theme,
+                        "scene-bkgd",
+                        "Background…",
+                        |s: &mut Studio| {
+                            s.panel = Panel::Backgrounds(BgFor::Replace);
+                        },
+                    ))
+                    .child(button(
+                        theme,
+                        "scene-transition",
+                        &format!("Transition: {}", transition_name(transition)),
+                        |s: &mut Studio| s.cycle_transition(),
+                    )),
+            )
+            .child(
+                caption(
+                    theme,
+                    "Click an actor on the stage to select it; Add Actor… puts a new one on stage.",
+                )
+                .wrap(),
+            );
+        if let Some(tag) = self.scene_background() {
+            if let Some(b) = self.catalog.background(&tag) {
+                c = c.child(caption(theme, format!("Background: {}", b.name)));
+            }
+            c = c
+                .child(heading(theme, "Camera view at this frame"))
+                .child(self.camera_tiles(theme, &tag, camera, |s, cam| s.set_camera(cam)));
+        }
+        c
+    }
+
+    fn actor_panel(&self, theme: &Theme, arid: i32) -> El {
+        let mut c = col().w_full().gap(8.0).child(
+            row()
+                .w_full()
+                .center_y()
+                .child(heading(theme, self.actor_name(arid)))
+                .child(spacer())
+                .child(button(theme, "actor-deselect", "Done", |s: &mut Studio| {
+                    s.selected = None
+                })),
+        );
+        let Some(a) = self.selected_frame() else {
+            return c
+                .child(caption(theme, "Not on stage at this frame.").wrap())
+                .child(button(
+                    theme,
+                    "actor-delete",
+                    "Delete actor",
+                    |s: &mut Studio| s.delete_actor(),
+                ));
+        };
+        let body = a.body.clone();
+        let template = &body.template;
+        let frozen = a.frozen;
+        let action = a.action;
+        c = c
+            .child(caption(
+                theme,
+                format!(
+                    "{} · {}",
+                    template.name.trim(),
+                    if frozen { "frozen" } else { "moving" }
+                ),
+            ))
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(button(theme, "rot-left", "⟲ 45°", |s: &mut Studio| {
+                        s.rotate(0.0, 45.0)
+                    }))
+                    .child(button(theme, "rot-right", "⟳ 45°", |s: &mut Studio| {
+                        s.rotate(0.0, -45.0)
+                    }))
+                    .child(button(theme, "tilt", "Tilt", |s: &mut Studio| {
+                        s.rotate(-30.0, 0.0)
+                    })),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(button(theme, "size-down", "Smaller", |s: &mut Studio| {
+                        s.resize(0.8)
+                    }))
+                    .child(button(theme, "size-up", "Bigger", |s: &mut Studio| {
+                        s.resize(1.25)
+                    }))
+                    .child(button(
+                        theme,
+                        "normalize",
+                        "Reset",
+                        move |s: &mut Studio| {
+                            s.selected_op(|arid| ActorOp::Normalize {
+                                arid,
+                                size: true,
+                                rotate: true,
+                            })
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(toggle_button(
+                        theme,
+                        "freeze",
+                        "Freeze",
+                        frozen,
+                        move |s: &mut Studio| {
+                            s.selected_op(|arid| ActorOp::Freeze {
+                                arid,
+                                frozen: !frozen,
+                            })
+                        },
+                    ))
+                    .child(button(
+                        theme,
+                        "actor-exit",
+                        "Exit stage",
+                        |s: &mut Studio| s.selected_op(|arid| ActorOp::RemoveFromStage { arid }),
+                    ))
+                    .child(button(theme, "actor-delete", "Delete", |s: &mut Studio| {
+                        s.delete_actor()
+                    })),
+            );
+        // Actions (the template's named ACTNs).
+        let names: Vec<String> = template
+            .actions
+            .iter()
+            .map(|a| a.name.trim().to_string())
+            .collect();
+        let n = names.len();
+        c = c.child(heading(theme, "Action")).child(
+            col().w_full().h((n.min(8) as f32) * 26.0 + 4.0).child(list(
+                theme,
+                "actions",
+                n,
+                usize::try_from(action).ok().filter(|&i| i < n),
+                move |_: &Studio, i| names.get(i).cloned().unwrap_or_default(),
+                |s: &mut Studio, i| s.set_action(i as i32),
+            )),
+        );
+        // Costumes: each body part set's custom materials (GGCM), as the costume tool
+        // cycles them.
+        let mut costumes = col().w_full().gap(4.0);
+        let mut any = false;
+        for (set, cmids) in template.costumes.iter().enumerate() {
+            if cmids.len() < 2 {
+                continue;
+            }
+            any = true;
+            let cur = a.parts.iter().find_map(|p| match p.material {
+                PartMaterial::Custom { cmid, .. } if p.set == set => Some(cmid),
+                _ => None,
+            });
+            let k = cur
+                .and_then(|c| cmids.iter().position(|&m| m == c))
+                .unwrap_or(0);
+            let prev = cmids[(k + cmids.len() - 1) % cmids.len()] as i32;
+            let next = cmids[(k + 1) % cmids.len()] as i32;
+            costumes = costumes.child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        caption(
+                            theme,
+                            format!("Part {} ({}/{})", set + 1, k + 1, cmids.len()),
+                        )
+                        .w(110.0),
+                    )
+                    .child(button(
+                        theme,
+                        &format!("cost-{set}-prev"),
+                        "◀",
+                        move |s: &mut Studio| s.set_costume(prev),
+                    ))
+                    .child(button(
+                        theme,
+                        &format!("cost-{set}-next"),
+                        "▶",
+                        move |s: &mut Studio| s.set_costume(next),
+                    )),
+            );
+        }
+        if any {
+            c = c.child(heading(theme, "Costume")).child(costumes);
+        }
+        c
+    }
+}
+
+fn transition_name(t: Transition) -> &'static str {
+    match t {
+        Transition::None => "none",
+        Transition::Cut => "cut",
+        Transition::FadeToBlack => "fade to black",
+        Transition::FadeToWhite => "fade to white",
+        Transition::Dissolve => "dissolve",
+        Transition::Black => "black",
+        Transition::Other(_) => "other",
+    }
+}
+
+/// Small builder conveniences.
+trait FileRequestExt {
+    fn file_name_opt(self, name: String) -> Self;
+}
+
+impl FileRequestExt for FileRequest {
+    fn file_name_opt(mut self, name: String) -> Self {
+        self.file_name = Some(name);
+        self
+    }
+}
+
+fn main() {
+    mm_gui::run::<Studio>();
+}
+
+#[cfg(test)]
+mod tests;

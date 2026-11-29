@@ -1,0 +1,203 @@
+//! The content browsers' items: backgrounds (`BKTH`), their camera views (`CATH`), actors
+//! (`TMTH`) and props (`PRTH`), with the pictures of the `.3th` thumbnail files, as the
+//! Studio's browsers show them (`SRC/STUDIO/BRWD.CPP`: `BRWB`, `BRWC`, `BRWP`).
+
+use std::collections::HashMap;
+
+use mm_content::{EntryKind, Library, Tfc, Thumbnail};
+use mm_core::{ChunkTag, Tag};
+use mm_gui::Image;
+use mm_image::{Mbmp, Palette};
+
+const BKGD: ChunkTag = ChunkTag::new(b"BKGD");
+const TMPL: ChunkTag = ChunkTag::new(b"TMPL");
+const CAM: ChunkTag = ChunkTag::new(b"CAM ");
+
+/// A background of the browser.
+pub struct BackgroundItem {
+    pub tag: Tag,
+    pub name: String,
+    pub image: Option<Image>,
+}
+
+/// A camera view of a background (`CATH`, a child of its `BKTH`).
+pub struct CameraItem {
+    /// The camera index (the `CAM` chid).
+    pub index: usize,
+    pub image: Option<Image>,
+}
+
+/// An actor or prop of the browser.
+pub struct TemplateItem {
+    pub tag: Tag,
+    pub name: String,
+    pub prop: bool,
+    pub image: Option<Image>,
+}
+
+/// The browsable content of a library.
+#[derive(Default)]
+pub struct Catalog {
+    pub backgrounds: Vec<BackgroundItem>,
+    pub templates: Vec<TemplateItem>,
+    /// Camera thumbnails by background, made when first asked for.
+    cameras: HashMap<Tag, Vec<CameraItem>>,
+}
+
+/// The picture of a thumbnail (its `GOKD`'s first `MBMP`), in the studio palette.
+pub fn thumbnail_image(lib: &Library, th: &Thumbnail) -> Option<Image> {
+    let id = th.image?;
+    let file = lib.file(th.sid, &th.file_name).ok()?;
+    let data = file.data_of(id.tag, id.number).ok()?;
+    let img = Mbmp::parse(&data).ok()?.to_image();
+    let rgba = img.to_rgba_image(&Palette::studio());
+    Image::from_rgba(rgba.width, rgba.height, rgba.rgba)
+}
+
+fn entry_name(lib: &Library, tag: &Tag) -> Option<String> {
+    lib.entries()
+        .iter()
+        .find(|e| e.tag == *tag)
+        .map(|e| e.name.trim().to_string())
+        .filter(|n| !n.is_empty())
+}
+
+/// Browser names drop the content's suffixes ("MY-Street Background" → "MY-Street").
+fn short_name(name: &str) -> String {
+    name.trim_end_matches(" Background").trim().to_string()
+}
+
+impl Catalog {
+    pub fn new(lib: &Library) -> Catalog {
+        let mut c = Catalog::default();
+        for th in lib.thumbnails() {
+            let Tfc::Content { ctg, cno } = th.tfc else {
+                continue;
+            };
+            let tag = Tag {
+                sid: th.sid,
+                ctg,
+                cno,
+            };
+            if ctg == BKGD && th.id.tag == ChunkTag::new(b"BKTH") {
+                let Some(name) = entry_name(lib, &tag) else {
+                    continue;
+                };
+                c.backgrounds.push(BackgroundItem {
+                    tag,
+                    name: short_name(&name),
+                    image: thumbnail_image(lib, th),
+                });
+            } else if ctg == TMPL
+                && matches!(&th.id.tag.to_bytes(), b"TMTH" | b"PRTH")
+                && let Some(e) = lib.entries().iter().find(|e| e.tag == tag)
+                && matches!(e.kind, EntryKind::Actor | EntryKind::Prop)
+            {
+                c.templates.push(TemplateItem {
+                    tag,
+                    name: e.name.trim().to_string(),
+                    prop: e.kind == EntryKind::Prop,
+                    image: thumbnail_image(lib, th),
+                });
+            }
+        }
+        // Content without thumbnails (a library without `.3th` files) is listed by name.
+        if c.backgrounds.is_empty() {
+            for e in lib.entries_of(EntryKind::Background) {
+                c.backgrounds.push(BackgroundItem {
+                    tag: e.tag,
+                    name: short_name(&e.name),
+                    image: None,
+                });
+            }
+        }
+        if c.templates.is_empty() {
+            for e in lib.entries() {
+                if matches!(e.kind, EntryKind::Actor | EntryKind::Prop) {
+                    c.templates.push(TemplateItem {
+                        tag: e.tag,
+                        name: e.name.trim().to_string(),
+                        prop: e.kind == EntryKind::Prop,
+                        image: None,
+                    });
+                }
+            }
+        }
+        // Actors first, then props, as the Studio's two browsers.
+        c.templates.sort_by_key(|t| t.prop);
+        c
+    }
+
+    /// The background browser item showing `tag`.
+    pub fn background(&self, tag: &Tag) -> Option<&BackgroundItem> {
+        self.backgrounds.iter().find(|b| b.tag == *tag)
+    }
+
+    /// The camera views of a background, with their thumbnails (`count` views when it
+    /// has no `CATH` thumbnails).
+    pub fn cameras(&mut self, lib: &Library, bkgd: &Tag, count: usize) -> &[CameraItem] {
+        self.cameras.entry(*bkgd).or_insert_with(|| {
+            let mut v: Vec<CameraItem> = lib
+                .thumbnails()
+                .iter()
+                .filter(|th| th.parent_content == Some(*bkgd))
+                .filter_map(|th| match th.tfc {
+                    Tfc::Child { ctg, chid } if ctg == CAM => Some(CameraItem {
+                        index: chid as usize,
+                        image: thumbnail_image(lib, th),
+                    }),
+                    _ => None,
+                })
+                .filter(|c| c.index < count)
+                .collect();
+            v.sort_by_key(|c| c.index);
+            v.dedup_by_key(|c| c.index);
+            for i in 0..count {
+                if !v.iter().any(|c| c.index == i) {
+                    v.push(CameraItem {
+                        index: i,
+                        image: None,
+                    });
+                }
+            }
+            v.sort_by_key(|c| c.index);
+            v
+        })
+    }
+
+    /// The camera thumbnails already made for a background.
+    pub fn cameras_of(&self, bkgd: &Tag) -> &[CameraItem] {
+        self.cameras.get(bkgd).map_or(&[], Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(short_name("MY-Street Background"), "MY-Street");
+        assert_eq!(short_name("Space"), "Space");
+    }
+
+    /// Needs MM_CONTENT_DIR; skipped otherwise.
+    #[test]
+    fn catalog_of_the_content() {
+        let Ok(lib) = Library::from_env() else {
+            return;
+        };
+        let mut c = Catalog::new(&lib);
+        assert!(!c.backgrounds.is_empty() && !c.templates.is_empty());
+        assert!(c.backgrounds.iter().all(|b| b.image.is_some()));
+        assert!(c.templates.iter().any(|t| t.prop) && c.templates.iter().any(|t| !t.prop));
+        let b = c.backgrounds[0].tag;
+        let n = mm_edit::BackgroundInfo::from_library(&lib, b)
+            .unwrap()
+            .cameras;
+        let cams = c.cameras(&lib, &b, n);
+        assert_eq!(cams.len(), n);
+        assert!(cams.iter().enumerate().all(|(i, c)| c.index == i));
+        assert!(cams.iter().any(|c| c.image.is_some()));
+    }
+}

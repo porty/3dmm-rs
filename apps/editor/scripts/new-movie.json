@@ -1,0 +1,19 @@
+{"events": [
+  {"t": 0.3, "type": "tap", "key": "scene-add"},
+  {"t": 1.1, "type": "mark", "name": "backgrounds"},
+  {"t": 1.2, "type": "tap", "key": "bg-0"},
+  {"t": 2.0, "type": "mark", "name": "cameras"},
+  {"t": 2.1, "type": "tap", "key": "cam-0"},
+  {"t": 2.4, "type": "tap", "key": "frame-add"},
+  {"t": 2.6, "type": "tap", "key": "frame-add"},
+  {"t": 2.8, "type": "tap", "key": "frame-prev"},
+  {"t": 3.0, "type": "tap", "key": "frame-prev"},
+  {"t": 3.3, "type": "tap", "key": "tool-actor"},
+  {"t": 3.6, "type": "tap", "key": "tmpl-2"},
+  {"t": 4.4, "type": "mark", "name": "actors"},
+  {"t": 4.5, "type": "tap", "x": 700, "y": 560},
+  {"t": 4.9, "type": "tap", "key": "actions-row-1"},
+  {"t": 5.3, "type": "tap", "key": "save-as"},
+  {"t": 5.5, "type": "file-dialog", "path": "target/mmeditor-demo.3mm"},
+  {"t": 6.4, "type": "mark", "name": "end"}
+]}

@@ -1,0 +1,28 @@
+[package]
+name = "movie-editor"
+description = "mmeditor: a GUI editor for 3D Movie Maker movies (.3mm): scenes, backgrounds, cameras, actors and props, saved as 3D Movie Maker 1.0 saves"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "mmeditor"
+path = "src/main.rs"
+
+[dependencies]
+mm-gui = { path = "../../crates/mm-gui" }
+mm-core = { path = "../../crates/mm-core" }
+mm-math = { path = "../../crates/mm-math" }
+mm-image = { path = "../../crates/mm-image" }
+mm-content = { path = "../../crates/mm-content" }
+mm-render = { path = "../../crates/mm-render" }
+mm-movie = { path = "../../crates/mm-movie" }
+mm-edit = { path = "../../crates/mm-edit", features = ["render"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+mm-web = { path = "../../crates/mm-web" }
+
+[lints]
+workspace = true

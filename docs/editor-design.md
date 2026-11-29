@@ -1,9 +1,9 @@
 # Movie editor design (phase 3)
 
 Status: design. M0 (encoders and fixed point), M1 (`mm-edit`: `MovieDoc`, retail-order
-saving, semantic diff), M2 (commands and undo, scene operations, thumbnails, `mmedit`) and
-M3 (actor editing) are done (§11; see [edit.md](edit.md)); the rest is not implemented
-yet.
+saving, semantic diff), M2 (commands and undo, scene operations, thumbnails, `mmedit`),
+M3 (actor editing) and M7a (the editor app, with part of M7b's actor tools) are done
+(§11; see [edit.md](edit.md)); the rest is not implemented yet.
 
 Phase 3 is a minimal movie editor whose saved `.3mm` files open, play and keep editing in the
 retail 3D Movie Maker 1.0. The **hard rule**, the same one the 3DMMForever fork keeps
@@ -200,7 +200,7 @@ mm-chunky (ChunkyDoc) ── mm-movie (decode + NEW encode, Player, NEW actor_ed
                                │
                           mm-edit (NEW): MovieDoc, commands/undo, save, validation
                                │
-                    apps/movie-editor (Rune via mm-gui), apps/mmedit (CLI, scripted)
+                    apps/editor (mmeditor: Rune via mm-gui), apps/edit (mmedit: CLI, scripted)
 ```
 
 - **`mm-movie` gains encoders** (`file::encode`) for every structure it decodes: `MFP`, `SCENH`,
@@ -430,7 +430,7 @@ Against the original engine:
   Record the movie, retail version, Wine version and screenshots in
   `docs/editor-validation.md`. Milestone M9 runs this on every fixture.
 
-## 9. UI plan (Rune, `apps/movie-editor`)
+## 9. UI plan (Rune, `apps/editor`)
 
 ```
 ┌ toolbar: New Open Save SaveAs │ Undo Redo │ ▶ Play-from-frame ■ │ tool modes ────────┐
@@ -504,8 +504,8 @@ Each one is sized for one agent, testable on its own, and merged with its tests 
 | M4 | Path recording: `FBeginRecord`/`FRecordMove`/`FEndRecord` (replace mode), the click-point driver, `FMoveRoute` | A recorded actor walks in our Player and in the original engine with matching captures. |
 | M5 | Sounds: scene `SSE`, actor `AEVSND` incl. motion-matched, WAV import (resample → PCM `WAVE`), `MSND` chids, sound GC | Imported sounds play in our Player; a fixture plays in the original engine. |
 | M6 | Text boxes: `TboxDoc`, rich-text editing model, `RTXT` encoder, styles, lifetime, story/credits | Edited boxes reopen with the same layout and scroll timing (`Player` text states). |
-| M7a | Editor app shell: layout, open/save, scene strip with thumbnails, background/camera browsers, stage, timeline scrub, play-from-frame | Headless `--snap` screenshots; scripted UI run (Rune `--script`) creates and saves a scene. |
-| M7b | Actor tools in the UI: browsers, placement via ray/ZBMP, pick buffer, record, rotate/size/costume/action, timeline lanes | A scripted UI session produces the same document as the equivalent `mmedit` script. |
+| M7a ✓ | Editor app shell: layout, open/save, scene strip with thumbnails, background/camera browsers, stage, timeline scrub, play-from-frame | Headless `--snap` screenshots; scripted UI run (Rune `--script`) creates and saves a scene. **Done 2026-11-30**: `apps/editor` (`mmeditor`): New/Open/Save/Save As (atomic), named undo/redo, unsaved-changes prompt, scene strip (stored or redrawn thumbnails; add, duplicate, delete, move), background and camera browsers from the `.3th` pictures, the stage drawn from the saved form, play/step/scrub, + Frame, transition. Play has no sound yet. `tests/headless.rs` runs `scripts/new-movie.json` headless and checks the saved movie. See [edit.md](edit.md#the-editor-app-mmeditor). |
+| M7b (part) | Actor tools in the UI: browsers, placement via ray/ZBMP, pick buffer, record, rotate/size/costume/action, timeline lanes | A scripted UI session produces the same document as the equivalent `mmedit` script. **Partly done 2026-11-30**: actor and prop browser, placement by a click (`Camera::ray` to the floor, the `ZBMP` surface where scenery is in front), picking by the posed triangles (no ID buffer needed), action, custom costumes, rotate, size, normalize, freeze, exit, delete, actor lanes. The UI's session equals the same `mm-edit` commands byte for byte (`apps/editor` tests). Waiting for M4: recording, moving the path, drag tools. |
 | M7c | Text and sound UI: in-place text editing, style panel, sound browser, import, volume/loop/queue | As M7b. |
 | M8 | Web build of the editor: download save, OPFS autosave, WAV pick | A Playwright run creates, saves, reloads and plays a movie in Chromium. |
 | M9 | Retail validation campaign (Wine checklist on every fixture) + `docs/editor-validation.md` | Every fixture passes the checklist; failures become issues and goldens. |

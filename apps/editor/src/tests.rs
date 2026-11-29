@@ -1,0 +1,230 @@
+//! The editor's actions without the GUI: they need `MM_CONTENT_DIR` and are skipped
+//! without it.
+
+use super::*;
+use mm_edit::{Editor, MovieDoc};
+use mm_movie::{Movie, Player, PlayerOptions};
+
+fn studio() -> Option<Studio> {
+    let lib = Library::from_env().ok()?;
+    let mut s = Studio::new(Some(lib), String::new());
+    s.present();
+    Some(s)
+}
+
+/// Every picture of a saved movie plays without warnings; returns how many there are.
+fn plays_clean(lib: &Library, bytes: Vec<u8>) -> usize {
+    let movie = std::sync::Arc::new(Movie::load_bytes(lib, bytes).unwrap());
+    assert!(movie.warnings.is_empty(), "{:?}", movie.warnings);
+    let mut p = Player::new(movie, PlayerOptions::default());
+    let n = p.by_ref().count();
+    assert!(p.warnings().is_empty(), "{:?}", p.warnings());
+    n
+}
+
+#[test]
+fn args() {
+    let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+    let a = parse_args(&v("m.3mm --seek 2:5 --content /c"));
+    assert_eq!(a.movie, Some(PathBuf::from("m.3mm")));
+    assert_eq!(a.seek, Some((2, 5)));
+    assert_eq!(a.content, Some(PathBuf::from("/c")));
+    assert!(a.errors.is_empty());
+    assert_eq!(parse_args(&v("--seek x --bogus")).errors.len(), 2);
+    assert_eq!(degrees(90.0), 16384);
+    assert_eq!(degrees(-45.0), 57344);
+    assert_eq!(fixed(1.25), 81920);
+}
+
+#[test]
+fn unsaved_changes_are_asked_about() {
+    let Some(mut s) = studio() else { return };
+    assert!(s.guard(Pending::New), "a new movie has nothing to lose");
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    assert!(s.modified());
+    assert!(!s.guard(Pending::New));
+    assert_eq!(s.prompt, Some(Pending::New));
+    s.finish_pending();
+    assert_eq!(s.scene_count(), 0, "Don't Save started a new movie");
+    s.add_scene(bg, 0);
+    assert!(!s.close_requested());
+    s.finish_pending();
+    assert!(s.quit);
+}
+
+/// The M7a/M7b session: a new movie, a scene, an actor placed by a click on the floor,
+/// its action changed, saved; the file plays cleanly and is the document the same
+/// `mm-edit` commands make.
+#[test]
+fn make_a_movie() {
+    let Some(mut s) = studio() else { return };
+    let lib = s.lib.unwrap();
+    let bg = s.catalog.backgrounds[0].tag;
+    let ncam = s.camera_count(&bg);
+    assert!(ncam > 1);
+    s.add_scene(bg, 1);
+    assert_eq!((s.scene_count(), s.cursor().scene), (1, Some(0)));
+    s.extend_scene();
+    s.extend_scene();
+    assert_eq!(s.frames(), Some((1, 3)));
+    assert_eq!(s.cursor().frame, 3);
+    s.set_frame(1);
+    assert!(s.present());
+    assert_eq!(s.shown.as_ref().map(|f| f.state.camera), Some(1));
+
+    // Place the first actor by clicking the floor below the stage's centre.
+    let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
+    s.choose_template(actor);
+    s.click_stage(272.0, 250.0);
+    let arid = s.selected.expect("placed and selected");
+    assert!(
+        matches!(s.last_place, Some(Place::At { .. })),
+        "{:?}",
+        s.last_place
+    );
+    assert_eq!(s.tool, Tool::Select);
+    s.present();
+    assert_eq!(s.shown.as_ref().unwrap().state.actors.len(), 1);
+
+    // Clicking it selects it; clicking the sky does not.
+    s.selected = None;
+    let (cam, _) = s.shown_camera().unwrap();
+    let r = stage::bounds(&s.shown.as_ref().unwrap().state, arid, &cam).unwrap();
+    // The chest: a third of the way down the actor.
+    s.click_stage((r[0] + r[2]) / 2.0, r[1] * 0.67 + r[3] * 0.33);
+    assert_eq!(s.selected, Some(arid));
+    s.click_stage(2.0, 2.0);
+    assert_eq!(s.selected, None);
+    s.selected = Some(arid);
+
+    // Action 1, then undo and redo it.
+    s.set_action(1);
+    assert_eq!(s.project.editor.undo_label(), Some("Action"));
+    s.present();
+    assert_eq!(s.selected_frame().unwrap().action, 1);
+    s.undo();
+    s.present();
+    assert_eq!(s.selected_frame().unwrap().action, 0);
+    assert_eq!(s.project.editor.redo_label(), Some("Action"));
+    s.redo();
+    s.present();
+    assert_eq!(s.selected_frame().unwrap().action, 1);
+
+    // Turn, size and freeze go through too.
+    s.rotate(0.0, 45.0);
+    s.resize(1.25);
+    assert_eq!(s.project.editor.undo_label(), Some("Size"));
+    s.undo();
+    s.undo();
+    assert_eq!(s.project.editor.undo_label(), Some("Action"));
+
+    // The scene's thumbnail was redrawn.
+    while s.refresh_thumbs() {}
+    assert!(s.thumbs[0].0.is_some());
+
+    let dir = std::env::temp_dir().join(format!("mmeditor-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("made.3mm");
+    assert!(s.save_to(path.clone()), "{}", s.status);
+    assert!(!s.modified());
+    let saved = std::fs::read(&path).unwrap();
+    let doc = MovieDoc::open(saved.clone()).unwrap();
+    assert_eq!(doc.scene_count(), 1);
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    assert_eq!(plays_clean(lib, saved.clone()), 3);
+
+    // The same edits through mm-edit directly give the same file.
+    let env = ActorEnv::new(lib).unwrap();
+    let mut ed = Editor::new(MovieDoc::new("").unwrap());
+    let background = BackgroundInfo::from_library(lib, bg).unwrap();
+    ed.run(&mut SceneCommand::Add {
+        at: 0,
+        background,
+        camera: 1,
+    })
+    .unwrap();
+    ed.run(&mut SceneCommand::Extend { scene: 0, frame: 2 })
+        .unwrap();
+    ed.run(&mut SceneCommand::Extend { scene: 0, frame: 3 })
+        .unwrap();
+    let mut add = ActorCommand::new(
+        &env,
+        0,
+        1,
+        ActorOp::Add {
+            template: actor,
+            place: s.last_place.unwrap(),
+        },
+    );
+    ed.run(&mut add).unwrap();
+    assert_eq!(add.arid, Some(arid));
+    ed.run(&mut ActorCommand::new(
+        &env,
+        0,
+        1,
+        ActorOp::Action {
+            arid,
+            anid: 1,
+            cel: 0,
+            freeze: false,
+        },
+    ))
+    .unwrap();
+    let mut q = Project::new_movie().unwrap();
+    q.editor = ed;
+    assert_eq!(
+        q.save_bytes(Some(lib)).unwrap(),
+        (saved.clone(), Vec::new())
+    );
+
+    // Reopened, it shows the actor again.
+    let mut s2 = studio().unwrap();
+    s2.open_bytes("made.3mm".into(), Some(path), saved);
+    s2.present();
+    assert_eq!(s2.shown.as_ref().unwrap().state.actors.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scene_operations_and_playback() {
+    let Some(mut s) = studio() else { return };
+    let (a, b) = (s.catalog.backgrounds[0].tag, s.catalog.backgrounds[1].tag);
+    s.add_scene(a, 0);
+    s.add_scene(b, 0);
+    assert_eq!(s.cursor().scene, Some(1));
+    s.duplicate_scene();
+    assert_eq!(s.scene_count(), 3);
+    s.move_scene(-1);
+    assert_eq!(s.cursor().scene, Some(1));
+    s.delete_scene();
+    assert_eq!(s.scene_count(), 2);
+    s.set_camera(1);
+    s.present();
+    assert_eq!(s.shown.as_ref().unwrap().state.camera, 1);
+    s.undo();
+    s.present();
+    assert_eq!(s.shown.as_ref().unwrap().state.camera, 0);
+    s.cycle_transition();
+    assert_eq!(s.project.editor.undo_label(), Some("Transition"));
+    s.replace_background(a);
+    assert_eq!(s.scene_background(), Some(a));
+
+    // Play from the first scene to the end of the movie.
+    s.goto_scene(0);
+    s.extend_scene();
+    s.set_frame(1);
+    s.present();
+    s.toggle_play();
+    let mut t = 0.0;
+    let mut seen = Vec::new();
+    while s.playing && t < 60.0 {
+        if s.play_tick(t) {
+            seen.push((s.cursor().scene, s.cursor().frame));
+        }
+        t += 0.05;
+    }
+    assert!(!s.playing);
+    assert_eq!(seen.first(), Some(&(Some(0), 2)));
+    assert_eq!(seen.last().map(|c| c.0), Some(Some(1)));
+}

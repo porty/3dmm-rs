@@ -2180,6 +2180,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "movie-editor"
+version = "0.1.0"
+dependencies = [
+ "mm-content",
+ "mm-core",
+ "mm-edit",
+ "mm-gui",
+ "mm-image",
+ "mm-math",
+ "mm-movie",
+ "mm-render",
+ "mm-web",
+]
+
+[[package]]
 name = "movie-player"
 version = "0.1.0"
 dependencies = [
