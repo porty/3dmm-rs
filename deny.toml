@@ -1,0 +1,51 @@
+# cargo-deny: `cargo deny check` (CI job "deny"). https://embarkstudios.github.io/cargo-deny/
+#
+# Our own code is MIT. Dependencies may use permissive licenses that allow shipping MIT
+# binaries without further conditions beyond attribution; MPL-2.0 (file-level copyleft,
+# used by Rune's audio/spelling dependencies, unmodified from crates.io) is allowed too.
+# Nothing GPL/LGPL-only (r-efi is "MIT OR Apache-2.0 OR LGPL-2.1-or-later"; we take MIT).
+
+[graph]
+all-features = false
+
+[advisories]
+# Unmaintained crates are reported but not fatal: most come in through Rune.
+unmaintained = "workspace"
+yanked = "deny"
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "0BSD",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "CC0-1.0",
+    "MPL-2.0",
+]
+confidence-threshold = 0.9
+
+[licenses.private]
+# Workspace crates (all MIT, see Cargo.toml) need no entry; the standalone fuzz crates
+# are not part of this graph.
+ignore = false
+
+[bans]
+# Rune and wgpu pull in several versions of windows-sys, hashbrown, etc.
+multiple-versions = "warn"
+# Workspace crates depend on each other by path only (nothing is published to crates.io).
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+# Rune, pinned by rev in crates/mm-gui/Cargo.toml and the root [patch.crates-io]
+# (see docs/rune.md). Rune itself is MIT.
+allow-git = ["https://github.com/anomalyco/rune"]
