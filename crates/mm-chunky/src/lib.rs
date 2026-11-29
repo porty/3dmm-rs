@@ -26,7 +26,7 @@ pub mod warning;
 pub mod writer;
 
 pub use codec::Format;
-pub use doc::{ChunkyDoc, DocChunk};
+pub use doc::{ChunkyDoc, DocChunk, save_atomic};
 pub use file::{Chunk, ChunkFlags, ChunkId, ChunkyFile, Header, IndexFormat, Kid, ParseLimits};
 pub use warning::Warning;
 pub use writer::{ChunkData, ChunkyWriter};

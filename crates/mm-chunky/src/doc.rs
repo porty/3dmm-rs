@@ -770,8 +770,10 @@ impl ChunkyDoc {
 }
 
 /// Write `bytes` to `path` through a uniquely named temporary file in the same directory
-/// (created exclusively), synced, then renamed over `path`.
-fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+/// (created exclusively, so an existing file or symlink there is never written through,
+/// and concurrent writers never share one), synced, then renamed over `path`. A failure
+/// leaves `path` as it was and removes the temporary file.
+pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);

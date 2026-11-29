@@ -928,21 +928,11 @@ pub fn split_words(line: &str) -> std::result::Result<Vec<String>, String> {
     Ok(out)
 }
 
-/// Write a file through a temporary file in the same directory.
+/// Write a file atomically ([`mm_chunky::save_atomic`]): through a uniquely named
+/// temporary file in the same directory, created exclusively (never through an existing
+/// file or symlink), synced, then renamed over `path`.
 pub fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| Fail(format!("{}: not a file name", path.display())))?;
-    let tmp = dir.join(format!(".{}.mmedit-tmp", name.to_string_lossy()));
-    std::fs::write(&tmp, bytes).map_err(|e| io_fail(e, &tmp))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io_fail(e, path)
-    })
+    mm_chunky::save_atomic(path, bytes).map_err(|e| Fail(format!("{}: {e}", path.display())))
 }
 
 fn transition_name(t: Transition) -> String {
@@ -1133,6 +1123,42 @@ mod tests {
         MovieDoc::open(bytes).unwrap();
         let e = s.save_bytes(&SaveOptions::default()).unwrap_err();
         assert!(e.0.contains("saved scene 0 doesn't read back"), "{e}");
+    }
+
+    #[test]
+    fn writes_are_atomic_and_never_follow_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("m.3mm");
+        // the temporary name of old versions, planted as a link to another file
+        #[cfg(unix)]
+        {
+            let victim = dir.path().join("victim");
+            std::fs::write(&victim, b"keep").unwrap();
+            std::os::unix::fs::symlink(&victim, dir.path().join(".m.3mm.mmedit-tmp")).unwrap();
+            write_file(&out, b"one").unwrap();
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+            assert_eq!(std::fs::read(&out).unwrap(), b"one");
+            std::fs::remove_file(dir.path().join(".m.3mm.mmedit-tmp")).unwrap();
+            std::fs::remove_file(&victim).unwrap();
+        }
+        // concurrent writers each get their own temporary file
+        let bodies: Vec<Vec<u8>> = (0..8u8).map(|i| vec![i; 4096]).collect();
+        std::thread::scope(|sc| {
+            for b in &bodies {
+                let out = &out;
+                sc.spawn(move || {
+                    for _ in 0..20 {
+                        write_file(out, b).unwrap();
+                    }
+                });
+            }
+        });
+        assert!(bodies.contains(&std::fs::read(&out).unwrap()));
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["m.3mm"], "temporary files left");
     }
 
     #[test]
