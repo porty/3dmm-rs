@@ -148,7 +148,7 @@ jobs:
       - name: Test libraries (wasm32-wasip1)
         run: | # $LIBS is a word list
           # shellcheck disable=SC2086
-          cargo test --locked --target wasm32-wasip1 $LIBS -p mm-audio
+          cargo test --locked --target wasm32-wasip1 $LIBS -p mm-audio --features mm-content/zip
 
   deny:
     name: cargo deny

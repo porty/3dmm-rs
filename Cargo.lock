@@ -2001,7 +2001,9 @@ dependencies = [
 name = "mm-content"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "flate2",
+ "miniz_oxide 0.9.1",
  "mm-chunky",
  "mm-core",
  "mm-model",
