@@ -7,7 +7,6 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.100"
-repository = "https://example.invalid/3dmm-rs"
 
 [workspace.lints.rust]
 unsafe_code = "deny"
