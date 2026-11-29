@@ -1,0 +1,17 @@
+[package]
+name = "mm-web"
+description = "The GUI apps' browser front: loading the content library (bundled download, zip, folder) and sample movies into memory, with progress and caching"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mm-content = { path = "../mm-content", features = ["zip"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+mm-gui = { path = "../mm-gui" }
+
+[lints]
+workspace = true

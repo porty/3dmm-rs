@@ -1,0 +1,413 @@
+//! [`Content`]: the library and movie list of a browser tab, and the downloads behind them.
+
+use std::sync::Arc;
+
+use mm_content::Library;
+use mm_content::archive::ZipFiles;
+use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
+use mm_gui::web::{self, Progress};
+use mm_gui::widgets::{button, caption, heading};
+use mm_gui::{El, Theme, col, row};
+
+use crate::{Manifest, mb, split_movies, wanted};
+
+/// Where the site's data sets are: `globalThis.MM_DATA_URL` (the page can set it), else
+/// `../data/` beside the app's folder.
+pub fn data_url(rel: &str) -> String {
+    let mut base = web::global_string("MM_DATA_URL").unwrap_or_else(|| "../data/".into());
+    if !base.ends_with('/') {
+        base.push('/');
+    }
+    web::resolve_url(&format!("{base}{rel}"))
+}
+
+async fn manifest(set: &str) -> Result<Manifest, String> {
+    let url = data_url(&format!("{set}/files.tsv"));
+    let f = web::fetch(&url, None, |_, _| {}).await?;
+    Manifest::parse(&String::from_utf8_lossy(&f.bytes)).map_err(|e| format!("{url}: {e}"))
+}
+
+fn cache_name(set: &str, m: &Manifest) -> String {
+    format!("3dmm-{set}-{}", m.version)
+}
+
+/// Download a file of the site's data (`url` from [`data_url`]), through Cache Storage
+/// `cache` if given, and hand the bytes to `on` on the UI thread. `S` is the app type.
+pub fn fetch_data<S: 'static>(
+    url: String,
+    cache: Option<String>,
+    on: impl FnOnce(&mut S, Result<Vec<u8>, String>) + 'static,
+) {
+    web::spawn::<S, _, _>(async move {
+        let r = web::fetch(&url, cache.as_deref(), |_, _| {})
+            .await
+            .map(|f| f.bytes);
+        move |s: &mut S| on(s, r)
+    });
+}
+
+/// Download the site's General MIDI SoundFont (`data/soundfont/`, cached) and hand its
+/// name and bytes to `on`; `progress` follows the download.
+pub fn fetch_soundfont<S: 'static>(
+    progress: Progress,
+    on: impl FnOnce(&mut S, Result<(String, Vec<u8>), String>) + 'static,
+) {
+    web::spawn::<S, _, _>(async move {
+        let r = async {
+            let m = manifest("soundfont").await?;
+            let f = m
+                .files
+                .first()
+                .ok_or("data/soundfont/files.tsv lists no file")?;
+            let cache = cache_name("soundfont", &m);
+            web::prune_caches("3dmm-soundfont-", &cache).await;
+            let url = data_url(&format!("soundfont/{}", f.name));
+            let total = f.size as f64;
+            let got = web::fetch(&url, Some(&cache), move |l, _| progress.set(l, total)).await?;
+            Ok((f.name.clone(), got.bytes))
+        }
+        .await;
+        move |s: &mut S| on(s, r)
+    });
+}
+
+/// Where a listed movie's bytes are.
+#[derive(Clone, Debug)]
+pub enum MovieSrc {
+    /// A sample on the site: downloaded (and cached) when opened.
+    Url { url: String, cache: Option<String> },
+    /// Found in a picked zip or folder.
+    Bytes(Arc<Vec<u8>>),
+}
+
+/// A movie for the app's list.
+#[derive(Clone, Debug)]
+pub struct MovieItem {
+    pub name: String,
+    pub folder: String,
+    pub src: MovieSrc,
+}
+
+struct Busy {
+    what: String,
+    progress: Progress,
+    /// Counting files instead of bytes.
+    files: bool,
+}
+
+/// Accessor from the app's state to its [`Content`].
+pub type Get<S> = fn(&mut S) -> &mut Content;
+
+/// The content library of a browser tab and the movies known to it.
+#[derive(Default)]
+pub struct Content {
+    /// The library, once loaded.
+    pub lib: Option<Arc<Library>>,
+    /// Where it came from, for the status line.
+    pub source: String,
+    /// Movies found in the picked zip or folder, then the site's samples.
+    pub movies: Vec<MovieItem>,
+    /// Bumped whenever `lib` or `movies` change: the app compares it to refresh.
+    pub generation: u64,
+    /// The last load's error.
+    pub error: String,
+    found: Vec<MovieItem>,
+    samples: Vec<MovieItem>,
+    busy: Option<Busy>,
+    /// The original content is in Cache Storage.
+    cached: bool,
+}
+
+/// What a load produced.
+struct Loaded {
+    lib: Library,
+    movies: Vec<crate::FoundMovie>,
+    source: String,
+}
+
+impl Content {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Whether a download or unpacking is running (keep ticking to show its progress).
+    pub fn busy(&self) -> bool {
+        self.busy.is_some()
+    }
+
+    /// One line about the content: what is loading, the error, or what is loaded.
+    pub fn status(&self) -> String {
+        if let Some(b) = &self.busy {
+            let (done, total) = b.progress.get();
+            return match (b.files, total > 0.0) {
+                (true, true) => format!("{}: {done:.0} of {total:.0} files", b.what),
+                (false, true) => format!(
+                    "{}: {} of {} ({:.0} %)",
+                    b.what,
+                    mb(done),
+                    mb(total),
+                    100.0 * done / total
+                ),
+                (false, false) if done > 0.0 => format!("{}: {}", b.what, mb(done)),
+                _ => format!("{}…", b.what),
+            };
+        }
+        if !self.error.is_empty() {
+            return self.error.clone();
+        }
+        match &self.lib {
+            Some(_) => format!("Content: {}", self.source),
+            None => "No content loaded yet".into(),
+        }
+    }
+
+    /// Start up: list the site's sample movies, and load the original content right away
+    /// when it is already cached or the page asks for it (`?content=original`).
+    pub fn start<S: 'static>(&mut self, get: Get<S>) {
+        web::spawn::<S, _, _>(async move {
+            let samples = async {
+                let m = manifest("samples").await?;
+                let cache = cache_name("samples", &m);
+                web::prune_caches("3dmm-samples-", &cache).await;
+                Ok::<_, String>(
+                    m.files
+                        .iter()
+                        .filter(|f| crate::is_movie(&f.name))
+                        .map(|f| MovieItem {
+                            name: f.name.rsplit_once('.').map_or(&*f.name, |(n, _)| n).into(),
+                            folder: "samples".into(),
+                            src: MovieSrc::Url {
+                                url: data_url(&format!("samples/{}", f.name)),
+                                cache: Some(cache.clone()),
+                            },
+                        })
+                        .collect::<Vec<_>>(),
+                )
+            }
+            .await;
+            let cached = async {
+                let m = manifest("content").await.ok()?;
+                let cache = cache_name("content", &m);
+                for f in &m.files {
+                    if !web::is_cached(&data_url(&format!("content/{}", f.name)), &cache).await {
+                        return Some(false);
+                    }
+                }
+                Some(!m.files.is_empty())
+            }
+            .await
+            .unwrap_or(false);
+            let asked = web::query("content").is_some_and(|v| v == "original");
+            move |s: &mut S| {
+                let c = get(s);
+                c.cached = cached;
+                match samples {
+                    Ok(v) => c.samples = v,
+                    Err(e) => c.error = format!("Sample movies: {e}"),
+                }
+                c.relist();
+                if cached || asked {
+                    c.load_original(get);
+                }
+            }
+        });
+    }
+
+    fn relist(&mut self) {
+        self.movies = self.found.iter().chain(&self.samples).cloned().collect();
+        self.generation += 1;
+    }
+
+    fn begin(&mut self, what: &str, files: bool) -> Option<Progress> {
+        if self.busy.is_some() {
+            return None;
+        }
+        let progress = Progress::new();
+        self.busy = Some(Busy {
+            what: what.into(),
+            progress: progress.clone(),
+            files,
+        });
+        self.error.clear();
+        Some(progress)
+    }
+
+    fn finish(&mut self, r: Result<Option<Loaded>, String>) {
+        self.busy = None;
+        match r {
+            Ok(Some(l)) => {
+                self.lib = Some(Arc::new(l.lib));
+                self.source = l.source;
+                self.found = l
+                    .movies
+                    .into_iter()
+                    .map(|m| MovieItem {
+                        name: m.name,
+                        folder: m.folder,
+                        src: MovieSrc::Bytes(Arc::new(m.bytes)),
+                    })
+                    .collect();
+                self.relist();
+            }
+            Ok(None) => {}
+            Err(e) => self.error = e,
+        }
+    }
+
+    /// Download the original content the site bundles (cached after the first time).
+    pub fn load_original<S: 'static>(&mut self, get: Get<S>) {
+        let what = if self.cached {
+            "Loading the original content (cached)"
+        } else {
+            "Downloading the original content"
+        };
+        let Some(progress) = self.begin(what, false) else {
+            return;
+        };
+        web::spawn::<S, _, _>(async move {
+            let r = async {
+                let m = manifest("content").await?;
+                let cache = cache_name("content", &m);
+                web::prune_caches("3dmm-content-", &cache).await;
+                let total = m.total() as f64;
+                let mut done = 0.0;
+                let mut files = Vec::with_capacity(m.files.len());
+                let mut from_cache = true;
+                for f in &m.files {
+                    let p = progress.clone();
+                    let base = done;
+                    let url = data_url(&format!("content/{}", f.name));
+                    let got =
+                        web::fetch(&url, Some(&cache), move |l, _| p.set(base + l, total)).await?;
+                    from_cache &= got.cached;
+                    done += got.bytes.len() as f64;
+                    progress.set(done, total);
+                    files.push((f.name.clone(), got.bytes));
+                }
+                let lib = Library::from_files(files).map_err(|e| e.to_string())?;
+                let source = format!(
+                    "the original 3D Movie Maker content ({}{})",
+                    mb(done),
+                    if from_cache {
+                        ", from the browser's cache"
+                    } else {
+                        ""
+                    }
+                );
+                Ok::<_, String>(Some(Loaded {
+                    lib,
+                    movies: Vec::new(),
+                    source,
+                }))
+            }
+            .await;
+            move |s: &mut S| {
+                let c = get(s);
+                c.cached = r.is_ok();
+                c.finish(r.map_err(|e| format!("Original content: {e}")));
+            }
+        });
+    }
+
+    /// Load a zip of a content folder (movies in it are listed too).
+    pub fn open_zip<S: 'static>(&mut self, get: Get<S>, r: OpenedResult) {
+        let f = match r {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => {
+                self.error = format!("Zip: {e}");
+                return;
+            }
+        };
+        let Some(progress) = self.begin(&format!("Unpacking {}", f.name), false) else {
+            return;
+        };
+        web::spawn::<S, _, _>(async move {
+            let r = async {
+                let mut zip = ZipFiles::new(f.bytes, wanted).map_err(|e| e.to_string())?;
+                let total = zip.total_bytes() as f64;
+                let mut done = 0.0;
+                let mut files = Vec::with_capacity(zip.len());
+                while let Some(file) = zip.next_file() {
+                    let file = file.map_err(|e| e.to_string())?;
+                    done += file.1.len() as f64;
+                    progress.set(done, total);
+                    files.push(file);
+                    // One file a step: the page keeps drawing between them.
+                    web::yield_now().await;
+                }
+                loaded(files, format!("{} ({})", f.name, mb(done)))
+            }
+            .await;
+            move |s: &mut S| get(s).finish(r.map_err(|e| format!("{}: {e}", f.name)))
+        });
+    }
+
+    /// Let the user choose a content folder (an installed `3D Movie Maker` folder, or
+    /// `content-files`); movies in it are listed too.
+    pub fn open_folder<S: 'static>(&mut self, get: Get<S>) {
+        let Some(progress) = self.begin("Reading the folder", true) else {
+            return;
+        };
+        web::spawn::<S, _, _>(async move {
+            let r = async {
+                let p = progress.clone();
+                let Some(files) = web::pick_folder(wanted, move |d, t| p.set(d, t)).await? else {
+                    return Ok(None);
+                };
+                let top = files
+                    .first()
+                    .and_then(|(p, _)| p.split(['/', '\\']).next())
+                    .unwrap_or("folder")
+                    .to_string();
+                let size: usize = files.iter().map(|f| f.1.len()).sum();
+                loaded(files, format!("folder {top} ({})", mb(size as f64)))
+            }
+            .await;
+            move |s: &mut S| get(s).finish(r.map_err(|e| format!("Folder: {e}")))
+        });
+    }
+
+    /// The content panel: status and the three ways to load content.
+    pub fn view<S: 'static>(&self, theme: &Theme, get: Get<S>) -> El {
+        let buttons = row()
+            .w_full()
+            .gap(6.0)
+            .child(button(
+                theme,
+                "content-original",
+                "Load original",
+                move |s: &mut S| get(s).load_original(get),
+            ))
+            .child(open_file_button(
+                theme,
+                "content-zip",
+                "Zip…",
+                FileRequest::new("Open a .zip of 3D Movie Maker's content")
+                    .filter("Zip archives", &["zip"]),
+                move |s: &mut S, r| get(s).open_zip(get, r),
+            ))
+            .child(button(
+                theme,
+                "content-folder",
+                "Folder…",
+                move |s: &mut S| get(s).open_folder(get),
+            ));
+        col()
+            .w_full()
+            .gap(6.0)
+            .child(heading(theme, "Content"))
+            .child(buttons)
+            .child(caption(theme, self.status()).wrap())
+    }
+}
+
+fn loaded(files: Vec<(String, Vec<u8>)>, source: String) -> Result<Option<Loaded>, String> {
+    let (content, movies) = split_movies(files);
+    let lib = Library::from_files(content).map_err(|e| e.to_string())?;
+    Ok(Some(Loaded {
+        lib,
+        movies,
+        source,
+    }))
+}

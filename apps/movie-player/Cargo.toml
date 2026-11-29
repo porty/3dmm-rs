@@ -14,5 +14,9 @@ mm-content = { path = "../../crates/mm-content" }
 mm-movie = { path = "../../crates/mm-movie" }
 mm-audio = { path = "../../crates/mm-audio", features = ["cpal"] }
 
+# The browser front: content and sample movies in memory (wasm32 only).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+mm-web = { path = "../../crates/mm-web" }
+
 [lints]
 workspace = true

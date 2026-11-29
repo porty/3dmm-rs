@@ -46,6 +46,9 @@ pub struct Audio {
     last_check: f64,
     #[cfg(not(target_arch = "wasm32"))]
     font_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Without threads: the chosen SoundFont was parsed right away; `poll` reports it once.
+    #[cfg(target_arch = "wasm32")]
+    font_done: Option<Result<String, String>>,
 }
 
 /// Rate of the capture output.
@@ -86,6 +89,8 @@ impl Audio {
             last_check: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             font_rx: None,
+            #[cfg(target_arch = "wasm32")]
+            font_done: None,
         })
     }
 
@@ -170,9 +175,11 @@ impl Audio {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            if let Err(e) = parse() {
-                self.notice = e;
+            let r = parse();
+            if let Err(e) = &r {
+                self.notice = e.clone();
             }
+            self.font_done = Some(r);
         }
     }
 
@@ -190,7 +197,7 @@ impl Audio {
         }
         #[cfg(target_arch = "wasm32")]
         {
-            None
+            self.font_done.take()
         }
     }
 
@@ -222,7 +229,10 @@ impl Audio {
                         "sound: {}; reconnecting",
                         d.error().unwrap_or_else(|| "the device went away".into())
                     ));
-                } else if clock - self.last_check >= Self::DEVICE_CHECK_S {
+                } else if clock - self.last_check >= Self::DEVICE_CHECK_S
+                    && !cfg!(target_arch = "wasm32")
+                {
+                    // (A browser has one output, the page's; nothing to follow.)
                     self.last_check = clock;
                     if d.default_changed() {
                         lost = Some("sound: the default output changed; switching".into());

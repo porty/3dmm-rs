@@ -6,7 +6,11 @@
 //! pitch included).
 //!
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`; movies from the Open button, the
-//! command line, or a list of the `*.3mm` files under `MM_MOVIES_DIR`.
+//! command line, or a list of the `*.3mm` files under `MM_MOVIES_DIR`. In a browser
+//! (`mm-web`) the content is the site's bundled original content, a zip or a picked folder;
+//! the list holds the site's sample movies and those found in the zip or folder. The page's
+//! query string can ask for a movie: `?movie=VENUS31&play` (loads the original content
+//! first if nothing is loaded). Sound starts with the first click or key press.
 //!
 //! Keys: Space play/pause, Left/Right previous/next frame, Home rewind, PageUp/PageDown
 //! previous/next scene, S smooth, T text boxes, M mute, 1/2/3/4 speed ½×/1×/2×/4×. Click
@@ -45,10 +49,28 @@ use session::{Pausing, Session, Shown};
 
 const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 
+/// Where a listed movie is.
+enum MovieSrc {
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    Path(PathBuf),
+    #[cfg(target_arch = "wasm32")]
+    Web(mm_web::MovieSrc),
+}
+
 struct MovieEntry {
     name: String,
     folder: String,
-    path: PathBuf,
+    src: MovieSrc,
+}
+
+impl MovieEntry {
+    fn path(&self) -> Option<&std::path::Path> {
+        match &self.src {
+            MovieSrc::Path(p) => Some(p),
+            #[cfg(target_arch = "wasm32")]
+            MovieSrc::Web(_) => None,
+        }
+    }
 }
 
 /// Largest movie file opened (3DMM's own are well under 10 MB).
@@ -134,6 +156,26 @@ struct Player {
     audio: Option<Audio>,
     /// Why there is no sound.
     audio_off: String,
+    #[cfg(target_arch = "wasm32")]
+    web: Web,
+}
+
+/// The browser side: content, the deferred sound start, the SoundFont download, and what
+/// the page's query string asked for.
+#[cfg(target_arch = "wasm32")]
+#[derive(Default)]
+struct Web {
+    content: mm_web::Content,
+    /// `content.generation` last taken over.
+    generation: u64,
+    /// Sound is opened at the first user gesture (browsers refuse it before); tried once.
+    audio_tried: bool,
+    /// The SoundFont download, while it runs.
+    font: Option<mm_gui::web::Progress>,
+    /// `?movie=NAME`: open it once the content is there.
+    want_movie: Option<String>,
+    /// `?play`: start playing what opens.
+    autoplay: bool,
 }
 
 fn fmt_time(ms: f64) -> String {
@@ -164,7 +206,7 @@ fn find_movies() -> Vec<MovieEntry> {
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                    path: p,
+                    src: MovieSrc::Path(p),
                 });
             }
         }
@@ -453,6 +495,11 @@ impl Player {
                 self.session = Some(s);
                 self.pos_ms = 0.0;
                 self.playing = false;
+                #[cfg(target_arch = "wasm32")]
+                {
+                    self.playing = std::mem::take(&mut self.web.autoplay);
+                    self.last_clock = None;
+                }
                 self.generation += 1;
             }
             Err(e) => self.status = e,
@@ -480,8 +527,28 @@ impl Player {
             return;
         }
         self.selected_movie = Some(i);
-        if let Some(p) = self.movies.get(i).map(|m| m.path.clone()) {
-            self.open_path(&p, false);
+        let Some(m) = self.movies.get(i) else {
+            return;
+        };
+        match &m.src {
+            MovieSrc::Path(p) => {
+                let p = p.clone();
+                self.open_path(&p, false);
+            }
+            #[cfg(target_arch = "wasm32")]
+            MovieSrc::Web(src) => {
+                let name = format!("{}.3mm", m.name);
+                match src.clone() {
+                    mm_web::MovieSrc::Bytes(b) => self.open_bytes(name, (*b).clone()),
+                    mm_web::MovieSrc::Url { url, cache } => {
+                        self.status = format!("Downloading {name}…");
+                        mm_web::fetch_data::<Player>(url, cache, move |s, r| match r {
+                            Ok(bytes) => s.open_bytes(name, bytes),
+                            Err(e) => s.status = e,
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -491,7 +558,7 @@ impl Player {
                 self.selected_movie = f
                     .path
                     .as_ref()
-                    .and_then(|p| self.movies.iter().position(|m| &m.path == p));
+                    .and_then(|p| self.movies.iter().position(|m| m.path() == Some(p)));
                 self.open_bytes(f.name, f.bytes);
             }
             Ok(None) => {}
@@ -652,6 +719,20 @@ impl Player {
 
     /// The sound's state for the status line.
     fn sound_status(&self) -> String {
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.audio.is_none() || mm_gui::web::audio_state() == "suspended" {
+                return "🔇 click anywhere to turn the sound on".into();
+            }
+            if let Some(p) = &self.web.font {
+                let (done, total) = p.get();
+                return format!(
+                    "downloading the SoundFont for the music: {} of {}",
+                    mm_web::mb(done),
+                    mm_web::mb(total)
+                );
+            }
+        }
         match &self.audio {
             None => self.audio_off.clone(),
             Some(a) if !a.notice.is_empty() => a.notice.clone(),
@@ -693,6 +774,73 @@ impl Player {
         }
     }
 
+    /// The browser's share of a tick: take over newly loaded content, open a movie the
+    /// page asked for, and start the sound after the first user gesture.
+    #[cfg(target_arch = "wasm32")]
+    fn web_tick(&mut self) -> bool {
+        let mut changed = false;
+        if self.web.content.generation != self.web.generation {
+            self.web.generation = self.web.content.generation;
+            let had = self.lib.is_some();
+            self.lib = self.web.content.lib.clone();
+            self.movies = self
+                .web
+                .content
+                .movies
+                .iter()
+                .map(|m| MovieEntry {
+                    name: m.name.clone(),
+                    folder: m.folder.clone(),
+                    src: MovieSrc::Web(m.src.clone()),
+                })
+                .collect();
+            self.selected_movie = None;
+            if self.lib.is_some() && !had && self.session.is_none() {
+                self.status = "Choose a movie (left), or Open… one of your own".into();
+            }
+            changed = true;
+        }
+        if self.lib.is_some()
+            && let Some(want) = self.web.want_movie.take()
+        {
+            match self
+                .movies
+                .iter()
+                .position(|m| m.name.eq_ignore_ascii_case(&want))
+            {
+                Some(i) => self.select_movie(i),
+                None if self.movies.is_empty() => self.web.want_movie = Some(want),
+                None => self.status = format!("?movie={want}: no such movie"),
+            }
+            changed = true;
+        }
+        if self.audio.is_none() && !self.web.audio_tried && mm_gui::web::user_activated() {
+            self.web.audio_tried = true;
+            match Audio::open(None, None) {
+                Ok(mut a) => {
+                    if let Some(s) = &self.session {
+                        a.reload(&s.timeline);
+                    }
+                    self.audio = Some(a);
+                    self.audio_off.clear();
+                    let progress = mm_gui::web::Progress::new();
+                    self.web.font = Some(progress.clone());
+                    mm_web::fetch_soundfont::<Player>(progress, |s, r| {
+                        s.web.font = None;
+                        match (r, s.audio.as_mut()) {
+                            (Ok((name, bytes)), Some(a)) => a.choose_font(name, bytes),
+                            (Err(e), Some(a)) => a.notice = format!("no MIDI music: {e}"),
+                            _ => {}
+                        }
+                    });
+                }
+                Err(e) => self.audio_off = e,
+            }
+            changed = true;
+        }
+        changed
+    }
+
     /// Present what's on screen at `pos_ms` if it differs from what was presented.
     fn present(&mut self) -> bool {
         let Some(s) = self.session.as_mut() else {
@@ -730,10 +878,7 @@ fn load_library(dir: Option<&std::path::Path>) -> (Option<Library>, String) {
 
 #[cfg(target_arch = "wasm32")]
 fn load_library(_dir: Option<&std::path::Path>) -> (Option<Library>, String) {
-    (
-        None,
-        "No content library: the web build cannot read 3DMM's content yet".into(),
-    )
+    (None, "Load the content (left), then choose a movie".into())
 }
 
 impl App for Player {
@@ -750,7 +895,9 @@ impl App for Player {
         if !args.errors.is_empty() {
             status = args.errors.join("; ");
         }
-        let (audio, audio_off) = if args.no_audio {
+        // In a browser the sound is opened at the first click or key press (`Web`).
+        let no_audio = args.no_audio || cfg!(target_arch = "wasm32");
+        let (audio, audio_off) = if no_audio {
             (None, "sound off".to_string())
         } else {
             match Audio::open(args.audio_capture.clone(), args.soundfont.clone()) {
@@ -791,9 +938,25 @@ impl App for Player {
             generation: 0,
             status,
             last_info: String::new(),
+            #[cfg(target_arch = "wasm32")]
+            web: Web {
+                want_movie: mm_gui::web::query("movie"),
+                autoplay: mm_gui::web::query("play").is_some(),
+                ..Web::default()
+            },
         };
+        #[cfg(target_arch = "wasm32")]
+        {
+            p.web.content.start::<Player>(|s| &mut s.web.content);
+            if p.web.want_movie.is_some() && mm_gui::web::query("content").is_none() {
+                // A link to a movie loads the original content (no-op once it is there).
+                p.web
+                    .content
+                    .load_original::<Player>(|s| &mut s.web.content);
+            }
+        }
         if let Some(m) = &args.movie {
-            p.selected_movie = p.movies.iter().position(|e| &e.path == m);
+            p.selected_movie = p.movies.iter().position(|e| e.path() == Some(m));
             p.open_path(m, true);
         }
         if p.session.is_some() {
@@ -813,6 +976,13 @@ impl App for Player {
     fn tick(&mut self, t: &mut Ticker) -> bool {
         let now = t.clock();
         let mut changed = self.poll_loading();
+        #[cfg(target_arch = "wasm32")]
+        {
+            changed |= self.web_tick();
+            if self.web.content.busy() || self.web.font.is_some() {
+                t.wake_after(std::time::Duration::from_millis(100));
+            }
+        }
         if self.loading.is_some() {
             // Poll the load.
             t.wake_after(std::time::Duration::from_millis(30));
@@ -849,8 +1019,12 @@ impl App for Player {
             a.update(pos, playing && self.session.is_some(), speed, now);
         }
         changed |= self.present();
+        #[cfg(target_arch = "wasm32")]
+        let content = self.web.content.status();
+        #[cfg(not(target_arch = "wasm32"))]
+        let content = "";
         let info = format!(
-            "{}|{}|{}|{}",
+            "{}|{}|{}|{}|{content}",
             self.info(),
             self.problems(),
             self.status,
@@ -896,10 +1070,14 @@ impl App for Player {
         let n_movies = self.movies.len();
         let n_scenes = self.session.as_ref().map_or(0, |s| s.scenes.len());
         let cur_scene = self.session.as_ref().map(|s| s.cur.scene);
-        let sidebar = col()
-            .h_full()
-            .w_full()
-            .gap(8.0)
+        let sidebar = col().h_full().w_full().gap(8.0);
+        #[cfg(target_arch = "wasm32")]
+        let sidebar = sidebar.child(
+            self.web
+                .content
+                .view::<Player>(theme, |s: &mut Player| &mut s.web.content),
+        );
+        let sidebar = sidebar
             .child(heading(theme, "Movies"))
             .child(list(
                 theme,
@@ -916,7 +1094,11 @@ impl App for Player {
             .child(caption(
                 theme,
                 if n_movies == 0 {
-                    "Set MM_MOVIES_DIR to list movies".to_string()
+                    if cfg!(target_arch = "wasm32") {
+                        "No movies listed yet".to_string()
+                    } else {
+                        "Set MM_MOVIES_DIR to list movies".to_string()
+                    }
                 } else {
                     format!("{n_movies} movies")
                 },
@@ -956,7 +1138,7 @@ impl App for Player {
             })
         });
         let main_w = cx.layout_size("main").map_or(980.0, |[w, _]| w);
-        let two_rows = main_w < 760.0;
+        let two_rows = main_w < 1000.0;
         let compact = main_w < 420.0;
         let mut items = vec![
             toggle_button(
@@ -1013,6 +1195,18 @@ impl App for Player {
                 s.apply_settings();
             }),
         ];
+        #[cfg(target_arch = "wasm32")]
+        if self.audio.is_none() || mm_gui::web::audio_state() == "suspended" {
+            // Any click starts the sound; this one says so.
+            options.push(button(
+                theme,
+                "sound-on",
+                "🔇 Turn sound on",
+                |s: &mut Player| {
+                    s.web.audio_tried = false;
+                },
+            ));
+        }
         if let Some(a) = &self.audio {
             options.push(toggle_button(
                 theme,
@@ -1048,7 +1242,7 @@ impl App for Player {
                 |s: &mut Player, r| s.on_opened(r),
             ),
         ]);
-        // Below ~1000 px windows the buttons no longer fit one row: two rows.
+        // Below ~1300 px windows (a 1000 px main column) the buttons no longer fit one row.
         let controls = if two_rows {
             col()
                 .w_full()
