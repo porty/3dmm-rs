@@ -1,0 +1,176 @@
+# Audio
+
+`mm-audio` plays a movie's sound in pure Rust: it decodes the WAVE sounds, synthesizes the
+MIDI music with a SoundFont, and mixes them the way 3D Movie Maker did, deterministically,
+from any position. The movie player plays it live (`cpal`), `mmmovie video` puts it in the
+video, `mmmovie audio` writes it as a WAVE file. Without its `cpal` feature the crate
+builds for `wasm32-unknown-unknown`.
+
+The sound *rules* of a movie (which sound plays when, on which channel, what stops it) are
+`mm_movie::Player`'s: see [Movie playback](playback.md#sounds). This page covers what is
+below them: the formats, Kauai's sound devices, and how they are reproduced.
+
+References are to `Microsoft-3D-Movie-Maker`: `SRC/ENGINE/MSND.CPP`, `MOVIE.CPP`, and
+`kauai/SRC/SNDM.CPP`, `SNDAM.CPP` (wave device, AudioMan), `MIDIDEV2.CPP` (MIDI stream
+device), `MIDI.CPP` (Kauai MIDI streams), `APPB.CPP` (`_FInitSound`). AudioMan, the
+mixer library, was never released, so wave formats were inferred from the data.
+
+## Formats found
+
+Every sound of the content library and of the 24 distinct sample movies (McZee's Cut
+`test-movies`, the CD's `SAMPLES`):
+
+| Where | Sounds | Format |
+|-------|--------|--------|
+| `snds.3cn` (714 MSND) | 412 waves, 937 s | MS ADPCM (`wFormatTag` 2), 22050 Hz mono, 512-byte blocks of 1012 samples |
+| | 299 | Kauai MIDI streams (`MIDS`) |
+| | 3 | "no sound" (an MSND without data) |
+| movies (user sounds, 41 distinct) | 39, 120 s | MS ADPCM, 11025 Hz mono, 256-byte blocks of 500 samples |
+| | 2, 6 s | PCM 8-bit, 22050 Hz mono |
+
+No IMA ADPCM, GSM 6.10 or stereo sound occurs. `mm_audio::wave` decodes PCM 8/16/24/32-bit,
+IEEE float, MS ADPCM and IMA ADPCM, mono or stereo (anything a user could have imported
+through Windows' common codecs except GSM, MP3 and the like, which are reported and
+skipped). MS ADPCM is decoded as the Windows codec does it (the prediction is *divided* by
+256, truncating toward zero, not shifted): on all 447 waves of the content and samples the
+output is bit-identical to ffmpeg's decoder (one sound differs by its last sample, which
+ffmpeg plays past the `fact` length). Decoded lengths agree with the lengths the timing
+model uses (`mm_movie::sound::wave_info`) within 1.5 samples on every sound.
+
+A MIDS chunk is `(delta ms as a MIDI variable-length number, MIDI message)` with running
+status; tempo was applied when it was compiled. `mm_audio::mids::parse` reads it as
+`MSTP::FGetEvent` does: system exclusive and meta events are skipped, an end-of-track meta
+event or malformed data ends the stream, and the stream's length, which is also its loop
+period, is the time of its last event (`MDWS::_FInit`). `mids::to_smf` writes a standard
+MIDI file (one tick = 1 ms) for other synthesizers.
+
+## Mixer semantics
+
+What the engine does, and what `mm-audio` does:
+
+| Engine | Here |
+|--------|------|
+| Wave device: AudioMan mixer at 22050 Hz **mono** 16-bit (`APPB::_FInitSound(kwav22M16)`), 12 voices | Waves mixed in mono (stereo sounds mixed down), both output channels the same, at the output rate (44.1/48 kHz). No voice limit. |
+| Per-sound volume `vlm`, 0x10000 = full, linear (`LuVolScale`, `AMQUE::_Queue`) | Linear, `cue.volume = vlm / 65536`. |
+| Mixing in 16-bit with saturation | Summed in `f32`, saturated at full scale. |
+| Sample-accurate seamless loops (`AllocLoopFilter`) | Loops wrap at the decoded length, the resampler reading across the seam. |
+| Start offset (`SetTimePos(dtsStart)`) | `cue.offset_ms`. |
+| Channels (`sqn`), replacement, queueing, "no sound", stops at scene changes and at the end, MIDI no-restart | Already in `mm_movie::Player`'s cues and stops (`MSQ`, `MSND::Play`, `SNDM`). |
+| MIDI device: one stream at a time. `MSMIX` keeps the streams started sorted by priority (all movie MIDI has priority 1) then by sound id, plays the first; the others keep their own clock. When the playing one ends or stops, the next resumes where its clock is, programs and controllers caught up but no notes restruck (`_FGetKeyEvents`) | The same: `Timeline::midi` lists which MIDI cue is heard when (the newest one still playing) and at which stream position; switching streams resets the old one (`MISI::_Reset`: notes released, controllers reset, pitch wheel centred) and catches the new one up. |
+| A MIDI stream loops by resubmitting its buffer: period = its last event's time | The same. A zero-length stream is not played (`MSMIX::FPlay`). |
+| MIDI volume is the device volume (`midiOutSetVolume`), the sound's `vlm` times the master volume | Applied to the synthesizer's (stereo) output. |
+| End of the movie: if anything plays, the master volume (both devices) drops by 1/12 every quarter second (`kdtimVlmFade`, `kdtsVlmFade` = 3 s), then everything stops | `Timeline::master_gain`: the same steps (the first at the fade's start), silence after the end. |
+| A user pause or "wait for a click": sounds keep playing | The mixer is a function of movie time; pauses are part of it. |
+
+Every wave sample is a pure function of its time: each voice is resampled at its exact
+position (16-tap Blackman-windowed sinc, 512 phases, cutoff 0.95 × the lower Nyquist
+rate), so rendering any range gives the same samples whatever was rendered before, and
+the output is the same on every platform (`f32`, fixed summation order; the golden test
+hash is the same in debug, release and on i686). MIDI goes through a synthesizer, which
+has state: rendering is continuous from where it starts, and starting elsewhere (a seek)
+catches the stream up like `MSMIX` resuming a stream, so notes held across the seek point
+are not heard until struck again. Events are applied at `rustysynth`'s 64-sample blocks
+(1.5 ms at 44.1 kHz).
+
+## MIDI
+
+3DMM played its MIDI through the Windows MIDI mapper (General MIDI, usually the sound
+card's or Microsoft's GS wavetable synthesizer). `mm-audio` uses
+[`rustysynth`](https://github.com/sinshu/rustysynth) (MIT, pure Rust, builds for wasm;
+it has two small `unsafe` slice casts in its file reader) with a General MIDI SoundFont, reverb and chorus on. Its level
+(`synth::MIDI_GAIN`) matches `mmmovie`'s FluidSynth path (`-g 0.6`); the Windows
+synthesizer's level relative to the waves is not known. `rustysynth` reads SF2 only: SF3
+(Vorbis-compressed) fonts are skipped by the search, and still usable with the FluidSynth
+engine.
+
+### Finding a SoundFont
+
+In order: an explicit path (`--soundfont FILE` for `mmmovie` and `movie-player`, or the
+player's "SoundFont…" button), `$MM_SOUNDFONT`, then the first General MIDI-looking `.sf2`
+(FluidR3_GM, GeneralUser, …) in `/usr/share/soundfonts`, `/usr/share/sounds/sf2`,
+`/usr/local/share/soundfonts`, `/opt/homebrew/share/soundfonts`, `/Library/Audio/Sounds/Banks`,
+`~/.local/share/soundfonts`, `~/Library/Audio/Sounds/Banks`, `%APPDATA%\3dmm-rs`,
+`C:\soundfonts`, and `soundfonts/` next to the executable (`mm_audio::soundfont::search_dirs`).
+If there is none, MIDI is skipped and the reason is shown (player status line, `mmmovie`
+message); the waves still play. Nothing is downloaded automatically.
+
+### Licensing
+
+No SoundFont is in the repository. Options:
+
+- **GeneralUser GS** (S. Christian Collins, 31 MB): its license (v2.0) allows use in
+  software projects and redistribution; the author asks that websites not link his own
+  download files directly. `scripts/get-soundfont.sh [DIR]` downloads v2.0.3 from the
+  author's GitHub repository at a pinned commit and checks a pinned SHA-256, into
+  `~/.local/share/soundfonts` by default. Opt-in only.
+- **FluidR3_GM** (MIT): packaged by most Linux distributions (`soundfont-fluid`,
+  `fluid-soundfont-gm`) and Homebrew; found automatically once installed.
+- **TimGM6mb** (6 MB): GPL-2.0, so fine to install locally but not to bundle with an
+  MIT-licensed release without care.
+
+A release bundle could ship GeneralUser GS or FluidR3_GM next to the executable
+(`soundfonts/`), with its license file.
+
+## Real-time playback
+
+`mm_audio::realtime` splits playback in two: a `Controller` on the UI thread and a
+`Renderer` in the audio callback, joined by an `mpsc` channel (`try_recv` in the callback)
+and atomics for the position, volume, mute and latency. A replaced mixer is sent back to
+the UI thread to be freed. The callback never locks or waits; it allocates only when a
+MIDI stream starts (a small catch-up list).
+
+- **Clock.** The UI's movie clock is the master. Every tick the player calls
+  `Controller::update(position, playing, speed)`; commands go out only on a change, or
+  when the audio is more than 150 ms (+ latency) away from the picture (a seek, a skipped
+  click pause, or clock drift between the sound card and the system clock), and then the
+  audio jumps there. What is rendered is heard after the output latency (cpal's callback
+  and playback timestamps), so the renderer starts that much ahead.
+- **Speed.** At ½×, 2× and 4× the mix is read at `speed` frames per output frame (linear
+  interpolation): the sound stays in sync with the picture and plays slower or faster,
+  pitch included, like a tape. The mute button (M) silences it. At 1× the output is the
+  mixer's, sample for sample.
+- **Pause** outputs silence and keeps the position; **seek** and frame steps move it.
+- **Volume** (slider) and **mute** ramp over one callback.
+- "Wait for sound" pauses come from the timing model, which uses the sounds' true lengths
+  (header lengths, which agree with the decoded ones).
+- `AudioOut` backends: `CpalOut` (feature `cpal`: WASAPI, CoreAudio, ALSA/PulseAudio,
+  WebAudio on wasm) and `CaptureOut`, a virtual device pumped by the caller's clock.
+  `movie-player --audio-capture OUT.wav` uses the latter: it records exactly what the
+  player would play, also in headless runs, whose clock is virtual.
+
+## Verification
+
+- `cargo test -p mm-audio`: decoders (unit tests, proptest on malformed WAVE and MIDS),
+  MIDI arbitration, the fade steps, the real-time path against the offline mix (odd
+  callback sizes, mono and 4-channel devices, pause, seek, 2×, mute), and a golden hash
+  of the mix of synthetic cues (two rates, overlap, offset, loop, volume, saturation,
+  fade) plus "any range renders the same".
+- With `MM_CONTENT_DIR` and `MM_MOVIES_DIR` (and optionally `MM_SOUNDFONT`),
+  `tests/content.rs` decodes every sound of the library and the movies and mixes a part of
+  every movie.
+- Headless player (`movie-player Venus31.3mm --audio-capture out.wav --snap x.png --at 30`):
+  the 30 s captured are bit-identical to `mmmovie audio` (waves and MIDI, offset 0). After
+  `--seek-time 100`, the waves are bit-identical to the offline mix at 100 s.
+- Against `mmmovie video --audio-engine ffmpeg` (ffmpeg's resampler and mixer), waves only:
+  same length to the sample, envelope lag 0 ms, same level; on Venus31, Hospital, The Book,
+  Space and Jungle the sample correlation is 0.9997–0.99997 and the difference −32 dB
+  (Venus31, whose explosions saturate) to −42 dB (resampler differences); 50 ms-envelope
+  correlation ≥ 0.9999. With MIDI
+  (FluidSynth vs `rustysynth`, same GeneralUser GS font), 50 ms-envelope correlation 0.99
+  (Venus31, Space), same overall level; the MIDI-only City Tour 0.76 (two different
+  synthesizers), first note 0.3 ms apart.
+- Onsets: wave cues starting in silence become audible a median 0.3–10 ms after their cue
+  (the sounds' own attacks), never before.
+- The real device: `cargo run -p mm-audio --features cpal --example play -- MOVIE 4`
+  (PipeWire/ALSA here: 48 kHz, ~37 ms latency, audio within ~25 ms of the clock).
+
+## Open issues
+
+- The Windows MIDI synthesizer's sound and level relative to the waves are unknown; any GM
+  SoundFont is an approximation.
+- AudioMan's resampler and voice limit (12) are not reproduced; its 22 kHz output is
+  replaced by the device rate.
+- WebAudio needs a user gesture before an `AudioContext` plays: the web player opens the
+  output at start-up, which browsers may keep suspended (not yet handled).
+- At non-1× speeds MIDI is resampled with the rest (pitch shifts); a tempo-only mode would
+  need the synthesizer driven at speed.

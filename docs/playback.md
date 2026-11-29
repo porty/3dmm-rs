@@ -107,8 +107,9 @@ sound ends); a looping sound plays until stopped; the same MIDI sound is not res
 it is still playing; a "no sound" stops the channel. Scene changes stop looping waves; the end
 stops everything. `Player` keeps this timing with the sounds' real lengths (RIFF WAVE header;
 for MIDI, the time stamp of the last event of the Kauai stream), which is what "wait for
-sound" pauses need. Nothing is played; each `FrameState` lists `SoundCue`s (start, offset,
-volume, loop, expected end) and `SoundStop`s.
+sound" pauses need. Nothing is played here; each `FrameState` lists `SoundCue`s (start,
+offset, volume, loop, expected end) and `SoundStop`s, which `mm-audio` mixes (see
+[Audio](audio.md)).
 
 ## Faithful and approximate
 
@@ -122,7 +123,7 @@ volume, loop, expected end) and `SoundStop`s.
 | Text box drawing | Each character is drawn with the bundled Inter font in the cell GDI gives it (same lines, positions, size), colours from the palette. Black text is drawn yellow, as 3DMM does (`TBXG::_FetchChp`). |
 | Transition pictures | `render::transition_frame` dissolves in a fixed pseudo-random pixel order; the original's order depends on a random seed and the real time elapsed. |
 | Prerendering | 3DMM bakes still actors into the background between camera cuts (an optimisation); not needed here and not visible. |
-| Sound output | Not produced (cues only). `mmmovie video` mixes WAVE sounds and, with FluidSynth and a General MIDI SoundFont, the MIDI music. |
+| Sound output | `mm-audio` (see [Audio](audio.md)): waves decoded as Windows did, mixed in mono with the engine's volumes, loops and end fade; MIDI streams arbitrated as Kauai's MIDI device does, synthesized with a General MIDI SoundFont (the Windows synthesizer's sound is approximated). |
 
 ## Verification
 
