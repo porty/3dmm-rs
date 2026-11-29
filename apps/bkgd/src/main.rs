@@ -1,0 +1,413 @@
+//! `mmbkgd` — list, render and export 3D Movie Maker backgrounds, and decode any image
+//! chunk (MBMP, MASK, TMAP, ZBMP, GLCR) to PNG.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use mm_bkgd::{Background, View};
+use mm_chunky::ChunkyFile;
+use mm_core::{ChunkNumber, ChunkTag};
+use mm_image::{ImageChunk, Palette, RgbaImage, decode_chunk, is_image_tag, png};
+
+type Res<T> = Result<T, String>;
+
+#[derive(Parser)]
+#[command(
+    name = "mmbkgd",
+    version,
+    about = "3D Movie Maker backgrounds and image chunks"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(clap::Args, Clone)]
+struct BkgdFile {
+    /// The background file (default: $MM_CONTENT_DIR/bkgds.3cn)
+    #[arg(long, short = 'f', value_name = "FILE")]
+    file: Option<PathBuf>,
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum)]
+enum PaletteKind {
+    /// The studio palette (SOCPAL.BMP), patched with a background's GLCR when one applies
+    Studio,
+    /// Grey ramp: index i shows as (i, i, i)
+    Gray,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List backgrounds: number, name and camera count
+    List {
+        #[command(flatten)]
+        file: BkgdFile,
+    },
+    /// Show a background's cameras, lights, sound and palette
+    Info {
+        /// Background name (case-insensitive substring) or chunk number
+        background: String,
+        #[command(flatten)]
+        file: BkgdFile,
+    },
+    /// Render one camera view to PNG
+    Render {
+        /// Background name (case-insensitive substring) or chunk number
+        background: String,
+        /// Camera index (0-based)
+        #[arg(long, default_value_t = 0)]
+        cam: usize,
+        /// Output PNG
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        /// Write the depth buffer visualisation instead of the picture
+        #[arg(long)]
+        depth: bool,
+        #[arg(long, value_enum, default_value_t = PaletteKind::Studio)]
+        palette: PaletteKind,
+        #[command(flatten)]
+        file: BkgdFile,
+    },
+    /// Render every camera of every background (picture and depth) into a directory
+    ExportAll {
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        #[command(flatten)]
+        file: BkgdFile,
+    },
+    /// Write a background's screen palette (or the studio palette) as a 16x16 swatch PNG
+    Palette {
+        /// Background name or number; omit for the studio palette
+        background: Option<String>,
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        /// Pixels per swatch cell
+        #[arg(long, default_value_t = 16)]
+        cell: u32,
+        #[command(flatten)]
+        file: BkgdFile,
+    },
+    /// Decode one image chunk (MBMP, MASK, TMAP, ZBMP, GLCR) of any chunky file to PNG
+    Mbmp {
+        file: PathBuf,
+        ctg: ChunkTag,
+        cno: ChunkNumber,
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        /// Patch the studio palette with this background's GLCR (name or number, read from
+        /// $MM_CONTENT_DIR/bkgds.3cn or --bkgd-file)
+        #[arg(long)]
+        bkgd: Option<String>,
+        #[arg(long)]
+        bkgd_file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = PaletteKind::Studio)]
+        palette: PaletteKind,
+    },
+    /// Decode every image chunk of a chunky file to PNGs in a directory
+    Images {
+        file: PathBuf,
+        #[arg(short = 'o', long)]
+        out: PathBuf,
+        #[arg(long, value_enum, default_value_t = PaletteKind::Studio)]
+        palette: PaletteKind,
+    },
+}
+
+fn main() -> ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("mmbkgd: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn open(path: &Path) -> Res<ChunkyFile> {
+    ChunkyFile::open(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn bkgd_path(f: &Option<PathBuf>) -> Res<PathBuf> {
+    if let Some(p) = f {
+        return Ok(p.clone());
+    }
+    let dir = std::env::var_os("MM_CONTENT_DIR")
+        .ok_or("no background file: pass --file or set MM_CONTENT_DIR")?;
+    let dir = PathBuf::from(dir);
+    // case-insensitive lookup of bkgds.3cn
+    let found = std::fs::read_dir(&dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bkgds.3cn"))
+        });
+    found.ok_or_else(|| format!("no bkgds.3cn in {}", dir.display()))
+}
+
+fn find_background(file: &ChunkyFile, key: &str) -> Res<Background> {
+    let all = mm_bkgd::list(file);
+    let by_cno = key.parse::<ChunkNumber>().ok();
+    let lower = key.to_lowercase();
+    let hits: Vec<_> = all
+        .iter()
+        .filter(|b| Some(b.cno) == by_cno || b.name.to_lowercase().contains(&lower))
+        .collect();
+    let pick = match hits.as_slice() {
+        [] => return Err(format!("no background matches {key:?}")),
+        [one] => *one,
+        many => many
+            .iter()
+            .find(|b| Some(b.cno) == by_cno || b.name.eq_ignore_ascii_case(key))
+            .copied()
+            .ok_or_else(|| {
+                let names: Vec<_> = many.iter().map(|b| b.name.as_str()).collect();
+                format!("{key:?} is ambiguous: {}", names.join(", "))
+            })?,
+    };
+    Background::load(file, pick.cno).map_err(|e| e.to_string())
+}
+
+fn base_palette(kind: PaletteKind) -> Palette {
+    match kind {
+        PaletteKind::Studio => Palette::studio(),
+        PaletteKind::Gray => Palette::grayscale(),
+    }
+}
+
+fn save_rgba(path: &Path, img: &RgbaImage) -> Res<()> {
+    png::save_rgba(path, img).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn save_view(path: &Path, view: &View, palette: &Palette, depth: bool) -> Res<()> {
+    if depth {
+        png::save_gray(path, &view.depth_gray()).map_err(|e| format!("{}: {e}", path.display()))
+    } else {
+        save_rgba(path, &view.rgba(palette))
+    }
+}
+
+fn swatch(palette: &Palette, cell: u32) -> RgbaImage {
+    let cell = cell.clamp(1, 64);
+    let n = 16 * cell;
+    let mut rgba = Vec::with_capacity((n * n * 4) as usize);
+    for y in 0..n {
+        for x in 0..n {
+            let [r, g, b] = palette.get(((y / cell) * 16 + x / cell) as u8);
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    }
+    RgbaImage {
+        width: n,
+        height: n,
+        rgba,
+    }
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn run(cli: Cli) -> Res<()> {
+    match cli.cmd {
+        Cmd::List { file } => {
+            let f = open(&bkgd_path(&file.file)?)?;
+            println!("{:>10}  {:>4}  NAME", "CNO", "CAMS");
+            for b in mm_bkgd::list(&f) {
+                println!("{:>#10x}  {:>4}  {}", b.cno.0, b.cameras, b.name);
+            }
+        }
+        Cmd::Info { background, file } => {
+            let f = open(&bkgd_path(&file.file)?)?;
+            let b = find_background(&f, &background)?;
+            println!("{} ({})", b.name, b.id);
+            println!(
+                "palette: {} entries from index {}",
+                b.palette.as_ref().map_or(0, |p| p.entries.len()),
+                b.header.index_base
+            );
+            if let Some(s) = &b.sound {
+                println!(
+                    "sound: {} {} (sid {}), volume {:#x}, loop {}",
+                    s.sound.ctg,
+                    s.sound.cno,
+                    s.sound.sid,
+                    s.volume,
+                    s.looping != 0
+                );
+            }
+            for (i, l) in b.lights.iter().enumerate() {
+                let p = l.matrix.translation().to_f32();
+                let d = l.direction();
+                println!(
+                    "light {i}: {:?}{} intensity {:.3} at ({:.1}, {:.1}, {:.1}) dir ({:.2}, {:.2}, {:.2})",
+                    l.kind(),
+                    if l.view_space() { " (view)" } else { "" },
+                    l.intensity.to_f32(),
+                    p.x,
+                    p.y,
+                    p.z,
+                    d.x,
+                    d.y,
+                    d.z
+                );
+            }
+            for (i, c) in b.cameras.iter().enumerate() {
+                let r = &c.record;
+                let p = r.position();
+                let d = r.forward();
+                println!(
+                    "cam {i:>2} {}: pos ({:.1}, {:.1}, {:.1}) look ({:.2}, {:.2}, {:.2}) fov {:.1}° near {} far {} places {}",
+                    c.id,
+                    p.x,
+                    p.y,
+                    p.z,
+                    d.x,
+                    d.y,
+                    d.z,
+                    r.fov.to_degrees(),
+                    r.hither,
+                    r.yon,
+                    1 + r.extra_places.len()
+                );
+            }
+        }
+        Cmd::Render {
+            background,
+            cam,
+            out,
+            depth,
+            palette,
+            file,
+        } => {
+            let f = open(&bkgd_path(&file.file)?)?;
+            let b = find_background(&f, &background)?;
+            let view = b.view(&f, cam).map_err(|e| e.to_string())?;
+            let pal = match palette {
+                PaletteKind::Studio => b.screen_palette(&Palette::studio()),
+                PaletteKind::Gray => Palette::grayscale(),
+            };
+            save_view(&out, &view, &pal, depth)?;
+            let (w, h) = view.size();
+            eprintln!("{} cam {cam}: {w}x{h} -> {}", b.name, out.display());
+        }
+        Cmd::ExportAll { out, file } => {
+            let f = open(&bkgd_path(&file.file)?)?;
+            std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            let mut n = 0;
+            for b in Background::load_all(&f).map_err(|e| e.to_string())? {
+                let pal = b.screen_palette(&Palette::studio());
+                let stem = format!("{:02}-{}", b.id.number.0, sanitize(&b.name));
+                save_rgba(&out.join(format!("{stem}-palette.png")), &swatch(&pal, 8))?;
+                for i in 0..b.cameras.len() {
+                    let view = b.view(&f, i).map_err(|e| e.to_string())?;
+                    save_view(
+                        &out.join(format!("{stem}-cam{i:02}.png")),
+                        &view,
+                        &pal,
+                        false,
+                    )?;
+                    save_view(
+                        &out.join(format!("{stem}-cam{i:02}-depth.png")),
+                        &view,
+                        &pal,
+                        true,
+                    )?;
+                    n += 1;
+                }
+            }
+            eprintln!("{n} views written to {}", out.display());
+        }
+        Cmd::Palette {
+            background,
+            out,
+            cell,
+            file,
+        } => {
+            let pal = match background {
+                Some(key) => {
+                    let f = open(&bkgd_path(&file.file)?)?;
+                    find_background(&f, &key)?.screen_palette(&Palette::studio())
+                }
+                None => Palette::studio(),
+            };
+            save_rgba(&out, &swatch(&pal, cell))?;
+        }
+        Cmd::Mbmp {
+            file,
+            ctg,
+            cno,
+            out,
+            bkgd,
+            bkgd_file,
+            palette,
+        } => {
+            let f = open(&file)?;
+            let mut pal = base_palette(palette);
+            if let Some(key) = bkgd {
+                let bf = open(&bkgd_path(&bkgd_file)?)?;
+                pal = find_background(&bf, &key)?.screen_palette(&pal);
+            }
+            let data = f.data_of(ctg, cno).map_err(|e| e.to_string())?;
+            let chunk = decode_chunk(ctg, &data).map_err(|e| e.to_string())?;
+            write_chunk(&out, &chunk, &pal)?;
+        }
+        Cmd::Images { file, out, palette } => {
+            let f = open(&file)?;
+            let pal = base_palette(palette);
+            std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+            let mut n = 0;
+            for c in f.chunks().iter().filter(|c| is_image_tag(c.id.tag)) {
+                let data = f.data(c).map_err(|e| e.to_string())?;
+                let chunk = decode_chunk(c.id.tag, &data).map_err(|e| format!("{}: {e}", c.id))?;
+                let name = format!(
+                    "{}-{:08x}.png",
+                    sanitize(c.id.tag.to_string().trim()),
+                    c.id.number.0
+                );
+                if write_chunk(&out.join(name), &chunk, &pal)? {
+                    n += 1;
+                }
+            }
+            eprintln!("{n} images written to {}", out.display());
+        }
+    }
+    Ok(())
+}
+
+/// Writes a decoded chunk as PNG; returns false if it has no pixels.
+fn write_chunk(out: &Path, chunk: &ImageChunk, pal: &Palette) -> Res<bool> {
+    let img: RgbaImage = match chunk {
+        ImageChunk::Mbmp(m) => {
+            if m.width() == 0 || m.height() == 0 {
+                return Ok(false);
+            }
+            m.to_image().to_rgba_image(pal)
+        }
+        ImageChunk::Tmap(t) => t.to_image().map_err(|e| e.to_string())?.to_rgba_image(pal),
+        ImageChunk::Zbmp(z) => {
+            if z.depth.is_empty() {
+                return Ok(false);
+            }
+            png::save_gray(out, &z.to_gray(true)).map_err(|e| e.to_string())?;
+            return Ok(true);
+        }
+        ImageChunk::Palette(t) => {
+            let p = Palette::black().with_overlay(0, t);
+            swatch(&p, 8)
+        }
+    };
+    save_rgba(out, &img)?;
+    Ok(true)
+}

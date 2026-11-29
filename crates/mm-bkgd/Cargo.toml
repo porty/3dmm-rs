@@ -1,0 +1,19 @@
+[package]
+name = "mm-bkgd"
+description = "3D Movie Maker backgrounds: BKGD, CAM, GLLT lights, background palettes and pre-rendered views"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+mm-image = { path = "../mm-image" }
+mm-math = { path = "../mm-math" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

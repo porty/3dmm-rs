@@ -1805,6 +1805,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-actors"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mm-chunky",
+ "mm-content",
+ "mm-core",
+ "mm-image",
+ "mm-math",
+ "mm-model",
+ "serde_json",
+]
+
+[[package]]
 name = "mm-bkgd"
 version = "0.1.0"
 dependencies = [
