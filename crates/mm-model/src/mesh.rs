@@ -156,38 +156,39 @@ impl Mesh {
             })
             .collect();
 
-        // Corners grouped by exact position.
+        // Faces touching each exact position, in face order, each once (a face can touch
+        // the same position twice only if degenerate). Pushed in face order, so a face's
+        // repeats are adjacent.
         let key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
         let mut groups: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
         for (fi, t) in tris.iter().enumerate() {
             for &v in &t.vertices {
-                groups
-                    .entry(key(positions[v as usize]))
-                    .or_default()
-                    .push(fi);
+                let g = groups.entry(key(positions[v as usize])).or_default();
+                if g.last() != Some(&fi) {
+                    g.push(fi);
+                }
             }
         }
+        // The normal sum per (position, smoothing mask): many faces share both (a fan's
+        // hub), so each sum is computed once; summed in face order as before.
+        let mut sums: HashMap<([u32; 3], u16), Vec3> = HashMap::new();
 
         let mut out = Mesh::default();
         let mut dedup: HashMap<VertexKey, u32> = HashMap::new();
-        let mut seen: Vec<usize> = Vec::new();
         for (fi, t) in tris.iter().enumerate() {
             let mut idx = [0u32; 3];
             for (k, &v) in t.vertices.iter().enumerate() {
                 let p = positions[v as usize];
-                let mut sum = Vec3::ZERO;
-                // Faces sharing this position, each counted once (a face can touch the same
-                // position twice only if degenerate).
-                seen.clear();
-                for &other in &groups[&key(p)] {
-                    if seen.contains(&other) {
-                        continue;
+                let pk = key(p);
+                let sum = *sums.entry((pk, t.smoothing)).or_insert_with(|| {
+                    let mut sum = Vec3::ZERO;
+                    for &other in &groups[&pk] {
+                        if tris[other].smoothing & t.smoothing != 0 {
+                            sum = sum + planes[other].0;
+                        }
                     }
-                    seen.push(other);
-                    if tris[other].smoothing & t.smoothing != 0 {
-                        sum = sum + planes[other].0;
-                    }
-                }
+                    sum
+                });
                 let normal = if sum.length() > 1e-6 {
                     sum.normalized()
                 } else {
@@ -323,6 +324,37 @@ mod tests {
                 },
             ],
         )
+    }
+
+    /// A fan of `n` faces around one hub vertex, all in one smoothing group: every corner
+    /// at the hub sums the same `n` normals. That used to be cubic (a linear `seen` scan
+    /// per face of the group, per corner).
+    #[test]
+    fn large_fan_builds_fast() {
+        let n = 32767u32;
+        let mut pos = vec![Vec3::ZERO];
+        for i in 0..=n {
+            let a = i as f32 * 1e-4;
+            pos.push(Vec3::new(a.cos(), a.sin(), i as f32 * 1e-4));
+        }
+        let tris: Vec<Triangle> = (0..n)
+            .map(|i| Triangle {
+                vertices: [0, i + 1, i + 2],
+                smoothing: 1,
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        let m = Mesh::build(&pos, &[], &tris);
+        let took = t.elapsed();
+        assert_eq!(m.faces.len(), n as usize);
+        // One hub vertex (one normal), plus the rim.
+        let hub = m
+            .vertices
+            .iter()
+            .filter(|v| v.position == Vec3::ZERO)
+            .count();
+        assert_eq!(hub, 1);
+        assert!(took.as_secs_f64() < 5.0, "Mesh::build took {took:?}");
     }
 
     #[test]
