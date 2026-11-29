@@ -89,6 +89,12 @@ fn dist(args: &[String]) -> Result<()> {
         let data = std::fs::read(root.join(doc)).map_err(|e| format!("{doc}: {e}"))?;
         entries.push((format!("{name}/{doc}"), data, false));
     }
+    // The opt-in SoundFont download for the MIDI music (see PORTABLE.txt).
+    for (script, exe) in [("get-soundfont.sh", true), ("get-soundfont.ps1", false)] {
+        let path = root.join("scripts").join(script);
+        let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        entries.push((format!("{name}/{script}"), data, exe));
+    }
     let names: Vec<String> = exes
         .iter()
         .map(|e| e.file_name().unwrap().to_string_lossy().into_owned())
@@ -189,6 +195,16 @@ fn portable_txt(target: &str, exes: &[String]) -> String {
          for example the content-files folder of https://github.com/foone/3DMMForever\n\
          (MIT licensed). Point at them with the MM_CONTENT_DIR environment variable or the\n\
          --content DIR option; MM_MOVIES_DIR is where the players look for .3mm movies.\n\
+         \n\
+         MIDI music needs a General MIDI SoundFont (.sf2), which is not included\n\
+         (licenses: docs/audio.md in the source repository); without one the movies play with their sound effects\n\
+         and voices only. To get GeneralUser GS (31 MB, free to use), run, from this folder:\n\
+         \x20 Windows:      powershell -ExecutionPolicy Bypass -File get-soundfont.ps1 soundfonts\n\
+         \x20 macOS, Linux: sh get-soundfont.sh soundfonts\n\
+         It goes into a \"soundfonts\" folder next to the programs, where it is found by\n\
+         itself. Any other GM SoundFont works too: put it there, set MM_SOUNDFONT=FILE, pass\n\
+         --soundfont FILE, or pick it with movie-player's \"SoundFont...\" button. Both\n\
+         scripts check the download against a pinned SHA-256.\n\
          \n\
          Examples:\n\
          \x20 mmmovie info MOVIE.3mm\n\
@@ -302,6 +318,35 @@ mod tests {
             json_string_field(r#"{"executable":null}"#, "executable"),
             None
         );
+    }
+
+    #[test]
+    fn portable_txt_explains_midi() {
+        let t = portable_txt("x86_64-pc-windows-msvc", &["mmmovie.exe".into()]);
+        assert!(t.contains("SoundFont") && t.contains("get-soundfont.ps1"));
+        assert!(t.contains("get-soundfont.sh") && t.contains("MM_SOUNDFONT"));
+    }
+
+    #[test]
+    fn soundfont_scripts_pin_the_same_download() {
+        let read = |f: &str| std::fs::read_to_string(workspace_root().join("scripts").join(f));
+        let (sh, ps) = (
+            read("get-soundfont.sh").unwrap(),
+            read("get-soundfont.ps1").unwrap(),
+        );
+        let pinned = |s: &str, key: &str| {
+            s.lines()
+                .find_map(|l| l.trim_start_matches('$').strip_prefix(key))
+                .map(|v| {
+                    v.trim_start_matches([' ', '='])
+                        .trim_matches(['"', '\''])
+                        .to_string()
+                })
+        };
+        for (a, b) in [("URL", "Url"), ("SHA256", "Sha256")] {
+            let (x, y) = (pinned(&sh, a), pinned(&ps, b));
+            assert!(x.is_some() && x == y, "{a}: {x:?} vs {y:?}");
+        }
     }
 
     #[test]

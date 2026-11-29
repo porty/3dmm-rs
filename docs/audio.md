@@ -108,9 +108,12 @@ No SoundFont is in the repository. Options:
 
 - **GeneralUser GS** (S. Christian Collins, 31 MB): its license (v2.0) allows use in
   software projects and redistribution; the author asks that websites not link his own
-  download files directly. `scripts/get-soundfont.sh [DIR]` downloads v2.0.3 from the
-  author's GitHub repository at a pinned commit and checks a pinned SHA-256, into
-  `~/.local/share/soundfonts` by default. Opt-in only.
+  download files directly. `scripts/get-soundfont.sh [DIR]` (and `scripts/get-soundfont.ps1 [DIR]` for
+  PowerShell on Windows) downloads v2.0.3 from the author's GitHub repository at a pinned
+  commit and checks a pinned SHA-256, into `~/.local/share/soundfonts` (`%APPDATA%\3dmm-rs`
+  on Windows) by default. Opt-in only. Both scripts are in the portable zips, whose
+  `PORTABLE.txt` explains how to put the font in a `soundfonts` folder next to the
+  programs.
 - **FluidR3_GM** (MIT): packaged by most Linux distributions (`soundfont-fluid`,
   `fluid-soundfont-gm`) and Homebrew; found automatically once installed.
 - **TimGM6mb** (6 MB): GPL-2.0, so fine to install locally but not to bundle with an

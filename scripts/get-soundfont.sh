@@ -8,7 +8,8 @@
 #
 # Usage: scripts/get-soundfont.sh [DIR]
 #   DIR defaults to ~/.local/share/soundfonts (one of the places searched for
-#   SoundFonts; on Windows use e.g. %APPDATA%\3dmm-rs, or set MM_SOUNDFONT).
+#   SoundFonts; "soundfonts" next to the executables works too, or set MM_SOUNDFONT).
+#   On Windows, use get-soundfont.ps1 (same URL and checksum).
 set -eu
 
 URL="https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/97049183643d5fc5a9322a69c5b09efb667c6c3a/GeneralUser-GS.sf2"
