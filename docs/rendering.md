@@ -174,8 +174,10 @@ except index 12.
 
 Both modes run the same geometry, culling, clipping and lighting, so a smooth frame lines up
 with the faithful one pixel for pixel. Smooth mode only removes the 8-bit banding. The
-background is resampled to the target with nearest neighbour. It is still the 544×306
-picture, so higher resolutions sharpen only the actors.
+background is resampled to the target with nearest neighbour, unless a truecolor target is
+given an upscaled picture (`Backdrop::color`, e.g. from `mm_image::scale`'s bilinear,
+Lanczos-3 or xBRZ-style filters); its coverage and depth are still sampled nearest from the
+544×306 picture and ZBMP, so occlusion does not change. See [Video export](export.md).
 
 ## Determinism
 

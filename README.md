@@ -33,11 +33,22 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
 - `mmactor` (`apps/actors`) — list, inspect, pose, render and export actors/props (OBJ, glTF).
 - `mmscene` (`apps/scene-render`) — render actors over a background view to PNG frames.
 - `mmmovie` (`apps/movie`) — inspect and dump movies, render them to PNG frames, video
-  (ffmpeg) or WAVE audio.
+  (ffmpeg; presets up to 4K with smooth motion, see [`docs/export.md`](docs/export.md))
+  or WAVE audio.
 - `actor-viewer` — GUI viewer for actors and props, optionally in a background.
 - `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
-- `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing.
+- `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing,
+  smooth motion, and video export.
 - `gui-demo` — demo of `mm-gui`.
+
+## Smooth motion and HD export
+
+`mmmovie video --preset smooth-1080p` (or `smooth-4k`, or the player's Export…) blends the
+actors' motion between 3DMM's 6 frames a second into 24 fps, renders at 1080p or 4K with
+supersampling and edge-aware background upscaling, and keeps every 4th frame exactly
+3DMM's. See [`docs/export.md`](docs/export.md).
+
+![6 fps and smooth motion](docs/img/smooth-compare.png)
 
 ## Try it in your browser
 
@@ -60,6 +71,7 @@ cargo run --release --bin mmbkgd -- list
 cargo run --release --bin mmactor -- list
 cargo run --release --bin mmmovie -- info "$MM_MOVIES_DIR/Venus31.3mm"
 cargo run --release --bin mmmovie -- video "$MM_MOVIES_DIR/Venus31.3mm" -o venus.mp4
+cargo run --release --bin mmmovie -- video "$MM_MOVIES_DIR/Venus31.3mm" --preset smooth-1080p -o venus-hd.mp4
 cargo run --release --bin mmmovie -- audio "$MM_MOVIES_DIR/Venus31.3mm" -o venus.wav
 cargo run --release --bin movie-player        # lists the movies under MM_MOVIES_DIR
 cargo run --release --bin actor-viewer

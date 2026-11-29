@@ -6,6 +6,9 @@ Engine:
   reproduces it: projection, depth, clipping, draw order, lighting, output modes.
 - [Movie playback](playback.md) — the frame-exact playback engine (`mm-movie`), its timing
   checks against the real engine, sound cues, seeking.
+- [Video export](export.md) — `mmmovie video` and the player's Export…: presets, smooth
+  motion (in-betweens blended between 3DMM's 6 fps frames), sizes, background upscaling,
+  codecs, parallel rendering, timing and A/V sync.
 - [Audio](audio.md) — sound formats, the mixer and MIDI device semantics (`mm-audio`),
   SoundFonts and their licensing, real-time playback.
 - [GUI: Rune](rune.md) — the GUI framework the viewer apps use, and platform status.
