@@ -774,6 +774,9 @@ fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         .write_all(bytes)
         .and_then(|()| f.sync_all())
         .and_then(|()| {
+            // Closed before the rename (Windows refuses to rename open files). On
+            // wasm32-unknown-unknown `File` is an uninhabited stub without `Drop`.
+            #[allow(clippy::drop_non_drop)]
             drop(f);
             std::fs::rename(&tmp, path)
         });
