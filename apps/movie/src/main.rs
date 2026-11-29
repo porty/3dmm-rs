@@ -10,6 +10,7 @@ mod info;
 mod media;
 mod midi;
 mod output;
+mod synth;
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -129,11 +130,13 @@ enum Cmd {
         #[arg(short, long)]
         output: PathBuf,
     },
-    /// Play the movie and encode a video with ffmpeg (WAVE sounds mixed in)
+    /// Play the movie and encode a video with ffmpeg (sounds mixed in)
     ///
-    /// Needs ffmpeg on PATH (or FFMPEG=path). The WAVE sounds are mixed with their
-    /// volumes, loops, cut-offs and the end-of-movie fade into an audio track. MIDI
-    /// music is left out (ffmpeg cannot synthesize MIDI); with --work DIR it is kept as
+    /// Needs ffmpeg on PATH (or FFMPEG=path). The sounds are mixed with their volumes,
+    /// loops, cut-offs and the end-of-movie fade into an audio track. MIDI music is
+    /// synthesized with FluidSynth (on PATH, or FLUIDSYNTH=path) and a General MIDI
+    /// SoundFont (--soundfont, MM_SOUNDFONT, or found in /usr/share/soundfonts and other
+    /// usual places); without them it is left out, and with --work DIR it is kept as
     /// standard MIDI files in DIR/sounds/. If mixing fails the video is made silent.
     /// Selection options are as for `render`.
     Video {
@@ -155,6 +158,9 @@ enum Cmd {
         /// x264 quality (CRF, lower is better)
         #[arg(long, default_value_t = 18)]
         crf: u32,
+        /// General MIDI SoundFont (.sf2/.sf3) for the MIDI music
+        #[arg(long, value_name = "FILE")]
+        soundfont: Option<PathBuf>,
     },
 }
 
@@ -211,6 +217,7 @@ fn run(cli: Cli) -> Res<()> {
             work,
             no_audio,
             crf,
+            soundfont,
         } => {
             if !(1.0..=240.0).contains(&fps) {
                 return Err(format!("--fps {fps}: must be between 1 and 240"));
@@ -222,6 +229,7 @@ fn run(cli: Cli) -> Res<()> {
                 work,
                 audio: !no_audio,
                 crf,
+                soundfont,
             };
             media::video_cmd(movie, &args, &output, &v)
         }

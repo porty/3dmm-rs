@@ -317,7 +317,50 @@ fn video_with_audio() {
     assert_eq!(kinds, ["audio", "video"], "{s}");
     assert!(d.join("work/audio.wav").is_file());
     assert!(d.join("work/events.txt").is_file());
-    // MIDI is left out with a note.
-    assert!(String::from_utf8_lossy(&out.stderr).contains("MIDI"));
+    // MIDI is synthesized (FluidSynth and a SoundFont installed) or left out with a note.
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("MIDI music is not in the video")
+            || String::from_utf8_lossy(&out.stdout).contains("synthesized with FluidSynth")
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn video_midi_music() {
+    let Some(h) = hospital() else { return };
+    if !has_content() || !have("ffmpeg") {
+        return;
+    }
+    let d = tmp("midi");
+    let run = |font: &Path| {
+        bin()
+            .args(["video", "--scene", "7", "--fps", "5", "--soundfont"])
+            .arg(font)
+            .arg("-o")
+            .arg(d.join("m.mp4"))
+            .arg(&h)
+            .output()
+            .unwrap()
+    };
+    // A missing SoundFont: the video is still made, the reason is given.
+    let out = run(Path::new("/nonexistent/font.sf2"));
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("no such file") || err.contains("fluidsynth not found"),
+        "{err}"
+    );
+    // With MM_TEST_SOUNDFONT (a General MIDI .sf2) and fluidsynth, the music is mixed.
+    if let Some(sf) = std::env::var_os("MM_TEST_SOUNDFONT")
+        && Command::new("fluidsynth")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    {
+        let out = run(Path::new(&sf));
+        assert!(out.status.success());
+        let o = String::from_utf8_lossy(&out.stdout);
+        assert!(o.contains("synthesized with FluidSynth"), "{o}");
+    }
     let _ = std::fs::remove_dir_all(&d);
 }

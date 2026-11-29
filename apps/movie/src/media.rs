@@ -4,9 +4,10 @@
 //! stereo, exactly as long as the video): each cue is trimmed to when it is heard
 //! (`atrim`, looping inputs with `-stream_loop -1`), scaled (`volume`), delayed
 //! (`adelay`) and summed (`amix`, not normalised), then the end-of-movie fade is
-//! applied (`afade`). MIDI (Kauai MIDS) cues are not mixed: ffmpeg has no synthesizer;
-//! they are converted to standard MIDI files in the work directory instead. If the
-//! audio step fails, the video is made without sound.
+//! applied (`afade`). MIDI (Kauai MIDS) cues are converted to standard MIDI files and,
+//! when FluidSynth and a General MIDI SoundFont are found ([`crate::synth`]), rendered
+//! to WAVE and mixed the same way; otherwise they are left out (the reason is printed).
+//! If the audio step fails, the video is made without sound.
 //!
 //! Then raw RGBA pictures are piped to ffmpeg (libx264, yuv420p); each picture is
 //! repeated for as many video frames as its time span covers, frame boundaries rounded
@@ -29,6 +30,8 @@ pub struct VideoOptions {
     pub work: Option<PathBuf>,
     pub audio: bool,
     pub crf: u32,
+    /// SoundFont for MIDI music (else `$MM_SOUNDFONT` or the usual places).
+    pub soundfont: Option<PathBuf>,
 }
 
 fn ffmpeg() -> Res<PathBuf> {
@@ -88,14 +91,19 @@ pub fn audio_args(
         let Some(f) = files.get(&output::sound_key(&sp.cue)) else {
             continue;
         };
-        if !f.wave || sp.cue.volume <= 0.0 {
+        let path = match (&f.synth, f.wave) {
+            (_, true) => &f.raw,
+            (Some(w), false) => w,
+            (None, false) => continue,
+        };
+        if sp.cue.volume <= 0.0 {
             continue;
         }
         if sp.cue.looping {
             args.extend(["-stream_loop".into(), "-1".into()]);
         }
         // Relative to the work directory ffmpeg runs in, to keep the command line short.
-        let input = f.raw.strip_prefix(base).unwrap_or(&f.raw);
+        let input = path.strip_prefix(base).unwrap_or(path);
         args.extend(["-i".into(), input.to_string_lossy().into_owned()]);
         let delay = ((sp.start / 1000.0) * RATE).round() as i64;
         chains.push(format!(
@@ -233,6 +241,37 @@ fn mix_audio(
     Ok(Some(wav))
 }
 
+/// Render every MIDI sound of `files` to WAVE next to its .mid. Returns how many, or why
+/// none could be.
+fn synthesize_midi(
+    files: &mut std::collections::BTreeMap<String, SoundFile>,
+    soundfont: Option<&Path>,
+) -> Result<usize, String> {
+    let fs = crate::synth::fluidsynth()
+        .ok_or("fluidsynth not found on PATH (install FluidSynth, or set FLUIDSYNTH)")?;
+    let sf = crate::synth::soundfont(soundfont)?;
+    let mut n = 0;
+    let mut errors = Vec::new();
+    for f in files.values_mut() {
+        let Some(mid) = &f.smf else { continue };
+        let wav = mid.with_extension("mid.wav");
+        match crate::synth::render(&fs, &sf, mid, &wav) {
+            Ok(()) => {
+                f.synth = Some(wav);
+                n += 1;
+            }
+            Err(e) => errors.push(e),
+        }
+    }
+    if n == 0 && !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    for e in errors {
+        eprintln!("mmmovie: warning: {e}");
+    }
+    Ok(n)
+}
+
 pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoOptions) -> Res<()> {
     let started = Instant::now();
     let ff = ffmpeg()?;
@@ -249,7 +288,7 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
     };
     std::fs::create_dir_all(&work.path).map_err(|e| format!("{}: {e}", work.path.display()))?;
     let spans = output::cue_spans(&plan);
-    let files = output::write_sounds(
+    let mut files = output::write_sounds(
         &spans,
         &work.path.join("sounds"),
         &work.path.join("sounds.tsv"),
@@ -259,33 +298,37 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
         output::events_text(&movie, &plan, &spans),
     );
 
-    let midi: Vec<&str> = {
-        let mut names: Vec<&str> = spans
-            .iter()
-            .filter_map(|s| files.get(&output::sound_key(&s.cue)))
-            .filter(|f| f.smf.is_some())
-            .map(|f| f.name.as_str())
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
-    };
+    let mut midi_names: Vec<String> = spans
+        .iter()
+        .filter_map(|s| files.get(&output::sound_key(&s.cue)))
+        .filter(|f| f.smf.is_some())
+        .map(|f| f.name.clone())
+        .collect();
+    midi_names.sort_unstable();
+    midi_names.dedup();
+    let mut midi_left_out = 0usize;
     let mut audio: Option<PathBuf> = None;
     if v.audio {
-        if !midi.is_empty() {
-            eprintln!(
-                "mmmovie: MIDI music is not in the video (ffmpeg cannot synthesize MIDI): {}{}",
-                midi.join(", "),
-                if v.work.is_some() {
-                    " (converted .mid files are in the work directory's sounds/)"
-                } else {
-                    " (use --work DIR to keep converted .mid files)"
+        if !midi_names.is_empty() {
+            match synthesize_midi(&mut files, v.soundfont.as_deref()) {
+                Ok(n) => out!("MIDI: {n} sound(s) synthesized with FluidSynth"),
+                Err(why) => {
+                    midi_left_out = midi_names.len();
+                    eprintln!(
+                        "mmmovie: MIDI music is not in the video ({why}): {}{}",
+                        midi_names.join(", "),
+                        if v.work.is_some() {
+                            " (converted .mid files are in the work directory's sounds/)"
+                        } else {
+                            " (use --work DIR to keep converted .mid files)"
+                        }
+                    );
                 }
-            );
+            }
         }
         match mix_audio(&ff, &plan, &spans, &files, &work.path) {
             Ok(Some(p)) => audio = Some(p),
-            Ok(None) => eprintln!("mmmovie: no WAVE sounds in the selection; video without audio"),
+            Ok(None) => eprintln!("mmmovie: no sounds in the selection; video without audio"),
             Err(e) => eprintln!("mmmovie: warning: {e}; making the video without audio"),
         }
     }
@@ -345,20 +388,20 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
         plan.total_ms / 1000.0,
         match &audio {
             Some(_) => format!(
-                ", audio: {} WAVE cues mixed",
+                ", audio: {} cues mixed",
                 spans
                     .iter()
                     .filter(|s| files
                         .get(&output::sound_key(&s.cue))
-                        .is_some_and(|f| f.wave))
+                        .is_some_and(|f| f.wave || f.synth.is_some()))
                     .count()
             ),
             None => ", no audio".into(),
         },
         output.display()
     );
-    if !midi.is_empty() && audio.is_some() {
-        out!("note: {} MIDI sound(s) left out of the audio", midi.len());
+    if midi_left_out > 0 && audio.is_some() {
+        out!("note: {midi_left_out} MIDI sound(s) left out of the audio");
     }
     out!("took {:.1} s", started.elapsed().as_secs_f64());
     Ok(())

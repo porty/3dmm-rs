@@ -304,6 +304,8 @@ pub struct SoundFile {
     pub raw: PathBuf,
     /// For MIDS: the converted standard MIDI file.
     pub smf: Option<PathBuf>,
+    /// For MIDS: the standard MIDI file synthesized to WAVE (`video`, with FluidSynth).
+    pub synth: Option<PathBuf>,
     pub wave: bool,
     pub name: String,
 }
@@ -397,6 +399,7 @@ pub fn write_sounds(spans: &[CueSpan], dir: &Path, tsv: &Path) -> Res<BTreeMap<S
             SoundFile {
                 raw,
                 smf,
+                synth: None,
                 wave,
                 name: info.name.clone(),
             },
