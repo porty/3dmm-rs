@@ -16,6 +16,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 
 use mm_core::{ByteOrder, ChildId, ChunkNumber, ChunkTag, Error, Result, stn};
 
@@ -134,6 +135,10 @@ pub struct ChunkyDoc {
     chunks: BTreeMap<ChunkId, DocChunk>,
     /// Second and later index entries with an id already in `chunks`.
     duplicates: Vec<(ChunkId, DocChunk)>,
+    /// Reverse index: references to each chunk from all entries (duplicates included),
+    /// built on first use, kept up to date by the edge edits here and dropped by anything
+    /// that may change `kids` wholesale (e.g. [`ChunkyDoc::get_mut`]).
+    refs: OnceLock<HashMap<ChunkId, usize>>,
 }
 
 impl ChunkyDoc {
@@ -146,6 +151,32 @@ impl ChunkyDoc {
             big_fallback: false,
             chunks: BTreeMap::new(),
             duplicates: Vec::new(),
+            refs: OnceLock::new(),
+        }
+    }
+
+    /// Forget the reverse index (after an edit it does not track).
+    fn invalidate_refs(&mut self) {
+        self.refs = OnceLock::new();
+    }
+
+    fn refs(&self) -> &HashMap<ChunkId, usize> {
+        self.refs.get_or_init(|| {
+            let mut refs: HashMap<ChunkId, usize> = HashMap::new();
+            for (_, c) in self.all_entries() {
+                for k in &c.kids {
+                    *refs.entry(k.id).or_default() += 1;
+                }
+            }
+            refs
+        })
+    }
+
+    /// Adjust the reverse index, if built, for one added (`+1`) or removed edge.
+    fn count_ref(&mut self, id: ChunkId, added: bool) {
+        if let Some(refs) = self.refs.get_mut() {
+            let r = refs.entry(id).or_default();
+            *r = if added { *r + 1 } else { r.saturating_sub(1) };
         }
     }
 
@@ -243,6 +274,7 @@ impl ChunkyDoc {
 
     /// A chunk, mutably (flags and kids can be edited directly).
     pub fn get_mut(&mut self, id: ChunkId) -> Option<&mut DocChunk> {
+        self.invalidate_refs();
         self.chunks.get_mut(&id)
     }
 
@@ -276,6 +308,7 @@ impl ChunkyDoc {
 
     /// Drop the duplicate index entries.
     pub fn clear_duplicates(&mut self) {
+        self.invalidate_refs();
         self.duplicates.clear();
     }
 
@@ -354,11 +387,10 @@ impl ChunkyDoc {
         Ok(())
     }
 
-    /// Number of references to `id` from other chunks (`ccrpRef`).
+    /// Number of references to `id` from other chunks (`ccrpRef`). Uses a reverse index,
+    /// so repeated calls are cheap.
     pub fn parent_count(&self, id: ChunkId) -> usize {
-        self.all_entries()
-            .map(|(_, c)| c.kids.iter().filter(|k| k.id == id).count())
-            .sum()
+        self.refs().get(&id).copied().unwrap_or(0)
     }
 
     /// The parents of a chunk with the child id of each edge.
@@ -400,17 +432,38 @@ impl ChunkyDoc {
 
     /// Make `child` a child of `parent` with child id `chid` (`CFL::FAdoptChild`). Both must
     /// exist; adopting an existing edge again is a no-op; an edge that would close a cycle is
-    /// refused. The edge is inserted in (chid, tag, number) order.
+    /// refused. The edge is inserted in (chid, tag, number) order. Like Kauai's default
+    /// (`fClearLoner = fTrue`), a new edge clears the child's loner flag, so deleting the
+    /// parent later deletes the child with it; see
+    /// [`adopt_child_keep_loner`](Self::adopt_child_keep_loner).
     pub fn adopt_child(
         &mut self,
         parent: ChunkId,
         child: ChunkId,
         chid: impl Into<ChildId>,
     ) -> Result<()> {
-        let kid = Kid {
-            id: child,
-            chid: chid.into(),
-        };
+        self.adopt_child_with(parent, child, chid.into(), true)
+    }
+
+    /// [`adopt_child`](Self::adopt_child) with `fClearLoner = fFalse`: the child keeps its
+    /// loner flag (it survives its parents' deletion).
+    pub fn adopt_child_keep_loner(
+        &mut self,
+        parent: ChunkId,
+        child: ChunkId,
+        chid: impl Into<ChildId>,
+    ) -> Result<()> {
+        self.adopt_child_with(parent, child, chid.into(), false)
+    }
+
+    fn adopt_child_with(
+        &mut self,
+        parent: ChunkId,
+        child: ChunkId,
+        chid: ChildId,
+        clear_loner: bool,
+    ) -> Result<()> {
+        let kid = Kid { id: child, chid };
         if !self.chunks.contains_key(&child) {
             return Err(Error::not_found(format!("child chunk {child}")));
         }
@@ -429,6 +482,10 @@ impl ChunkyDoc {
         let p = self.chunk_mut(parent)?;
         let at = p.kids.partition_point(|k| sort_key(k) < sort_key(&kid));
         p.kids.insert(at, kid);
+        self.count_ref(child, true);
+        if clear_loner {
+            self.chunk_mut(child)?.loner = false;
+        }
         Ok(())
     }
 
@@ -444,7 +501,7 @@ impl ChunkyDoc {
             id: child,
             chid: chid.into(),
         };
-        match self.chunks.get_mut(&parent) {
+        let removed = match self.chunks.get_mut(&parent) {
             Some(p) => match p.kids.iter().position(|k| *k == kid) {
                 Some(i) => {
                     p.kids.remove(i);
@@ -453,7 +510,11 @@ impl ChunkyDoc {
                 None => false,
             },
             None => false,
+        };
+        if removed {
+            self.count_ref(child, false);
         }
+        removed
     }
 
     /// Remove the edge `parent → child (chid)` and, if the child is then unreferenced and not
@@ -488,12 +549,7 @@ impl ChunkyDoc {
     }
 
     fn cascade_delete(&mut self, root: ChunkId) {
-        let mut refs: HashMap<ChunkId, usize> = HashMap::new();
-        for (_, c) in self.all_entries() {
-            for k in &c.kids {
-                *refs.entry(k.id).or_default() += 1;
-            }
-        }
+        let mut refs = self.refs().clone();
         let mut todo = vec![root];
         while let Some(id) = todo.pop() {
             let Some(c) = self.chunks.remove(&id) else {
@@ -507,12 +563,21 @@ impl ChunkyDoc {
                 }
             }
         }
+        // `refs` now counts what is left.
+        self.refs = OnceLock::from(refs);
     }
 
-    /// Remove a chunk outright, and every reference to it; returns it. No cascade.
+    /// Remove a chunk outright, any duplicate entries with its id, and every reference to it
+    /// (from duplicate entries too); returns it. No cascade.
     pub fn remove(&mut self, id: ChunkId) -> Option<DocChunk> {
         let c = self.chunks.remove(&id)?;
-        for p in self.chunks.values_mut() {
+        self.invalidate_refs();
+        self.duplicates.retain(|(d, _)| *d != id);
+        let all = self
+            .chunks
+            .values_mut()
+            .chain(self.duplicates.iter_mut().map(|(_, c)| c));
+        for p in all {
             p.kids.retain(|k| k.id != id);
         }
         Some(c)
@@ -532,7 +597,18 @@ impl ChunkyDoc {
             .remove(&from)
             .ok_or_else(|| Error::not_found(format!("chunk {from}")))?;
         self.chunks.insert(to, c);
-        for p in self.chunks.values_mut() {
+        self.invalidate_refs();
+        // Duplicate entries of the chunk move with it.
+        for (d, _) in &mut self.duplicates {
+            if *d == from {
+                *d = to;
+            }
+        }
+        let all = self
+            .chunks
+            .values_mut()
+            .chain(self.duplicates.iter_mut().map(|(_, c)| c));
+        for p in all {
             if p.kids.iter().any(|k| k.id == from) {
                 for k in &mut p.kids {
                     if k.id == from {
@@ -648,11 +724,64 @@ impl ChunkyDoc {
         )
     }
 
-    /// Serialize and write to `path`.
+    /// Serialize and write to `path` atomically: the bytes go to a new temporary file next
+    /// to it, which then replaces `path` (a failure leaves `path` as it was).
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        std::fs::write(path, self.to_bytes()?)?;
-        Ok(())
+        save_atomic(path.as_ref(), &self.to_bytes()?)
     }
+}
+
+/// Write `bytes` to `path` through a uniquely named temporary file in the same directory
+/// (created exclusively), synced, then renamed over `path`.
+fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = path
+        .file_name()
+        .ok_or_else(|| Error::invalid(format!("{}: not a file name", path.display())))?
+        .to_string_lossy()
+        .into_owned();
+    let mut attempt = 0;
+    let (tmp, mut f) = loop {
+        let tmp = dir.join(format!(
+            ".{name}.{}-{}.tmp",
+            // No process ids on wasm (and no files either, so it fails at create).
+            if cfg!(target_arch = "wasm32") {
+                0
+            } else {
+                std::process::id()
+            },
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    };
+    let res = f
+        .write_all(bytes)
+        .and_then(|()| f.sync_all())
+        .and_then(|()| {
+            drop(f);
+            std::fs::rename(&tmp, path)
+        });
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 fn out_entry(id: ChunkId, c: &DocChunk) -> OutEntry<'_> {
@@ -822,5 +951,105 @@ mod tests {
         assert_eq!(again.duplicates().len(), 1);
         assert_eq!(again.get(m).unwrap().kids.len(), 1);
         assert_eq!(again.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn adoption_clears_the_loner_flag_unless_asked_not_to() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        let a = d.add(SCEN, raw(b"a")).unwrap();
+        let b = d.add(SCEN, raw(b"b")).unwrap();
+        for id in [m, a, b] {
+            d.set_loner(id, true).unwrap();
+        }
+        d.adopt_child(m, a, 0).unwrap();
+        d.adopt_child_keep_loner(m, b, 1).unwrap();
+        assert!(!d.get(a).unwrap().loner);
+        assert!(d.get(b).unwrap().loner);
+        // Re-adopting an existing edge changes nothing (CFL::FAdoptChild returns early).
+        d.set_loner(a, true).unwrap();
+        d.adopt_child(m, a, 0).unwrap();
+        assert!(d.get(a).unwrap().loner);
+        d.set_loner(a, false).unwrap();
+        // Deleting the parent takes the adopted child, keeps the loner.
+        d.delete(m).unwrap();
+        assert!(!d.contains(a) && d.contains(b));
+    }
+
+    #[test]
+    fn remove_and_move_update_duplicate_entries() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        let s = d.add(SCEN, raw(b"s")).unwrap();
+        let t = d.add(SCEN, raw(b"t")).unwrap();
+        d.set_loner(m, true).unwrap();
+        d.adopt_child(m, s, 0).unwrap();
+        d.adopt_child(m, t, 1).unwrap();
+        let dup = d.get(m).unwrap().clone();
+        d.duplicates.push((m, dup));
+        d.invalidate_refs();
+        assert_eq!(d.parent_count(s), 2);
+        let z = ChunkId::new(SCEN, 40);
+        d.move_chunk(s, z).unwrap();
+        assert_eq!(d.parent_count(s), 0);
+        assert_eq!(d.parent_count(z), 2);
+        assert!(d.duplicates()[0].1.kids.iter().any(|k| k.id == z));
+        d.remove(t);
+        assert!(d.duplicates()[0].1.kids.iter().all(|k| k.id != t));
+        assert_eq!(d.parent_count(t), 0);
+        // A removed chunk's duplicate entries go too (they would come back on reload).
+        d.remove(m);
+        assert!(d.duplicates().is_empty());
+        assert_eq!(d.parent_count(z), 0);
+        assert!(d.validate().is_empty(), "{:?}", d.validate());
+    }
+
+    #[test]
+    fn parent_counts_follow_edits() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        d.set_loner(m, true).unwrap();
+        let kids: Vec<ChunkId> = (0..2000).map(|_| d.add(SCEN, raw(b"s")).unwrap()).collect();
+        let g = d.add(GST, raw(b"g")).unwrap();
+        for (i, &k) in kids.iter().enumerate() {
+            d.adopt_child(m, k, i as u32).unwrap();
+            d.adopt_child(k, g, 0).unwrap();
+            assert_eq!(d.parent_count(g), i + 1);
+        }
+        for (i, &k) in kids.iter().enumerate() {
+            d.delete_child(m, k, i as u32).unwrap();
+            assert_eq!(d.parent_count(g), kids.len() - i - 1);
+        }
+        assert!(!d.contains(g));
+        // Direct edits through get_mut are seen too.
+        let a = d.add(SCEN, raw(b"a")).unwrap();
+        d.get_mut(m).unwrap().kids.push(Kid {
+            id: a,
+            chid: ChildId(0),
+        });
+        assert_eq!(d.parent_count(a), 1);
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temporary_files() {
+        let dir = std::env::temp_dir().join(format!("mm-chunky-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("out.chk");
+        std::fs::write(&path, b"old").unwrap();
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let m = d.add(MVIE, raw(b"m")).unwrap();
+        d.set_loner(m, true).unwrap();
+        d.save(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), d.to_bytes().unwrap());
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert_eq!(names, [std::ffi::OsString::from("out.chk")]);
+        // A failing save (directory in the way) leaves nothing behind.
+        assert!(d.save(dir.join("missing/x.chk")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
