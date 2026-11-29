@@ -81,7 +81,11 @@ pub struct Face {
     pub flags: u8,
     /// Face plane normal (1.15 fixed).
     pub normal: [i16; 3],
-    /// Face plane distance (16.16 fixed).
+    /// Face plane distance (16.16 fixed) as stored. **Stale** for 3-D font glyphs:
+    /// [`Model::adjust_tdf_character`] moves the vertices without updating it (as the
+    /// original does; BRender never reads it for pre-prepared models before
+    /// re-preparing). Do not use it for culling; [`crate::mesh::MeshFace::d`] is
+    /// recomputed from the vertices.
     pub d: i32,
 }
 
@@ -244,7 +248,8 @@ impl Model {
 
     /// `MODL::AdjustTdfCharacter`: center a 3-D font glyph in x and z (y
     /// stays at the baseline) and widen its x bounds for inter-letter
-    /// spacing. Works on the stored (prepared) bounds, as the original.
+    /// spacing. Works on the stored (prepared) bounds, as the original. Like the
+    /// original it leaves [`Face::d`] stale.
     pub fn adjust_tdf_character(&mut self) {
         let half = |v: i32| v >> 1; // BrsHalf
         let dxr_modl = self.bounds_max[0].wrapping_sub(self.bounds_min[0]);
