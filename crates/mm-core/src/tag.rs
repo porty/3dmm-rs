@@ -36,13 +36,17 @@ impl ChunkTag {
     }
 
     /// Render as text that [`FromStr`] parses back exactly: the four
-    /// characters when printable, otherwise `0x` followed by 8 hex digits.
+    /// characters when printable and unambiguous, otherwise `0x` followed by
+    /// 8 hex digits. A printable tag whose characters would themselves parse
+    /// as hexadecimal (such as `0x12`) also uses the hex form.
     pub fn to_roundtrip_string(self) -> String {
         if self.is_printable() {
-            self.to_string()
-        } else {
-            format!("0x{:08X}", self.0)
+            let s = self.to_string();
+            if parse_hex(&s).is_none() {
+                return s;
+            }
         }
+        format!("0x{:08X}", self.0)
     }
 }
 
@@ -77,17 +81,14 @@ impl fmt::Debug for ChunkTag {
 impl FromStr for ChunkTag {
     type Err = Error;
 
-    /// Accepts 1–4 printable ASCII characters (padded with spaces on the
-    /// right, as Kauai does) or a `0x`-prefixed hexadecimal value.
+    /// Accepts a `0x`-prefixed hexadecimal value (1–8 digits), or else 1–4
+    /// printable ASCII characters (padded with spaces on the right, as Kauai
+    /// does). Hex wins: `"0x12"` is `ChunkTag(0x12)`, not the four characters
+    /// `0`, `x`, `1`, `2` (write that one as `0x30783132`, which is what
+    /// [`ChunkTag::to_roundtrip_string`] produces).
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
-            && !hex.is_empty()
-            && hex.len() <= 8
-            && hex.bytes().all(|c| c.is_ascii_hexdigit())
-        {
-            return u32::from_str_radix(hex, 16)
-                .map(ChunkTag)
-                .map_err(|_| Error::invalid(format!("bad chunk tag {s:?}")));
+        if let Some(v) = parse_hex(s) {
+            return Ok(ChunkTag(v));
         }
         let b = s.as_bytes();
         if b.is_empty() || b.len() > 4 || !b.iter().all(|&c| (0x20..=0x7e).contains(&c)) {
@@ -99,6 +100,15 @@ impl FromStr for ChunkTag {
         a[..b.len()].copy_from_slice(b);
         Ok(ChunkTag::from_bytes(a))
     }
+}
+
+/// `0x` / `0X` followed by 1–8 hex digits.
+fn parse_hex(s: &str) -> Option<u32> {
+    let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))?;
+    if hex.is_empty() || hex.len() > 8 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
 }
 
 impl From<u32> for ChunkTag {
@@ -194,6 +204,23 @@ mod tests {
         assert!("TOOLONG".parse::<ChunkTag>().is_err());
         assert!("".parse::<ChunkTag>().is_err());
         assert_eq!(format!("{:<6}|", t), "MVIE  |");
+    }
+
+    #[test]
+    fn hex_looking_tags_roundtrip() {
+        for b in [b"0x12", b"0X1F", b"0xab", b"0x1 ", b"0x  ", b"0xZZ"] {
+            let t = ChunkTag::new(b);
+            let s = t.to_roundtrip_string();
+            assert_eq!(s.parse::<ChunkTag>().unwrap(), t, "{s:?}");
+        }
+        assert_eq!(ChunkTag::new(b"0x12").to_roundtrip_string(), "0x30783132");
+        // not hex after the prefix: stays printable
+        assert_eq!(ChunkTag::new(b"0xZZ").to_roundtrip_string(), "0xZZ");
+        assert_eq!(ChunkTag::new(b"0x1 ").to_roundtrip_string(), "0x1 ");
+        for v in [0u32, 1, 0x12, 0x7f7f_7f7f, u32::MAX] {
+            let t = ChunkTag(v);
+            assert_eq!(t.to_roundtrip_string().parse::<ChunkTag>().unwrap(), t);
+        }
     }
 
     #[test]
