@@ -36,11 +36,8 @@ impl Zbmp {
         if data.len() < HEADER_SIZE {
             return Err(Error::invalid("ZBMP: shorter than its header"));
         }
-        let order = ByteOrder::from_bo_bytes([data[0], data[1]])
-            .ok_or_else(|| Error::invalid("ZBMP: bad byte-order marker"))?;
-        let mut r = ByteReader::new(data, order);
-        r.skip(2)?;
-        let osk = r.u16()?;
+        let (mut r, osk) = ByteReader::with_bo_osk(data, "ZBMP")?;
+        let order = r.order();
         let left = r.i16()?;
         let top = r.i16()?;
         let (Ok(width), Ok(height)) = (u16::try_from(r.i16()?), u16::try_from(r.i16()?)) else {

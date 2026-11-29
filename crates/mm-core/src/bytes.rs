@@ -92,6 +92,24 @@ impl<'a> ByteReader<'a> {
         }
     }
 
+    /// Start reading a Kauai structure that begins with the 16-bit `bo`
+    /// (byte order) and `osk` (character set) shorts, as every group, bitmap
+    /// and most 3DMM records do. Returns a reader in the structure's byte
+    /// order positioned after the prefix, and the raw `osk`. `what` names the
+    /// structure in error messages.
+    pub fn with_bo_osk(data: &'a [u8], what: &str) -> Result<(Self, u16)> {
+        let b: [u8; 2] = data
+            .get(..2)
+            .and_then(|s| s.try_into().ok())
+            .ok_or_else(|| Error::invalid(format!("{what}: too short")))?;
+        let order = ByteOrder::from_bo_bytes(b)
+            .ok_or_else(|| Error::invalid(format!("{what}: bad byte-order marker {b:02x?}")))?;
+        let mut r = Self::new(data, order);
+        r.pos = 2;
+        let osk = r.u16()?;
+        Ok((r, osk))
+    }
+
     /// The byte order used for multi-byte reads.
     pub fn order(&self) -> ByteOrder {
         self.order
@@ -340,6 +358,19 @@ mod tests {
     fn negative_len_rejected() {
         let d = (-1i32).to_le_bytes();
         assert!(ByteReader::new(&d, ByteOrder::Little).len_i32("x").is_err());
+    }
+
+    #[test]
+    fn bo_osk_prefix() {
+        let (mut r, osk) = ByteReader::with_bo_osk(&[0, 1, 3, 3, 0, 9], "T").unwrap();
+        assert_eq!((r.order(), osk, r.position()), (ByteOrder::Big, 0x0303, 4));
+        assert_eq!(r.u16().unwrap(), 9);
+        let (r, osk) = ByteReader::with_bo_osk(&[1, 0, 5, 1], "T").unwrap();
+        assert_eq!((r.order(), osk), (ByteOrder::Little, 0x0105));
+        assert!(ByteReader::with_bo_osk(&[1, 0, 5], "T").is_err());
+        assert!(ByteReader::with_bo_osk(&[1], "T").is_err());
+        let e = ByteReader::with_bo_osk(&[2, 2, 0, 0], "THING").unwrap_err();
+        assert!(e.to_string().contains("THING"), "{e}");
     }
 
     #[test]

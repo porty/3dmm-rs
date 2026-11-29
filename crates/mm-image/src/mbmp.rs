@@ -98,11 +98,8 @@ impl Mbmp {
         if data.len() < HEADER_SIZE {
             return Err(Error::invalid("MBMP: shorter than its header"));
         }
-        let order = ByteOrder::from_bo_bytes([data[0], data[1]])
-            .ok_or_else(|| Error::invalid("MBMP: bad byte-order marker"))?;
-        let mut r = ByteReader::new(data, order);
-        r.skip(2)?;
-        let osk = r.u16()?;
+        let (mut r, osk) = ByteReader::with_bo_osk(data, "MBMP")?;
+        let order = r.order();
         let mask_raw = r.u8()?;
         let fill = r.u8()?;
         let reserved = r.i16()?;

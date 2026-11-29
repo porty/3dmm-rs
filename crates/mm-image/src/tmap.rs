@@ -64,11 +64,8 @@ impl Tmap {
             return Err(Error::invalid("TMAP: shorter than its header"));
         }
         // PtmapRead swaps whenever bo != kboCur; we require a valid marker.
-        let order = ByteOrder::from_bo_bytes([data[0], data[1]])
-            .ok_or_else(|| Error::invalid("TMAP: bad byte-order marker"))?;
-        let mut r = ByteReader::new(data, order);
-        r.skip(2)?;
-        let osk = r.u16()?;
+        let (mut r, osk) = ByteReader::with_bo_osk(data, "TMAP")?;
+        let order = r.order();
         let row_bytes = r.i16()?;
         let pixel_type = r.u8()?;
         let flags = r.u8()?;

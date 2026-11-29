@@ -2,7 +2,7 @@
 //! with, fixed-point conversion and the chunk tags used by this crate.
 
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
-use mm_core::{ByteOrder, ByteReader, ChildId, ChunkTag, Error, Result};
+use mm_core::{ByteReader, ChildId, ChunkTag, Error, Result};
 
 /// `'TMPL'` — actor / prop template.
 pub const TMPL: ChunkTag = ChunkTag::new(b"TMPL");
@@ -58,16 +58,7 @@ pub fn ufraction(v: u16) -> f32 {
 /// Read the `bo, osk` prefix of a Kauai structure and return a reader
 /// positioned after it, using the structure's byte order.
 pub(crate) fn header<'a>(data: &'a [u8], what: &'static str) -> Result<(ByteReader<'a>, u16)> {
-    let b: [u8; 2] = data
-        .get(0..2)
-        .and_then(|s| s.try_into().ok())
-        .ok_or_else(|| Error::invalid(format!("{what}: too short")))?;
-    let order = ByteOrder::from_bo_bytes(b)
-        .ok_or_else(|| Error::invalid(format!("{what}: bad byte order {b:02x?}")))?;
-    let mut r = ByteReader::new(data, order);
-    r.skip(2)?;
-    let osk = r.u16()?;
-    Ok((r, osk))
+    ByteReader::with_bo_osk(data, what)
 }
 
 /// Require at least `n` bytes.
