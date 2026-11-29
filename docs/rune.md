@@ -125,7 +125,8 @@ self.view.element(cx, "stage", ViewOptions { scaling: Scaling::Integer, filter: 
 | Windows | Supported by Rune (D3D12, with a CPU first-frame path); MSVC toolchain recommended (GNU needs MinGW binutils). Not tested here. |
 | macOS | Supported by Rune (Metal). Not tested here. |
 | wasm32 web | **Builds and renders.** See below. |
-| amd64 / arm64 | Pure Rust plus system libraries; nothing architecture-specific in our code. arm64 is untested here. i386 is untested and not a Rune target the docs mention. |
+| amd64 / arm64 | Pure Rust plus system libraries; nothing architecture-specific in our code. arm64 Linux is built and tested natively in CI (`ubuntu-24.04-arm`); see [platforms.md](platforms.md). |
+| i386 | Linux: type-checks (linking needs 32-bit xkbcommon/wayland). Windows (`i686-pc-windows-msvc`): Rune does not compile, because its win32 code passes `isize` to `SetWindowLongPtrW`, which is `SetWindowLongW(i32)` on 32-bit. |
 
 ### Web build (tested)
 

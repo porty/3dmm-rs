@@ -10,6 +10,12 @@ Engine:
   SoundFonts and their licensing, real-time playback.
 - [GUI: Rune](rune.md) — the GUI framework the viewer apps use, and platform status.
 
+Project:
+
+- [Platforms](platforms.md) — the target × check/build/test matrix, how to reproduce it
+  locally (qemu, Wine, wasmtime, cross), CI and release packaging.
+- [Fuzzing](fuzzing.md) — the cargo-fuzz targets, seeding, and results.
+
 File formats (`formats/`):
 
 - [Chunky files](formats/chunky.md) — Kauai chunky files and the KCDC/KCD2 codecs.

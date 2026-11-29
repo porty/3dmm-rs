@@ -61,6 +61,9 @@ MIDI music needs a General MIDI SoundFont (`.sf2`): one installed in the usual p
 of GeneralUser GS); without one the music is left out and the reason shown. See
 [`docs/audio.md`](docs/audio.md).
 
+`cargo xtask dist` builds a portable zip of every app for the host (or `--target`) in
+`target/zips/`; see [`docs/platforms.md`](docs/platforms.md) for the platform matrix and CI.
+
 `cargo test --workspace` runs everywhere; with `MM_CONTENT_DIR` and `MM_MOVIES_DIR` set,
 the tests also check every content file and sample movie (see `docs/playback.md`).
 

@@ -1,0 +1,53 @@
+# Fuzzing
+
+Each parser crate has a standalone cargo-fuzz project in `crates/<crate>/fuzz`. These are
+not workspace members. `corpus/`, `artifacts/` and `Cargo.lock` are git-ignored.
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz
+cd crates/mm-movie
+cargo +nightly fuzz run movie -- -max_total_time=300 -max_len=1048576
+```
+
+| Crate | Target | What it does with the input |
+| --- | --- | --- |
+| mm-chunky | `chunky_file` | parse a chunky file, read every chunk, rewrite it; the output must parse |
+| mm-chunky | `codec_decode` | KCDC/KCD2 decompression |
+| mm-chunky | `codec_roundtrip` | compress then decompress, bytes must match |
+| mm-chunky | `groups` | every kind of group (GL, AL, GG, AG, GST, AST), forests and strings |
+| mm-image | `decode` | MBMP/TMAP/ZBMP/GLCR; whatever parses must re-serialize to the same bytes |
+| mm-image | `mbmp_roundtrip` | encode an image as MBMP and decode it again |
+| mm-model | `records` | BMDL, MTRL, CMTL, TXXF, TMPL, ACTN, GGCL, GLXF, TDF record parsers; models into meshes |
+| mm-model | `template_file` | a chunky file: every chunk as a template (posed for every action), material, font; bodies built and posed |
+| mm-bkgd | `records` | BKGD, CAM, GLLT, BDS; each must write back byte for byte |
+| mm-bkgd | `background_file` | a chunky file: list and load the backgrounds, decode every camera view |
+| mm-movie | `movie` | a `.3mm`: decode, load against an empty in-memory 3DMM product, play 300 frames with posing, render 3, seek |
+
+Seeds make a large difference for the file-level targets. Good seeds are the sample movies
+(for `chunky_file` and `movie`) and single templates or backgrounds cut out of the content
+files: one chunky file per `TMPL`/`BKGD` subtree, and raw chunk payloads for the `records`
+targets.
+
+## Results
+
+Run locally on 2026-11-29, 200 to 240 s per target, one core each, nightly
+libFuzzer with ASan, seeded as above. No crashes, leaks or timeouts.
+
+| Target | exec/s | Executions | Coverage (edges) | Features |
+| --- | ---: | ---: | ---: | ---: |
+| mm-chunky `chunky_file` | 1 357 | 272 835 | 2 264 | 8 363 |
+| mm-chunky `codec_decode` | 37 952 | 7 628 457 | 288 | 1 083 |
+| mm-chunky `codec_roundtrip` | 853 | 171 620 | 320 | 1 381 |
+| mm-chunky `groups` | 106 435 | 21 393 571 | 714 | 1 836 |
+| mm-image `decode` | 115 030 | 23 121 217 | 748 | 1 739 |
+| mm-image `mbmp_roundtrip` | 33 025 | 6 638 094 | 374 | 1 113 |
+| mm-model `records` | 1 442 | 347 633 | 1 186 | 4 202 |
+| mm-model `template_file` | 3 810 | 918 244 | 2 655 | 9 608 |
+| mm-bkgd `records` | 136 417 | 27 420 014 | 468 | 893 |
+| mm-bkgd `background_file` | 43 | 8 754 | 1 105 | 2 596 |
+| mm-movie `movie` | 211 | 42 463 | 4 955 | 16 666 |
+
+The slow targets do real work on every input: `background_file` decodes 3 MB backgrounds,
+and `movie` plays and renders frames. CI runs every target for 60 s, weekly or on demand
+(see [platforms.md](platforms.md#ci)).
