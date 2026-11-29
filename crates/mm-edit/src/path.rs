@@ -1,0 +1,465 @@
+//! Actor paths (editor milestone M4): recording a walk path, moving a path and tweaking
+//! where the actor shows.
+//!
+//! Recording follows the Studio's record tool (`toolRecordSameAction` in
+//! `SRC/ENGINE/MOVIE.CPP`): on the press `ACTR::FSetAction` with the current action and
+//! cel (`SetTsInsert` starts the clock); on each drag `FIsRecordValid` decides whether a
+//! recording starts (`FBeginRecord` in replace mode, then `DeleteFwdCore(fFalse)`), and
+//! once it has, `FRecordMove` gets the mouse motion at most once a frame (`kdtsFrame`);
+//! on the release `FEndRecord`. The motion is in world units: the Studio's
+//! `MVU::MouseToWorld` (screen axes, 0.2 units a pixel while recording, the camera's
+//! mouse matrix, a factor for the actor's distance) is the caller's business. The
+//! cursor is reset after every node (`AdjustCursor`), so each motion is measured from
+//! where the mouse was when the last node went in.
+//!
+//! Three ways to give the input ([`PathInput`]):
+//! * [`PathInput::Drags`]: the motions exactly as `FRecordMove` receives them;
+//! * [`PathInput::Mouse`]: timed mouse positions in the world, turned into motions as
+//!   the Studio's relative cursor does;
+//! * [`PathInput::Points`]: clicked points; a synthetic mouse moves each frame from the
+//!   actor's last node towards the next point, so nodes are spaced by the step (the
+//!   template's cel distance times the size) and smoothed as retail smooths them, and it
+//!   can rest at a point (the actor then stands, as when the mouse rests in retail).
+
+use mm_core::{Error, Result};
+use mm_movie::file::Xyz;
+use mm_movie::fixed::Brs;
+use mm_movie::play::actor::{ActorPlay, ActorSink, MoveScope, RECORD_HOLD_MS, RecordStep};
+
+use crate::actor::{ActorEnv, EditSink, no_actor, play_at, store};
+use crate::doc::MovieDoc;
+use crate::history::{Command, Cursor, Edit, Effect};
+
+/// `kdtsFrame` (`MOVIE.CPP`): the record tool passes the mouse on at most once in this
+/// many ms (`kdtsSecond / kfps`).
+pub const FRAME_MS: u32 = 1000 / 6;
+
+/// The most frames one recording may add (a guard against endless input).
+pub const MAX_RECORD_FRAMES: i32 = 100_000;
+
+/// One mouse motion as `FRecordMove` receives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drag {
+    /// ms since the press.
+    pub time: u32,
+    /// World motion since the cursor was last reset (the press, or the last node).
+    pub delta: Xyz,
+    /// Shift held (`fmafFreeze`): the cel stays.
+    pub freeze: bool,
+}
+
+/// A mouse position in the world.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseSample {
+    /// ms since the press.
+    pub time: u32,
+    pub point: Xyz,
+    pub freeze: bool,
+}
+
+/// A clicked point of [`PathInput::Points`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathPoint {
+    /// World position (16.16).
+    pub at: Xyz,
+    /// Frames the actor stands at the point before going on.
+    pub hold: u32,
+}
+
+/// The input of a recording.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathInput {
+    /// The motions `FRecordMove` gets.
+    Drags(Vec<Drag>),
+    /// Mouse positions; the first is where the press happened (its time is the press).
+    Mouse(Vec<MouseSample>),
+    /// Clicked points, walked one step a frame.
+    Points(Vec<PathPoint>),
+}
+
+/// What a path operation does. Actors are named by arid.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathOp {
+    /// Record the path from this frame on, replacing the rest of the subroute.
+    /// `freeze` is Shift at the press (the action's cel stays) and, for
+    /// [`PathInput::Points`], during the drag; `ground` keeps the path from going
+    /// below the floor (`fmafGround`, retail's "respect ground").
+    Record {
+        arid: i32,
+        input: PathInput,
+        freeze: bool,
+        ground: bool,
+    },
+    /// `ACTR::FMoveRoute` (the Compose tool) by `delta` (world, 16.16).
+    Move {
+        arid: i32,
+        delta: Xyz,
+        scope: MoveScope,
+        ground: bool,
+    },
+    /// `ACTR::FTweakRoute` (Compose with Ctrl): show the actor moved by `delta` at
+    /// this route location only.
+    Tweak { arid: i32, delta: Xyz, ground: bool },
+}
+
+impl PathOp {
+    /// The menu label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            PathOp::Record { .. } => "Record Path",
+            PathOp::Move { .. } => "Move Path",
+            PathOp::Tweak { .. } => "Tweak Path",
+        }
+    }
+
+    /// The actor it changes.
+    pub fn arid(&self) -> i32 {
+        match self {
+            PathOp::Record { arid, .. }
+            | PathOp::Move { arid, .. }
+            | PathOp::Tweak { arid, .. } => *arid,
+        }
+    }
+}
+
+fn sub(a: Xyz, b: Xyz) -> Xyz {
+    Xyz::new(
+        a.x.wrapping_sub(b.x),
+        a.y.wrapping_sub(b.y),
+        a.z.wrapping_sub(b.z),
+    )
+}
+
+fn length(v: Xyz) -> Brs {
+    mm_movie::fixed::length3(v.x, v.y, v.z)
+}
+
+/// `FRecordMove`'s smoothing of a raw motion `d` after the raw motion `prev` of the
+/// last node.
+fn smoothed(prev: Xyz, d: Xyz) -> Xyz {
+    let s = |r: Brs, v: Brs| r.wrapping_add(v.wrapping_mul(2)) / 3;
+    Xyz::new(s(prev.x, d.x), s(prev.y, d.y), s(prev.z, d.z))
+}
+
+/// A raw motion whose smoothing after `prev` is `s` (each component: `(prev + 2d) / 3`
+/// truncated toward zero equals `s`).
+pub fn raw_for_smoothed(prev: Brs, s: Brs) -> Brs {
+    let d0 = (i64::from(s) * 3 - i64::from(prev)) / 2;
+    for e in [0i64, 1, -1, 2, -2] {
+        let d = (d0 + e).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+        if prev.wrapping_add(d.wrapping_mul(2)) / 3 == s {
+            return d;
+        }
+    }
+    d0 as i32
+}
+
+/// Gives the drags one at a time, looking at the actor as it goes.
+enum Driver<'a> {
+    Drags(std::slice::Iter<'a, Drag>),
+    Mouse {
+        samples: std::slice::Iter<'a, MouseSample>,
+        anchor: Xyz,
+    },
+    Points {
+        points: &'a [PathPoint],
+        next: usize,
+        /// Frames still to stand at the point reached.
+        hold: u32,
+        time: u32,
+        /// The raw motion of the last node (what `FRecordMove` smooths with).
+        raw: Xyz,
+        freeze: bool,
+    },
+}
+
+impl Driver<'_> {
+    fn next(&mut self, ap: &ActorPlay) -> Option<Drag> {
+        match self {
+            Driver::Drags(it) => it.next().copied(),
+            Driver::Mouse { samples, anchor } => samples.next().map(|m| Drag {
+                time: m.time,
+                delta: sub(m.point, *anchor),
+                freeze: m.freeze,
+            }),
+            Driver::Points {
+                points,
+                next,
+                hold,
+                time,
+                raw,
+                freeze,
+            } => {
+                *time = time.wrapping_add(FRAME_MS);
+                let step = ap.record_step().unwrap_or(0).max(1);
+                loop {
+                    if *hold > 0 {
+                        // Rest: a motion whose smoothing is nothing.
+                        let d = Xyz::new(
+                            raw_for_smoothed(raw.x, 0),
+                            raw_for_smoothed(raw.y, 0),
+                            raw_for_smoothed(raw.z, 0),
+                        );
+                        return Some(Drag {
+                            time: *time,
+                            delta: d,
+                            freeze: *freeze,
+                        });
+                    }
+                    let target = points.get(*next)?;
+                    let v = sub(target.at, ap.node_position());
+                    if length(v) < step {
+                        // Reached (within a step): rest there, then the next point.
+                        *next += 1;
+                        *hold = target.hold;
+                        continue;
+                    }
+                    // The mouse moved from the node to the target; if retail's smoothing
+                    // would make that less than a step (a sharp turn), it moved so that
+                    // the smoothed motion points at the target.
+                    let mut d = v;
+                    if length(smoothed(*raw, d)) < step {
+                        d = Xyz::new(
+                            raw_for_smoothed(raw.x, v.x),
+                            raw_for_smoothed(raw.y, v.y),
+                            raw_for_smoothed(raw.z, v.z),
+                        );
+                    }
+                    return Some(Drag {
+                        time: *time,
+                        delta: d,
+                        freeze: *freeze,
+                    });
+                }
+            }
+        }
+    }
+
+    /// What `FRecordMove` did with the last drag.
+    fn feedback(&mut self, drag: &Drag, step: RecordStep) {
+        match self {
+            Driver::Drags(_) => {}
+            Driver::Mouse { anchor, .. } => {
+                if step.route {
+                    // AdjustCursor: the motion is measured from here on.
+                    *anchor = anchor.plus(drag.delta);
+                }
+            }
+            Driver::Points { hold, raw, .. } => {
+                if step.route {
+                    *raw = drag.delta;
+                } else if step.frame && *hold > 0 {
+                    *hold -= 1;
+                }
+            }
+        }
+    }
+}
+
+/// Record a path on `ap` (at its frame) as the record tool does. Returns the frame the
+/// recording ended at.
+pub fn record(
+    ap: &mut ActorPlay,
+    env: &ActorEnv<'_>,
+    input: &PathInput,
+    freeze: bool,
+    ground: bool,
+    sink: &mut dyn ActorSink,
+) -> Result<i32> {
+    let start = ap.frame();
+    // MouseDown: FSetAction with the current action and cel; the clock starts.
+    let (anid, cel) = (ap.anid_cur, ap.celn_cur);
+    ap.set_action(anid, cel, freeze, env, sink)?;
+    ap.set_ts_insert(0);
+    let mut ts_last = 0u32;
+    let mut driver = match input {
+        PathInput::Drags(d) => Driver::Drags(d.iter()),
+        PathInput::Mouse(m) => {
+            let anchor = m.first().map(|s| s.point).unwrap_or_default();
+            Driver::Mouse {
+                samples: m.get(1..).unwrap_or(&[]).iter(),
+                anchor,
+            }
+        }
+        PathInput::Points(p) => Driver::Points {
+            points: p,
+            next: 0,
+            hold: 0,
+            time: 0,
+            raw: Xyz::default(),
+            freeze,
+        },
+    };
+    let mut idle = 0u32;
+    while let Some(drag) = driver.next(ap) {
+        if !ap.is_recording() && ap.is_record_valid(drag.delta, drag.time) {
+            ap.begin_record(sink)?;
+            ap.delete_rest_of_subroute(sink);
+        }
+        let mut step = RecordStep::default();
+        if ap.is_recording() && drag.time.wrapping_sub(ts_last) >= FRAME_MS {
+            ts_last = drag.time;
+            step = ap.record_move(drag.delta, drag.freeze, ground, drag.time, sink)?;
+        }
+        driver.feedback(&drag, step);
+        if ap.frame() - start > MAX_RECORD_FRAMES {
+            return Err(Error::invalid("the recording is too long"));
+        }
+        // The clicked points always get somewhere; this guards the driver.
+        idle = if step.frame { 0 } else { idle + 1 };
+        if idle > 2 * RECORD_HOLD_MS / FRAME_MS + 16 {
+            return Err(Error::invalid("the recording does not advance"));
+        }
+    }
+    ap.end_record(sink);
+    Ok(ap.frame())
+}
+
+impl MovieDoc {
+    /// Where actor `arid` of scene `scene` is at `frame` (world, 16.16), and its
+    /// recording step there (`_FGetDwrRecord`; `None` if its action doesn't move).
+    pub fn actor_position(
+        &self,
+        env: &ActorEnv<'_>,
+        scene: usize,
+        frame: i32,
+        arid: i32,
+    ) -> Result<(Xyz, Option<Brs>)> {
+        let Some(s) = self.scene(scene) else {
+            // Decode the scene in a copy (opening it is not an edit).
+            let mut d = self.clone();
+            d.open_scene(scene)?;
+            return d.actor_position(env, scene, frame, arid);
+        };
+        let i = s.actor_index(arid).ok_or_else(|| no_actor(scene, arid))?;
+        let mut sink = EditSink::default();
+        let ap = play_at(env, self, &s.actors[i], i, frame, &mut sink)?;
+        Ok((ap.route_position(), ap.record_step().filter(|&d| d > 0)))
+    }
+
+    /// Run a path operation in scene `scene` at `frame`. Returns the frame the actor
+    /// is at afterwards (the end of a recording; the scene grows to it).
+    pub fn path_op(
+        &mut self,
+        env: &ActorEnv<'_>,
+        scene: usize,
+        frame: i32,
+        op: &PathOp,
+    ) -> Result<i32> {
+        let s = self.open_scene(scene)?;
+        if frame < s.first_frame || frame > s.last_frame {
+            return Err(Error::invalid(format!(
+                "frame {frame} is outside the scene ({}..={})",
+                s.first_frame, s.last_frame
+            )));
+        }
+        let arid = op.arid();
+        let mut sink = EditSink::default();
+        let snapshot = &*self;
+        let s = snapshot.scene(scene).expect("opened above");
+        let i = s.actor_index(arid).ok_or_else(|| no_actor(scene, arid))?;
+        let mut ap = play_at(env, snapshot, &s.actors[i], i, frame, &mut sink)?;
+        let end = match op {
+            PathOp::Record {
+                input,
+                freeze,
+                ground,
+                ..
+            } => record(&mut ap, env, input, *freeze, *ground, &mut sink)?,
+            PathOp::Move {
+                delta,
+                scope,
+                ground,
+                ..
+            } => {
+                if !ap.move_route(*delta, *scope, *ground, &mut sink)? {
+                    return Ok(frame);
+                }
+                frame
+            }
+            PathOp::Tweak { delta, ground, .. } => {
+                ap.tweak_route(*delta, *ground, &mut sink)?;
+                frame
+            }
+        };
+        let s = self.open_scene(scene)?;
+        // SCEN::FGotoFrm past the end makes the scene longer.
+        s.extend_to(end)?;
+        store(&mut ap, &mut s.actors[i], &mut sink);
+        s.dirty = true;
+        Ok(end)
+    }
+}
+
+/// A path operation as an undoable [`Command`], at a scene and frame. The cursor ends
+/// where the actor is afterwards (the last recorded frame).
+pub struct PathCommand<'e, 'l> {
+    pub env: &'e ActorEnv<'l>,
+    pub scene: usize,
+    pub frame: i32,
+    pub op: PathOp,
+    /// The frame the last run ended at.
+    pub end: Option<i32>,
+}
+
+impl<'e, 'l> PathCommand<'e, 'l> {
+    pub fn new(env: &'e ActorEnv<'l>, scene: usize, frame: i32, op: PathOp) -> Self {
+        PathCommand {
+            env,
+            scene,
+            frame,
+            op,
+            end: None,
+        }
+    }
+}
+
+impl Command for PathCommand<'_, '_> {
+    fn label(&self) -> String {
+        self.op.label().to_string()
+    }
+
+    fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect> {
+        let doc = ed.touch_scene(self.scene)?;
+        let end = doc.path_op(self.env, self.scene, self.frame, &self.op)?;
+        self.end = Some(end);
+        *ed.cursor = Cursor {
+            scene: Some(self.scene),
+            frame: end,
+        };
+        Ok(Effect::Actor {
+            scene: self.scene,
+            arid: self.op.arid(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_motion_smooths_to_the_wanted_one() {
+        let values = [
+            i32::MIN / 4,
+            -1_000_000,
+            -65536,
+            -3,
+            -2,
+            -1,
+            0,
+            1,
+            2,
+            3,
+            65535,
+            1_234_567,
+            i32::MAX / 4,
+        ];
+        for prev in values {
+            for s in values {
+                let d = raw_for_smoothed(prev, s);
+                assert_eq!(prev.wrapping_add(d.wrapping_mul(2)) / 3, s, "{prev} {s}");
+            }
+        }
+    }
+}

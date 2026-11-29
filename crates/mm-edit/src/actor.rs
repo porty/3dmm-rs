@@ -151,7 +151,7 @@ impl EditLookup for ActorEnv<'_> {
 
 /// The sink of an edit: nothing is played; the warnings are kept.
 #[derive(Default)]
-struct EditSink {
+pub(crate) struct EditSink {
     warnings: Vec<String>,
 }
 
@@ -306,7 +306,7 @@ impl SceneDoc {
 }
 
 /// An actor, ready to edit at a frame.
-fn play_at(
+pub(crate) fn play_at(
     env: &ActorEnv<'_>,
     doc: &MovieDoc,
     a: &ActorDoc,
@@ -324,7 +324,7 @@ fn play_at(
 }
 
 /// Write an edited actor back into its `ActorDoc`.
-fn store(ap: &mut ActorPlay, a: &mut ActorDoc, sink: &mut EditSink) {
+pub(crate) fn store(ap: &mut ActorPlay, a: &mut ActorDoc, sink: &mut EditSink) {
     let (af, order) = ap.to_file(sink);
     let (chid, cno) = (a.actor.chid, a.actor.cno);
     a.actor = af;
@@ -573,7 +573,7 @@ impl MovieDoc {
     }
 }
 
-fn no_actor(scene: usize, arid: i32) -> Error {
+pub(crate) fn no_actor(scene: usize, arid: i32) -> Error {
     Error::not_found(format!("scene {scene} has no actor {arid}"))
 }
 
