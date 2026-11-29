@@ -1,6 +1,8 @@
 # Release: on a version tag, build the portable zips (`cargo xtask dist`) for every platform,
 # attest their build provenance, and attach them to a draft GitHub release, to be reviewed
-# and published by hand. The tag must be `v` + the workspace version. Release builds start
+# and published by hand. The tag must be `v` + the workspace version, on a commit of main
+# (not a branch nobody reviewed). For Windows, `xtask dist` refuses RUSTFLAGS that would
+# drop the static C runtime and checks the executables import no VCRUNTIME. Release builds start
 # from a clean target (no rust-cache), so nothing cached by another workflow ends up in them.
 name: Release
 
@@ -18,12 +20,23 @@ env:
 
 jobs:
   version:
-    name: tag matches the version
+    name: tag matches the version and main
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The whole history, to see whether the tagged commit is on main.
+          fetch-depth: 0
+      - name: The tagged commit is on main
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::tag $TAG ($GITHUB_SHA) is not on origin/main: release only reviewed commits"
+            exit 1
+          fi
       - name: Compare the tag with Cargo.toml's [workspace.package] version
         env:
           REF_TYPE: ${{ github.ref_type }}

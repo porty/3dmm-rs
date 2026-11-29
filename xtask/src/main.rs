@@ -7,6 +7,11 @@
 //! (default `target/zips`; `NAME` defaults to the triple): one folder holding the executables, `README.md`, `LICENSE` and a
 //! short `PORTABLE.txt`. Nothing is installed; unzip anywhere and run. The zip is
 //! reproducible: entries are sorted and carry a fixed timestamp.
+//!
+//! For `*-windows-msvc` the C runtime is linked statically (`.cargo/config.toml`), so the
+//! zips run without the Visual C++ redistributable: `dist` refuses `RUSTFLAGS` that
+//! would replace that setting, and checks that no executable imports the runtime DLLs
+//! (`VCRUNTIME*.dll`, `MSVCP*.dll`, `ucrtbase.dll`, `api-ms-win-crt-*.dll`).
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -74,9 +79,28 @@ fn dist(args: &[String]) -> Result<()> {
     let out = out.unwrap_or_else(|| root.join("target").join("zips"));
     let name = format!("3dmm-rs-{}-{label}", env!("CARGO_PKG_VERSION"));
 
+    let msvc = target.ends_with("-windows-msvc");
+    if msvc {
+        check_crt_static_flags(
+            std::env::var("RUSTFLAGS").ok().as_deref(),
+            std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
+        )?;
+    }
     let exes = build_release(&root, &target)?;
     if exes.is_empty() {
         return Err("the build produced no executables".into());
+    }
+    if msvc {
+        for exe in &exes {
+            let data = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+            let dlls = pe_imports(&data).map_err(|e| format!("{}: {e}", exe.display()))?;
+            if let Some(d) = dlls.iter().find(|d| is_crt_dll(d)) {
+                return Err(format!(
+                    "{} imports {d}: the C runtime is not linked statically",
+                    exe.display()
+                ));
+            }
+        }
     }
 
     let mut entries: Vec<(String, Vec<u8>, bool)> = Vec::new();
@@ -117,6 +141,122 @@ fn dist(args: &[String]) -> Result<()> {
         zip.len() as f64 / 1e6
     );
     Ok(())
+}
+
+/// `RUSTFLAGS` (or `CARGO_ENCODED_RUSTFLAGS`, separated by 0x1f), when set at all (even
+/// empty), replace the `[target]` rustflags of `.cargo/config.toml`, `+crt-static`
+/// included: refused unless they ask for it themselves.
+fn check_crt_static_flags(rustflags: Option<&str>, encoded: Option<&str>) -> Result<()> {
+    let (name, flags): (&str, Vec<&str>) = match (encoded, rustflags) {
+        (Some(e), _) => ("CARGO_ENCODED_RUSTFLAGS", e.split('\x1f').collect()),
+        (None, Some(r)) => ("RUSTFLAGS", r.split_whitespace().collect()),
+        (None, None) => return Ok(()),
+    };
+    // The last target-feature list naming crt-static wins.
+    let mut crt_static = None;
+    let mut prev = "";
+    for f in &flags {
+        let features = f.strip_prefix("-Ctarget-feature=").or_else(|| {
+            (prev == "-C")
+                .then(|| f.strip_prefix("target-feature="))
+                .flatten()
+        });
+        for feat in features.into_iter().flat_map(|v| v.split(',')) {
+            match feat {
+                "+crt-static" => crt_static = Some(true),
+                "-crt-static" => crt_static = Some(false),
+                _ => {}
+            }
+        }
+        prev = f;
+    }
+    if crt_static == Some(true) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{name} is set and replaces .cargo/config.toml's -C target-feature=+crt-static: \
+             the Windows executables would need the Visual C++ runtime (unset it, or add \
+             -C target-feature=+crt-static)"
+        ))
+    }
+}
+
+/// Whether `dll` is the dynamic Visual C++ / universal C runtime.
+fn is_crt_dll(dll: &str) -> bool {
+    let d = dll.to_ascii_lowercase();
+    ["vcruntime", "msvcp", "ucrtbase", "api-ms-win-crt-"]
+        .iter()
+        .any(|p| d.starts_with(p))
+}
+
+/// The DLLs a PE executable imports (import and delay-import tables).
+fn pe_imports(b: &[u8]) -> Result<Vec<String>> {
+    let u16_at = |o: usize| -> Result<u16> {
+        b.get(o..o + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .ok_or_else(|| "truncated PE file".to_string())
+    };
+    let u32_at = |o: usize| -> Result<u32> {
+        b.get(o..o + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            .ok_or_else(|| "truncated PE file".to_string())
+    };
+    if b.get(..2) != Some(b"MZ") {
+        return Err("not a PE file".into());
+    }
+    let pe = u32_at(0x3C)? as usize;
+    if b.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return Err("not a PE file".into());
+    }
+    let coff = pe + 4;
+    let sections = usize::from(u16_at(coff + 2)?);
+    let opt = coff + 20;
+    let opt_size = usize::from(u16_at(coff + 16)?);
+    // Data directories: after 96 bytes in PE32, 112 in PE32+.
+    let dirs = match u16_at(opt)? {
+        0x10B => opt + 96,
+        0x20B => opt + 112,
+        m => return Err(format!("unknown optional header {m:#x}")),
+    };
+    let n_dirs = u32_at(dirs - 4)? as usize;
+    let table = opt + opt_size;
+    let file_offset = |rva: u32| -> Result<usize> {
+        for i in 0..sections {
+            let s = table + 40 * i;
+            let (vsize, va) = (u32_at(s + 8)?, u32_at(s + 12)?);
+            let (raw_size, raw) = (u32_at(s + 16)?, u32_at(s + 20)?);
+            if rva >= va && rva - va < vsize.max(raw_size) {
+                return Ok((raw + (rva - va)) as usize);
+            }
+        }
+        Err(format!("RVA {rva:#x} in no section"))
+    };
+    let c_str = |o: usize| -> Result<String> {
+        let s = b.get(o..).ok_or("truncated PE file")?;
+        let end = s.iter().position(|&c| c == 0).ok_or("unterminated name")?;
+        Ok(String::from_utf8_lossy(&s[..end]).into_owned())
+    };
+    let mut dlls = Vec::new();
+    // (data directory, descriptor size, offset of the name's RVA)
+    for (dir, size, name_at) in [(1, 20, 12), (13, 32, 4)] {
+        if dir >= n_dirs {
+            continue;
+        }
+        let rva = u32_at(dirs + 8 * dir)?;
+        if rva == 0 {
+            continue;
+        }
+        let mut d = file_offset(rva)?;
+        loop {
+            let name = u32_at(d + name_at)?;
+            if name == 0 {
+                break;
+            }
+            dlls.push(c_str(file_offset(name)?)?);
+            d += size;
+        }
+    }
+    Ok(dlls)
 }
 
 /// `cargo build --profile dist` of every app's binaries; returns the executables it produced.
@@ -347,6 +487,80 @@ mod tests {
             let (x, y) = (pinned(&sh, a), pinned(&ps, b));
             assert!(x.is_some() && x == y, "{a}: {x:?} vs {y:?}");
         }
+    }
+
+    #[test]
+    fn rustflags_must_keep_crt_static() {
+        assert!(check_crt_static_flags(None, None).is_ok());
+        // Set but empty still replaces the config's flags.
+        assert!(check_crt_static_flags(Some("  "), None).is_err());
+        assert!(check_crt_static_flags(None, Some("")).is_err());
+        assert!(check_crt_static_flags(Some("-C target-cpu=native"), None).is_err());
+        assert!(check_crt_static_flags(Some("-C target-feature=+crt-static"), None).is_ok());
+        assert!(check_crt_static_flags(Some("-Ctarget-feature=+avx2,+crt-static"), None).is_ok());
+        let off = "-C target-feature=+crt-static -C target-feature=-crt-static";
+        assert!(check_crt_static_flags(Some(off), None).is_err());
+        let enc = "-C\x1ftarget-feature=+crt-static";
+        assert!(check_crt_static_flags(None, Some(enc)).is_ok());
+        assert!(
+            check_crt_static_flags(Some("-C target-feature=+crt-static"), Some("-Copt-level=3"))
+                .is_err()
+        );
+    }
+
+    /// A minimal PE32+ file importing `dlls` (and delay-importing `delayed`).
+    fn pe(dlls: &[&str], delayed: &[&str]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x400];
+        b[..2].copy_from_slice(b"MZ");
+        b[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        b[0x40..0x44].copy_from_slice(b"PE\0\0");
+        let coff = 0x44;
+        b[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes()); // sections
+        b[coff + 16..coff + 18].copy_from_slice(&240u16.to_le_bytes()); // optional header
+        let opt = coff + 20;
+        b[opt..opt + 2].copy_from_slice(&0x20Bu16.to_le_bytes());
+        b[opt + 108..opt + 112].copy_from_slice(&16u32.to_le_bytes());
+        let dirs = opt + 112;
+        b[dirs + 8..dirs + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+        b[dirs + 8 * 13..dirs + 8 * 13 + 4].copy_from_slice(&0x1080u32.to_le_bytes());
+        let sec = opt + 240;
+        for (o, v) in [(8, 0x200u32), (12, 0x1000), (16, 0x200), (20, 0x200)] {
+            b[sec + o..sec + o + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        // Descriptors at RVA 0x1000 (20 bytes) and 0x1080 (32 bytes), names from 0x1100.
+        let mut name_rva = 0x1100u32;
+        for (list, at, size, name_at) in [(dlls, 0x200, 20, 12), (delayed, 0x280, 32, 4)] {
+            for (i, d) in list.iter().enumerate() {
+                let o = at + size * i + name_at;
+                b[o..o + 4].copy_from_slice(&name_rva.to_le_bytes());
+                let n = 0x200 + (name_rva - 0x1000) as usize;
+                b[n..n + d.len()].copy_from_slice(d.as_bytes());
+                name_rva += d.len() as u32 + 1;
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn pe_imports_name_the_c_runtime() {
+        let b = pe(
+            &["KERNEL32.dll", "VCRUNTIME140.dll"],
+            &["api-ms-win-crt-heap-l1-1-0.dll"],
+        );
+        let dlls = pe_imports(&b).unwrap();
+        assert_eq!(
+            dlls,
+            [
+                "KERNEL32.dll",
+                "VCRUNTIME140.dll",
+                "api-ms-win-crt-heap-l1-1-0.dll"
+            ]
+        );
+        assert_eq!(dlls.iter().filter(|d| is_crt_dll(d)).count(), 2);
+        let ok = pe_imports(&pe(&["KERNEL32.dll", "USER32.dll"], &[])).unwrap();
+        assert!(!ok.iter().any(|d| is_crt_dll(d)));
+        assert!(pe_imports(b"MZ").is_err());
+        assert!(pe_imports(&[0; 64]).is_err());
     }
 
     #[test]
