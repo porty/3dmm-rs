@@ -221,6 +221,10 @@ fn row_key(list: &str, i: usize) -> String {
 }
 
 /// The standard window layout: a fixed-width sidebar on the left, `main` filling the rest.
+///
+/// The main column has a zero basis and no minimum width, so it is exactly the space left
+/// over: content sized from the column (such as an image rendered at the column's size)
+/// cannot push it wider and make it grow frame after frame.
 pub fn sidebar_layout(theme: &Theme, sidebar_width: f32, sidebar: El, main: El) -> El {
     row()
         .w_full()
@@ -237,7 +241,15 @@ pub fn sidebar_layout(theme: &Theme, sidebar_width: f32, sidebar: El, main: El) 
                 .border(1.0, theme.panel_border)
                 .child(sidebar),
         )
-        .child(col().key("main").grow(1.0).h_full().child(main))
+        .child(
+            col()
+                .key("main")
+                .w(0.0)
+                .min_w(0.0)
+                .grow(1.0)
+                .h_full()
+                .child(main),
+        )
 }
 
 /// A horizontal bar of controls with standard spacing.

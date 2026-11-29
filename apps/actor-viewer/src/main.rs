@@ -16,7 +16,8 @@ use mm_bkgd::Background;
 use mm_chunky::ChunkyFile;
 use mm_content::{EntryKind, Library};
 use mm_gui::widgets::{
-    button, button_tx, caption, heading, label, list, slider, spacer, toggle_button, toolbar,
+    button, button_tx, caption, heading, label, list, sidebar_layout, slider, spacer,
+    toggle_button, toolbar,
 };
 use mm_gui::{
     App, Cx, El, Framebuffer, FramebufferView, Key, KeyEvent, Scaling, Scenes, Theme, Ticker,
@@ -771,33 +772,7 @@ impl App for Viewer {
             .gap(10.0)
             .child(sidebar.w(210.0))
             .child(panel);
-        // `widgets::sidebar_layout`, except that the main column gets a zero basis and no
-        // minimum width: the stage is then exactly the space left over and never grows to
-        // the rendered frame's size (which follows the stage size).
-        row()
-            .w_full()
-            .h_full()
-            .fill(theme.bg)
-            .child(
-                col()
-                    .key("sidebar")
-                    .w(490.0)
-                    .h_full()
-                    .padding(10.0)
-                    .gap(8.0)
-                    .fill(theme.panel)
-                    .border(1.0, theme.panel_border)
-                    .child(sidebar),
-            )
-            .child(
-                col()
-                    .key("main")
-                    .w(0.0)
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .h_full()
-                    .child(main),
-            )
+        sidebar_layout(theme, 490.0, sidebar, main)
     }
 }
 
