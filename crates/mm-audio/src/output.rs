@@ -9,17 +9,53 @@
 //!   (`movie-player --audio-capture FILE`).
 
 /// When to try again to open an output after a failure: after 0.5 s, then twice as
-/// long each time, up to 30 s. Times are the caller's clock, in seconds.
+/// long each time, up to 30 s. An output that opens but fails again before it has
+/// played for [`SETTLE_S`](Self::SETTLE_S) counts as a failed try: the delays only start
+/// over once it has ([`settle`](Self::settle)). Times are the caller's clock, in
+/// seconds.
 #[derive(Debug, Clone, Default)]
 pub struct Backoff {
     /// Next try (`None`: now).
     next: Option<f64>,
     delay: f64,
+    /// When the output on trial opened.
+    opened: Option<f64>,
 }
 
 impl Backoff {
     pub const FIRST_S: f64 = 0.5;
     pub const MAX_S: f64 = 30.0;
+    /// How long a reopened output must play before it counts as working.
+    pub const SETTLE_S: f64 = 1.0;
+
+    /// A try at `now` opened the output: on trial until [`settle`](Self::settle).
+    pub fn opened(&mut self, now: f64) {
+        self.next = None;
+        self.opened = Some(now);
+    }
+
+    /// The output is going (`running`: its callbacks run) at `now`: once it has played
+    /// for [`SETTLE_S`](Self::SETTLE_S) since it opened, the delays start over.
+    pub fn settle(&mut self, now: f64, running: bool) {
+        if !running {
+            // Not playing yet: the trial starts when it does.
+            if self.opened.is_some() {
+                self.opened = Some(now);
+            }
+        } else if self.opened.is_some_and(|t| now - t >= Self::SETTLE_S) {
+            *self = Backoff::default();
+        }
+    }
+
+    /// The output failed at `now`: if it was on trial, that try failed (wait longer);
+    /// else retry at once.
+    pub fn lost(&mut self, now: f64) {
+        if self.opened.take().is_some() {
+            self.failed(now);
+        } else {
+            *self = Backoff::default();
+        }
+    }
 
     /// Whether to try at `now`.
     pub fn due(&self, now: f64) -> bool {
@@ -42,9 +78,30 @@ impl Backoff {
     }
 }
 
+/// The latency of a callback of `frames` frames at `rate` Hz (ms): until its first frame
+/// is played, as the backend reports it (cpal's playback minus callback time stamps).
+/// Only a backend reporting none at all gets half the buffer, a guess.
+#[cfg_attr(not(feature = "cpal"), allow(dead_code))]
+fn callback_latency_ms(reported_ms: f64, frames: usize, rate: f64) -> f64 {
+    if reported_ms > 0.0 {
+        reported_ms
+    } else {
+        frames as f64 * 1000.0 / rate / 2.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Backoff;
+
+    #[test]
+    fn latency_is_the_reported_delay_without_an_extra_half_buffer() {
+        // 512 frames at 48 kHz (10.7 ms) played 20 ms after the callback: 20 ms.
+        assert_eq!(super::callback_latency_ms(20.0, 512, 48_000.0), 20.0);
+        // A backend reporting no delay: half the buffer.
+        let half = super::callback_latency_ms(0.0, 480, 48_000.0);
+        assert!((half - 5.0).abs() < 1e-9);
+    }
 
     #[test]
     fn backoff_doubles_up_to_the_cap() {
@@ -62,6 +119,57 @@ mod tests {
         }
         assert_eq!(&delays[..4], &[1.0, 2.0, 4.0, 8.0]);
         assert_eq!(delays[9], Backoff::MAX_S);
+    }
+
+    #[test]
+    fn a_reopened_output_must_play_a_while_before_the_delays_start_over() {
+        let mut b = Backoff::default();
+        // Lost after playing fine: reopen at once.
+        b.lost(10.0);
+        assert!(b.due(10.0));
+        // Opens, but fails again within a second, again and again: the delays grow.
+        let mut t = 10.0;
+        for want in [0.5, 1.0, 2.0, 4.0] {
+            b.opened(t);
+            b.settle(t + 0.3, true);
+            t += 0.5;
+            b.lost(t);
+            assert_eq!(b.delay(), want);
+            assert!(!b.due(t + want - 0.01) && b.due(t + want));
+            t += want;
+        }
+        // Opens and its callbacks only start late: the second counts from then.
+        b.opened(t);
+        b.settle(t + 5.0, false);
+        b.settle(t + 5.5, true);
+        assert!(b.delay() > 0.0, "still on trial");
+        b.settle(t + 6.0, true);
+        assert_eq!(b.delay(), 0.0, "settled");
+        b.lost(t + 100.0);
+        assert!(b.due(t + 100.0));
+    }
+
+    #[cfg(feature = "cpal")]
+    #[test]
+    fn only_a_lost_device_host_or_stream_is_fatal() {
+        use cpal::ErrorKind as K;
+        for k in [
+            K::DeviceNotAvailable,
+            K::HostUnavailable,
+            K::StreamInvalidated,
+        ] {
+            assert!(super::cpal_out::fatal(k), "{k:?}");
+        }
+        for k in [
+            K::Xrun,
+            K::DeviceBusy,
+            K::DeviceChanged,
+            K::RealtimeDenied,
+            K::BackendError,
+            K::Other,
+        ] {
+            assert!(!super::cpal_out::fatal(k), "{k:?}");
+        }
     }
 }
 
@@ -105,28 +213,37 @@ mod cpal_out {
     /// converted in pieces).
     const SCRATCH_FRAMES: usize = 16384;
 
-    /// The callback's latency: until playback, plus half the buffer.
+    /// The callback's latency: until its first frame is played.
     fn latency_ms(info: &OutputCallbackInfo, samples: usize, channels: usize, rate: f64) -> f64 {
         let ts = info.timestamp();
-        let lat = ts.playback.duration_since(ts.callback).as_secs_f64() * 1000.0;
-        lat + samples as f64 / channels as f64 * 1000.0 / rate / 2.0
+        let reported = ts.playback.duration_since(ts.callback).as_secs_f64() * 1000.0;
+        super::callback_latency_ms(reported, samples / channels.max(1), rate)
     }
+
+    /// Whether the stream is over for good: the device or the audio host went away, or
+    /// the stream must be rebuilt. Everything else (an xrun, a busy device, a refused
+    /// real-time priority, a backend hiccup, a reroute cpal made itself) leaves it
+    /// playing.
+    pub(super) fn fatal(kind: cpal::ErrorKind) -> bool {
+        use cpal::ErrorKind as K;
+        matches!(
+            kind,
+            K::DeviceNotAvailable | K::HostUnavailable | K::StreamInvalidated
+        )
+    }
+
+    /// Backends that follow the default output themselves for a stream opened on it
+    /// (cpal 0.18: CoreAudio reroutes it, `DeviceChanged`; WASAPI reports
+    /// `StreamInvalidated`): asking whether the default changed would reroute twice.
+    const FOLLOWS_DEFAULT: bool = cfg!(any(target_os = "macos", target_os = "ios", windows));
 
     fn on_error(
         error: Arc<Mutex<Option<String>>>,
         lost: Arc<AtomicBool>,
     ) -> impl FnMut(cpal::Error) {
         move |e: cpal::Error| {
-            use cpal::ErrorKind as K;
-            let fatal = matches!(
-                e.kind(),
-                K::DeviceNotAvailable
-                    | K::HostUnavailable
-                    | K::StreamInvalidated
-                    | K::BackendError
-                    | K::Other
-            );
-            if fatal {
+            // (Formatting allocates: only for the error that ends the stream.)
+            if fatal(e.kind()) {
                 lost.store(true, Ordering::Release);
                 if let Ok(mut g) = error.try_lock() {
                     *g = Some(e.to_string());
@@ -248,17 +365,21 @@ mod cpal_out {
             self.lost.load(Ordering::Acquire)
         }
 
-        /// Whether the system's default output is now another device (the stream stays
-        /// on the old one; reopen to follow). Asks the audio host: call it now and then,
-        /// not every frame.
-        pub fn default_changed(&self) -> bool {
-            let Some(mine) = &self.device else {
-                return false;
-            };
-            cpal::default_host()
-                .default_output_device()
-                .and_then(|d| d.id().ok())
-                .is_some_and(|d| &d != mine)
+        /// A check whether the system's default output is now another device (the
+        /// stream stays on the old one; reopen to follow), to run off the UI thread: it
+        /// asks the audio host, which may block. `None` where there is nothing to check:
+        /// the backend follows the default itself, or does not name devices.
+        pub fn default_change_check(&self) -> Option<impl FnOnce() -> bool + Send + 'static> {
+            if FOLLOWS_DEFAULT {
+                return None;
+            }
+            let mine = self.device.clone()?;
+            Some(move || {
+                cpal::default_host()
+                    .default_output_device()
+                    .and_then(|d| d.id().ok())
+                    .is_some_and(|d| d != mine)
+            })
         }
     }
 

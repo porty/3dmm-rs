@@ -18,10 +18,17 @@ use crate::session::AudioSpec;
 /// The SoundFont, once looked for: found, or why not.
 type FontSlot = Arc<Mutex<Option<Result<(Arc<SoundFont>, String), String>>>>;
 
+/// What opening the default device gives.
+type Opened = Result<(mm_audio::output::CpalOut, Controller), String>;
+
 enum Output {
     Device(mm_audio::output::CpalOut),
-    /// The device went away (or the default output changed): reopening the default one.
-    Lost(Backoff),
+    /// The device went away (or the default output changed): reopening the default one
+    /// (when [`Audio::backoff`] says).
+    Lost,
+    /// Opening it on a worker thread (opening can block).
+    #[cfg(not(target_arch = "wasm32"))]
+    Opening(std::sync::mpsc::Receiver<Opened>),
     Capture {
         out: CaptureOut,
         file: Option<mm_audio::wav::WavWriter>,
@@ -44,6 +51,14 @@ pub struct Audio {
     timeline: Option<Arc<Timeline>>,
     /// UI clock of the last check for a new default device.
     last_check: f64,
+    /// That check, running on a worker thread (asking the audio host can block).
+    #[cfg(not(target_arch = "wasm32"))]
+    check_rx: Option<std::sync::mpsc::Receiver<bool>>,
+    /// When to reopen a lost device; a reopened one is on trial until it has played.
+    backoff: Backoff,
+    /// The output's callbacks at the last update, and the UI clock when they last ran.
+    callbacks: u64,
+    callbacks_at: f64,
     #[cfg(not(target_arch = "wasm32"))]
     font_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Without threads: the chosen SoundFont was parsed right away; `poll` reports it once.
@@ -91,6 +106,11 @@ impl Audio {
             timeline: None,
             last_check: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
+            check_rx: None,
+            backoff: Backoff::default(),
+            callbacks: 0,
+            callbacks_at: f64::NAN,
+            #[cfg(not(target_arch = "wasm32"))]
             font_rx: None,
             #[cfg(target_arch = "wasm32")]
             font_done: None,
@@ -100,7 +120,9 @@ impl Audio {
     pub fn description(&self) -> String {
         match &self.out {
             Output::Device(d) => d.description(),
-            Output::Lost(_) => "no sound device (reconnecting)".into(),
+            Output::Lost => "no sound device (reconnecting)".into(),
+            #[cfg(not(target_arch = "wasm32"))]
+            Output::Opening(_) => "no sound device (opening)".into(),
             Output::Capture { out, .. } => out.description(),
         }
     }
@@ -221,52 +243,143 @@ impl Audio {
 
     /// How often to ask whether the default output device changed (s).
     const DEVICE_CHECK_S: f64 = 2.0;
+    /// A device whose callbacks stop this long is reopened (s): errors cpal does not
+    /// call fatal (an unclassified backend error) leave the stream as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    const STALL_S: f64 = 5.0;
+
+    /// Open the default device: on a worker thread where there are threads.
+    fn start_open(&mut self, clock: f64) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let spawned = std::thread::Builder::new()
+                .name("audio-open".into())
+                .spawn(move || {
+                    let _ = tx.send(mm_audio::output::CpalOut::open());
+                });
+            match spawned {
+                Ok(_) => self.out = Output::Opening(rx),
+                Err(e) => self.opened(Err(format!("no thread to open it on ({e})")), clock),
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        self.opened(mm_audio::output::CpalOut::open(), clock);
+    }
+
+    /// The default device opened, or did not.
+    fn opened(&mut self, r: Opened, clock: f64) {
+        match r {
+            Ok((out, ctl)) => {
+                self.ctl = ctl;
+                self.last_check = clock;
+                self.callbacks = 0;
+                self.callbacks_at = clock;
+                self.backoff.opened(clock);
+                let desc = out.description();
+                self.out = Output::Device(out);
+                // A mixer at the new device's rate; the update after sends the current
+                // position.
+                if let Some(tl) = self.timeline.clone() {
+                    self.reload(&tl);
+                }
+                if self.notice.is_empty() || self.notice.starts_with("sound:") {
+                    self.notice = format!("sound: now on {desc}");
+                }
+            }
+            Err(e) => {
+                self.out = Output::Lost;
+                self.backoff.failed(clock);
+                self.notice = format!(
+                    "sound: no device ({e}); retrying in {:.0} s",
+                    self.backoff.delay()
+                );
+            }
+        }
+    }
+
+    /// Why the device must be reopened, if it must.
+    fn device_lost(&mut self, clock: f64) -> Option<String> {
+        let Output::Device(d) = &self.out else {
+            return None;
+        };
+        if d.lost() {
+            return Some(format!(
+                "sound: {}; reconnecting",
+                d.error().unwrap_or_else(|| "the device went away".into())
+            ));
+        }
+        let n = self.ctl.callbacks();
+        let running = n > self.callbacks;
+        if running || self.callbacks_at.is_nan() {
+            self.callbacks = n;
+            self.callbacks_at = clock;
+        }
+        self.backoff.settle(clock, running);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if clock - self.callbacks_at > Self::STALL_S {
+                return Some("sound: the output stopped; reconnecting".into());
+            }
+            // (A browser has one output, the page's; nothing to follow there.)
+            if let Some(rx) = &self.check_rx {
+                match rx.try_recv() {
+                    Ok(true) => {
+                        self.check_rx = None;
+                        return Some("sound: the default output changed; switching".into());
+                    }
+                    Ok(false) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.check_rx = None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            } else if clock - self.last_check >= Self::DEVICE_CHECK_S {
+                self.last_check = clock;
+                if let Some(check) = d.default_change_check() {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    if std::thread::Builder::new()
+                        .name("audio-default".into())
+                        .spawn(move || {
+                            let _ = tx.send(check());
+                        })
+                        .is_ok()
+                    {
+                        self.check_rx = Some(rx);
+                    }
+                }
+            }
+        }
+        None
+    }
 
     /// Follow the picture at UI clock `clock` (seconds).
     pub fn update(&mut self, pos_ms: f64, playing: bool, speed: f64, clock: f64) {
-        let mut lost = None;
+        if let Some(why) = self.device_lost(clock) {
+            // Dropping the stream closes it. Reopen at once if it had been playing,
+            // else (it failed again on trial) after a longer wait.
+            self.out = Output::Lost;
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                self.check_rx = None;
+            }
+            self.backoff.lost(clock);
+            self.notice = why;
+        }
         match &mut self.out {
-            Output::Device(d) => {
-                if d.lost() {
-                    lost = Some(format!(
-                        "sound: {}; reconnecting",
-                        d.error().unwrap_or_else(|| "the device went away".into())
-                    ));
-                } else if clock - self.last_check >= Self::DEVICE_CHECK_S
-                    && !cfg!(target_arch = "wasm32")
-                {
-                    // (A browser has one output, the page's; nothing to follow.)
-                    self.last_check = clock;
-                    if d.default_changed() {
-                        lost = Some("sound: the default output changed; switching".into());
-                    }
+            Output::Device(_) => {}
+            Output::Lost => {
+                if self.backoff.due(clock) {
+                    self.start_open(clock);
                 }
             }
-            Output::Lost(b) => {
-                if b.due(clock) {
-                    match mm_audio::output::CpalOut::open() {
-                        Ok((out, ctl)) => {
-                            self.ctl = ctl;
-                            self.last_check = clock;
-                            let desc = out.description();
-                            self.out = Output::Device(out);
-                            // A mixer at the new device's rate; the update below sends
-                            // the current position.
-                            if let Some(tl) = self.timeline.clone() {
-                                self.reload(&tl);
-                            }
-                            if self.notice.is_empty() || self.notice.starts_with("sound:") {
-                                self.notice = format!("sound: now on {desc}");
-                            }
-                        }
-                        Err(e) => {
-                            b.failed(clock);
-                            self.notice =
-                                format!("sound: no device ({e}); retrying in {:.0} s", b.delay());
-                        }
-                    }
+            #[cfg(not(target_arch = "wasm32"))]
+            Output::Opening(rx) => match rx.try_recv() {
+                Ok(r) => self.opened(r, clock),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.opened(Err("opening it failed".into()), clock)
                 }
-            }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            },
             Output::Capture { out, file, t0 } => {
                 // What the device played up to now, before this tick's commands.
                 let start = *t0.get_or_insert(clock);
@@ -279,11 +392,6 @@ impl Audio {
                     *file = None;
                 }
             }
-        }
-        if let Some(why) = lost {
-            // Dropping the stream closes it; try again right away, then back off.
-            self.out = Output::Lost(Backoff::default());
-            self.notice = why;
         }
         self.ctl.set_volume(self.volume);
         self.ctl.set_muted(self.muted);

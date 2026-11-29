@@ -166,8 +166,8 @@ that would add to it wait for a later callback.
   command (its stamp carries the command's number), so a UI tick while the callback is
   applying a jump does not jump again. Commands are time-stamped (the system's monotonic clock; a capture's
   own clock): the renderer applies one at its next callback advanced by the time that
-  passed since, and leads by the output latency (cpal's callback and playback
-  timestamps), so what is heard lines up with what is shown. On `wasm32-unknown-unknown`
+  passed since, and leads by the output latency (cpal's playback time stamp minus its
+  callback time stamp; half the buffer only if a backend reports no delay), so what is heard lines up with what is shown. On `wasm32-unknown-unknown`
   there is no clock in `std`; commands are then applied as they arrive.
 - **Drift.** The controller compares the last callback's time-stamped position with the
   picture (smoothed over UI ticks). A steady difference of more than 4 ms (the sound
@@ -186,10 +186,17 @@ that would add to it wait for a later callback.
   [web.md](web.md#sound)) and `CaptureOut`, a virtual device pumped by the caller's clock.
   `CpalOut` renders straight into `f32` device buffers and converts other formats
   through a buffer allocated when the stream is built. When the device goes away
-  (`CpalOut::lost`) or the default output changes (`default_changed`, checked every 2 s),
-  the player drops the stream and opens the default device again, retrying after
-  0.5 s, 1 s, 2 s … up to 30 s (`output::Backoff`); the movie's mixer is remade at the new
-  device's rate and the sound resumes at the current position.
+  (`CpalOut::lost`: cpal reports the device or host unavailable or the stream
+  invalidated; xruns, a busy device and other backend errors leave the stream playing),
+  its callbacks stop for 5 s, or the default output changes (`default_change_check`, run
+  every 2 s on a worker thread, except on CoreAudio and WASAPI, where cpal follows the
+  default itself), the player drops the stream and opens the default device again, on a
+  worker thread (opening can block), retrying after 0.5 s, 1 s, 2 s … up to 30 s
+  (`output::Backoff`). A device that opens but fails again before it has played for a
+  second counts as a failed try, so a flapping device backs off too. The movie's mixer
+  is remade at the new device's rate and the sound resumes at the current position. While
+  there is no output, the controller drops its commands (the renderer is gone), and
+  while the renderer is away its backlog keeps only the newest load, position and speed.
   `movie-player --audio-capture OUT.wav` uses the latter: it records exactly what the
   player would play, also in headless runs, whose clock is virtual.
 
