@@ -1,0 +1,16 @@
+[package]
+name = "mm-chunky"
+description = "Reader, writer and codecs for Kauai chunky files (3D Movie Maker .chk/.3cn/.3th/.3mm)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+
+[dev-dependencies]
+proptest = "1"
+
+[lints]
+workspace = true

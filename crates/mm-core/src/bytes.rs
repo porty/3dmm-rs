@@ -85,7 +85,11 @@ pub struct ByteReader<'a> {
 impl<'a> ByteReader<'a> {
     /// Create a reader over `data` using byte order `order`.
     pub fn new(data: &'a [u8], order: ByteOrder) -> Self {
-        Self { data, pos: 0, order }
+        Self {
+            data,
+            pos: 0,
+            order,
+        }
     }
 
     /// The byte order used for multi-byte reads.
@@ -307,8 +311,14 @@ mod tests {
     #[test]
     fn reads_both_orders() {
         let d = [0x01, 0x02, 0x03, 0x04];
-        assert_eq!(ByteReader::new(&d, ByteOrder::Little).u32().unwrap(), 0x0403_0201);
-        assert_eq!(ByteReader::new(&d, ByteOrder::Big).u32().unwrap(), 0x0102_0304);
+        assert_eq!(
+            ByteReader::new(&d, ByteOrder::Little).u32().unwrap(),
+            0x0403_0201
+        );
+        assert_eq!(
+            ByteReader::new(&d, ByteOrder::Big).u32().unwrap(),
+            0x0102_0304
+        );
         assert_eq!(ByteReader::new(&d, ByteOrder::Big).u16().unwrap(), 0x0102);
     }
 

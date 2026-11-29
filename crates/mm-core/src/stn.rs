@@ -191,13 +191,17 @@ pub fn decode_st(data: &[u8], osk: Osk) -> Result<(String, usize)> {
 fn decode_st_inner(data: &[u8], osk: Osk, terminated: bool) -> Result<(String, usize)> {
     let cs = osk.char_size();
     let cch = if cs == 1 {
-        *data.first().ok_or_else(|| Error::invalid("string: missing length"))? as usize
+        *data
+            .first()
+            .ok_or_else(|| Error::invalid("string: missing length"))? as usize
     } else {
         osk.u16_at(data, 0)
             .ok_or_else(|| Error::invalid("string: missing length"))? as usize
     };
     if cch > MAX_CHARS {
-        return Err(Error::invalid(format!("string: length {cch} exceeds {MAX_CHARS}")));
+        return Err(Error::invalid(format!(
+            "string: length {cch} exceeds {MAX_CHARS}"
+        )));
     }
     let body = cs + cch * cs;
     let total = body + if terminated { cs } else { 0 };
@@ -261,10 +265,13 @@ fn encode_inner(text: &str, osk: Osk, terminated: bool) -> Result<Vec<u8>> {
         if osk == Osk::SbMac {
             return Err(Error::unsupported("encoding Mac Roman strings"));
         }
-        let b = encode_cp1252(text)
-            .ok_or_else(|| Error::invalid(format!("{text:?} is not representable in Windows-1252")))?;
+        let b = encode_cp1252(text).ok_or_else(|| {
+            Error::invalid(format!("{text:?} is not representable in Windows-1252"))
+        })?;
         if b.len() > MAX_CHARS {
-            return Err(Error::too_large(format!("string longer than {MAX_CHARS} characters")));
+            return Err(Error::too_large(format!(
+                "string longer than {MAX_CHARS} characters"
+            )));
         }
         out.push(b.len() as u8);
         out.extend_from_slice(&b);
@@ -274,7 +281,9 @@ fn encode_inner(text: &str, osk: Osk, terminated: bool) -> Result<Vec<u8>> {
     } else {
         let units: Vec<u16> = text.encode_utf16().collect();
         if units.len() > MAX_CHARS {
-            return Err(Error::too_large(format!("string longer than {MAX_CHARS} characters")));
+            return Err(Error::too_large(format!(
+                "string longer than {MAX_CHARS} characters"
+            )));
         }
         out.extend(osk.u16_bytes(units.len() as u16));
         for u in units {
@@ -308,7 +317,10 @@ mod tests {
             let b = encode_stn_osk("\u{65e5}\u{672c}", osk).unwrap();
             assert_eq!(b.len(), 2 + 2 + 4 + 2);
             let (s, n) = decode_stn(&b).unwrap();
-            assert_eq!((s.osk, s.text.as_str(), n), (osk, "\u{65e5}\u{672c}", b.len()));
+            assert_eq!(
+                (s.osk, s.text.as_str(), n),
+                (osk, "\u{65e5}\u{672c}", b.len())
+            );
         }
         assert_eq!(encode_stn("\u{65e5}").unwrap()[0], 0x05);
     }

@@ -187,7 +187,10 @@ mod tests {
         assert_eq!("GST".parse::<ChunkTag>().unwrap(), ChunkTag::new(b"GST "));
         assert_eq!(ChunkTag(0x0102_0304).to_string(), "????");
         assert_eq!(ChunkTag(0x0102_0304).to_roundtrip_string(), "0x01020304");
-        assert_eq!("0x01020304".parse::<ChunkTag>().unwrap(), ChunkTag(0x0102_0304));
+        assert_eq!(
+            "0x01020304".parse::<ChunkTag>().unwrap(),
+            ChunkTag(0x0102_0304)
+        );
         assert!("TOOLONG".parse::<ChunkTag>().is_err());
         assert!("".parse::<ChunkTag>().is_err());
         assert_eq!(format!("{:<6}|", t), "MVIE  |");
@@ -197,7 +200,10 @@ mod tests {
     fn numbers() {
         assert_eq!(ChunkNumber(0x2010).to_string(), "0x00002010");
         assert_eq!(format!("{:#}", ChunkNumber(16)), "16");
-        assert_eq!("0x2010".parse::<ChunkNumber>().unwrap(), ChunkNumber(0x2010));
+        assert_eq!(
+            "0x2010".parse::<ChunkNumber>().unwrap(),
+            ChunkNumber(0x2010)
+        );
         assert_eq!("12".parse::<ChildId>().unwrap(), ChildId(12));
         assert!("x".parse::<ChildId>().is_err());
     }

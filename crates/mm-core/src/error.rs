@@ -6,7 +6,9 @@ use std::borrow::Cow;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A read went past the end of the available data.
-    #[error("unexpected end of data at offset {offset:#x}: needed {needed} bytes, {available} available")]
+    #[error(
+        "unexpected end of data at offset {offset:#x}: needed {needed} bytes, {available} available"
+    )]
     UnexpectedEof {
         /// Offset (relative to the reader's buffer) where the read started.
         offset: usize,
