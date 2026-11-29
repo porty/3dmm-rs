@@ -1,0 +1,1531 @@
+//! Actor editing: a line-by-line port of the editing half of `ACTR`
+//! (`SRC/ENGINE/ACTOR.CPP`: `_FAddDoAev`, `_MergeAev`, `_FInsertAev`, `_RemoveAev`,
+//! `FSetActionCore`, `_PrepActnFill`, `FSetCostumeCore`, `_PrepCostFill`, `FRotate`,
+//! `_PrepXfrmFill`, `FNormalizeCore`, `FScale`, `FPull`, `FSetStep`, `_FFreeze`,
+//! `_FUnfreeze`, `_GetNewOrigin`, `FAddOnStageCore`, `_FAddAevFromPrev`,
+//! `_FAddAevFromLater`, `_FInsertGgRpt`, `_AdjustAevForRteIns`/`Del`,
+//! `FRemFromStageCore`, `_FDeleteEntireSubrte`, `_DelAddFrame`, `DeleteFwdCore`,
+//! `_DeleteFwdCore`, `_TruncateSubRte`; `ACTREDIT.CPP`: `FDelete`; `ACTRSND.CPP`:
+//! `FSetSndCore`, `_FRemoveAevMm`, `_FAddAevDefMm`).
+//!
+//! The functions work on the same state as playback ([`ActorPlay`]): an edit happens
+//! where the actor is after [`ActorPlay::goto_frame`], exactly as in 3DMM, where every
+//! edit is relative to `_rtelCur`, `_iaevCur`, `_iaevFrmMin`, `_xfrm` and so on. The
+//! defines of the shipped build (`INC/SOCDEF.H`: `BUG1870`, `BUG1932`, ...) are followed.
+//! Rotations and scales are computed in BRender's 16.16 arithmetic
+//! ([`mm_math::brmatrix`]), so the stored matrices are those 3DMM would store.
+//!
+//! Each public function checks what would make the original fail (an action the
+//! template lacks, an actor not on stage) before changing anything, and returns an
+//! error then, leaving the actor as it was.
+
+use mm_content::Tag;
+use mm_core::{Error, Result, SID_USE_CRF};
+use mm_math::brfixed;
+use mm_math::brmatrix as bm;
+use mm_model::tmpl::FACTN_STATIC;
+
+use super::{ActorPlay, ActorSink, Ev, Wear, fixed_of, fx_of};
+use crate::file::{
+    ActorEvent, ActorEventKind, ActorFile, ActorSound, DWR_NIL, NFRM_INVALID, RoutePoint, Rtel,
+    SMM_NIL, SoundType, Xyz,
+};
+use crate::fixed::{self, Brs, ONE};
+
+const AET_ADD: i32 = 0;
+const AET_ACTN: i32 = 1;
+const AET_COST: i32 = 2;
+const AET_ROTF: i32 = 3;
+const AET_PULL: i32 = 4;
+const AET_SIZE: i32 = 5;
+const AET_SND: i32 = 6;
+const AET_MOVE: i32 = 7;
+const AET_FREEZE: i32 = 8;
+const AET_TWEAK: i32 = 9;
+const AET_STEP: i32 = 10;
+const AET_REM: i32 = 11;
+const AET_ROTH: i32 = 12;
+
+const fn faet(aet: i32) -> u32 {
+    1 << aet
+}
+
+/// `rEps`.
+const R_EPS: Brs = 1;
+/// `BR_SCALAR(x)`: `(br_scalar)(65536.0 * x)`, truncated.
+const fn scalar_tenths(tenths: i32) -> Brs {
+    // Exact for the constants used here (0.1, 0.25, 10, 25 and so on).
+    ((ONE as i64 * tenths as i64) / 10) as Brs
+}
+/// `krScaleMinFactor` = `BR_SCALAR(0.1)`.
+const SCALE_MIN_FACTOR: Brs = 6553;
+/// `krScaleMin` = `BR_SCALAR(0.25)`.
+const SCALE_MIN: Brs = ONE / 4;
+/// `krScaleMax` = `BR_SCALAR(10.0)`.
+const SCALE_MAX: Brs = 10 * ONE;
+/// `kzrDefault` = `BR_SCALAR(-25.0)`.
+const ZR_DEFAULT: Brs = scalar_tenths(-250);
+
+/// `krScaleMaxFactor` = `BrsDiv(rOne, krScaleMinFactor)`.
+fn scale_max_factor() -> Brs {
+    brfixed::brs_div(ONE, SCALE_MIN_FACTOR)
+}
+
+/// `krPullMax` = `BrsDiv(rOne, krPullMin)`.
+fn pull_max() -> Brs {
+    brfixed::brs_div(ONE, SCALE_MIN)
+}
+
+/// `LwBound`: the upper bound is exclusive.
+fn lw_bound(v: i32, min: i32, max: i32) -> i32 {
+    if v < min {
+        min
+    } else if v >= max {
+        max - 1
+    } else {
+        v
+    }
+}
+
+/// Where a new actor goes (`_GetNewOrigin`): the background's current placement point
+/// (`BKGD::GetActorPlacePoint`) and the camera, from the `CAM` of the camera view the
+/// scene shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    /// The placement point (`apos`, or one of the extra ones in turn).
+    pub point: Xyz,
+    /// `BKGD::BraRotYCamera`: the camera's yaw, which new actors face.
+    pub yaw: u16,
+    /// The camera's matrix (`bmat34Cam`, 16.16, row-major, translation last), used when
+    /// the background has no placement point.
+    pub camera: [Brs; 12],
+    /// `zrHither`, `zrYon`.
+    pub hither: Brs,
+    pub yon: Brs,
+}
+
+impl Placement {
+    /// `BKGD::_FSetCamera`: the camera's yaw is `a + c` of its matrix's
+    /// `BR_EULER_YXY_R` Euler angles.
+    pub fn camera_yaw(camera: &[Brs; 12]) -> u16 {
+        let m = fx_of(&crate::file::FixedMatrix(*camera));
+        let (a, _, c) = bm::to_euler_yxy_r(&m);
+        a.wrapping_add(c)
+    }
+}
+
+/// What the editing functions need to know about a sound (`MSND`): its default volume,
+/// type and whether it is a "no sound".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SoundFacts {
+    pub volume: i32,
+    pub sty: SoundType,
+    pub no_sound: bool,
+}
+
+/// Content lookups the editing functions need besides the template.
+pub trait EditLookup {
+    /// The `MSND` a tag names (`vptagm->PbacoFetch(ptag, MSND::FReadMsnd)`).
+    fn sound(&self, tag: &Tag) -> Option<SoundFacts>;
+}
+
+/// A lookup with no sounds: motion-matched default sounds are then skipped, as retail
+/// skips a sound it can't read.
+pub struct NoSounds;
+
+impl EditLookup for NoSounds {
+    fn sound(&self, _tag: &Tag) -> Option<SoundFacts> {
+        None
+    }
+}
+
+/// `fnormSize` / `fnormRotate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Normalize {
+    pub size: bool,
+    pub rotate: bool,
+}
+
+impl ActorPlay {
+    // ---- creation and output --------------------------------------------------------
+
+    /// A new actor (`ACTR::PactrNew` + `SetPscen` + `SetArid`): no route, no events,
+    /// not yet grounded in time (`_nfrmFirst = knfrmInvalid`, `_nfrmLast = klwMin`).
+    pub fn new_actor(body: std::sync::Arc<crate::load::Body>, index: usize, arid: i32) -> Self {
+        let tag = body.tag;
+        let af = ActorFile {
+            chid: 0,
+            cno: mm_core::ChunkNumber(0),
+            arid,
+            origin: Xyz::default(),
+            first_frame: NFRM_INVALID,
+            last_frame: None,
+            template: tag,
+            route: Vec::new(),
+            events: Vec::new(),
+        };
+        let mut a = ActorPlay::new(body, index, &af);
+        a.nfrm_last = i32::MIN;
+        a.life_dirty = false;
+        a
+    }
+
+    /// Give the events the data order of a stored `GGAE` (`order[k]` is the event whose
+    /// data is the `k`th): later insertions go after them.
+    pub fn set_data_order(&mut self, order: &[usize]) {
+        if order.len() != self.events.len() {
+            return;
+        }
+        for (k, &i) in order.iter().enumerate() {
+            if let Some(e) = self.events.get_mut(i) {
+                e.seq = k as u64;
+            }
+        }
+    }
+
+    /// The actor as `ACTR::FWrite` writes it, with the lifetime brought up to date
+    /// (`FGetLifetime`: `_FComputeLifetime` when it is dirty, which also rewrites every
+    /// event's `nfrm`), and the data order of its `GGAE` (the insertion order of the
+    /// events that are left).
+    pub fn to_file(&mut self, sink: &mut dyn ActorSink) -> (ActorFile, Vec<usize>) {
+        if self.nfrm_first != NFRM_INVALID && self.life_dirty {
+            self.compute_lifetime(sink);
+        }
+        let mut order: Vec<usize> = (0..self.events.len()).collect();
+        order.sort_by_key(|&i| self.events[i].seq);
+        let af = ActorFile {
+            chid: 0,
+            cno: mm_core::ChunkNumber(0),
+            arid: self.arid,
+            origin: self.dxyz_full_rte,
+            first_frame: self.nfrm_first,
+            last_frame: Some(self.nfrm_last),
+            template: self.body.tag,
+            route: self.route.clone(),
+            events: self
+                .events
+                .iter()
+                .map(|e| ActorEvent {
+                    frame: e.nfrm,
+                    rtel: e.rtel,
+                    kind: e.kind.clone(),
+                })
+                .collect(),
+        };
+        (af, order)
+    }
+
+    /// Whether the actor has no events (and so no route) left.
+    pub fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// The frame the actor is at (`_nfrmCur`).
+    pub fn frame(&self) -> i32 {
+        self.nfrm_cur
+    }
+
+    // ---- the event list ---------------------------------------------------------------
+
+    fn ev(&mut self, kind: ActorEventKind) -> Ev {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        Ev {
+            aet: kind.aet(),
+            nfrm: self.nfrm_cur,
+            rtel: self.rtel_cur,
+            kind,
+            seq,
+        }
+    }
+
+    /// `_FInsertAev`. Only a real insertion (`pvVar` given) updates the state.
+    fn insert_aev(&mut self, iaev: usize, ev: Ev, update_state: bool) {
+        self.events.insert(iaev, ev);
+        if update_state {
+            if iaev < self.iaev_cur {
+                self.iaev_cur += 1;
+            }
+            if let Some(a) = self.iaev_actn_cur.as_mut()
+                && iaev <= *a
+            {
+                *a += 1;
+            }
+            if let Some(a) = self.iaev_add_cur.as_mut()
+                && iaev <= *a
+            {
+                *a += 1;
+            }
+            if iaev < self.iaev_frm_min {
+                self.iaev_frm_min += 1;
+            }
+        }
+    }
+
+    /// `_RemoveAev`.
+    fn remove_aev(&mut self, iaev: usize) {
+        self.events.remove(iaev);
+        if iaev < self.iaev_cur {
+            self.iaev_cur -= 1;
+        }
+        // `if (iaev < _iaevActnCur) _iaevActnCur--;` on longs, with ivNil = -1.
+        if let Some(a) = self.iaev_actn_cur.as_mut()
+            && iaev < *a
+        {
+            *a -= 1;
+        }
+        if let Some(a) = self.iaev_add_cur.as_mut()
+            && iaev < *a
+        {
+            *a -= 1;
+        }
+        if iaev < self.iaev_frm_min {
+            self.iaev_frm_min -= 1;
+        }
+    }
+
+    /// `_pggaev->Put(iaev, pvVar)`: the variable part changes in place.
+    fn put_var(&mut self, iaev: usize, kind: ActorEventKind) {
+        self.events[iaev].kind = kind;
+    }
+
+    /// `_FAddDoAev`: insert the event at the current location, merge it with the events
+    /// of this frame, and run it.
+    fn add_do_aev(&mut self, kind: ActorEventKind, sink: &mut dyn ActorSink) {
+        let aet = kind.aet();
+        let move_by = match &kind {
+            ActorEventKind::Move(d) => Some(*d),
+            _ => None,
+        };
+        let ev = self.ev(kind);
+        let at = self.iaev_cur;
+        self.insert_aev(at, ev, true);
+        let new = self.merge_aev(self.iaev_frm_min, self.iaev_cur);
+        // BUG1870 is defined: a move is not run (that would count it twice).
+        if let (AET_MOVE, Some(d)) = (aet, move_by) {
+            self.dxyz_sub_rte = self.dxyz_sub_rte.plus(d);
+        } else {
+            self.do_aev_core(new, sink);
+        }
+        if self.iaev_cur == new {
+            self.iaev_cur += 1;
+        }
+        if self.nfrm_cur < self.nfrm_first {
+            self.nfrm_first = self.nfrm_cur;
+        }
+        if self.nfrm_cur > self.nfrm_last {
+            self.nfrm_last = self.nfrm_cur;
+        }
+    }
+
+    /// `_MergeAev`: merge event `new` with the preceding events from `first` on; returns
+    /// where it ended up. `Add` events are never merged.
+    fn merge_aev(&mut self, first: usize, mut new: usize) -> usize {
+        if self.events.len() < first || first == new {
+            return new;
+        }
+        let new_aet = self.events[new].aet;
+        let new_nfrm = self.events[new].nfrm;
+        let new_rtel = self.events[new].rtel;
+        let mut iaev = first;
+        while iaev < new {
+            let aet = self.events[iaev].aet;
+            if aet != new_aet && aet != AET_REM && aet != AET_ROTH {
+                iaev += 1;
+                continue;
+            }
+            match aet {
+                AET_REM => {
+                    if new_aet == AET_ADD && new_nfrm != self.events[iaev].nfrm {
+                        self.remove_aev(iaev);
+                        new -= 1;
+                        continue;
+                    }
+                }
+                AET_ADD => {}
+                AET_MOVE => {
+                    // Moves accumulate (BUG1870: the state is not touched here).
+                    let (ActorEventKind::Move(a), ActorEventKind::Move(b)) =
+                        (&self.events[iaev].kind, &self.events[new].kind)
+                    else {
+                        unreachable!("aet says move")
+                    };
+                    let sum = a.plus(*b);
+                    self.put_var(iaev, ActorEventKind::Move(sum));
+                    return self.delete_new(iaev, new);
+                }
+                AET_COST => {
+                    let set_of = |k: &ActorEventKind| match k {
+                        ActorEventKind::Costume { set, .. } => *set,
+                        _ => unreachable!("aet says costume"),
+                    };
+                    if set_of(&self.events[iaev].kind) != set_of(&self.events[new].kind) {
+                        iaev += 1;
+                        continue;
+                    }
+                    if self.events[iaev].rtel != new_rtel {
+                        return self.delete_old(iaev, new);
+                    }
+                    let k = self.events[new].kind.clone();
+                    self.put_var(iaev, k);
+                    return self.delete_new(iaev, new);
+                }
+                AET_SND => {
+                    let (ActorEventKind::Sound(old), ActorEventKind::Sound(snd)) =
+                        (&self.events[iaev].kind, &self.events[new].kind)
+                    else {
+                        unreachable!("aet says sound")
+                    };
+                    let (old, snd) = (*old, *snd);
+                    if sound_queue(old.sty) != sound_queue(snd.sty) || snd.queue {
+                        iaev += 1;
+                        continue;
+                    }
+                    if let Some(i) = self
+                        .smm
+                        .iter()
+                        .position(|m| m.sty == old.sty && m.cel == old.cel)
+                    {
+                        self.smm.remove(i);
+                    }
+                    self.remove_aev(iaev);
+                    new -= 1;
+                    continue;
+                }
+                AET_ROTH => {
+                    if new_aet == AET_ROTF && new_nfrm == self.events[iaev].nfrm {
+                        // Forward rotations remove the held rotations of this frame.
+                        self.remove_aev(iaev);
+                        new -= 1;
+                        continue;
+                    }
+                    if new_aet != AET_ROTH {
+                        iaev += 1;
+                        continue;
+                    }
+                    if self.events[iaev].rtel != new_rtel {
+                        return self.delete_old(iaev, new);
+                    }
+                    let k = self.events[new].kind.clone();
+                    self.put_var(iaev, k);
+                    return self.delete_new(iaev, new);
+                }
+                AET_ROTF => {
+                    self.remove_aev(iaev);
+                    new -= 1;
+                    continue;
+                }
+                _ => {
+                    if self.events[iaev].rtel != new_rtel {
+                        return self.delete_old(iaev, new);
+                    }
+                    let k = self.events[new].kind.clone();
+                    self.put_var(iaev, k);
+                    return self.delete_new(iaev, new);
+                }
+            }
+            iaev += 1;
+        }
+        new
+    }
+
+    /// `LDeleteNew`.
+    fn delete_new(&mut self, kept: usize, new: usize) -> usize {
+        self.remove_aev(new);
+        kept
+    }
+
+    /// `LDeleteOld`.
+    fn delete_old(&mut self, old: usize, new: usize) -> usize {
+        self.remove_aev(old);
+        new - 1
+    }
+
+    /// `_FFindPrevAevAet`.
+    fn find_prev_aev_aet(&self, aet: i32, iaev_cur: usize) -> Option<usize> {
+        (0..iaev_cur).rev().find(|&i| self.events[i].aet == aet)
+    }
+
+    /// `_FIsStalled` with `piaevLast`: the first event beyond the stall.
+    fn stalled_at(&self, from: usize, rtel: &Rtel) -> (bool, Option<usize>) {
+        for (i, e) in self.events.iter().enumerate().skip(from) {
+            if e.rtel.irpt > rtel.irpt || e.rtel.offset > rtel.offset {
+                return (true, Some(i));
+            }
+            if e.rtel.irpt == rtel.irpt
+                && e.rtel.offset == rtel.offset
+                && let ActorEventKind::Step(s) = e.kind
+                && s != 0
+            {
+                return (false, None);
+            }
+        }
+        (false, None)
+    }
+
+    /// `_FindAevLastSub`.
+    fn find_aev_last_sub(&self, iaev_add: usize, iaev_lim: usize) -> usize {
+        let rtel = self.events[iaev_lim - 1].rtel;
+        match self.stalled_at(iaev_add, &rtel) {
+            (true, Some(i)) => i,
+            _ => iaev_lim - 1,
+        }
+    }
+
+    /// `_FGetStatic`.
+    fn is_static(&self, anid: i32) -> bool {
+        self.grfactn_of(anid).is_some_and(|g| g & FACTN_STATIC != 0)
+    }
+
+    // ---- fills ------------------------------------------------------------------------
+
+    /// `_PrepXfrmFill`: before inserting a transform event (`Size`, `Pull`, `RotF`),
+    /// remove later events made redundant by it: first those equal to the transform
+    /// being replaced, then those equal to the new one, up to the next `Add`; `grfaet`
+    /// names other event types removed on the way.
+    fn prep_xfrm_fill(&mut self, aet: i32, new: &ActorEventKind, iaev_min: usize, grfaet: u32) {
+        // The most recent event of this type before iaevMin - 1.
+        let mut cmp: ActorEventKind = self.events[..iaev_min.saturating_sub(1)]
+            .iter()
+            .rev()
+            .find(|e| e.aet == aet)
+            .map_or_else(|| new.clone(), |e| e.kind.clone());
+        let mut replace_prev = true;
+        let mut iaev = iaev_min;
+        while iaev < self.events.len() {
+            let e = &self.events[iaev];
+            if e.aet == AET_ADD {
+                return;
+            }
+            let mut delete = false;
+            match e.aet {
+                AET_SIZE | AET_PULL | AET_ROTF => {
+                    if e.aet != aet {
+                        iaev += 1;
+                        continue;
+                    }
+                    if replace_prev {
+                        if e.kind != cmp {
+                            replace_prev = false;
+                            cmp = new.clone();
+                        } else {
+                            self.remove_aev(iaev);
+                            continue;
+                        }
+                    }
+                    if self.events[iaev].kind != cmp {
+                        return;
+                    }
+                    delete = true;
+                }
+                AET_TWEAK => delete = grfaet & faet(AET_TWEAK) != 0 && e.rtel >= self.rtel_cur,
+                AET_ROTH => delete = grfaet & faet(AET_ROTF) != 0 && e.rtel == self.rtel_cur,
+                AET_FREEZE => delete = grfaet & faet(AET_FREEZE) != 0 && e.rtel >= self.rtel_cur,
+                AET_STEP => delete = grfaet & faet(AET_STEP) != 0 && e.rtel >= self.rtel_cur,
+                _ => {}
+            }
+            if delete {
+                self.remove_aev(iaev);
+            } else {
+                iaev += 1;
+            }
+        }
+    }
+
+    /// `_PrepActnFill`.
+    fn prep_actn_fill(&mut self, iaev_min: usize, anid_prev: i32, anid_new: i32, grfaet: u32) {
+        let mut anid = anid_prev;
+        let mut iaev = iaev_min;
+        while iaev < self.events.len() {
+            let aet = self.events[iaev].aet;
+            if aet == AET_ADD {
+                return;
+            }
+            if let ActorEventKind::Action { anid: a, .. } = self.events[iaev].kind {
+                if grfaet & faet(AET_ACTN) == 0 {
+                    if a == anid_new {
+                        iaev += 1;
+                        continue;
+                    }
+                    return;
+                }
+                if a == anid {
+                    self.remove_aev(iaev);
+                    // The original goes on testing the (shifted) next event.
+                    continue;
+                } else if a == anid_new {
+                    anid = anid_new;
+                    self.remove_aev(iaev);
+                    continue;
+                } else {
+                    return;
+                }
+            }
+            let rtel = self.events[iaev].rtel;
+            if rtel < self.rtel_cur {
+                iaev += 1;
+                continue;
+            }
+            if aet == AET_TWEAK && grfaet & faet(AET_TWEAK) != 0 {
+                self.remove_aev(iaev);
+                // `iaev--` and the loop's `iaev++`; the event now at iaev is then
+                // checked by the freeze test below in the original only if it is one,
+                // which the next round does.
+                continue;
+            }
+            if aet == AET_FREEZE
+                && grfaet & faet(AET_FREEZE) != 0
+                && !self.is_done_aev_sub(iaev, rtel)
+            {
+                self.remove_aev(iaev);
+                continue;
+            }
+            iaev += 1;
+        }
+    }
+
+    /// `_PrepCostFill`: remove later costume events of the same body part set that
+    /// repeat the costume being replaced, then those that repeat the new one.
+    fn prep_cost_fill(&mut self, iaev_min: usize, set: i32, cmid: i32, custom: bool, tag: Tag) {
+        // GetPartSetMaterial: what the set wears now.
+        let mut cmp = usize::try_from(set)
+            .ok()
+            .and_then(|s| self.wear.get(s).copied())
+            .unwrap_or(Wear::Nothing);
+        let wear_of = |custom: bool, cmid: i32, tag: Tag| {
+            if custom {
+                Wear::Cmtl(cmid)
+            } else {
+                Wear::Mtrl(tag)
+            }
+        };
+        let mut replace_prev = true;
+        let mut iaev = iaev_min;
+        while iaev < self.events.len() {
+            let e = &self.events[iaev];
+            if e.aet == AET_ADD {
+                return;
+            }
+            let ActorEventKind::Costume {
+                set: s,
+                cmid: c,
+                custom: cu,
+                tag: t,
+            } = e.kind
+            else {
+                iaev += 1;
+                continue;
+            };
+            if s != set {
+                iaev += 1;
+                continue;
+            }
+            let this = wear_of(cu, c, t);
+            // A solid (3-D text) material never equals a fetched one.
+            let same = |a: Wear, b: Wear| a == b && a != Wear::Solid;
+            if replace_prev {
+                if same(cmp, this) {
+                    self.remove_aev(iaev);
+                    continue;
+                }
+                replace_prev = false;
+                cmp = wear_of(custom, cmid, tag);
+            }
+            if !same(cmp, this) {
+                return;
+            }
+            self.remove_aev(iaev);
+        }
+    }
+
+    // ---- simple events ----------------------------------------------------------------
+
+    /// `_FFreeze` / `_FUnfreeze`.
+    fn add_freeze(&mut self, frozen: bool, sink: &mut dyn ActorSink) {
+        self.add_do_aev(ActorEventKind::Freeze(frozen), sink);
+    }
+
+    /// `FSetStep`.
+    fn set_step(&mut self, dwr: Brs, sink: &mut dyn ActorSink) {
+        self.add_do_aev(ActorEventKind::Step(dwr), sink);
+    }
+
+    fn check_on_stage(&self) -> Result<()> {
+        if !self.on_stage || self.iaev_add_cur.is_none() {
+            return Err(Error::invalid(format!(
+                "actor {} is not on stage at frame {}",
+                self.arid, self.nfrm_cur
+            )));
+        }
+        Ok(())
+    }
+
+    // ---- actions ----------------------------------------------------------------------
+
+    /// `ACTR::FSetActionCore`: from here on, the actor does action `anid` starting at cel
+    /// `celn`; `freeze` keeps it on that cel. Motion-matched sounds of the old action are
+    /// removed and the template's are added.
+    pub fn set_action(
+        &mut self,
+        anid: i32,
+        celn: i32,
+        freeze: bool,
+        sounds: &dyn EditLookup,
+        sink: &mut dyn ActorSink,
+    ) -> Result<()> {
+        self.check_on_stage()?;
+        if self.ccel(anid).is_none_or(|c| c <= 0) {
+            return Err(Error::invalid(format!(
+                "{} has no action {anid}",
+                self.body.name()
+            )));
+        }
+        self.set_action_core(anid, celn, freeze, sounds, sink);
+        Ok(())
+    }
+
+    fn set_action_core(
+        &mut self,
+        anid: i32,
+        celn: i32,
+        freeze: bool,
+        sounds: &dyn EditLookup,
+        sink: &mut dyn ActorSink,
+    ) {
+        let is_static = self.is_static(anid);
+        let new_action = self.anid_cur != anid;
+        if new_action {
+            self.remove_aev_mm(anid);
+        }
+        let iaev_min = if Some(self.iaev_frm_min) == self.iaev_add_cur {
+            self.iaev_frm_min + 1
+        } else {
+            self.iaev_frm_min
+        };
+        self.prep_actn_fill(
+            iaev_min,
+            self.anid_cur,
+            anid,
+            faet(AET_TWEAK) | faet(AET_FREEZE) | faet(AET_ACTN),
+        );
+        self.add_do_aev(ActorEventKind::Action { anid, cel: celn }, sink);
+        if new_action {
+            self.add_aev_def_mm(anid, sounds, sink);
+        }
+        if self.nfrm_cur != self.nfrm_last {
+            self.life_dirty = true;
+        }
+        let done = self.is_done_aev_sub(self.iaev_cur, self.rtel_cur);
+        if !freeze && !done {
+            self.add_freeze(false, sink);
+        } else {
+            self.add_freeze(true, sink);
+        }
+        // A moving action in the middle of a static segment makes the actor go on along
+        // the rest of the path; the last frame keeps its final Step 0.
+        if !is_static && !self.is_text() && !self.is_done_aev_sub(self.iaev_cur, self.rtel_cur) {
+            self.set_step(DWR_NIL, sink);
+        }
+    }
+
+    /// `_FRemoveAevMm`: remove the motion-matched sounds that follow, up to the next
+    /// `Add` or an action other than `anid`.
+    fn remove_aev_mm(&mut self, anid: i32) {
+        let mut iaev = self.iaev_cur;
+        while iaev < self.events.len() {
+            match &self.events[iaev].kind {
+                ActorEventKind::Add { .. } => break,
+                ActorEventKind::Action { anid: a, .. } => {
+                    if *a != anid {
+                        break;
+                    }
+                }
+                ActorEventKind::Sound(s) if s.cel != SMM_NIL => {
+                    self.remove_aev(iaev);
+                    continue;
+                }
+                _ => {}
+            }
+            iaev += 1;
+        }
+    }
+
+    /// `_FAddAevDefMm`: the template's motion-matched sounds for action `anid`, one per
+    /// cel that has one (all at the current cel, as the original passes `_celnCur`).
+    fn add_aev_def_mm(&mut self, anid: i32, sounds: &dyn EditLookup, sink: &mut dyn ActorSink) {
+        let Some(action) = self.action(anid) else {
+            return;
+        };
+        let tags: Vec<Tag> = action
+            .cels
+            .iter()
+            .filter_map(|c| {
+                // ACTN::GetSnd: only when the action has a sound list.
+                if action.sounds.is_empty() {
+                    return None;
+                }
+                action.sounds.get(c.sound as usize).copied()
+            })
+            .filter(|t| t.ctg.0 != 0)
+            .collect();
+        for tag in tags {
+            let Some(facts) = sounds.sound(&tag) else {
+                continue;
+            };
+            if facts.sty == SoundType::Music {
+                // FSetSndCore refuses MIDI actor sounds; _FAddAevDefMm gives up.
+                return;
+            }
+            self.set_snd_core(tag, false, facts.volume, false, facts, true, 0, sink);
+        }
+    }
+
+    /// `FSetSndCore` (the parts the editor's actor operations use): add a sound event,
+    /// motion matched to the current cel if `motion_match`, then remove the "no sound"
+    /// events of the same queue that follow, up to the next real sound of that queue.
+    #[allow(clippy::too_many_arguments)]
+    fn set_snd_core(
+        &mut self,
+        tag: Tag,
+        looping: bool,
+        volume: i32,
+        queue: bool,
+        facts: SoundFacts,
+        motion_match: bool,
+        chid: u32,
+        sink: &mut dyn ActorSink,
+    ) {
+        let cel = if motion_match {
+            match self.ccel(self.anid_cur) {
+                Some(c) if c > 0 => self.celn_cur % c,
+                _ => return,
+            }
+        } else {
+            SMM_NIL
+        };
+        let snd = ActorSound {
+            looping,
+            queue,
+            volume,
+            cel,
+            sty: facts.sty,
+            no_sound: facts.no_sound,
+            // TrashVar for library sounds (stack garbage in retail); 0 here.
+            chid: if tag.sid == SID_USE_CRF { chid } else { 0 },
+            tag,
+        };
+        let sty = snd.sty;
+        self.add_do_aev(ActorEventKind::Sound(snd), sink);
+        let mut iaev = self.iaev_cur;
+        while iaev < self.events.len() {
+            match &self.events[iaev].kind {
+                ActorEventKind::Add { .. } => break,
+                ActorEventKind::Sound(s) => {
+                    if sound_queue(s.sty) != sound_queue(sty) {
+                        iaev += 1;
+                        continue;
+                    }
+                    if !s.no_sound {
+                        break;
+                    }
+                    self.remove_aev(iaev);
+                    continue;
+                }
+                _ => {}
+            }
+            iaev += 1;
+        }
+    }
+
+    // ---- costumes ---------------------------------------------------------------------
+
+    /// `ACTR::FSetCostumeCore`: from here on, body part set `set` wears the generic
+    /// material `tag` (`custom` false), or the actor wears custom material `cmid` of its
+    /// template (`custom` true; the set is the `CMTL`'s own).
+    pub fn set_costume(
+        &mut self,
+        set: i32,
+        tag: Tag,
+        cmid: i32,
+        custom: bool,
+        sink: &mut dyn ActorSink,
+    ) -> Result<()> {
+        self.check_on_stage()?;
+        let set = if custom {
+            let cm = u32::try_from(cmid)
+                .ok()
+                .and_then(|c| self.body.template.custom_materials.get(&c))
+                .ok_or_else(|| {
+                    Error::invalid(format!("{} has no costume {cmid}", self.body.name()))
+                })?;
+            cm.part_set
+        } else {
+            if usize::try_from(set).map_or(true, |s| s >= self.body.template.set_count) {
+                return Err(Error::invalid(format!(
+                    "{} has body part sets 0..{}; no set {set}",
+                    self.body.name(),
+                    self.body.template.set_count
+                )));
+            }
+            set
+        };
+        let iaev = self.iaev_cur;
+        self.prep_cost_fill(iaev, set, cmid, custom, tag);
+        self.add_do_aev(
+            ActorEventKind::Costume {
+                set,
+                cmid,
+                custom,
+                tag,
+            },
+            sink,
+        );
+        Ok(())
+    }
+
+    // ---- transforms -------------------------------------------------------------------
+
+    /// `ACTR::FRotate`: rotate by `xa`, `ya`, `za` (in that order, `br_angle`s). With
+    /// `forward` the rotation lasts from here on (`aetRotF`, the path orientation backed
+    /// out of the current matrix); otherwise it holds for this frame's segment only
+    /// (`aetRotH`).
+    pub fn rotate(
+        &mut self,
+        xa: u16,
+        ya: u16,
+        za: u16,
+        forward: bool,
+        sink: &mut dyn ActorSink,
+    ) -> Result<()> {
+        self.check_on_stage()?;
+        let mut m;
+        if forward {
+            m = self.xfrm.fwd_fx;
+            if self.use_bmat34_cur {
+                m = self.xfrm.cur_fx;
+                let [px, py, pz] = self.xfrm.path;
+                if pz != 0 {
+                    m = bm::post_rotate_z(&m, pz.wrapping_neg());
+                }
+                if py != 0 {
+                    m = bm::post_rotate_y(&m, py.wrapping_neg());
+                }
+                if px != 0 {
+                    m = bm::post_rotate_x(&m, px.wrapping_neg());
+                }
+            }
+        } else {
+            m = self.xfrm.cur_fx;
+        }
+        if xa != 0 {
+            m = bm::pre_rotate_x(&m, xa);
+        }
+        if ya != 0 {
+            m = bm::pre_rotate_y(&m, ya);
+        }
+        if za != 0 {
+            m = bm::pre_rotate_z(&m, za);
+        }
+        // The matrix lives in _xfrm in the original (pbmat34 points there).
+        if forward {
+            self.xfrm.fwd_fx = m;
+        } else {
+            self.xfrm.cur_fx = m;
+        }
+        let fm = fixed_of(&m);
+        if forward {
+            let kind = ActorEventKind::RotateForward(fm);
+            let iaev = self.iaev_cur;
+            self.prep_xfrm_fill(AET_ROTF, &kind, iaev, 0);
+            self.add_do_aev(kind, sink);
+        } else {
+            self.add_do_aev(ActorEventKind::RotateHold(fm), sink);
+        }
+        self.position_body(self.xyz_cur);
+        Ok(())
+    }
+
+    /// `ACTR::FNormalizeCore`: undo rotations and/or sizes from here on.
+    pub fn normalize(&mut self, what: Normalize, sink: &mut dyn ActorSink) -> Result<()> {
+        self.check_on_stage()?;
+        let scale_old = self.xfrm.scale_step;
+        if what.rotate {
+            self.xfrm.fwd_fx = bm::IDENTITY;
+            self.xfrm.cur_fx = bm::IDENTITY;
+            let kind = ActorEventKind::RotateForward(fixed_of(&bm::IDENTITY));
+            let iaev = self.iaev_cur;
+            self.prep_xfrm_fill(AET_ROTF, &kind, iaev, 0);
+            self.add_do_aev(kind, sink);
+        }
+        if what.size {
+            self.xfrm.pull = [ONE; 3];
+            let tweaks = if self.xfrm.scale_step != ONE {
+                faet(AET_TWEAK)
+            } else {
+                0
+            };
+            self.xfrm.scale_step = ONE;
+            let pull = ActorEventKind::Pull(Xyz::new(ONE, ONE, ONE));
+            let size = ActorEventKind::Size(ONE);
+            let iaev = self.iaev_cur;
+            self.prep_xfrm_fill(AET_PULL, &pull, iaev, 0);
+            let iaev = self.iaev_cur;
+            self.prep_xfrm_fill(AET_SIZE, &size, iaev, tweaks);
+            self.add_do_aev(pull, sink);
+            self.add_do_aev(size, sink);
+            if scale_old > ONE && self.rtel_cur.irpt < self.route.len() as i32 - 1 {
+                self.life_dirty = true;
+            }
+        }
+        self.position_body(self.xyz_cur);
+        Ok(())
+    }
+
+    /// `ACTR::FScale`: multiply the size by `factor` (16.16; at most a factor of 10 per
+    /// call, and the size stays within 0.25..10). The step size follows, so the lifetime
+    /// may change.
+    pub fn scale(&mut self, factor: Brs, sink: &mut dyn ActorSink) -> Result<()> {
+        self.check_on_stage()?;
+        let old = self.xfrm.scale_step;
+        let factor = lw_bound(factor, SCALE_MIN_FACTOR, scale_max_factor());
+        let step = fixed::mul(self.xfrm.scale_step, factor);
+        self.xfrm.scale_step = lw_bound(step, SCALE_MIN, SCALE_MAX);
+        let tweaks = if self.xfrm.scale_step != factor {
+            faet(AET_TWEAK)
+        } else {
+            0
+        };
+        let kind = ActorEventKind::Size(self.xfrm.scale_step);
+        let iaev = self.iaev_cur;
+        self.prep_xfrm_fill(AET_SIZE, &kind, iaev, tweaks);
+        self.add_do_aev(kind, sink);
+        if self.xfrm.scale_step != factor {
+            self.xyz_cur = self.xyz_from_rtel(&self.rtel_cur);
+        }
+        self.position_body(self.xyz_cur);
+        if old != self.xfrm.scale_step && self.rtel_cur.irpt < self.route.len() as i32 - 1 {
+            self.life_dirty = true;
+        }
+        Ok(())
+    }
+
+    /// `ACTR::FPull`: squash or stretch by these factors along the actor's axes (each
+    /// bounded as in [`ActorPlay::scale`], the result within 0.25..4).
+    pub fn pull(&mut self, x: Brs, y: Brs, z: Brs, sink: &mut dyn ActorSink) -> Result<()> {
+        self.check_on_stage()?;
+        let max = scale_max_factor();
+        let f = [x, y, z].map(|v| lw_bound(v, SCALE_MIN_FACTOR, max));
+        for (p, f) in self.xfrm.pull.iter_mut().zip(f) {
+            *p = lw_bound(fixed::mul(*p, f), SCALE_MIN, pull_max());
+        }
+        let [px, py, pz] = self.xfrm.pull;
+        let kind = ActorEventKind::Pull(Xyz::new(px, py, pz));
+        let iaev = self.iaev_cur;
+        self.prep_xfrm_fill(AET_PULL, &kind, iaev, 0);
+        self.add_do_aev(kind, sink);
+        self.position_body(self.xyz_cur);
+        Ok(())
+    }
+
+    /// `_FFreeze` / `_FUnfreeze` as an edit: stop (or resume) advancing cels from here.
+    pub fn set_frozen(&mut self, frozen: bool, sink: &mut dyn ActorSink) -> Result<()> {
+        self.check_on_stage()?;
+        self.add_freeze(frozen, sink);
+        Ok(())
+    }
+
+    // ---- the stage --------------------------------------------------------------------
+
+    /// `_GetNewOrigin`: actors go on the floor at the placement point; 3-D text one
+    /// meter (10 units) up.
+    fn new_origin(&self, p: &Placement) -> Xyz {
+        let mut xyz = p.point;
+        if xyz == Xyz::default() {
+            // No placement point authored: in front of the camera.
+            let m = &p.camera;
+            let mut zr = ZR_DEFAULT;
+            if brfixed::abs(zr) > p.yon {
+                zr = p.yon.wrapping_add(p.hither) / -2;
+            }
+            // BR_MAC3(xrCam, m[0][0], yrCam, m[1][0], zrCam, m[2][0]) + m[3][0]
+            xyz.x = bm::mac3(0, m[0], 0, m[3], zr, m[6]).wrapping_add(m[9]);
+            xyz.y = 0;
+            xyz.z = bm::mac3(0, m[2], 0, m[5], zr, m[8]).wrapping_add(m[11]);
+        }
+        if self.is_text() {
+            xyz.y = xyz.y.wrapping_add(10 * ONE);
+        }
+        xyz
+    }
+
+    /// `_FInsertGgRpt`: insert route node `rpt` at `irpt`, `dwr_prior` from the previous
+    /// node; an inner node splits the previous node's distance.
+    fn insert_rpt(&mut self, irpt: usize, mut rpt: RoutePoint, dwr_prior: Brs) {
+        self.route.insert(irpt, rpt);
+        let mut total = 0;
+        if irpt > 0 {
+            let prev = &mut self.route[irpt - 1];
+            total = prev.dwr;
+            if prev.dwr != 0 {
+                prev.dwr = if dwr_prior == 0 { R_EPS } else { dwr_prior };
+            }
+        }
+        if irpt + 1 < self.route.len() && rpt.dwr != 0 {
+            rpt.dwr = total.wrapping_sub(dwr_prior);
+            if rpt.dwr <= 0 {
+                rpt.dwr = R_EPS;
+            }
+            self.route[irpt] = rpt;
+        }
+    }
+
+    /// `_AdjustAevForRteIns`: route node `irpt` was just inserted.
+    fn adjust_aev_for_rte_ins(&mut self, irpt: i32, iaev_min: usize) {
+        let irpt_mac = self.route.len() as i32;
+        let dwr_back = if irpt > 0 { self.rpt(irpt - 1).dwr } else { 0 };
+        for e in self.events.iter_mut().skip(iaev_min) {
+            if e.rtel.irpt >= irpt {
+                e.rtel.irpt += 1;
+            } else if e.rtel.irpt < irpt - 1 {
+                continue;
+            } else {
+                if irpt == irpt_mac - 1 || dwr_back == 0 {
+                    continue;
+                }
+                if e.rtel.offset >= dwr_back {
+                    e.rtel.offset = e.rtel.offset.wrapping_sub(dwr_back);
+                    e.rtel.irpt += 1;
+                }
+            }
+        }
+    }
+
+    /// `_AdjustAevForRteDel`: route node `irpt` is about to be deleted.
+    fn adjust_aev_for_rte_del(&mut self, irpt: i32, iaev_min: usize) {
+        let dwr_back = if irpt == 0 { 0 } else { self.rpt(irpt - 1).dwr };
+        let node_dwr = self.rpt(irpt).dwr;
+        let mut iaev = iaev_min;
+        while iaev < self.events.len() {
+            let e = &mut self.events[iaev];
+            if e.rtel.irpt > irpt {
+                e.rtel.irpt -= 1;
+            } else if e.rtel.irpt == irpt {
+                if node_dwr == 0 {
+                    self.remove_aev(iaev);
+                    continue;
+                }
+                e.rtel.offset = dwr_back.wrapping_add(e.rtel.offset);
+                e.rtel.irpt -= 1;
+            }
+            iaev += 1;
+        }
+    }
+
+    /// `ACTR::FAddOnStageCore`: put the actor on stage at the current frame, at the
+    /// placement point, facing the camera: a new subroute (one route node), with the
+    /// costumes and transforms of the previous subroute (or, for the earliest one, of
+    /// the next), standing (`Step 0`) and frozen.
+    pub fn add_on_stage(
+        &mut self,
+        place: &Placement,
+        sounds: &dyn EditLookup,
+        sink: &mut dyn ActorSink,
+    ) -> Result<()> {
+        if self.ccel(0).is_none_or(|c| c <= 0) {
+            return Err(Error::invalid(format!(
+                "{} has no action 0",
+                self.body.name()
+            )));
+        }
+        let at = self.new_origin(place);
+        let offset = Xyz::new(
+            at.x.wrapping_sub(self.dxyz_full_rte.x),
+            at.y.wrapping_sub(self.dxyz_full_rte.y),
+            at.z.wrapping_sub(self.dxyz_full_rte.z),
+        );
+        let rotation = [0, place.yaw, 0];
+        if self.nfrm_cur < self.nfrm_first {
+            self.nfrm_first = self.nfrm_cur;
+        }
+        if self.nfrm_cur > self.nfrm_last {
+            self.nfrm_last = self.nfrm_cur;
+        }
+        if self.on_stage {
+            // May have walked off stage: delete the rest of the subroute (not this frame).
+            self.delete_fwd_core_raw(false, None);
+        }
+        self.rtel_cur.dnfrm = 0;
+        self.rtel_cur.offset = 0;
+        self.rtel_cur.irpt = match self.iaev_add_cur {
+            None => 0,
+            Some(_) => self.rtel_cur.irpt + 1,
+        };
+        let irpt = self.rtel_cur.irpt;
+        self.insert_rpt(irpt.max(0) as usize, RoutePoint::default(), 0);
+        self.adjust_aev_for_rte_ins(irpt, 0);
+        self.xyz_cur = self.xyz_from_rtel(&self.rtel_cur);
+        self.add_do_aev(ActorEventKind::Add { offset, rotation }, sink);
+        if self.iaev_cur == 1 {
+            self.add_aev_from_later(sounds, sink);
+        } else {
+            let grfaet =
+                faet(AET_ACTN) | faet(AET_COST) | faet(AET_PULL) | faet(AET_SIZE) | faet(AET_ROTF);
+            self.add_aev_from_prev(self.iaev_cur - 1, grfaet, sink);
+        }
+        self.position_body(self.xyz_cur);
+        self.set_step(0, sink);
+        self.add_freeze(true, sink);
+        Ok(())
+    }
+
+    /// Copy the event at `src` to the current index at the current location (the
+    /// `_FInsertAev(_iaevCur, cb, pvNil, &aev)` + `Put` pairs: no state update).
+    fn insert_copy(&mut self, src: usize, rtel: Rtel) -> usize {
+        let mut ev = self.events[src].clone();
+        ev.rtel = rtel;
+        ev.seq = self.next_seq;
+        self.next_seq += 1;
+        let at = self.iaev_cur;
+        self.insert_aev(at, ev, false);
+        at
+    }
+
+    /// `_FAddAevFromPrev`: the latest event of each type in `grfaet` from the previous
+    /// subroute (all of its costumes), copied to the new `Add`'s location.
+    fn add_aev_from_prev(&mut self, iaev_lim: usize, mut grfaet: u32, sink: &mut dyn ActorSink) {
+        let Some(iaev_add) = self.find_prev_aev_aet(AET_ADD, iaev_lim) else {
+            return;
+        };
+        let iaev_last = self.find_aev_last_sub(iaev_add, iaev_lim);
+        let rtel_cur = self.events[self.iaev_cur - 1].rtel;
+        let mut iaev = iaev_last;
+        while iaev > iaev_add {
+            if grfaet == 0 {
+                break;
+            }
+            let aet = self.events[iaev].aet;
+            if grfaet & faet(aet) == 0 || aet == AET_COST {
+                iaev -= 1;
+                continue;
+            }
+            grfaet ^= faet(aet);
+            let at = self.insert_copy(iaev, rtel_cur);
+            let new = self.merge_aev(self.iaev_frm_min, at);
+            self.do_aev_core(new, sink);
+            if new == self.iaev_cur {
+                self.iaev_cur += 1;
+            }
+            // Inserting at _iaevCur (past iaev) doesn't move iaev.
+            iaev -= 1;
+        }
+        if grfaet & faet(AET_COST) == 0 {
+            return;
+        }
+        let mut iaev = iaev_add + 1;
+        let mut last = iaev_last;
+        while iaev <= last {
+            if self.events[iaev].aet != AET_COST {
+                iaev += 1;
+                continue;
+            }
+            let at = self.insert_copy(iaev, rtel_cur);
+            let new = self.merge_aev(self.iaev_frm_min, at);
+            self.do_aev_core(new, sink);
+            if new == self.iaev_cur {
+                self.iaev_cur += 1;
+            }
+            // The original keeps its indices even if the merge removed an event of the
+            // previous subroute in this frame; only stay in bounds.
+            iaev += 1;
+            last = last.min(self.events.len().saturating_sub(1));
+        }
+        // Remove redundant (same frame) events of the previous subroute.
+        let add_nfrm = self.events[iaev_add].nfrm;
+        if self.nfrm_cur == add_nfrm {
+            let lim = self.iaev_add_cur.unwrap_or(0);
+            self.del_add_frame(iaev_add, lim);
+            return;
+        }
+        let mut pruned = false;
+        let lim = self.iaev_add_cur.unwrap_or(0);
+        for i in (iaev_add..lim).rev() {
+            if self.events[i].nfrm == self.nfrm_cur {
+                pruned = true;
+                self.remove_aev(i);
+            }
+        }
+        if pruned {
+            // The previous path needs its terminating Step and Freeze again.
+            let nfrm = self.nfrm_cur;
+            self.goto_frame(nfrm - 1, sink);
+            let cur = self.iaev_cur;
+            self.delete_fwd_core(false, Some(cur), sink);
+            self.goto_frame(nfrm, sink);
+        }
+    }
+
+    /// `_FAddAevFromLater`: the earliest `Add` takes the costumes and transforms of the
+    /// next subroute's start, then action 0.
+    fn add_aev_from_later(&mut self, sounds: &dyn EditLookup, sink: &mut dyn ActorSink) {
+        let start = (self.iaev_cur..self.events.len()).find(|&i| self.events[i].aet == AET_ADD);
+        if let Some(start) = start {
+            let rtel_add = self.events[start].rtel;
+            let mut position = false;
+            let mut iaev = start;
+            while iaev < self.events.len() {
+                if self.events[iaev].rtel != rtel_add {
+                    break;
+                }
+                let aet = self.events[iaev].aet;
+                if matches!(aet, AET_COST | AET_PULL | AET_SIZE | AET_ROTF) {
+                    let rtel = self.rtel_cur;
+                    self.insert_copy(iaev, rtel);
+                    iaev += 1;
+                    let cur = self.iaev_cur;
+                    self.do_aev_core(cur, sink);
+                    self.iaev_cur += 1;
+                    if aet != AET_COST {
+                        position = true;
+                    }
+                }
+                iaev += 1;
+            }
+            if position {
+                self.position_body(self.xyz_cur);
+            }
+        }
+        self.set_action_core(0, 0, false, sounds, sink);
+    }
+
+    /// `ACTR::FRemFromStageCore`: the actor leaves the stage at this frame (`aetRem`).
+    /// If it entered at this frame, the whole subroute goes instead.
+    pub fn remove_from_stage(&mut self, sink: &mut dyn ActorSink) -> Result<()> {
+        if !self.on_stage {
+            return Ok(());
+        }
+        let Some(add) = self.iaev_add_cur else {
+            return Err(Error::invalid("actor on stage without an Add event"));
+        };
+        if self.events[add].nfrm == self.nfrm_cur {
+            self.delete_entire_subrte(sink);
+        }
+        if self.on_stage {
+            self.add_do_aev(ActorEventKind::Remove, sink);
+        }
+        Ok(())
+    }
+
+    /// `_FDeleteEntireSubrte`: delete the current subroute (the actor entered at this
+    /// frame) and reposition.
+    fn delete_entire_subrte(&mut self, sink: &mut dyn ActorSink) {
+        let cur = self.iaev_cur;
+        self.delete_fwd_core_raw(false, Some(cur));
+        let add = self.iaev_add_cur.unwrap_or(0);
+        let lim = self.iaev_cur;
+        self.del_add_frame(add, lim);
+        self.hide();
+        self.set_default_costume();
+        self.set_state_rewound();
+        let nfrm = self.nfrm_cur;
+        self.nfrm_cur = NFRM_INVALID;
+        if let Some(first) = self.events.first() {
+            self.nfrm_first = first.nfrm;
+            self.goto_frame(nfrm, sink);
+        } else {
+            self.nfrm_first = NFRM_INVALID;
+        }
+    }
+
+    /// `_DelAddFrame`: delete the events of a one-frame subroute and its node if no
+    /// other event uses it.
+    fn del_add_frame(&mut self, iaev_add: usize, iaev_lim: usize) {
+        let irpt_add = self.events[iaev_add].rtel.irpt;
+        for i in (iaev_add..iaev_lim).rev() {
+            self.remove_aev(i);
+        }
+        if iaev_add > 0 {
+            let r = self.events[iaev_add - 1].rtel;
+            if r.irpt == irpt_add || (r.irpt == irpt_add - 1 && r.offset > 0) {
+                return;
+            }
+        }
+        self.adjust_aev_for_rte_del(irpt_add, iaev_add);
+        if let Ok(i) = usize::try_from(irpt_add)
+            && i < self.route.len()
+        {
+            self.route.remove(i);
+        }
+        if self.rtel_cur.irpt > irpt_add {
+            self.rtel_cur.irpt -= 1;
+        }
+    }
+
+    /// `ACTR::DeleteFwdCore`: delete the route and events after this frame (the whole
+    /// rest with `all`, otherwise the rest of this subroute) and end the subroute here
+    /// with `Freeze 1` + `Step 0`. Returns whether anything of the actor is left.
+    fn delete_fwd_core(
+        &mut self,
+        all: bool,
+        iaev_cur: Option<usize>,
+        sink: &mut dyn ActorSink,
+    ) -> bool {
+        let alive = self.delete_fwd_core_raw(all, iaev_cur);
+        if alive && self.nfrm_cur >= self.nfrm_first {
+            // BUG1932 is defined.
+            if self.iaev_add_cur.is_none() || self.events.is_empty() {
+                return alive;
+            }
+            if !self.on_stage {
+                return alive;
+            }
+            self.add_freeze(true, sink);
+            self.set_step(0, sink);
+            // Step events set where the actor shows; a tweak overrides the last one.
+            let mut iaev = self.iaev_cur.saturating_sub(1);
+            while iaev > 0 {
+                if self.events[iaev].rtel != self.rtel_cur {
+                    break;
+                }
+                if self.events[iaev].aet == AET_TWEAK {
+                    let last = self.iaev_cur - 1;
+                    self.events.swap(iaev, last);
+                    break;
+                }
+                iaev -= 1;
+            }
+        }
+        alive
+    }
+
+    /// `ACTR::_DeleteFwdCore`. Returns `*pfAlive`.
+    fn delete_fwd_core_raw(&mut self, mut all: bool, iaev_cur: Option<usize>) -> bool {
+        let iaev_cur = iaev_cur.unwrap_or(self.iaev_cur);
+        let mut iaev_del_lim = self.events.len();
+        let mut irpt_del_lim = self.route.len() as i32;
+        if !all {
+            all = true;
+            if let Some(i) = (iaev_cur..self.events.len()).find(|&i| self.events[i].aet == AET_ADD)
+            {
+                all = false;
+                irpt_del_lim = self.events[i].rtel.irpt;
+                iaev_del_lim = i;
+            }
+        }
+        if iaev_del_lim > 0 {
+            let mut i = iaev_del_lim;
+            while i > self.iaev_cur {
+                i -= 1;
+                self.remove_aev(i);
+                self.life_dirty = true;
+            }
+        }
+        let irpt_del_first = self.rtel_cur.irpt + 1;
+        if irpt_del_lim > 0 {
+            if self.iaev_cur == 0 && all {
+                self.route.clear();
+                self.life_dirty = true;
+                self.rtel_cur.irpt = -1;
+            } else {
+                if self.rtel_cur.offset > 0 {
+                    self.truncate_sub_rte(irpt_del_lim);
+                } else {
+                    let mut irpt = irpt_del_lim - 1;
+                    while irpt >= irpt_del_first {
+                        self.adjust_aev_for_rte_del(irpt, 0);
+                        self.route.remove(irpt as usize);
+                        self.life_dirty = true;
+                        irpt -= 1;
+                    }
+                }
+                if let Ok(i) = usize::try_from(self.rtel_cur.irpt)
+                    && let Some(r) = self.route.get_mut(i)
+                {
+                    r.dwr = 0;
+                }
+            }
+        }
+        if self.nfrm_cur < self.nfrm_first {
+            if all {
+                self.init_state();
+                return false;
+            } else if let Some(first) = self.events.first() {
+                self.nfrm_first = first.nfrm;
+            }
+        }
+        true
+    }
+
+    /// `_TruncateSubRte`: shorten the segment the actor is on to end where it is.
+    fn truncate_sub_rte(&mut self, irpt_del_lim: i32) {
+        if self.rtel_cur.offset == 0 {
+            return;
+        }
+        let irpt = self.rtel_cur.irpt;
+        let node1_dwr = self.rtel_cur.offset;
+        let xyz2 = self.xyz_from_rtel(&self.rtel_cur);
+        let i = irpt as usize;
+        self.route[i].dwr = node1_dwr;
+        if i + 1 < self.route.len() {
+            self.route[i + 1] = RoutePoint { xyz: xyz2, dwr: 0 };
+        }
+        self.rtel_cur.dnfrm = 0;
+        self.rtel_cur.offset = 0;
+        self.rtel_cur.irpt += 1;
+        for e in self.events[..self.iaev_cur].iter_mut().rev() {
+            if e.rtel.irpt < irpt {
+                break;
+            }
+            if e.rtel.offset >= node1_dwr {
+                e.rtel.offset = 0;
+                e.rtel.irpt += 1;
+            }
+        }
+        let mut r = irpt_del_lim - 1;
+        while r > self.rtel_cur.irpt {
+            self.adjust_aev_for_rte_del(r, 0);
+            self.route.remove(r as usize);
+            self.life_dirty = true;
+            r -= 1;
+        }
+    }
+
+    /// `_InitState`.
+    fn init_state(&mut self) {
+        self.hide();
+        self.life_dirty = true;
+        self.set_default_costume();
+        self.set_state_rewound();
+    }
+
+    /// `ACTR::FDelete`: delete the path and events from this frame on (the rest of this
+    /// subroute, or everything with `all`). Returns whether anything of the actor is
+    /// left. The lifetime is recomputed.
+    pub fn delete_forward(&mut self, all: bool, sink: &mut dyn ActorSink) -> Result<bool> {
+        let alive;
+        if let Some(add) = self.iaev_add_cur
+            && !all
+            && self.events[add].nfrm == self.nfrm_cur
+        {
+            self.delete_entire_subrte(sink);
+            alive = !self.events.is_empty();
+        } else {
+            let saved = self.iaev_cur;
+            let nfrm = self.nfrm_cur;
+            self.goto_frame(nfrm - 1, sink);
+            alive = self.delete_fwd_core(all, Some(saved), sink);
+            self.goto_frame(nfrm, sink);
+        }
+        if !self.events.is_empty() {
+            self.compute_lifetime(sink);
+        } else {
+            self.life_dirty = false;
+        }
+        Ok(alive)
+    }
+}
+
+/// `MSND::SqnActr`: actor sounds of the same type share a queue (the arid is the same
+/// for every event of one actor, so only the type matters here).
+fn sound_queue(sty: SoundType) -> i32 {
+    sty.raw()
+}

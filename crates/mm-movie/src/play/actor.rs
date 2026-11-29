@@ -18,6 +18,7 @@
 use std::sync::Arc;
 
 use mm_content::Tag;
+use mm_math::brmatrix::{self as bm, Mat as FxMat};
 use mm_math::{Mat34, Vec3};
 
 use crate::file::{
@@ -27,6 +28,10 @@ use crate::file::{
 use crate::fixed::{self, Brs, ONE};
 use crate::load::{Body, LoadedMaterial};
 use mm_model::tmpl::{FACTN_ROTATE_X, FACTN_ROTATE_Y, FACTN_STATIC};
+
+#[path = "actor_edit.rs"]
+mod edit;
+pub use edit::{EditLookup, NoSounds, Normalize, Placement, SoundFacts};
 
 const AET_ADD: i32 = 0;
 const AET_ACTN: i32 = 1;
@@ -47,32 +52,76 @@ pub enum SetMaterial {
 /// The persistent body (`BODY`): installed models, materials and matrices.
 pub type BodyState = mm_model::Body<SetMaterial>;
 
-/// Rotation/scale state (`XFRM`).
+/// Rotation/scale state (`XFRM`). The rotations are kept twice: as `f32` matrices for
+/// drawing, and in BRender's 16.16 arithmetic (`fwd_fx`, `cur_fx`, `path`), which is
+/// what the editing functions store in events (`FRotate`, `FNormalizeCore`).
 #[derive(Debug, Clone, Copy)]
 struct Xfrm {
     fwd: Mat34,
     pull: [Brs; 3],
     scale_step: Brs,
     cur: Mat34,
+    /// `bmat34Fwd`.
+    fwd_fx: FxMat,
+    /// `bmat34Cur`.
+    cur_fx: FxMat,
+    /// `xaPath`, `yaPath`, `zaPath`.
+    path: [u16; 3],
 }
 
 impl Xfrm {
+    /// `_InitXfrm`.
     fn init() -> Xfrm {
         Xfrm {
             fwd: Mat34::IDENTITY,
             pull: [ONE; 3],
             scale_step: ONE,
             cur: Mat34::IDENTITY,
+            fwd_fx: bm::IDENTITY,
+            cur_fx: bm::IDENTITY,
+            path: [0; 3],
         }
     }
 }
 
+/// A `BMAT34` as stored in an event, as a BRender matrix.
+pub(crate) fn fx_of(m: &FixedMatrix) -> FxMat {
+    let mut out = [[0; 3]; 4];
+    for (i, v) in m.0.iter().enumerate() {
+        out[i / 3][i % 3] = *v;
+    }
+    out
+}
+
+/// A BRender matrix as stored in an event.
+pub(crate) fn fixed_of(m: &FxMat) -> FixedMatrix {
+    let mut out = [0; 12];
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = m[i / 3][i % 3];
+    }
+    FixedMatrix(out)
+}
+
+/// What a body part set wears, as `BODY::GetPartSetMaterial` tells it apart: a custom
+/// material by cmid, a generic one by tag (the tag manager caches one `MTRL` per tag),
+/// or 3-D text's solid default, which is a new material every time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Wear {
+    Nothing,
+    Cmtl(i32),
+    Mtrl(Tag),
+    Solid,
+}
+
 #[derive(Debug, Clone)]
-struct Ev {
-    aet: i32,
-    nfrm: i32,
-    rtel: Rtel,
-    kind: ActorEventKind,
+pub(crate) struct Ev {
+    pub(crate) aet: i32,
+    pub(crate) nfrm: i32,
+    pub(crate) rtel: Rtel,
+    pub(crate) kind: ActorEventKind,
+    /// Insertion order: Kauai's `GG` appends each new entry's data, so the data area of
+    /// the saved `GGAE` is in this order.
+    pub(crate) seq: u64,
 }
 
 /// A sound an actor wants played (`MSQ::FEnqueue` arguments).
@@ -135,6 +184,10 @@ pub struct ActorPlay {
     xfrm: Xfrm,
     grfactn: u32,
     smm: Vec<ActorSound>,
+    /// The next [`Ev::seq`].
+    pub(crate) next_seq: u64,
+    /// What each body part set wears (for the editing functions' comparisons).
+    pub(crate) wear: Vec<Wear>,
     /// The body: cels, costumes and placement installed as the original does (`None` if
     /// the template's part tree is unusable).
     pub state: Option<BodyState>,
@@ -150,13 +203,16 @@ impl ActorPlay {
         let events: Vec<Ev> = a
             .events
             .iter()
-            .map(|e| Ev {
+            .enumerate()
+            .map(|(i, e)| Ev {
                 aet: e.kind.aet(),
                 nfrm: e.frame,
                 rtel: e.rtel,
                 kind: e.kind.clone(),
+                seq: i as u64,
             })
             .collect();
+        let next_seq = events.len() as u64;
         let last = a.last_frame.unwrap_or(NFRM_INVALID);
         let grfactn = body.template.actions.first().map(|x| x.flags).unwrap_or(0);
         let state = if body.is_text() {
@@ -198,10 +254,13 @@ impl ActorPlay {
             xfrm: Xfrm::init(),
             grfactn,
             smm: Vec::new(),
+            next_seq,
+            wear: Vec::new(),
             state,
             cel_error: None,
             root: Mat34::IDENTITY,
         };
+        s.wear = vec![Wear::Nothing; s.body.template.set_count];
         s.set_default_costume();
         s
     }
@@ -237,6 +296,7 @@ impl ActorPlay {
     /// `TMPL::FSetDefaultCost` / `TDT::FSetDefaultCost`.
     fn set_default_costume(&mut self) {
         let body = self.body.clone();
+        self.wear_default_costume();
         let Some(b) = self.state.as_mut() else { return };
         if body.is_text() {
             for set in 0..b.set_count() {
@@ -252,6 +312,47 @@ impl ActorPlay {
             // All or nothing, as the original (a template without defaults keeps what
             // it wears).
             let _ = b.set_default_costume(&body.template);
+        }
+    }
+
+    /// [`ActorPlay::wear`] after `TMPL::FSetDefaultCost` (all or nothing, as
+    /// [`mm_model::Body::set_default_costume`]).
+    fn wear_default_costume(&mut self) {
+        let t = &self.body.template;
+        if self.body.is_text() {
+            self.wear.iter_mut().for_each(|w| *w = Wear::Solid);
+            return;
+        }
+        let n = self.wear.len();
+        let mut new = Vec::with_capacity(n);
+        for set in 0..n {
+            let Some(&cmid) = t.costumes.get(set).and_then(|l| l.first()) else {
+                return;
+            };
+            match t.custom_materials.get(&cmid) {
+                Some(cm) if usize::try_from(cm.part_set).is_ok_and(|s| s < n) => {
+                    new.push((cmid, cm.part_set as usize));
+                }
+                _ => return,
+            }
+        }
+        for (cmid, set) in new {
+            self.wear[set] = Wear::Cmtl(cmid as i32);
+        }
+    }
+
+    /// [`ActorPlay::wear`] after a costume event.
+    fn wear_costume(&mut self, set: i32, cmid: i32, custom: bool, tag: Tag) {
+        if custom {
+            let part_set = u32::try_from(cmid)
+                .ok()
+                .and_then(|c| self.body.template.custom_materials.get(&c))
+                .and_then(|cm| usize::try_from(cm.part_set).ok());
+            if let Some(w) = part_set.and_then(|s| self.wear.get_mut(s)) {
+                *w = Wear::Cmtl(cmid);
+            }
+        } else if let Some(w) = usize::try_from(set).ok().and_then(|s| self.wear.get_mut(s)) {
+            *w = Wear::Mtrl(tag);
         }
     }
 
@@ -541,6 +642,10 @@ impl ActorPlay {
                 self.update_xyz_rte();
                 self.xfrm = Xfrm::init();
                 // _LoadAddOrien
+                let mut c = bm::post_rotate_x(&bm::IDENTITY, rotation[0]);
+                c = bm::post_rotate_y(&c, rotation[1]);
+                self.xfrm.cur_fx = bm::post_rotate_z(&c, rotation[2]);
+                self.xfrm.path = rotation;
                 self.xfrm.cur = Mat34::IDENTITY
                     .then(&Mat34::rotate_x(fixed::angle_to_radians(rotation[0])))
                     .then(&Mat34::rotate_y(fixed::angle_to_radians(rotation[1])))
@@ -564,6 +669,7 @@ impl ActorPlay {
                 custom,
                 tag,
             } => {
+                self.wear_costume(set, cmid, custom, tag);
                 if custom {
                     let Ok(cmid) = u32::try_from(cmid) else {
                         sink.warn(format!("actor {}: no costume cmid {cmid}", self.arid));
@@ -595,10 +701,12 @@ impl ActorPlay {
             }
             ActorEventKind::RotateForward(m) => {
                 self.xfrm.fwd = m.to_mat34();
+                self.xfrm.fwd_fx = fx_of(&m);
                 self.use_bmat34_cur = false;
             }
             ActorEventKind::RotateHold(m) => {
                 self.xfrm.cur = m.to_mat34();
+                self.xfrm.cur_fx = fx_of(&m);
                 self.use_bmat34_cur = true;
             }
             ActorEventKind::Pull(p) => self.xfrm.pull = [p.x, p.y, p.z],
@@ -792,6 +900,7 @@ impl ActorPlay {
             return ts.then(&self.xfrm.cur);
         };
         let mut tr = self.xfrm.fwd;
+        let mut tr_fx = self.xfrm.fwd_fx;
         // BUG1899 is defined in SOCDEF.H.
         let single_point =
             self.is_text() || (self.rtel_cur.irpt == add.rtel.irpt && self.rtel_cur.offset == 0);
@@ -801,11 +910,19 @@ impl ActorPlay {
                     .then(&Mat34::rotate_x(fixed::angle_to_radians(rotation[0])))
                     .then(&Mat34::rotate_y(fixed::angle_to_radians(rotation[1])))
                     .then(&Mat34::rotate_z(fixed::angle_to_radians(rotation[2])));
+                tr_fx = bm::post_rotate_x(&tr_fx, rotation[0]);
+                tr_fx = bm::post_rotate_y(&tr_fx, rotation[1]);
+                tr_fx = bm::post_rotate_z(&tr_fx, rotation[2]);
+                self.xfrm.path = rotation;
             }
         } else {
             tr = self.calc_rte_orient(tr, add.rtel.irpt);
+            let (m, path) = self.calc_rte_orient_fx(tr_fx, add.rtel.irpt);
+            tr_fx = m;
+            self.xfrm.path = path;
         }
         self.xfrm.cur = tr;
+        self.xfrm.cur_fx = tr_fx;
         ts.then(&tr)
     }
 
@@ -831,6 +948,33 @@ impl ActorPlay {
             }
         }
         self.apply_rot_from_vec(v, m)
+    }
+
+    /// `_CalcRteOrient` in BRender's arithmetic: the matrix and the path angles it
+    /// leaves in `_xfrm` (`xaPath` is always 0 and `zaPath` too: `_ApplyRotFromVec`
+    /// writes the pitch to `*pxa` and then, because `pza` is given, zero to `*pxa`).
+    fn calc_rte_orient_fx(&self, m: FxMat, irpt_add: i32) -> (FxMat, [u16; 3]) {
+        let mut irpt_prev = if 0 < self.rtel_cur.offset || self.rtel_cur.irpt == irpt_add {
+            self.rtel_cur.irpt
+        } else {
+            self.rtel_cur.irpt.saturating_sub(1)
+        };
+        if self.rpt(irpt_prev).dwr == 0 {
+            irpt_prev = irpt_prev.saturating_sub(1);
+        }
+        if irpt_prev < irpt_add {
+            return (m, [0; 3]);
+        }
+        let mut v = Xyz::default();
+        self.update_xyz_tan(&mut v, irpt_prev, 4 * ONE);
+        if irpt_prev > irpt_add {
+            self.update_xyz_tan(&mut v, irpt_prev.saturating_sub(1), 2 * ONE);
+            if irpt_prev.saturating_sub(1) > irpt_add {
+                self.update_xyz_tan(&mut v, irpt_prev.saturating_sub(2), ONE);
+            }
+        }
+        let (m, yaw) = apply_rot_from_vec_fx(self.grfactn, v, m);
+        (m, [0, yaw, 0])
     }
 
     /// `_UpdateXyzTan`.
@@ -1043,6 +1187,26 @@ impl ActorPlay {
     pub fn has_rotation(&self) -> bool {
         self.xfrm.fwd != FixedMatrix::IDENTITY.to_mat34()
     }
+}
+
+/// `_ApplyRotFromVec` in BRender's arithmetic: the matrix and the yaw (`*pya`).
+fn apply_rot_from_vec_fx(grfactn: u32, v: Xyz, mut m: FxMat) -> (FxMat, u16) {
+    let dwr = fixed::abs_max3(v.x, v.y, v.z).wrapping_add(ONE);
+    let rx = fixed::div(v.x, dwr);
+    let ry = fixed::div(v.y, dwr);
+    let rz = fixed::div(v.z, dwr);
+    let (ex, ey, ez) = (to_fraction(rx), to_fraction(ry), to_fraction(rz));
+    let mut yaw = 0;
+    if grfactn & FACTN_ROTATE_Y != 0 && (v.x != 0 || v.z != 0) {
+        yaw = bm::atan2(i32::from(ex), i32::from(ez));
+        m = bm::post_rotate_y(&m, yaw);
+    }
+    if grfactn & FACTN_ROTATE_X != 0 && v.y != 0 {
+        let ew = to_fraction(rx.wrapping_abs().wrapping_add(rz.wrapping_abs()));
+        let pitch = bm::atan2(-i32::from(ey), i32::from(ew));
+        m = bm::pre_rotate_x(&m, pitch);
+    }
+    (m, yaw)
 }
 
 /// `LwBound`: `min..max`, the upper bound exclusive (`max - 1`).
