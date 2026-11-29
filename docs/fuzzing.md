@@ -1,13 +1,16 @@
 # Fuzzing
 
 Each parser crate has a standalone cargo-fuzz project in `crates/<crate>/fuzz`. These are
-not workspace members. `corpus/`, `artifacts/` and `Cargo.lock` are git-ignored.
+not workspace members. Each commits its own `Cargo.lock` (a new one starts as a copy of
+the workspace's, so the fuzzed dependencies are the shipped ones); CI checks that a run
+leaves it unchanged, since cargo-fuzz has no `--locked`. `corpus/` and `artifacts/` are
+git-ignored. CI uses a pinned nightly (`NIGHTLY` in `.github/workflows/ci.yml`).
 
 ```sh
-rustup toolchain install nightly --profile minimal
+rustup toolchain install nightly-2026-11-28 --profile minimal
 cargo install cargo-fuzz
 cd crates/mm-movie
-cargo +nightly fuzz run movie -- -max_total_time=300 -max_len=1048576
+cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 ```
 
 | Crate | Target | What it does with the input |
@@ -23,6 +26,9 @@ cargo +nightly fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-bkgd | `records` | BKGD, CAM, GLLT, BDS; each must write back byte for byte |
 | mm-bkgd | `background_file` | a chunky file: list and load the backgrounds, decode every camera view |
 | mm-movie | `movie` | a `.3mm`: decode, load against an empty in-memory 3DMM product, play 300 frames with posing, render 3, seek |
+| mm-audio | `wave_decode` | RIFF WAVE decoding (PCM, float, MS/IMA ADPCM): samples finite and in [-1, 1] |
+| mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
+| mm-audio | `soundfont` | `soundfont::validate`, then, if it accepts, rustysynth's reader and a few rendered notes under `-malloc_limit_mb` (an allocation the size of a corrupt length would crash) |
 
 Seeds make a large difference for the file-level targets. Good seeds are the sample movies
 (for `chunky_file` and `movie`) and single templates or backgrounds cut out of the content
@@ -47,6 +53,21 @@ libFuzzer with ASan, seeded as above. No crashes, leaks or timeouts.
 | mm-bkgd `records` | 136 417 | 27 420 014 | 468 | 893 |
 | mm-bkgd `background_file` | 43 | 8 754 | 1 105 | 2 596 |
 | mm-movie `movie` | 211 | 42 463 | 4 955 | 16 666 |
+
+The mm-audio targets were run on 2026-11-29 for 120 s each (nightly-2026-11-28,
+`-malloc_limit_mb=512`), seeded with 40 of the library's and movies' waves and the
+synthetic `soundfont::test_font`:
+
+| Target | exec/s | Executions | Coverage (edges) | Features |
+| --- | ---: | ---: | ---: | ---: |
+| mm-audio `wave_decode` | 22 182 | 2 684 077 | 333 | 1 240 |
+| mm-audio `mids_parse` | 32 457 | 3 927 397 | 259 | 884 |
+| mm-audio `soundfont` | 13 297 | 1 609 003 | 1 766 | 3 480 |
+
+`soundfont` found, in its first run, a font that loads but makes rustysynth panic while
+rendering (an absurd sample rate); the mixer now catches that (see
+[audio.md](audio.md#midi)) and the target no longer reports rustysynth's own panics. No
+other crashes, leaks, timeouts or oversized allocations.
 
 The slow targets do real work on every input: `background_file` decodes 3 MB backgrounds,
 and `movie` plays and renders frames. CI runs every target for 60 s, weekly or on demand

@@ -163,6 +163,9 @@ jobs:
     name: fuzz (${{ matrix.crate }} ${{ matrix.target }})
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.fuzz)
     runs-on: ubuntu-latest
+    env:
+      # A pinned nightly (cargo-fuzz needs one): bump it on purpose, not by surprise.
+      NIGHTLY: nightly-2026-11-28
     strategy:
       fail-fast: false
       matrix:
@@ -178,6 +181,9 @@ jobs:
           - { crate: mm-bkgd, target: records, max_len: 4096 }
           - { crate: mm-bkgd, target: background_file, max_len: 4194304 }
           - { crate: mm-movie, target: movie, max_len: 1048576 }
+          - { crate: mm-audio, target: wave_decode, max_len: 65536 }
+          - { crate: mm-audio, target: mids_parse, max_len: 4096 }
+          - { crate: mm-audio, target: soundfont, max_len: 65536 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -185,18 +191,24 @@ jobs:
       - name: Nightly toolchain
         run: |
           ./.github/rustup.sh
-          rustup toolchain install nightly --profile minimal
+          rustup toolchain install "$NIGHTLY" --profile minimal
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-fuzz
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: crates/${{ matrix.crate }}/fuzz
+      # Each fuzz crate commits its Cargo.lock; cargo-fuzz has no --locked, so the step
+      # after checks that the build did not change it.
       - name: Fuzz for 60 s
         working-directory: crates/${{ matrix.crate }}
         run: >
-          cargo +nightly fuzz run ${{ matrix.target }} --
-          -max_total_time=60 -timeout=20 -max_len=${{ matrix.max_len }} -print_final_stats=1
+          cargo "+$NIGHTLY" fuzz run ${{ matrix.target }} --
+          -max_total_time=60 -timeout=20 -max_len=${{ matrix.max_len }}
+          -malloc_limit_mb=1024 -print_final_stats=1
+      - name: Cargo.lock unchanged
+        working-directory: crates/${{ matrix.crate }}/fuzz
+        run: git diff --exit-code -- Cargo.lock
       - name: Upload crash inputs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
