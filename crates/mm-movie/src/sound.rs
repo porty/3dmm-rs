@@ -111,12 +111,15 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
     let mut fmt: Option<(u16, u16, u32, u32, u16)> = None;
     let mut fact: Option<u32> = None;
     let mut data_len: Option<usize> = None;
-    while pos + 8 <= data.len() {
+    // Chunk lengths are untrusted 32-bit values: on 32-bit targets (wasm) they can wrap
+    // a usize, so every step is checked.
+    while let Some(body_start) = pos.checked_add(8).filter(|&e| e <= data.len()) {
         let id = &data[pos..pos + 4];
-        let len = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-            as usize;
-        let body_start = pos + 8;
-        let body_end = body_start.saturating_add(len).min(data.len());
+        let len = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
+        let len = usize::try_from(len).unwrap_or(usize::MAX);
+        let body_end = body_start
+            .checked_add(len)
+            .map_or(data.len(), |e| e.min(data.len()));
         let body = &data[body_start..body_end];
         let mut r = ByteReader::new(body, ByteOrder::Little);
         match id {
@@ -132,7 +135,13 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
             b"data" => data_len = Some(body.len()),
             _ => {}
         }
-        pos = body_start.saturating_add(len).saturating_add(len & 1);
+        match body_start
+            .checked_add(len)
+            .and_then(|e| e.checked_add(len & 1))
+        {
+            Some(next) => pos = next,
+            None => break,
+        }
     }
     let (format, channels, rate, avg, _align) =
         fmt.ok_or_else(|| Error::invalid("WAVE without fmt"))?;
@@ -255,6 +264,17 @@ mod tests {
         w.extend(std::iter::repeat_n(0x80u8, 11025));
         let (_, ms) = wave_info(&w).unwrap();
         assert!((ms - 1000.0).abs() < 1e-9);
+        // A chunk claiming 4 GiB after the data (it would wrap a 32-bit usize).
+        w.extend_from_slice(b"junk");
+        w.extend_from_slice(&u32::MAX.to_le_bytes());
+        w.extend_from_slice(&[1, 2, 3]);
+        let (_, ms) = wave_info(&w).unwrap();
+        assert!((ms - 1000.0).abs() < 1e-9);
+        // ... or before everything.
+        let mut v = b"RIFF\0\0\0\0WAVEjunk".to_vec();
+        v.extend_from_slice(&u32::MAX.to_le_bytes());
+        v.extend_from_slice(&w[12..]);
+        assert!(wave_info(&v).is_err());
     }
 
     proptest! {

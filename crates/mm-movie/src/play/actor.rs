@@ -320,6 +320,8 @@ impl ActorPlay {
             guard += 1;
             if guard > 1_000_000 {
                 sink.warn(format!("actor {}: frame walk aborted", self.arid));
+                // Stand at the asked frame: the next frame must not walk all this again.
+                self.nfrm_cur = nfrm;
                 break;
             }
         }
@@ -819,9 +821,9 @@ impl ActorPlay {
             dwr = dwr.wrapping_add(half_max(dx, dy));
         }
         // A zero-length segment divides by zero; BrsDiv saturates, as here.
-        dx = fixed::div(dx, dwr).clamp(-ONE, ONE);
-        dy = fixed::div(dy, dwr).clamp(-ONE, ONE);
-        dz = fixed::div(dz, dwr).clamp(-ONE, ONE);
+        dx = lw_bound(fixed::div(dx, dwr), -ONE, ONE);
+        dy = lw_bound(fixed::div(dy, dwr), -ONE, ONE);
+        dz = lw_bound(fixed::div(dz, dwr), -ONE, ONE);
         if rw != ONE {
             dx = fixed::mul(rw, dx);
             dy = fixed::mul(rw, dy);
@@ -832,17 +834,11 @@ impl ActorPlay {
 
     /// `_ApplyRotFromVec`: yaw (about Y) from x/z, pitch (about X) from y.
     fn apply_rot_from_vec(&self, v: Xyz, mut m: Mat34) -> Mat34 {
-        let dwr = fixed::abs_max3(v.x, v.y, v.z).wrapping_add(ONE);
-        let rx = fixed::to_f32(fixed::div(v.x, dwr));
-        let ry = fixed::to_f32(fixed::div(v.y, dwr));
-        let rz = fixed::to_f32(fixed::div(v.z, dwr));
-        if self.grfactn & FACTN_ROTATE_Y != 0 && (v.x != 0 || v.z != 0) {
-            let a = rx.atan2(rz);
+        let (yaw, pitch) = rot_from_vec(self.grfactn, v);
+        if let Some(a) = yaw {
             m = m.then(&Mat34::rotate_y(a));
         }
-        if self.grfactn & FACTN_ROTATE_X != 0 && v.y != 0 {
-            let w = rx.abs() + rz.abs();
-            let a = (-ry).atan2(w);
+        if let Some(a) = pitch {
             m = Mat34::rotate_x(a).then(&m);
         }
         m
@@ -1011,5 +1007,72 @@ impl ActorPlay {
     /// Whether the event at index `i` is the identity forward rotation (diagnostics).
     pub fn has_rotation(&self) -> bool {
         self.xfrm.fwd != FixedMatrix::IDENTITY.to_mat34()
+    }
+}
+
+/// `LwBound`: `min..max`, the upper bound exclusive (`max - 1`).
+fn lw_bound(v: i32, min: i32, max: i32) -> i32 {
+    if v < min {
+        min
+    } else if v >= max {
+        max - 1
+    } else {
+        v
+    }
+}
+
+/// `BrScalarToFraction`: 16.16 to BRender's 1.15 `br_fraction` (a `short`), which wraps
+/// for values of 1.0 and more.
+fn to_fraction(r: Brs) -> i16 {
+    (r / 2) as i16
+}
+
+/// The angles `_ApplyRotFromVec` applies for a route direction: yaw (about Y, from x/z)
+/// and pitch (about X, from y), in radians. Computed on `br_fraction`s as the original:
+/// the pitch's horizontal length `|x| + |z|` can reach 1.0 and wrap negative, which turns
+/// the actor over.
+pub(crate) fn rot_from_vec(grfactn: u32, v: Xyz) -> (Option<f32>, Option<f32>) {
+    let dwr = fixed::abs_max3(v.x, v.y, v.z).wrapping_add(ONE);
+    let rx = fixed::div(v.x, dwr);
+    let ry = fixed::div(v.y, dwr);
+    let rz = fixed::div(v.z, dwr);
+    let (ex, ey, ez) = (to_fraction(rx), to_fraction(ry), to_fraction(rz));
+    let yaw = (grfactn & FACTN_ROTATE_Y != 0 && (v.x != 0 || v.z != 0))
+        .then(|| f32::from(ex).atan2(f32::from(ez)));
+    let pitch = (grfactn & FACTN_ROTATE_X != 0 && v.y != 0).then(|| {
+        let ew = to_fraction(rx.wrapping_abs().wrapping_add(rz.wrapping_abs()));
+        f32::from(ey.wrapping_neg()).atan2(f32::from(ew))
+    });
+    (yaw, pitch)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pitch_wraps_like_br_fraction() {
+        let both = FACTN_ROTATE_X | FACTN_ROTATE_Y;
+        // Mostly vertical: |x| + |z| < 1, a small upward tilt (negative pitch).
+        let (_, p) = rot_from_vec(both, Xyz::new(ONE / 4, ONE, 0));
+        let p = p.unwrap();
+        assert!(p < 0.0 && p > -std::f32::consts::FRAC_PI_2, "{p}");
+        // Diagonal in x/z: |x| + |z| reaches 1.0 and wraps to a negative fraction, so
+        // the pitch points backwards (beyond 90 degrees), as in 3DMM.
+        let (y, p) = rot_from_vec(both, Xyz::new(4 * ONE, ONE, 4 * ONE));
+        assert!((y.unwrap() - std::f32::consts::FRAC_PI_4).abs() < 1e-3);
+        assert!(p.unwrap() < -std::f32::consts::FRAC_PI_2, "{p:?}");
+        // No y: no pitch; no x/z: no yaw.
+        assert_eq!(rot_from_vec(both, Xyz::new(ONE, 0, 0)).1, None);
+        assert_eq!(rot_from_vec(both, Xyz::new(0, ONE, 0)).0, None);
+    }
+
+    #[test]
+    fn lw_bound_excludes_the_upper_bound() {
+        assert_eq!(lw_bound(ONE, -ONE, ONE), ONE - 1);
+        assert_eq!(lw_bound(5 * ONE, -ONE, ONE), ONE - 1);
+        assert_eq!(lw_bound(-ONE, -ONE, ONE), -ONE);
+        assert_eq!(lw_bound(-9 * ONE, -ONE, ONE), -ONE);
+        assert_eq!(lw_bound(7, -ONE, ONE), 7);
     }
 }

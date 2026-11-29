@@ -269,7 +269,13 @@ impl Ctx<'_> {
                     self.scene,
                     crate::load::show_tag(tag)
                 ));
-                // PlayAllSounds returns on the first missing sound.
+                // A user sound the scene has no MSND for is skipped (FResolveSndTag
+                // fails); a sound that cannot be fetched ends PlayAllSounds.
+                if tag.sid == mm_content::SID_USE_CRF
+                    && !self.movie.data.scenes[self.scene].sounds.contains_key(chid)
+                {
+                    continue;
+                }
                 return;
             };
             self.msq.enqueue(
@@ -826,11 +832,16 @@ impl Player {
         match self.wit {
             Wait::UntilClick => t += self.opts.click_pause_ms,
             Wait::UntilSound => {
-                if let Some(end) = self.sim.non_loop_end(t) {
-                    t = t.max(end);
+                // MSQ::FPlaying is polled by a 1-tick alarm (FSetAlarm(0) waits at least
+                // one tick): the pause ends at the first tick the sounds are over.
+                if let Some(end) = self.sim.non_loop_end(t)
+                    && end > t
+                {
+                    t += ((end - t) / TICK_MS - 1e-9).ceil().max(1.0) * TICK_MS;
                 }
             }
-            Wait::ForTime(ticks) => t += f64::from(ticks.max(0)) * TICK_MS,
+            // CLOK::FSetAlarm waits at least one tick.
+            Wait::ForTime(ticks) => t += f64::from(ticks.max(1)) * TICK_MS,
             Wait::None | Wait::Other(_) => {}
         }
         self.wit = Wait::None;
@@ -853,7 +864,9 @@ impl Player {
                 // if anything is still playing.
                 let mut end = next_cmd;
                 let mut fade = None;
-                if self.sim.any_playing(next_cmd) {
+                // FCmdRender checks FPlayingAll as it advances, before the last frame
+                // period.
+                if self.sim.any_playing(t) {
                     let mut vlm: i64 = 0x10000;
                     let d = vlm / 12;
                     let mut steps = 0;

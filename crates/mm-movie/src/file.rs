@@ -96,6 +96,37 @@ impl std::fmt::Display for Warning {
     }
 }
 
+/// The most frames a scene may have (about 46 hours): playback walks scenes frame by
+/// frame, so a damaged frame range must not make it walk billions.
+pub const MAX_SCENE_FRAMES: i32 = 1_000_000;
+/// Frame numbers stay within this magnitude, far from `i32` overflow.
+const MAX_NFRM: i32 = 1 << 30;
+
+/// Check a scene's frame range; a bad one is repaired (and the reason returned).
+pub(crate) fn valid_frames(
+    first: i32,
+    last: i32,
+) -> std::result::Result<(i32, i32), ((i32, i32), String)> {
+    let f = first.clamp(-MAX_NFRM, MAX_NFRM);
+    let max_last = f + (MAX_SCENE_FRAMES - 1);
+    if f != first {
+        return Err(((f, f), format!("first frame {first} out of range")));
+    }
+    if last < first {
+        return Err((
+            (f, f),
+            format!("last frame {last} before first frame {first}"),
+        ));
+    }
+    if last > max_last {
+        return Err((
+            (f, max_last),
+            format!("frames {first}..{last}: more than {MAX_SCENE_FRAMES}, cut"),
+        ));
+    }
+    Ok((first, last))
+}
+
 /// A point in actor space (`XYZ`, three `BRS`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub struct Xyz {
@@ -776,6 +807,13 @@ impl Decoder<'_> {
         let first_frame = r.i32()?;
         let transition = Transition::from_raw(r.i32()?);
         let ctx = format!("scene {chid}");
+        let (first_frame, last_frame) = match valid_frames(first_frame, last_frame) {
+            Ok(f) => f,
+            Err((f, msg)) => {
+                self.warn(&ctx, msg);
+                f
+            }
+        };
 
         let thumbnail = file.child_by_chid(id, ChildId(0), tags::THUM).map(|c| c.id);
 
@@ -1113,6 +1151,21 @@ pub fn parse_actor_event(fixed: &[u8], var: &[u8], order: ByteOrder) -> Result<A
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn scene_frame_ranges() {
+        assert_eq!(valid_frames(1, 210), Ok((1, 210)));
+        assert_eq!(valid_frames(-5, -5), Ok((-5, -5)));
+        assert_eq!(valid_frames(10, 3).unwrap_err().0, (10, 10));
+        assert_eq!(
+            valid_frames(1, i32::MAX).unwrap_err().0,
+            (1, MAX_SCENE_FRAMES)
+        );
+        assert_eq!(
+            valid_frames(i32::MIN, 0).unwrap_err().0,
+            (-(1 << 30), -(1 << 30))
+        );
+    }
 
     proptest! {
         #[test]

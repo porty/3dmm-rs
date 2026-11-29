@@ -347,15 +347,12 @@ fn resolve_sound(
         return;
     }
     let r = if tag.sid == SID_USE_CRF {
-        // MVIE::FResolveSndTag: the scene's MSND child with this chid.
+        // MVIE::FResolveSndTag: the scene's MSND child with this chid (the tag's own cno
+        // does not matter; without that child the sound is skipped).
         data.scenes
             .get(scene)
             .and_then(|s| s.sounds.get(&chid))
             .copied()
-            .or_else(|| {
-                // Fall back to the tag's own cno if it is in the movie.
-                file.get(tags::MSND, tag.cno).map(|c| c.id.number)
-            })
             .ok_or_else(|| Error::not_found(format!("scene MSND chid {chid}")))
             .and_then(|cno| {
                 let c = file
