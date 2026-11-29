@@ -335,7 +335,13 @@ background can't be found (or there is no content) unless `--force` is given; th
 warns about a camera the background has no `CAM` for. Each save
 redraws the thumbnails of the changed scenes when the content is available, checks that
 the file reads back, and writes through a temporary file. A script has one command per
-line, `#` comments and `"quoted words"`; errors name the line.
+line; errors name the line. Words are separated by spaces and may be quoted: inside
+`"double quotes"` a backslash escapes only a following `"` or `\`, so Windows paths are
+written as they are (`open "C:\Movies\My Movie.3mm"`); `'single quotes'` take everything
+literally (use them for a path that ends with `\`). `#` starts a comment at the start of
+a word (`a#b` is one word). Frame numbers may be negative (`scene extend 0 -5`). A script
+that ends with unsaved changes, or runs `new` or `open` over them, fails unless
+`--discard` is given.
 
 ## Verification
 

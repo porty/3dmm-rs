@@ -78,7 +78,7 @@ pub enum Op {
         #[arg(long)]
         bkgd: String,
         /// Frame for the default sound (default: the first frame)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Switch to a camera view at a frame (checked against the background in the
@@ -87,7 +87,7 @@ pub enum Op {
         scene: usize,
         cam: i32,
         /// Frame (default: the first frame)
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
         /// Store the change even if the background can't be found to check the view
         #[arg(long)]
@@ -98,15 +98,28 @@ pub enum Op {
     /// Set or remove the pause at a frame
     Pause {
         scene: usize,
+        #[arg(allow_negative_numbers = true)]
         frame: i32,
         wait: WaitArg,
     },
     /// Extend the scene to a frame (after its end, or before its start)
-    Extend { scene: usize, frame: i32 },
+    Extend {
+        scene: usize,
+        #[arg(allow_negative_numbers = true)]
+        frame: i32,
+    },
     /// End the scene at a frame (actors' paths are cut too, with the content)
-    Chop { scene: usize, frame: i32 },
+    Chop {
+        scene: usize,
+        #[arg(allow_negative_numbers = true)]
+        frame: i32,
+    },
     /// Start the scene at a frame
-    ChopBack { scene: usize, frame: i32 },
+    ChopBack {
+        scene: usize,
+        #[arg(allow_negative_numbers = true)]
+        frame: i32,
+    },
     /// Rename a scene
     Rename { scene: usize, name: String },
 }
@@ -175,7 +188,7 @@ pub enum ActorArg {
         scene: usize,
         /// Template name (as in the content, case-insensitive) or TMPL chunk number
         template: String,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
         #[command(flatten)]
         place: PlaceArgs,
@@ -184,7 +197,7 @@ pub enum ActorArg {
     Roll {
         scene: usize,
         arid: i32,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
         #[command(flatten)]
         place: PlaceArgs,
@@ -193,7 +206,7 @@ pub enum ActorArg {
     Enter {
         scene: usize,
         arid: i32,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
         #[command(flatten)]
         place: PlaceArgs,
@@ -209,7 +222,7 @@ pub enum ActorArg {
         /// Stay on the starting cel
         #[arg(long)]
         freeze: bool,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Change a costume: a custom material of the template (--cmid), or a generic
@@ -223,7 +236,7 @@ pub enum ActorArg {
         material: Option<String>,
         #[arg(long)]
         set: Option<i32>,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Rotate (degrees, about x, then y, then z), from here on or (--hold) for this
@@ -239,7 +252,7 @@ pub enum ActorArg {
         z: f64,
         #[arg(long)]
         hold: bool,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Resize by a factor (the size stays within 0.25..10)
@@ -247,7 +260,7 @@ pub enum ActorArg {
         scene: usize,
         arid: i32,
         factor: f64,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Squash or stretch by factors along the actor's x, y and z
@@ -257,7 +270,7 @@ pub enum ActorArg {
         x: f64,
         y: f64,
         z: f64,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Undo rotations and/or sizes from here on (both by default)
@@ -268,28 +281,28 @@ pub enum ActorArg {
         size: bool,
         #[arg(long)]
         rotate: bool,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Stop advancing cels from here
     Freeze {
         scene: usize,
         arid: i32,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Advance cels again from here
     Unfreeze {
         scene: usize,
         arid: i32,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Leave the stage at a frame
     Exit {
         scene: usize,
         arid: i32,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Delete the path from a frame on (this entrance, or everything with --all)
@@ -298,7 +311,7 @@ pub enum ActorArg {
         arid: i32,
         #[arg(long)]
         all: bool,
-        #[arg(long)]
+        #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
     /// Remove the actor from the scene
@@ -390,6 +403,8 @@ pub struct Session {
     pub out: String,
     /// Warnings (also printed to standard error), such as thumbnails not redrawn.
     pub warnings: Vec<String>,
+    /// Let `new` and `open` drop unsaved changes (`mmedit run --discard`).
+    pub discard: bool,
 }
 
 impl Session {
@@ -399,6 +414,7 @@ impl Session {
             lib,
             out: String::new(),
             warnings: Vec::new(),
+            discard: false,
         }
     }
 
@@ -412,6 +428,16 @@ impl Session {
         self.editor
             .as_mut()
             .ok_or_else(|| Fail("no movie: start with `new` or `open`".into()))
+    }
+
+    /// Fail if the movie has changes that weren't saved (unless [`Session::discard`]).
+    pub fn check_unsaved(&self) -> Result<()> {
+        match &self.editor {
+            Some(ed) if ed.is_modified() && !self.discard => {
+                fail("the movie has unsaved changes: save it first, or pass --discard to drop them")
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Open a movie file.
@@ -837,8 +863,14 @@ impl Session {
         let line = ScriptLine::try_parse_from(words)
             .map_err(|e| Fail(e.render().to_string().trim_end().to_string()))?;
         match &line.cmd {
-            ScriptCmd::New { title } => self.new_movie(title)?,
-            ScriptCmd::Open { file } => self.open(file)?,
+            ScriptCmd::New { title } => {
+                self.check_unsaved()?;
+                self.new_movie(title)?;
+            }
+            ScriptCmd::Open { file } => {
+                self.check_unsaved()?;
+                self.open(file)?;
+            }
             ScriptCmd::Scene { op } => self.scene_op(op)?,
             ScriptCmd::Actor { op } => {
                 let arid = self.actor_op(op)?;
@@ -877,8 +909,7 @@ impl Session {
         Ok(())
     }
 
-    /// Run a script: one command per line, `#` starts a comment, words are separated
-    /// by spaces and may be quoted with `"` (with `\"` and `\\` inside).
+    /// Run a script: one command per line, words as [`split_words`] splits them.
     pub fn run_script(&mut self, text: &str) -> Result<()> {
         for (n, line) in text.lines().enumerate() {
             let words = split_words(line).map_err(|e| Fail(format!("line {}: {e}", n + 1)))?;
@@ -914,26 +945,38 @@ pub fn verify_saved(doc: &MovieDoc, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Split a script line into words: spaces separate, `"..."` quotes (with `\"` and `\\`),
-/// `#` outside quotes starts a comment.
+/// Split a script line into words: spaces separate; `"..."` quotes, where a backslash
+/// escapes only a following `"` or `\` (so `"C:\Movies\a.3mm"` is a Windows path as
+/// written); `'...'` quotes with no escapes at all; `#` at the start of a word starts a comment
+/// (`a#b` is one word).
 pub fn split_words(line: &str) -> std::result::Result<Vec<String>, String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_word = false;
-    let mut chars = line.chars();
+    let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '#' => break,
+            '#' if !in_word => break,
             '"' => {
                 in_word = true;
                 loop {
                     match chars.next() {
                         None => return Err("unterminated quote".into()),
                         Some('"') => break,
-                        Some('\\') => match chars.next() {
+                        Some('\\') => match chars.next_if(|e| matches!(e, '"' | '\\')) {
                             Some(e) => cur.push(e),
-                            None => return Err("unterminated quote".into()),
+                            None => cur.push('\\'),
                         },
+                        Some(ch) => cur.push(ch),
+                    }
+                }
+            }
+            '\'' => {
+                in_word = true;
+                loop {
+                    match chars.next() {
+                        None => return Err("unterminated quote".into()),
+                        Some('\'') => break,
                         Some(ch) => cur.push(ch),
                     }
                 }
@@ -1129,6 +1172,81 @@ mod tests {
         assert_eq!(w(r#"x "" y"#), ["x", "", "y"]);
         assert_eq!(w("# only a comment"), Vec::<String>::new());
         assert!(split_words(r#"title "open"#).is_err());
+        // Windows paths: a backslash escapes only " and \
+        assert_eq!(
+            w(r#"open "C:\Movies\new one.3mm""#),
+            ["open", r"C:\Movies\new one.3mm"]
+        );
+        assert_eq!(w(r#"x "a\\b\"c\d""#), ["x", r#"a\b"c\d"#]);
+        assert_eq!(w(r"open C:\Movies\a.3mm"), ["open", r"C:\Movies\a.3mm"]);
+        // single quotes are raw
+        assert_eq!(w(r"open 'C:\Movies\'"), ["open", r"C:\Movies\"]);
+        assert_eq!(w(r#"title 'say "hi"'"#), ["title", r#"say "hi""#]);
+        assert!(split_words("title 'open").is_err());
+        // # starts a comment only at the start of a word
+        assert_eq!(w("title a#b #c"), ["title", "a#b"]);
+        assert_eq!(w(r##"title "x"#y"##), ["title", "x#y"]);
+    }
+
+    #[test]
+    fn negative_frames_parse() {
+        let parse = |s: &str| ScriptLine::try_parse_from(split_words(s).unwrap());
+        for line in [
+            "scene extend 0 -5",
+            "scene chop 0 -2",
+            "scene chop-back 0 -3",
+            "scene pause 0 -1 click",
+            "scene cam 0 1 --frame -4",
+            "scene set-bkgd 0 --bkgd x --frame -4",
+        ] {
+            assert!(parse(line).is_ok(), "{line}: {:?}", parse(line).err());
+        }
+        let Ok(ScriptLine {
+            cmd: ScriptCmd::Scene {
+                op: Op::Extend { frame, .. },
+            },
+        }) = parse("scene extend 0 -5")
+        else {
+            panic!()
+        };
+        assert_eq!(frame, -5);
+    }
+
+    #[test]
+    fn unsaved_changes_are_not_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("m.3mm");
+        let mut s = Session::new(None);
+        s.run_script(
+            "new A
+title B",
+        )
+        .unwrap();
+        assert!(s.check_unsaved().is_err());
+        let e = s.run_script("new C").unwrap_err();
+        assert!(e.0.contains("unsaved changes"), "{e}");
+        let e = s
+            .run_script(&format!("open '{}'", out.display()))
+            .unwrap_err();
+        assert!(e.0.contains("unsaved changes"), "{e}");
+        s.run_script(&format!(
+            "save '{}'
+new C",
+            out.display()
+        ))
+        .unwrap();
+        s.check_unsaved().unwrap();
+        s.run_script(
+            "title D
+undo",
+        )
+        .unwrap();
+        s.check_unsaved().unwrap(); // back at the saved state
+        s.run_script("title D").unwrap();
+        s.discard = true;
+        s.run_script("new E").unwrap();
+        s.run_script("title F").unwrap();
+        s.check_unsaved().unwrap();
     }
 
     #[test]
@@ -1201,7 +1319,11 @@ mod tests {
             sound: None,
         };
         scene.set_background(&bkgd, 1);
-        s.editor().unwrap().doc_mut().insert_scene(0, scene).unwrap();
+        s.editor()
+            .unwrap()
+            .doc_mut()
+            .insert_scene(0, scene)
+            .unwrap();
         let e = s.run_script("scene cam 0 3").unwrap_err();
         assert!(e.0.contains("without the content"), "{e}");
         assert!(!s.editor().unwrap().can_undo());

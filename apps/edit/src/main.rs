@@ -94,6 +94,11 @@ enum Cmd {
     ///   actor add 0 Charlie --frame 1
     ///   actor action 0 0 Walk
     ///   save my.3mm
+    ///
+    /// Inside "double quotes" a backslash escapes only `"` and `\`, so Windows paths
+    /// can be written as they are; 'single quotes' take everything literally. `#`
+    /// starts a comment only at the start of a word. A script that ends with unsaved
+    /// changes, or runs `new` or `open` over them, fails unless --discard is given.
     Run {
         script: PathBuf,
         /// Open this movie first
@@ -102,6 +107,9 @@ enum Cmd {
         /// Save here at the end
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Allow dropping unsaved changes (at `new`, `open` and the end of the script)
+        #[arg(long)]
+        discard: bool,
     },
     /// Show a summary of a movie
     Info {
@@ -172,7 +180,13 @@ fn run(cli: Cli) -> Result<()> {
             s.editor()?.run(&mut SceneCommand::Title(title))?;
             s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
         }
-        Cmd::Run { script, input, out } => {
+        Cmd::Run {
+            script,
+            input,
+            out,
+            discard,
+        } => {
+            s.discard = discard;
             let text = if script.as_os_str() == "-" {
                 std::io::read_to_string(std::io::stdin())
                     .map_err(|e| Fail(format!("standard input: {e}")))?
@@ -189,6 +203,7 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(o) = out {
                 s.save(&o, &SaveOptions::default())?;
             }
+            s.check_unsaved()?;
         }
         Cmd::Info { movie, json } => {
             let doc = MovieDoc::open(read(&movie)?)?;

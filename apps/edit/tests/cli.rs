@@ -70,6 +70,23 @@ fn new_movie_without_content() {
     std::fs::write(&script, "new\n\nscene frobnicate 1\n").unwrap();
     let err = fails(bin().env_remove("MM_CONTENT_DIR").arg("run").arg(&script));
     assert!(err.contains("line 3"), "{err}");
+    // a script ending with unsaved changes fails unless they are saved or discarded
+    std::fs::write(&script, "new A\ntitle B\n").unwrap();
+    let err = fails(bin().env_remove("MM_CONTENT_DIR").arg("run").arg(&script));
+    assert!(err.contains("unsaved changes"), "{err}");
+    ok(bin()
+        .env_remove("MM_CONTENT_DIR")
+        .arg("run")
+        .arg(&script)
+        .arg("--discard"));
+    let saved = dir.path().join("b.3mm");
+    ok(bin()
+        .env_remove("MM_CONTENT_DIR")
+        .arg("run")
+        .arg(&script)
+        .arg("-o")
+        .arg(&saved));
+    assert_eq!(parse(&saved).title, "B");
 }
 
 const SCRIPT: &str = r#"
