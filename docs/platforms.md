@@ -139,4 +139,8 @@ about 52 MB, mostly the three GUI apps.
 windows-arm64 (cross-compiled), macos-arm64, macos-x64 (cross-compiled), linux-x64
 (Ubuntu 22.04, for an older glibc) and linux-arm64, and attaches them with `SHA256SUMS.txt`
 to a **draft** release. The macOS builds are neither signed nor notarized, and the Windows
-builds are not Authenticode-signed.
+builds are not Authenticode-signed. The workflow first checks that the tag is `v` plus the
+workspace version, builds without `rust-cache` (a clean target), and attests the zips'
+build provenance (`actions/attest-build-provenance`; only that job gets `id-token` and
+`attestations` write permissions): `gh attestation verify ZIP --repo OWNER/REPO`. The
+Windows executables link the C runtime statically and need no Visual C++ redistributable.
