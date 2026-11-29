@@ -128,7 +128,7 @@ impl Mixer {
             self.mix_waves(a, block);
             // The wave device saturates its mix, then applies its volume (the master
             // volume, `SetMixerVolume`); the MIDI device has its own volume.
-            for (k, f) in block.chunks_exact_mut(2).enumerate() {
+            for (k, f) in block.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let v = f[0].clamp(-1.0, 1.0) * gain(a + k as u64);
                 f[0] = v;
                 f[1] = v;
