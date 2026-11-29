@@ -55,10 +55,11 @@ impl Demo {
         hsv(hue, 0.65, 1.0)
     }
 
-    fn render(&mut self) {
+    /// Draws and presents a frame; true when the shown size changed (the view must rebuild).
+    fn render(&mut self) -> bool {
         let (camera, spin, tint) = (self.camera, self.spin, self.tint());
         self.raster.draw(&mut self.fb, camera, spin, tint);
-        self.view.present(&mut self.fb);
+        self.view.present(&mut self.fb)
     }
 
     fn on_view(&mut self, e: ViewEvent) {
@@ -126,7 +127,7 @@ impl App for Demo {
         }
         if self.redraw {
             self.redraw = false;
-            self.render();
+            changed |= self.render();
         }
         changed
     }
@@ -205,7 +206,7 @@ impl App for Demo {
                     },
                 ),
                 spacer(),
-                files::open_button(
+                files::open_file_button(
                     theme,
                     "open",
                     "Open…",
@@ -213,9 +214,9 @@ impl App for Demo {
                         .filter("3D Movie Maker movies", &["3mm", "vmm"]),
                     |s: &mut Demo, r| {
                         s.status = match r {
-                            Ok(Some(p)) => format!("Picked {}", p.display()),
+                            Ok(Some(f)) => format!("Read {} ({} bytes)", f.name, f.bytes.len()),
                             Ok(None) => "Cancelled".into(),
-                            Err(e) => format!("No dialog: {e}"),
+                            Err(e) => format!("Open failed: {e}"),
                         }
                     },
                 ),

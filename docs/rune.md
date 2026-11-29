@@ -75,12 +75,12 @@ cube scaled 2× (integer, nearest-neighbour). Rendered headless with
 
 ```rust
 // state
-fb: Framebuffer,          // { width, height, rgba: Vec<u8> }, straight-alpha sRGB
+fb: Framebuffer,          // width × height straight-alpha sRGB RGBA; size-checked, private fields
 view: FramebufferView,    // owns the rune::Pixels handle
 
 // App::tick (Rune poll), when something changed:
 renderer.draw(&mut self.fb);
-self.view.present(&mut self.fb);  // zero-copy hand-off, gets an older buffer back
+changed |= self.view.present(&mut self.fb);  // zero-copy hand-off; true if the size changed
 ticker.next_frame();              // keep ticking while playing
 
 // App::view
@@ -88,13 +88,19 @@ self.view.element(cx, "stage", ViewOptions { scaling: Scaling::Integer, filter: 
                   theme.stage, |s: &mut MyApp, e: ViewEvent| s.on_view(e))
 ```
 
-- `present` moves `fb.rgba` into the `Pixels` handle and puts the previously shown `Vec` back in
-  `fb.rgba` (or a new zeroed one on the first two frames). In steady state, two buffers
-  alternate with no allocation. **After `present`, `fb.rgba` holds an older frame.** A renderer
+- `present` moves the framebuffer's pixels into the `Pixels` handle and puts the previously
+  shown `Vec` back (or a new black one on the first two frames). In steady state, two buffers
+  alternate with no allocation. **After `present`, `fb` holds an older frame.** A renderer
   that redraws only dirty regions should call `present_copy`, which costs one extra memcpy.
+  `Framebuffer` keeps `rgba().len() == width * height * 4` by construction (`try_new`,
+  `from_rgba`, `try_resize` check sizes, at most 16384 per side), which is what
+  `Pixels::replace` asserts. `present` returns true when the size changed: return that from
+  `tick`, because the element's layout (aspect, scale) is computed when the view is built.
+  Event positions are computed when the event arrives, from the shown frame's size and the
+  image element's laid-out size (`"{key}-image"`), so they are right even before that rebuild.
 - `ViewEvent::{DragStart, DragMove { dx, dy, .. }, DragEnd, Wheel { dy, .. }}`. Positions are in
   framebuffer pixels (usable for picking). Deltas are in UI points and incremental. The
-  "already reported" drag travel lives in the `FramebufferView` and not in the handler closure,
+  "already reported" drag travel (one slot per mouse button) lives in the `FramebufferView` and not in the handler closure,
   because the view, and with it the closure, is rebuilt after every drag event. An early
   version got this wrong and reported cumulative deltas.
 - **Per-frame cost:** our side is a `Vec` swap, with no copy. Rune's side: setting `Pixels`

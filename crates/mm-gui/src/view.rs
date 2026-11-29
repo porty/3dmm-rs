@@ -101,9 +101,28 @@ pub struct ViewOptions {
 pub struct FramebufferView {
     pixels: Pixels,
     frames: u64,
-    /// Drag travel already reported in the current gesture. Lives here, not in the handler
-    /// closure, because the view (and so the closure) is rebuilt after every drag event.
-    drag_reported: Rc<Cell<(f32, f32)>>,
+    /// Drag travel already reported in the current gesture of each button (left, right,
+    /// middle). Lives here, not in the handler closure, because the view (and so the closure)
+    /// is rebuilt after every drag event.
+    drag_reported: Rc<[Cell<(f32, f32)>; 3]>,
+}
+
+fn button_slot(b: MouseButton) -> usize {
+    match b {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+    }
+}
+
+/// A position in points over an image drawn `w`×`h` points large, in pixels of a `fw`×`fh`
+/// framebuffer. Without a drawn size it maps 1:1.
+fn to_fb_pixels(x: f32, y: f32, (w, h): (f32, f32), (fw, fh): (u32, u32)) -> (f32, f32) {
+    if w > 0.0 && h > 0.0 {
+        (x * fw as f32 / w, y * fh as f32 / h)
+    } else {
+        (x, y)
+    }
 }
 
 impl FramebufferView {
@@ -112,27 +131,34 @@ impl FramebufferView {
     }
 
     /// Shows `fb` from the next drawn frame, without copying it: the buffer's `Vec` moves into
-    /// the view and `fb.rgba` receives the previously shown frame's `Vec` back (resized if the
+    /// the view and `fb` receives the previously shown frame's `Vec` back (resized if the
     /// size changed, or freshly allocated on the first frames), so a render loop that redraws
-    /// every pixel each frame reuses two allocations forever. **The contents of `fb.rgba` after
+    /// every pixel each frame reuses two allocations forever. **The contents of `fb` after
     /// this call are an older frame, not the one just shown.** Use [`Self::present_copy`] for
     /// renderers that draw incrementally.
-    pub fn present(&mut self, fb: &mut Framebuffer) {
-        debug_assert_eq!(
-            fb.rgba.len(),
-            fb.byte_len(),
-            "framebuffer size and byte length disagree"
-        );
-        let shown = std::mem::take(&mut fb.rgba);
-        fb.rgba = self.pixels.replace(fb.width, fb.height, shown);
-        fb.ensure_len();
+    ///
+    /// Returns true when the shown size changed. The layout of [`Self::element`] depends on
+    /// the size, so return true from [`crate::App::tick`] then (a same-size frame needs no
+    /// view rebuild: the image updates by itself).
+    pub fn present(&mut self, fb: &mut Framebuffer) -> bool {
+        let before = self.size();
+        // Framebuffer keeps rgba.len() == width * height * 4, which is what Pixels::replace
+        // asserts; the buffer handed back is fitted to the size again.
+        let (w, h) = fb.size();
+        let shown = fb.swap_rgba(Vec::new());
+        let recycled = self.pixels.replace(w, h, shown);
+        fb.swap_rgba(recycled);
         self.frames += 1;
+        before != (w, h)
     }
 
-    /// Shows a copy of `fb` (one `memcpy` of the frame plus the upload).
-    pub fn present_copy(&mut self, fb: &Framebuffer) {
-        self.pixels.set(fb.width, fb.height, fb.rgba.clone());
+    /// Shows a copy of `fb` (one `memcpy` of the frame plus the upload). Returns true when the
+    /// shown size changed, as [`Self::present`] does.
+    pub fn present_copy(&mut self, fb: &Framebuffer) -> bool {
+        let before = self.size();
+        self.pixels.set(fb.width(), fb.height(), fb.rgba().to_vec());
         self.frames += 1;
+        before != fb.size()
     }
 
     /// Size of the frame currently shown, `(0, 0)` before the first present.
@@ -152,7 +178,12 @@ impl FramebufferView {
 
     /// The view element: fills the space its parent gives it (it grows), paints `background`
     /// around the image and routes input over the image to `on_event`. `key` must be unique in
-    /// the window; it is how the view learns the space it was given last frame.
+    /// the window; it is how the view learns the space it was given last frame (the image
+    /// itself is keyed `"{key}-image"`).
+    ///
+    /// Event positions are computed when the event arrives, from the size of the frame shown
+    /// then and the image's laid-out size, so they stay right even if a frame of a new size
+    /// was presented since the view was built.
     pub fn element<S: 'static>(
         &self,
         cx: &mut Cx<S>,
@@ -180,7 +211,15 @@ impl FramebufferView {
             // First frame: nothing laid out yet. Fill the width at the image's aspect ratio.
             _ => (0.0, 0.0),
         };
-        let mut image = el().key("image").pixels(&self.pixels);
+        let image_key = format!("{key}-image");
+        // The image's own laid-out size: what wheel positions are relative to. Reading it here
+        // also rebuilds the view when it changes.
+        let drawn = cx
+            .layout_size(&image_key)
+            .filter(|&[w, h]| w > 0.0 && h > 0.0)
+            .map(|[w, h]| (w, h))
+            .unwrap_or((iw, ih));
+        let mut image = el().key(&image_key).pixels(&self.pixels);
         image = if iw > 0.0 {
             image.size(iw, ih)
         } else {
@@ -192,15 +231,7 @@ impl FramebufferView {
         };
 
         let on_event = Rc::new(on_event);
-        // Points per framebuffer pixel, to report positions in framebuffer pixels.
-        let to_fb = move |x: f32, y: f32, w: f32, h: f32| {
-            let (w, h) = if w > 0.0 && h > 0.0 {
-                (w, h)
-            } else {
-                (iw.max(1.0), ih.max(1.0))
-            };
-            (x * fw as f32 / w, y * fh as f32 / h)
-        };
+        let (drag_pixels, wheel_pixels) = (self.pixels.clone(), self.pixels.clone());
         let last = self.drag_reported.clone();
         let drag_event = on_event.clone();
         image = image
@@ -216,7 +247,13 @@ impl FramebufferView {
                     PointerButton::Middle => MouseButton::Middle,
                     _ => MouseButton::Left,
                 };
-                let (x, y) = to_fb(d.x, d.y, d.w, d.h);
+                let size = if d.w > 0.0 && d.h > 0.0 {
+                    (d.w, d.h)
+                } else {
+                    drawn
+                };
+                let (x, y) = to_fb_pixels(d.x, d.y, size, drag_pixels.size());
+                let last = &last[button_slot(button)];
                 match d.phase {
                     Phase::Down => {
                         last.set((0.0, 0.0));
@@ -248,7 +285,7 @@ impl FramebufferView {
                 }
             })
             .on_wheel(move |s: &mut S, e: WheelEvent, _tx| {
-                let (x, y) = to_fb(e.x, e.y, 0.0, 0.0);
+                let (x, y) = to_fb_pixels(e.x, e.y, drawn, wheel_pixels.size());
                 let mods = Modifiers {
                     shift: e.mods.shift,
                     command: e.mods.cmd,
@@ -318,6 +355,48 @@ mod tests {
         assert_eq!(
             image_size(Scaling::Integer, (640, 480), (1400.0, 1000.0), 1.5),
             (1280.0, 960.0)
+        );
+    }
+
+    #[test]
+    fn positions_map_to_framebuffer_pixels() {
+        // 320x200 drawn at 640x400 points: half
+        assert_eq!(
+            to_fb_pixels(100.0, 50.0, (640.0, 400.0), (320, 200)),
+            (50.0, 25.0)
+        );
+        // the frame was replaced by a 160x100 one since the view was built
+        assert_eq!(
+            to_fb_pixels(100.0, 50.0, (640.0, 400.0), (160, 100)),
+            (25.0, 12.5)
+        );
+        // nothing laid out: no division by zero
+        assert_eq!(to_fb_pixels(3.0, 4.0, (0.0, 0.0), (320, 200)), (3.0, 4.0));
+    }
+
+    #[test]
+    fn present_reports_size_changes_and_keeps_buffers_sized() {
+        let mut v = FramebufferView::new();
+        let mut fb = Framebuffer::new(4, 2);
+        assert!(v.present(&mut fb));
+        assert_eq!(fb.byte_len(), 32);
+        assert!(!v.present(&mut fb));
+        fb.resize(8, 8);
+        assert!(v.present(&mut fb));
+        assert_eq!(fb.byte_len(), 256);
+        assert_eq!(v.size(), (8, 8));
+        assert!(!v.present_copy(&fb));
+        assert!(v.present_copy(&Framebuffer::new(1, 1)));
+        assert_eq!(v.frames_presented(), 5);
+    }
+
+    #[test]
+    fn drag_travel_is_tracked_per_button() {
+        let v = FramebufferView::new();
+        v.drag_reported[button_slot(MouseButton::Left)].set((5.0, 5.0));
+        assert_eq!(
+            v.drag_reported[button_slot(MouseButton::Right)].get(),
+            (0.0, 0.0)
         );
     }
 

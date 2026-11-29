@@ -77,7 +77,7 @@ impl Rasterizer {
     /// Draws the scene into `fb`, overwriting every pixel. `spin` rotates the cube itself;
     /// `tint` is its base colour.
     pub fn draw(&mut self, fb: &mut Framebuffer, cam: Camera, spin: f32, tint: [f32; 3]) {
-        let (w, h) = (fb.width as usize, fb.height as usize);
+        let (w, h) = (fb.width() as usize, fb.height() as usize);
         self.depth.clear();
         self.depth.resize(w * h, f32::INFINITY);
 
@@ -90,7 +90,7 @@ impl Rasterizer {
                 lerp(60.0, 48.0, t) as u8,
                 255,
             ];
-            for px in fb.rgba[y * w * 4..(y + 1) * w * 4].as_chunks_mut::<4>().0 {
+            for px in fb.pixels_mut()[y * w..(y + 1) * w].iter_mut() {
                 *px = c;
             }
         }
@@ -177,7 +177,7 @@ impl Rasterizer {
         c: [f32; 3],
         rgba: [u8; 4],
     ) {
-        let (w, h) = (fb.width as i32, fb.height as i32);
+        let (w, h) = (fb.width() as i32, fb.height() as i32);
         let area = edge(a, b, c);
         if area.abs() < 1e-6 {
             return;
@@ -201,7 +201,7 @@ impl Rasterizer {
                 let i = (y * w + x) as usize;
                 if z < self.depth[i] {
                     self.depth[i] = z;
-                    fb.rgba[i * 4..i * 4 + 4].copy_from_slice(&rgba);
+                    fb.pixels_mut()[i] = rgba;
                 }
             }
         }
@@ -217,7 +217,7 @@ impl Rasterizer {
         on_top: bool,
     ) {
         let steps = (b[0] - a[0]).abs().max((b[1] - a[1]).abs()).ceil().max(1.0) as i32;
-        let (w, h) = (fb.width as i32, fb.height as i32);
+        let (w, h) = (fb.width() as i32, fb.height() as i32);
         for s in 0..=steps {
             let t = s as f32 / steps as f32;
             let x = lerp(a[0], b[0], t) as i32;
@@ -228,7 +228,7 @@ impl Rasterizer {
             let z = lerp(a[2], b[2], t) - if on_top { 0.05 } else { 0.0 };
             let i = (y * w + x) as usize;
             if z <= self.depth[i] {
-                fb.rgba[i * 4..i * 4 + 4].copy_from_slice(&rgba);
+                fb.pixels_mut()[i] = rgba;
             }
         }
     }

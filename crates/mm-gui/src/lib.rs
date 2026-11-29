@@ -5,7 +5,8 @@
 //!   linear) and reports drags and wheel turns as [`ViewEvent`]s.
 //! - [`App`] + [`run`]: the app shell (title, size, theme, per-frame [`App::tick`], keys).
 //! - [`widgets`]: buttons, slider, virtualized selectable list, sidebar/toolbar layout.
-//! - [`files`]: native Open/Save dialogs.
+//! - [`files`]: Open/Save dialogs; [`files::open_file_button`] hands over bytes + name and
+//!   works on the web too.
 //!
 //! Views are written with Rune's element builders ([`El`], [`col`], [`row`], [`text`]),
 //! re-exported here so apps depend on `mm-gui` only. See `docs/rune.md` for the design and
@@ -20,7 +21,7 @@ mod theme;
 mod view;
 pub mod widgets;
 
-pub use framebuffer::Framebuffer;
+pub use framebuffer::{Framebuffer, SizeError};
 pub use shell::{App, Scenes, Ticker, run, spec};
 pub use theme::Theme;
 pub use view::{

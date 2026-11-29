@@ -54,7 +54,18 @@ fn default_path() -> Option<PathBuf> {
 
 impl Viewer {
     fn load(&mut self, path: &Path) {
-        let loaded = ChunkyFile::open(path)
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        match std::fs::read(path) {
+            Ok(bytes) => self.load_bytes(name, Some(path.to_path_buf()), bytes),
+            Err(e) => self.status = format!("{}: {e}", path.display()),
+        }
+    }
+
+    fn load_bytes(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
+        let loaded = ChunkyFile::from_bytes(bytes)
             .map_err(|e| e.to_string())
             .and_then(|f| {
                 Background::load_all(&f)
@@ -63,21 +74,14 @@ impl Viewer {
             });
         match loaded {
             Ok((f, b)) => {
-                self.status = format!(
-                    "{}: {} backgrounds",
-                    path.file_name().map_or_else(
-                        || path.display().to_string(),
-                        |n| n.to_string_lossy().into_owned()
-                    ),
-                    b.len()
-                );
+                self.status = format!("{name}: {} backgrounds", b.len());
                 self.selected = (!b.is_empty()).then_some(0);
                 self.file = Some(f);
                 self.backgrounds = b;
-                self.path = Some(path.to_path_buf());
+                self.path = path;
                 self.cam = 0;
             }
-            Err(e) => self.status = format!("{}: {e}", path.display()),
+            Err(e) => self.status = format!("{name}: {e}"),
         }
         self.redraw = true;
     }
@@ -123,17 +127,31 @@ impl Viewer {
                 Ok(v) => {
                     if self.depth {
                         let g = v.depth_gray();
-                        self.fb.resize(g.width, g.height);
-                        for (px, &l) in self.fb.rgba.as_chunks_mut::<4>().0.iter_mut().zip(&g.luma)
-                        {
-                            *px = [l, l, l, 255];
+                        match self.fb.try_resize(g.width, g.height) {
+                            Ok(()) => {
+                                for (px, &l) in self.fb.pixels_mut().iter_mut().zip(&g.luma) {
+                                    *px = [l, l, l, 255];
+                                }
+                                true
+                            }
+                            Err(e) => {
+                                self.status = e.to_string();
+                                false
+                            }
                         }
                     } else {
                         let img = v.rgba(&pal);
-                        self.fb.resize(img.width, img.height);
-                        self.fb.rgba.copy_from_slice(&img.rgba);
+                        match Framebuffer::from_rgba(img.width, img.height, img.rgba) {
+                            Ok(fb) => {
+                                self.fb = fb;
+                                true
+                            }
+                            Err(e) => {
+                                self.status = e.to_string();
+                                false
+                            }
+                        }
                     }
-                    true
                 }
                 Err(e) => {
                     self.status = e.to_string();
@@ -323,15 +341,18 @@ impl App for Viewer {
                     |s: &mut Viewer| s.show_palette = !s.show_palette,
                 ),
                 spacer(),
-                files::open_button(
+                files::open_file_button(
                     theme,
                     "open",
                     "Open…",
                     FileRequest::new("Open backgrounds").filter("3DMM content", &["3cn", "chk"]),
                     |s: &mut Viewer, r| match r {
-                        Ok(Some(p)) => s.load(&p),
+                        Ok(Some(f)) => {
+                            s.load_bytes(f.name, f.path, f.bytes);
+                            s.redraw = true;
+                        }
                         Ok(None) => {}
-                        Err(e) => s.status = format!("No dialog: {e}"),
+                        Err(e) => s.status = format!("Open failed: {e}"),
                     },
                 ),
             ],
