@@ -40,5 +40,5 @@ fn main() {
         tl.end_ms / 1000.0,
         t.elapsed().as_secs_f64()
     );
-    std::fs::write(&a[1], mm_audio::wav::encode(&s, 2, rate)).unwrap();
+    std::fs::write(&a[1], mm_audio::wav::encode(&s, 2, rate).unwrap()).unwrap();
 }

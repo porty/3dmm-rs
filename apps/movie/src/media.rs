@@ -598,7 +598,7 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
     let mut audio: Option<PathBuf> = None;
     let mut mixed = 0usize;
     if v.audio && v.engine == crate::AudioEngine::Native {
-        let mix = crate::audio::mix(&plan, v.soundfont.as_deref())?;
+        let mut mix = crate::audio::mix(&plan, v.soundfont.as_deref())?;
         crate::audio::report(&mix, "video");
         if mix.midi_missing.is_some() {
             midi_left_out = midi_names.len();
@@ -611,7 +611,7 @@ pub fn video_cmd(movie: Arc<Movie>, args: &RenderArgs, output: &Path, v: &VideoO
             eprintln!("mmmovie: no sounds in the selection; video without audio");
         } else {
             let p = work_path.join("audio.wav");
-            match crate::audio::write_wav(&mix, &p) {
+            match crate::audio::write_wav(&mut mix, &p) {
                 Ok(()) => audio = Some(p),
                 Err(e) => eprintln!("mmmovie: warning: {e}; making the video without audio"),
             }

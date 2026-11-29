@@ -20,10 +20,13 @@ use crate::{RenderArgs, Res, out};
 /// Output rate of the mix.
 pub const RATE: u32 = 44_100;
 
-/// A mixed selection.
+/// A selection ready to mix: rendered in pieces as it is written ([`write_wav`]), so a
+/// long movie is never in memory at once.
 pub struct NativeMix {
-    /// Stereo interleaved, `RATE` Hz, exactly as long as the selection.
-    pub samples: Vec<f32>,
+    mixer: Mixer,
+    /// The selection's first frame and its length (stereo frames at `RATE` Hz).
+    first: u64,
+    pub frames: u64,
     pub wave_cues: usize,
     pub midi_cues: usize,
     /// Why the MIDI cues (if any) are not heard.
@@ -79,7 +82,7 @@ pub fn mix(plan: &Plan, soundfont: Option<&Path>) -> Res<NativeMix> {
     } else {
         None
     };
-    let mut m = Mixer::new(tl.clone(), RATE, font.as_ref());
+    let m = Mixer::new(tl.clone(), RATE, font.as_ref());
     if let Some(n) = &m.midi_notice
         && midi_missing.is_none()
         && midi_cues > 0
@@ -87,17 +90,20 @@ pub fn mix(plan: &Plan, soundfont: Option<&Path>) -> Res<NativeMix> {
         midi_missing = Some(n.clone());
     }
     // Exactly as many frames as the selection lasts, from its first frame.
-    let a = m.frame_at(w0);
-    let frames = (plan.total_ms * f64::from(RATE) / 1000.0).round() as usize;
-    let mut samples = vec![0f32; 2 * frames];
-    let mut n = a;
-    for c in samples.chunks_mut(2 * 8192) {
-        crate::proc::check_interrupt()?;
-        m.render(n, c);
-        n += (c.len() / 2) as u64;
+    let first = m.frame_at(w0);
+    let frames = (plan.total_ms.max(0.0) * f64::from(RATE) / 1000.0).round() as u64;
+    if frames > mm_audio::wav::max_frames(2) {
+        return Err(format!(
+            "the selection lasts {:.1} h: a WAVE file holds at most {:.1} h of 44.1 kHz stereo \
+             (select a part of the movie)",
+            plan.total_ms / 3_600_000.0,
+            mm_audio::wav::max_frames(2) as f64 / f64::from(RATE) / 3600.0
+        ));
     }
     Ok(NativeMix {
-        samples,
+        mixer: m,
+        first,
+        frames,
         wave_cues,
         midi_cues,
         midi_missing,
@@ -105,10 +111,24 @@ pub fn mix(plan: &Plan, soundfont: Option<&Path>) -> Res<NativeMix> {
     })
 }
 
-/// Write the mix as a 16-bit stereo WAVE.
-pub fn write_wav(mix: &NativeMix, path: &Path) -> Res<()> {
-    std::fs::write(path, mm_audio::wav::encode(&mix.samples, 2, RATE))
-        .map_err(|e| format!("{}: {e}", path.display()))
+/// Mix and write the selection as a 16-bit stereo WAVE, a piece at a time.
+pub fn write_wav(mix: &mut NativeMix, path: &Path) -> Res<()> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(err)?);
+    let mut w = mm_audio::wav::WavWriter::new(file, 2, RATE).map_err(err)?;
+    const PIECE: u64 = 1 << 16;
+    let mut buf = vec![0f32; 2 * PIECE as usize];
+    let mut done = 0;
+    while done < mix.frames {
+        crate::proc::check_interrupt()?;
+        let n = PIECE.min(mix.frames - done) as usize;
+        let piece = &mut buf[..2 * n];
+        mix.mixer.render(mix.first + done, piece);
+        w.append(piece).map_err(err)?;
+        done += n as u64;
+    }
+    w.into_inner().into_inner().map_err(|e| err(e.into_error()))?;
+    Ok(())
 }
 
 /// Report what was left out of a mix.
@@ -139,9 +159,9 @@ pub fn audio_cmd(
     let started = Instant::now();
     crate::proc::install_interrupt_handler();
     let plan = output::plan(&movie, args)?;
-    let mix = mix(&plan, soundfont)?;
+    let mut mix = mix(&plan, soundfont)?;
     report(&mix, "audio");
-    write_wav(&mix, output)?;
+    write_wav(&mut mix, output)?;
     out!(
         "{}: {:.3} s of audio, {} wave and {} MIDI cue(s) -> {} ({:.1} s)",
         movie.title(),
