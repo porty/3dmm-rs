@@ -14,6 +14,10 @@ mm-content = { path = "../../crates/mm-content" }
 mm-movie = { path = "../../crates/mm-movie" }
 mm-audio = { path = "../../crates/mm-audio", features = ["cpal"] }
 
+# Export… runs mmmovie's video export (ffmpeg) on a thread: native only.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mm-movie-cli = { path = "../movie" }
+
 # The browser front: content and sample movies in memory (wasm32 only).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 mm-web = { path = "../../crates/mm-web" }

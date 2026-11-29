@@ -7,6 +7,7 @@ use std::sync::Arc;
 use mm_audio::{Mixer, Timeline, TimelineBuilder};
 use mm_image::RgbaImage;
 use mm_movie::render::{FrameRenderer, RenderSettings, transition_frame};
+use mm_movie::smooth::{Blender, StepBlend};
 use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, SoundType, Transition, Wait};
 
 /// How long a "wait for a click" pause lasts if nobody clicks.
@@ -49,6 +50,8 @@ pub enum Shown {
     Picture(u64),
     /// Picture `index` appearing, `step` of 1000.
     Transition(u64, u32),
+    /// Picture `index` blended `step` of 10000 of the way to the next (smooth motion).
+    Blend(u64, u32),
 }
 
 /// Pause kinds worth showing.
@@ -75,6 +78,13 @@ pub struct Session {
     prev_img: Option<RgbaImage>,
     /// Index of the last picture taken from `player`.
     produced: u64,
+    /// The picture after `cur`, taken early for smooth motion.
+    lookahead: Option<FrameState>,
+    /// Blend actors' motion between 3DMM's frames.
+    pub smooth_motion: bool,
+    /// The step from `cur` to the next picture (`None` inside: held), by `cur.index`.
+    step: Option<(u64, Option<Arc<StepBlend>>)>,
+    blender: Blender,
     pub cues: Vec<Cue>,
     /// Render or playback problems, newest last.
     pub problems: Vec<String>,
@@ -215,6 +225,10 @@ impl Session {
             scenes,
             total_ms,
             produced: cur.index,
+            lookahead: None,
+            smooth_motion: false,
+            step: None,
+            blender: Blender::default(),
             cur,
             prev: None,
             cur_img: None,
@@ -308,6 +322,9 @@ impl Session {
     }
 
     fn pull(&mut self) -> Option<FrameState> {
+        if let Some(f) = self.lookahead.take() {
+            return Some(f);
+        }
         let f = self.player.next_frame()?;
         self.produced = f.index;
         Some(f)
@@ -325,6 +342,9 @@ impl Session {
     }
 
     fn goto_inner(&mut self, k: usize) {
+        self.lookahead = None;
+        self.step = None;
+        self.blender.reset();
         let k = k.min(self.pics.len() - 1);
         let with_prev = k > 0 && self.pics[k].transition;
         let first = if with_prev { k - 1 } else { k };
@@ -395,6 +415,39 @@ impl Session {
             })
     }
 
+    /// Plan the step from the current picture to the next for smooth motion (taking the
+    /// next picture from the player early). Guarded like [`advance_to`](Self::advance_to).
+    pub fn prepare_step(&mut self) {
+        if !self.smooth_motion || self.broken || self.cur.last {
+            return;
+        }
+        if self
+            .step
+            .as_ref()
+            .is_some_and(|(i, _)| *i == self.cur.index)
+        {
+            return;
+        }
+        let r = guarded("smooth motion", || {
+            if self.lookahead.is_none() {
+                self.lookahead = self.player.next_frame();
+                if let Some(f) = &self.lookahead {
+                    self.produced = f.index;
+                }
+            }
+            let st = self.lookahead.as_ref().and_then(|n| {
+                self.blender
+                    .plan(Arc::new(self.cur.clone()), Arc::new(n.clone()))
+                    .ok()
+                    .map(Arc::new)
+            });
+            self.step = Some((self.cur.index, st));
+        });
+        if let Err(e) = r {
+            self.break_down(e);
+        }
+    }
+
     /// What is shown at movie time `pos`.
     pub fn shown(&self, pos: f64) -> Shown {
         match self.cur.transition {
@@ -402,7 +455,22 @@ impl Session {
                 let p = ((pos - self.cur.time_ms) / t.duration_ms).clamp(0.0, 1.0);
                 Shown::Transition(self.cur.index, (p * 1000.0) as u32)
             }
-            _ => Shown::Picture(self.cur.index),
+            _ => {
+                if self.smooth_motion
+                    && let Some((i, Some(_))) = &self.step
+                    && *i == self.cur.index
+                {
+                    let (a, b) = (self.cur.shown_ms(), self.cur_end());
+                    if b > a {
+                        let u = ((pos - a) / (b - a)).clamp(0.0, 1.0);
+                        let step = (u * 10000.0) as u32;
+                        if step > 0 && step < 10000 {
+                            return Shown::Blend(self.cur.index, step);
+                        }
+                    }
+                }
+                Shown::Picture(self.cur.index)
+            }
         }
     }
 
@@ -468,6 +536,20 @@ impl Session {
             Shown::Picture(_) => {
                 self.ensure_images(false);
                 self.cur_img.clone().unwrap_or_else(|| self.black())
+            }
+            Shown::Blend(_, step) => {
+                let Some((_, Some(st))) = self.step.clone() else {
+                    self.ensure_images(false);
+                    return self.cur_img.clone().unwrap_or_else(|| self.black());
+                };
+                let f = st.at(f64::from(step) / 10000.0);
+                let img = Self::render_state(&mut self.renderer, &f).unwrap_or_else(|e| {
+                    self.problems.push(e);
+                    self.black()
+                });
+                let errors = std::mem::take(&mut self.renderer.errors);
+                self.problems.extend(errors);
+                img
             }
             Shown::Transition(_, step) => {
                 self.ensure_images(true);

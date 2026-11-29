@@ -2159,6 +2159,7 @@ dependencies = [
  "mm-gui",
  "mm-image",
  "mm-movie",
+ "mm-movie-cli",
  "mm-web",
 ]
 

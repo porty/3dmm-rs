@@ -237,6 +237,7 @@ fn run(cli: Cli) -> Res<()> {
                 audio: !no_audio,
                 soundfont,
                 engine: audio_engine,
+                ctrl_c: true,
             };
             check_settings(&args, preset)?;
             let lib = library(cli.content.as_deref())?;

@@ -62,6 +62,9 @@ pub struct VideoOptions {
     /// SoundFont for MIDI music (else `$MM_SOUNDFONT` or the usual places).
     pub soundfont: Option<PathBuf>,
     pub engine: crate::AudioEngine,
+    /// Install the Ctrl-C handler (the command line; a GUI cancels with
+    /// [`proc::request_interrupt`] instead).
+    pub ctrl_c: bool,
 }
 
 impl Default for VideoOptions {
@@ -79,6 +82,7 @@ impl Default for VideoOptions {
             audio: true,
             soundfont: None,
             engine: crate::AudioEngine::Native,
+            ctrl_c: true,
         }
     }
 }
@@ -853,7 +857,9 @@ pub fn video_cmd(
     if v.png_sequence {
         prepare_png_dir(output)?;
     }
-    proc::install_interrupt_handler();
+    if v.ctrl_c {
+        proc::install_interrupt_handler();
+    }
     progress(VideoProgress::Audio);
     let plan = output::plan(&movie, args)?;
     let work = match &v.work {

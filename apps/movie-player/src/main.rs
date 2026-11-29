@@ -12,13 +12,18 @@
 //! query string can ask for a movie: `?movie=VENUS31&play` (loads the original content
 //! first if nothing is loaded). Sound starts with the first click or key press.
 //!
+//! Smooth motion blends the actors' motion between 3DMM's 6 frames a second at the
+//! display's rate (`mm_movie::smooth`). Export… (native only) writes a video with
+//! `mmmovie video`'s engine on a background thread: a preset (faithful, 1080p, 4K),
+//! smooth motion, the frame rate, a progress bar and Cancel (needs ffmpeg).
+//!
 //! Keys: Space play/pause, Left/Right previous/next frame, Home rewind, PageUp/PageDown
-//! previous/next scene, S smooth, T text boxes, M mute, 1/2/3/4 speed ½×/1×/2×/4×. Click
-//! the stage to end a wait-for-click pause.
+//! previous/next scene, S smooth (truecolor), B smooth motion, T text boxes, M mute,
+//! 1/2/3/4 speed ½×/1×/2×/4×. Click the stage to end a wait-for-click pause.
 //!
 //! Command line (besides Rune's headless flags):
 //! `movie-player [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME | --seek-time SECONDS]
-//! [--paused] [--smooth] [--render-scale N] [--no-text] [--no-audio] [--soundfont FILE]
+//! [--paused] [--smooth] [--smooth-motion] [--render-scale N] [--no-text] [--no-audio] [--soundfont FILE]
 //! [--volume 0..1] [--audio-capture OUT.wav]`, where SCENE is the 0-based scene index.
 //! The SoundFont is `--soundfont`, `MM_SOUNDFONT`, one in the usual places, or one chosen
 //! with the "SoundFont…" button. `--audio-capture` writes what would be played to a WAVE
@@ -29,6 +34,8 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+#[cfg(not(target_arch = "wasm32"))]
+mod export;
 mod session;
 
 use std::path::PathBuf;
@@ -145,7 +152,11 @@ struct Player {
     mode: Mode,
     render_scale: u32,
     text: bool,
+    /// Blend the actors' motion between 3DMM's frames.
+    smooth_motion: bool,
     pixel_exact: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    export: export::ExportUi,
     fb: Framebuffer,
     view: FramebufferView,
     /// `(generation, what)` presented last.
@@ -246,6 +257,7 @@ struct Args {
     seek_time: Option<f64>,
     paused: bool,
     smooth: bool,
+    smooth_motion: bool,
     scale: Option<u32>,
     no_text: bool,
     no_audio: bool,
@@ -306,6 +318,7 @@ fn parse_args(argv: &[String]) -> Args {
             "--no-audio" => a.no_audio = true,
             "--paused" => a.paused = true,
             "--smooth" => a.smooth = true,
+            "--smooth-motion" => a.smooth_motion = true,
             "--no-text" => a.no_text = true,
             s if !s.starts_with("--") && a.movie.is_none() => a.movie = Some(PathBuf::from(s)),
             s => a.errors.push(format!("unknown argument {s:?}")),
@@ -324,6 +337,14 @@ impl Player {
             text: self.text,
             ..RenderSettings::default()
         }
+    }
+
+    fn toggle_smooth_motion(&mut self) {
+        self.smooth_motion = !self.smooth_motion;
+        if let Some(s) = self.session.as_mut() {
+            s.smooth_motion = self.smooth_motion;
+        }
+        self.generation += 1;
     }
 
     fn apply_settings(&mut self) {
@@ -477,6 +498,7 @@ impl Player {
     fn opened(&mut self, name: &str, r: Result<Session, String>) {
         match r {
             Ok(mut s) => {
+                s.smooth_motion = self.smooth_motion;
                 // Settings may have changed while it loaded.
                 if let Err(e) = s.set_settings(self.settings()) {
                     self.status = e;
@@ -911,6 +933,7 @@ impl Player {
         let Some(s) = self.session.as_mut() else {
             return false;
         };
+        s.prepare_step();
         let shown = s.shown(self.pos_ms);
         if self.presented == Some((self.generation, shown)) {
             return false;
@@ -997,7 +1020,10 @@ impl App for Player {
             },
             render_scale: args.scale.unwrap_or(1),
             text: !args.no_text,
+            smooth_motion: args.smooth_motion,
             pixel_exact: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            export: export::ExportUi::default(),
             fb: Framebuffer::new(mm_movie::render::STAGE.0, mm_movie::render::STAGE.1),
             view: FramebufferView::new(),
             presented: None,
@@ -1052,6 +1078,13 @@ impl App for Player {
         if self.loading.is_some() {
             // Poll the load.
             t.wake_after(std::time::Duration::from_millis(30));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.export.job.is_some() || !self.export.progress.1.is_empty() {
+            changed |= self.export.poll();
+            if self.export.job.is_some() {
+                t.wake_after(std::time::Duration::from_millis(200));
+            }
         }
         if self.playing {
             let dt = self.last_clock.map_or(0.0, |l| (now - l).clamp(0.0, 1.0));
@@ -1130,6 +1163,7 @@ impl App for Player {
                 self.apply_settings();
             }
             Key::Text(s) if s.eq_ignore_ascii_case("m") => self.toggle_mute(),
+            Key::Text(s) if s.eq_ignore_ascii_case("b") => self.toggle_smooth_motion(),
             Key::Text(s) if s.eq_ignore_ascii_case("t") => {
                 self.text = !self.text;
                 self.apply_settings();
@@ -1249,6 +1283,13 @@ impl App for Player {
                     s.apply_settings();
                 },
             ),
+            toggle_button(
+                theme,
+                "motion",
+                "Smooth motion",
+                self.smooth_motion,
+                |s: &mut Player| s.toggle_smooth_motion(),
+            ),
             button(
                 theme,
                 "scale",
@@ -1307,6 +1348,16 @@ impl App for Player {
                 "SoundFont…",
                 FileRequest::new("Choose a General MIDI SoundFont").filter("SoundFonts", &["sf2"]),
                 |s: &mut Player, r| s.on_soundfont(r),
+            ));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.session.is_some() {
+            options.push(toggle_button(
+                theme,
+                "export",
+                "Export…",
+                self.export.open,
+                |s: &mut Player| s.export.open = !s.export.open,
             ));
         }
         options.extend([
@@ -1385,13 +1436,14 @@ impl App for Player {
             .child(caption(theme, self.sound_status()).truncate())
             .child(caption(theme, self.status.clone()).truncate_middle());
 
-        let main = col()
-            .w_full()
-            .h_full()
-            .child(controls)
-            .child(stage)
-            .child(scrub)
-            .child(status);
+        let main = col().w_full().h_full().child(controls);
+        #[cfg(not(target_arch = "wasm32"))]
+        let main = if self.export.open && self.session.is_some() {
+            main.child(self.export_panel(theme, main_w))
+        } else {
+            main
+        };
+        let main = main.child(stage).child(scrub).child(status);
         // `widgets::sidebar_layout` with a zero-basis main column (the stage takes exactly the
         // space left over, as in actor-viewer).
         row()
@@ -1418,6 +1470,91 @@ impl App for Player {
                     .h_full()
                     .child(main),
             )
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Player {
+    /// The Export… panel: preset, smooth motion, frame rate, Save as…, progress, Cancel.
+    fn export_panel(&self, theme: &Theme, width: f32) -> El {
+        use mm_movie_cli::Preset;
+        let e = &self.export;
+        let mut items: Vec<El> = Vec::new();
+        if e.job.is_none() {
+            for (p, lbl) in [
+                (Preset::Faithful, "Faithful 544×306"),
+                (Preset::Smooth1080p, "1080p"),
+                (Preset::Smooth4k, "4K"),
+            ] {
+                let key = format!("export-{lbl}");
+                items.push(toggle_button(
+                    theme,
+                    &key,
+                    lbl,
+                    e.preset == p,
+                    move |s: &mut Player| {
+                        s.export.preset = p;
+                        s.export.smooth = p != Preset::Faithful;
+                        s.export.fps = if p == Preset::Faithful { 30 } else { 24 };
+                    },
+                ));
+            }
+            items.push(toggle_button(
+                theme,
+                "export-smooth",
+                "Smooth motion",
+                e.smooth,
+                |s: &mut Player| s.export.smooth = !s.export.smooth,
+            ));
+            for fps in [24u32, 30, 60] {
+                items.push(toggle_button(
+                    theme,
+                    &format!("export-fps-{fps}"),
+                    &format!("{fps} fps"),
+                    e.fps == fps,
+                    move |s: &mut Player| s.export.fps = fps,
+                ));
+            }
+            items.push(mm_gui::files::save_button(
+                theme,
+                "export-save",
+                "Save video…",
+                mm_gui::files::FileRequest::new("Export the movie as a video")
+                    .filter("Videos", &["mp4", "mkv", "mov", "webm"]),
+                |s: &mut Player, r| match r {
+                    Ok(None) => {}
+                    Ok(Some(mut path)) => {
+                        if path.extension().is_none() {
+                            path.set_extension("mp4");
+                        }
+                        if let Some(ses) = &s.session {
+                            let (movie, name) = (ses.movie.clone(), ses.name.clone());
+                            s.export.start(movie, &name, path);
+                        }
+                    }
+                    Err(e) => s.export.last = format!("Export: {e}"),
+                },
+            ));
+        } else {
+            let w = (width * 0.4).clamp(120.0, 400.0);
+            let frac = self.export.progress.0.clamp(0.0, 1.0);
+            items.push(
+                row()
+                    .key("export-bar")
+                    .w(w)
+                    .h(10.0)
+                    .fill(theme.track)
+                    .child(row().w(w * frac).h(10.0).fill(theme.accent)),
+            );
+            items.push(button(
+                theme,
+                "export-cancel",
+                "Cancel",
+                |s: &mut Player| s.export.cancel(),
+            ));
+        }
+        items.push(caption(theme, self.export.progress.1.clone()).truncate());
+        toolbar_row(theme, "export-panel", items)
     }
 }
 
