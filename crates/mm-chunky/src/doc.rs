@@ -650,6 +650,44 @@ impl ChunkyDoc {
         Ok(())
     }
 
+    /// Lay the file out as `CFL::FSave` does when it copies a file to a new one: the data
+    /// heap in index order with no gaps (so no free map), and the index's data area in the
+    /// order of `index_data_order`. Kauai's index is a GG whose data area keeps the order
+    /// in which the entries were created (`GG::FInsert` appends), across sessions; chunks
+    /// not listed keep their current relative order after the listed ones. Takes effect in
+    /// [`ChunkyDoc::to_bytes`]; later edits rank changed data last again.
+    pub fn set_compact_layout(&mut self, index_data_order: &[ChunkId]) {
+        let listed: HashMap<ChunkId, u64> = index_data_order
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u64))
+            .collect();
+        let base = listed.len() as u64;
+        let mut rest: Vec<(u64, ChunkId)> = self
+            .chunks
+            .iter()
+            .filter(|(id, _)| !listed.contains_key(id))
+            .map(|(id, c)| (c.index_rank, *id))
+            .collect();
+        rest.sort();
+        let rest: HashMap<ChunkId, u64> = rest
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, id))| (id, base + i as u64))
+            .collect();
+        for (id, c) in &mut self.chunks {
+            c.heap_rank = u64::MAX;
+            c.index_rank = listed
+                .get(id)
+                .or_else(|| rest.get(id))
+                .copied()
+                .unwrap_or(u64::MAX);
+        }
+        for (_, c) in &mut self.duplicates {
+            c.heap_rank = u64::MAX;
+        }
+    }
+
     /// Problems Kauai would object to: duplicate entries, dangling child references,
     /// unsorted or repeated children, and cycles.
     pub fn validate(&self) -> Vec<Warning> {
@@ -823,6 +861,32 @@ mod tests {
         assert_eq!(d.free_number(SCEN), ChunkNumber(4));
         assert_eq!(d.free_number(MVIE), ChunkNumber(0));
         assert!(d.insert(ChunkId::new(SCEN, 3), raw(b"x")).is_err());
+    }
+
+    #[test]
+    fn compact_layout_is_index_order_with_index_data_in_given_order() {
+        let mut d = ChunkyDoc::new(ChunkTag::new(b"TEST"));
+        let s1 = d.add(SCEN, raw(b"one")).unwrap();
+        let g = d.add(GST, raw(b"gst")).unwrap();
+        let s0 = ChunkId::new(SCEN, 0);
+        d.move_chunk(s1, ChunkId::new(SCEN, 1)).unwrap();
+        let s1 = ChunkId::new(SCEN, 1);
+        d.insert(s0, raw(b"zero")).unwrap();
+        d.set_name(s0, "first").unwrap();
+        d.replace_data(g, raw(b"GST!")).unwrap(); // would go last in the heap
+        d.set_compact_layout(&[s1, s0]);
+        let f = ChunkyFile::from_bytes(d.to_bytes().unwrap()).unwrap();
+        assert!(f.free_map().is_empty());
+        // index: GST, SCEN 0, SCEN 1; data heap in that order, without gaps
+        let offsets: Vec<u32> = f.chunks().iter().map(|c| c.offset).collect();
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]), "{offsets:?}");
+        assert_eq!(f.chunks()[0].offset, 128);
+        // index data area: SCEN 1, SCEN 0, then the unlisted GST
+        let mut by_data: Vec<(usize, ChunkId)> = (0..3)
+            .map(|i| (f.index_entry_offset(i).unwrap(), f.chunks()[i].id))
+            .collect();
+        by_data.sort();
+        assert_eq!(by_data.iter().map(|x| x.1).collect::<Vec<_>>(), [s1, s0, g]);
     }
 
     #[test]
