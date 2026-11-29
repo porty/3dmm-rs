@@ -250,8 +250,8 @@ fn samples_per_block(f: &WaveFormat) -> usize {
 /// Whether a `fact` length of `fact` samples fits `decoded` samples in blocks of
 /// `per_block`: not 0, and not short of the last block.
 fn fact_plausible(fact: u32, decoded: usize, per_block: usize) -> bool {
-    let fact = fact as usize;
-    fact > 0 && fact + per_block.max(1) > decoded
+    // In u64: `fact + per_block` overflows a 32-bit `usize` (i686, wasm32).
+    fact > 0 && u64::from(fact).saturating_add(per_block.max(1) as u64) > decoded as u64
 }
 
 /// Mix `ch` interleaved channels of a frame down to one sample.
@@ -641,6 +641,9 @@ pub(crate) mod tests {
         // 0 (some writers) or past the data: everything decoded.
         assert_eq!(with_fact(0), 9);
         assert_eq!(with_fact(1000), 9);
+        // The largest fact (which overflowed a 32-bit usize when added to the block).
+        assert_eq!(with_fact(u32::MAX), 9);
+        assert!(fact_plausible(u32::MAX, 9, usize::MAX));
         // Two blocks, fact short of the second one: not believed.
         assert!(fact_plausible(1500, 2024, 1012));
         assert!(!fact_plausible(1000, 2024, 1012));
