@@ -396,9 +396,11 @@ impl FrameRenderer {
                         clip,
                     );
                 }
-                let Some(fg) = p.fore.rgb(&colors).or(match p.fore {
+                // Black text is drawn yellow (TBXG::_FetchChp).
+                let fore = p.shown_fore();
+                let Some(fg) = fore.rgb(&colors).or(match fore {
                     Acr::Clear => None,
-                    _ => Some([0, 0, 0]),
+                    _ => Some([255, 255, 0]),
                 }) else {
                     x += a;
                     continue;

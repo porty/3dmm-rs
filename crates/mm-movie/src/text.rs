@@ -52,6 +52,8 @@ pub enum Acr {
 impl Acr {
     /// `kacrBlack`.
     pub const BLACK: Acr = Acr::Rgb([0, 0, 0]);
+    /// `kacrYellow`.
+    pub const YELLOW: Acr = Acr::Rgb([255, 255, 0]);
     /// Decode the 32-bit value.
     pub fn from_lw(v: u32) -> Acr {
         match v >> 24 {
@@ -85,6 +87,18 @@ pub struct CharProps {
     pub offset: i32,
     pub fore: Acr,
     pub back: Acr,
+}
+
+impl CharProps {
+    /// The text colour 3DMM draws: a text box shows black text in yellow
+    /// (`TBXG::_FetchChp`), so the default colour of every text box is yellow.
+    pub fn shown_fore(&self) -> Acr {
+        if self.fore == Acr::BLACK {
+            Acr::YELLOW
+        } else {
+            self.fore
+        }
+    }
 }
 
 /// A run of characters `start..end` with the same properties.
@@ -399,6 +413,23 @@ mod tests {
         assert_eq!(Acr::from_lw(0xFFFF_FFFF), Acr::Clear);
         assert_eq!(Acr::from_lw(0x0100_0000), Acr::BLACK);
         assert_eq!(Acr::from_lw(0xFE00_0023), Acr::Index(0x23));
+    }
+
+    #[test]
+    fn black_text_is_shown_yellow() {
+        let mut p = CharProps {
+            style: 0,
+            font: String::new(),
+            size: 14,
+            offset: 0,
+            fore: Acr::BLACK,
+            back: Acr::Clear,
+        };
+        assert_eq!(p.shown_fore(), Acr::Rgb([255, 255, 0]));
+        p.fore = Acr::Index(35);
+        assert_eq!(p.shown_fore(), Acr::Index(35));
+        p.fore = Acr::Rgb([1, 0, 0]);
+        assert_eq!(p.shown_fore(), Acr::Rgb([1, 0, 0]));
     }
 
     proptest! {

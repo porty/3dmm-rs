@@ -228,7 +228,11 @@ default (0 is always the default):
 | ≥ 192 | objects | (not used by 3DMM) |
 
 `ACR` (`kauai/SRC/GFX.H`): high byte 0x01 = RGB in the low 3 bytes, 0xFE = palette index in
-the low byte (3DMM's text colours), `0xFFFFFFFF` clear, `0xFF000000` invert.
+the low byte (3DMM's text colours), `0xFFFFFFFF` clear, `0xFF000000` invert. A text box
+*shows* black text (the default, no sprm 3) in yellow: `TBXG::_FetchChp` replaces
+`kacrBlack` with `kacrYellow` when drawing, so the decoded colour stays black and
+`CharProps::shown_fore` gives the drawn one (City Tour's captions are yellow in the real
+engine).
 
 Fonts are created with `lfHeight = -dypFont` (`kauai/SRC/GFXWIN.CPP`), so the size is the em
 height in pixels, and a line is `tmHeight + tmExternalLeading` tall.
