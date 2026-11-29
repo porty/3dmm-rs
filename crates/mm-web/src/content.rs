@@ -159,6 +159,8 @@ pub struct Content {
     busy: Option<Busy>,
     /// The original content is in Cache Storage.
     cached: bool,
+    /// `lib` is the original content (loading it again would change nothing).
+    original: bool,
 }
 
 /// What a load produced.
@@ -276,10 +278,12 @@ impl Content {
         Some(progress)
     }
 
-    fn finish(&mut self, r: Result<Option<Loaded>, String>) {
+    /// End the running load (whatever happened, busy is cleared here).
+    fn finish(&mut self, r: Result<Option<Loaded>, String>, original: bool) {
         self.busy = None;
         match r {
             Ok(Some(l)) => {
+                self.original = original;
                 self.lib = Some(Arc::new(l.lib));
                 self.source = l.source;
                 self.found = l
@@ -299,7 +303,11 @@ impl Content {
     }
 
     /// Download the original content the site bundles (cached after the first time).
+    /// Nothing happens when it is loaded already, or while another load runs.
     pub fn load_original<S: 'static>(&mut self, get: Get<S>) {
+        if self.original && self.lib.is_some() {
+            return;
+        }
         let what = if self.cached {
             "Loading the original content (cached)"
         } else {
@@ -350,7 +358,7 @@ impl Content {
             move |s: &mut S| {
                 let c = get(s);
                 c.cached = r.is_ok();
-                c.finish(r.map_err(|e| format!("Original content: {e}")));
+                c.finish(r.map_err(|e| format!("Original content: {e}")), true);
             }
         });
     }
@@ -387,7 +395,7 @@ impl Content {
                 loaded(files, format!("{} ({})", f.name, mb(done)))
             }
             .await;
-            move |s: &mut S| get(s).finish(r.map_err(|e| format!("{}: {e}", f.name)))
+            move |s: &mut S| get(s).finish(r.map_err(|e| format!("{}: {e}", f.name)), false)
         });
     }
 
@@ -427,7 +435,7 @@ impl Content {
                 loaded(files, format!("folder {top} ({})", mb(size as f64)))
             }
             .await;
-            move |s: &mut S| get(s).finish(r.map_err(|e| format!("Folder: {e}")))
+            move |s: &mut S| get(s).finish(r.map_err(|e| format!("Folder: {e}")), false)
         });
     }
 
