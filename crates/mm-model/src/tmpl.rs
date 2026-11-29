@@ -15,7 +15,7 @@
 //! ```
 
 use mm_chunky::group::{Group, List};
-use mm_core::{ByteOrder, ByteReader, ChunkNumber, ChunkTag, Error, Result};
+use mm_core::{ByteOrder, ByteReader, Error, Result};
 
 use mm_math::FixedMat34;
 
@@ -195,29 +195,9 @@ pub fn parse_matrices(data: &[u8]) -> Result<Vec<FixedMat34>> {
     Ok(out)
 }
 
-/// A `TAG` as stored on file (the `pcrf` pointer is dropped).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub struct Tag {
-    /// Source (product) id; `ksidUseCrf = 0` means "the referencing file".
-    pub sid: i32,
-    /// Chunk tag.
-    pub ctg: ChunkTag,
-    /// Chunk number.
-    pub cno: ChunkNumber,
-}
-
-impl Tag {
-    /// Read a 16-byte on-file TAG.
-    pub fn read(r: &mut ByteReader<'_>) -> Result<Self> {
-        let sid = r.i32()?;
-        let _pcrf = r.u32()?;
-        Ok(Tag {
-            sid,
-            ctg: ChunkTag(r.u32()?),
-            cno: ChunkNumber(r.u32()?),
-        })
-    }
-}
+/// A `TAG` as stored on file (the `pcrf` pointer is dropped); the shared
+/// [`mm_core::Tag`].
+pub use mm_core::Tag;
 
 /// Parse a `GLMS` (GL of TAGs).
 pub fn parse_sound_tags(data: &[u8]) -> Result<Vec<Tag>> {

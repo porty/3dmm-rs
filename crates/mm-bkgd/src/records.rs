@@ -1,7 +1,7 @@
 //! The fixed-layout records of a background (`INC/BKGD.H`): `BKGDF`, `BDS`, `CAM` (+`APOS`)
 //! and `LITE`. Every record parses and serializes losslessly, in either byte order.
 
-use mm_core::{ByteOrder, ByteReader, ByteWriter, ChunkNumber, ChunkTag, Error, Result};
+use mm_core::{ByteOrder, ByteReader, ByteWriter, Error, Result};
 use mm_math::{Angle, Fixed, FixedMat34, FixedVec3};
 
 fn order_of(data: &[u8], what: &'static str) -> Result<ByteOrder> {
@@ -61,34 +61,9 @@ impl BkgdHeader {
     }
 }
 
-/// A Kauai `TAG` as stored in a record (16 bytes): `sid, pcrf, ctg, cno`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Tag {
-    /// Source id (`ksidInvalid` = -1, `ksidUseCrf` = 0, otherwise a content source).
-    pub sid: i32,
-    /// The in-memory `PCRF` pointer at save time; meaningless on disk.
-    pub pcrf: u32,
-    pub ctg: ChunkTag,
-    pub cno: ChunkNumber,
-}
-
-impl Tag {
-    pub const SIZE: usize = 16;
-    fn read(r: &mut ByteReader<'_>) -> Result<Self> {
-        Ok(Tag {
-            sid: r.i32()?,
-            pcrf: r.u32()?,
-            ctg: ChunkTag(r.u32()?),
-            cno: ChunkNumber(r.u32()?),
-        })
-    }
-    fn write(&self, w: &mut ByteWriter) {
-        w.i32(self.sid)
-            .u32(self.pcrf)
-            .u32(self.ctg.0)
-            .u32(self.cno.0);
-    }
-}
+/// A Kauai `TAG` as stored in a record (16 bytes: `sid, pcrf, ctg, cno`); the shared
+/// [`mm_core::Tag`]. The stored `pcrf` is kept beside it (e.g. [`DefaultSound::sound_pcrf`]).
+pub use mm_core::Tag;
 
 /// `BDS`: the background's default sound (child `BDS`, chid 0), 28 bytes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +76,9 @@ pub struct DefaultSound {
     pub looping: i32,
     /// The sound (normally an `MSND` in a content source).
     pub sound: Tag,
+    /// The `pcrf` pointer stored in the sound's `TAG` at save time (meaningless; kept so
+    /// [`DefaultSound::to_bytes`] reproduces the chunk).
+    pub sound_pcrf: u32,
 }
 
 impl DefaultSound {
@@ -111,12 +89,17 @@ impl DefaultSound {
         let order = order_of(data, "BDS")?;
         let mut r = ByteReader::new(data, order);
         r.skip(2)?;
+        let osk = r.u16()?;
+        let volume = r.i32()?;
+        let looping = r.i32()?;
+        let (sound, sound_pcrf) = Tag::read_with_pcrf(&mut r)?;
         Ok(DefaultSound {
             order,
-            osk: r.u16()?,
-            volume: r.i32()?,
-            looping: r.i32()?,
-            sound: Tag::read(&mut r)?,
+            osk,
+            volume,
+            looping,
+            sound,
+            sound_pcrf,
         })
     }
 
@@ -124,7 +107,7 @@ impl DefaultSound {
         let mut w = ByteWriter::new(self.order);
         w.bytes(&self.order.bo_bytes()).u16(self.osk);
         w.i32(self.volume).i32(self.looping);
-        self.sound.write(&mut w);
+        self.sound.write(&mut w, self.sound_pcrf);
         w.into_vec()
     }
 }

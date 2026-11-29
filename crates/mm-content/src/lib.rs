@@ -32,10 +32,7 @@ pub use source::{ContentSource, MemorySource};
 pub use source::{DirSource, find_product_dirs};
 pub use thumbs::{Tfc, Thumbnail, parse_tfc};
 
-/// `ksidUseCrf`: the chunk is in the referencing file, not a product.
-pub const SID_USE_CRF: i32 = 0;
-/// `ksidInvalid`.
-pub const SID_INVALID: i32 = -1;
+pub use mm_core::{SID_INVALID, SID_USE_CRF};
 /// The sid 3D Movie Maker registers for itself (`SETUP.STF`:
 /// `...\Products,2,3D Movie Maker/3DMovie`).
 pub const SID_3DMM: i32 = 2;
@@ -98,27 +95,9 @@ impl FileKind {
     }
 }
 
-/// A cross-file chunk reference (`TAG` without the run-time `pcrf`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct Tag {
-    /// Product id; [`SID_USE_CRF`] means "the referencing file".
-    pub sid: i32,
-    /// Chunk tag.
-    pub ctg: ChunkTag,
-    /// Chunk number.
-    pub cno: ChunkNumber,
-}
-
-impl Tag {
-    /// A tag.
-    pub fn new(sid: i32, ctg: ChunkTag, cno: impl Into<ChunkNumber>) -> Self {
-        Tag {
-            sid,
-            ctg,
-            cno: cno.into(),
-        }
-    }
-}
+/// A cross-file chunk reference (`TAG` without the run-time `pcrf`); the shared
+/// [`mm_core::Tag`].
+pub use mm_core::Tag;
 
 struct FileSlot {
     name: String,
