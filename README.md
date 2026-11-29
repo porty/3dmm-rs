@@ -18,6 +18,7 @@ none of the original content is checked in here.
 - `mm-content` — the content library: lazily opened products, indexes, TAG resolution.
 - `mm-render` — deterministic CPU renderer reproducing BRender: 8-bit faithful or truecolor.
 - `mm-movie` — `.3mm` movies: decoding, frame-exact playback engine, frame renderer.
+- `mm-edit` — movie editing: the working document, saving as retail saves, semantic diffs.
 - `mm-audio` — sound: WAVE decoding, a deterministic mixer with the engine's rules,
   SoundFont MIDI (pure Rust), real-time output (`cpal`).
 - `mm-gui` — thin GUI helpers over the Rune framework for the viewer apps.
@@ -34,7 +35,7 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
 - `mmscene` (`apps/scene-render`) — render actors over a background view to PNG frames.
 - `mmmovie` (`apps/movie`) — inspect and dump movies, render them to PNG frames, video
   (ffmpeg; presets up to 4K with smooth motion, see [`docs/export.md`](docs/export.md))
-  or WAVE audio.
+  or WAVE audio, and compare two movies (`diff`).
 - `actor-viewer` — GUI viewer for actors and props, optionally in a background.
 - `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
 - `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing,

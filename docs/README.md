@@ -18,6 +18,9 @@ Engine:
 - [Movie editor design](editor-design.md) — phase 3 plan: a minimal editor (`mm-edit`) whose
   `.3mm` saves retail 3DMM opens. Covers how retail edits and saves, the `MovieDoc` model,
   commands and undo, preview, serialisation rules, tests, UI and milestones.
+- [Movie editing](edit.md) — `mm-edit` (milestone M1): the `MovieDoc` working document, saving
+  in retail's order and layout, the semantic diff (`mmmovie diff`), and how saves are checked
+  against retail's.
 
 Project:
 

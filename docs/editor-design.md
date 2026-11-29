@@ -1,6 +1,7 @@
 # Movie editor design (phase 3)
 
-Status: design. M0 (encoders and fixed point, §11) is done; nothing else is implemented yet.
+Status: design. M0 (encoders and fixed point) and M1 (`mm-edit`: `MovieDoc`, retail-order
+saving, semantic diff; see [edit.md](edit.md)) are done (§11); the rest is not implemented yet.
 
 Phase 3 is a minimal movie editor whose saved `.3mm` files open, play and keep editing in the
 retail 3D Movie Maker 1.0. The **hard rule**, the same one the 3DMMForever fork keeps
@@ -75,9 +76,16 @@ autosaves the open scene (`_FCloseCurrentScene` → `FAutoSave`) and then loads 
 `CFL::FSave` to another file (always the case, since the working file is a temporary) copies
 every chunk **in index order** into a fresh file: the heap is contiguous, there is no free map,
 and the header is `CHN2` version 5/4 with the creator `SOC `. All 23 retail-written sample
-movies have exactly this layout: heap in index order, empty free map. The one file written by
-3DMMForever (`3dmm-research/tests/fixtures/textbox-acid.3mm`) has a free map and an out-of-order
-heap. Retail reads both.
+movies have exactly this layout: heap in index order, empty free map (21 were last written by
+the Studio; `3DMOVIE.3MM` and `CITYTOUR.3MM` have the creator `CHED`, Kauai's chunk editor).
+The one file written by 3DMMForever (`3dmm-research/tests/fixtures/textbox-acid.3mm`) has a
+free map and an out-of-order heap. Retail reads both.
+
+The index itself is the CFL's live GG, written as it is (`GG::FWrite`), so its data area is
+in **creation order**, across sessions (`GG::FInsert` appends): the tail of every retail
+file's index is the chunks its last save created, in `SCEN::FWrite`/`FAutoSave` order. The
+padding of the index entries' variable parts is not cleared either (18 of the 24 samples
+have garbage there).
 
 ### What `SCEN::FWrite` writes (SCENE.CPP:4260)
 
@@ -334,8 +342,8 @@ Chunks kept unchanged keep their stored bytes and packed flag. Only `MVIE` is a 
 
 **Save modes.**
 
-- *No changes*: `ChunkyDoc::to_bytes` without changes. All retail samples are already in
-  canonical layout, so the output is byte-identical; this is a test (§8).
+- *No changes*: the file exactly as loaded. (`ChunkyDoc::to_bytes` would also give the
+  retail samples' layout, but not the garbage in the index padding.) This is a test (§8).
 - *Changes* (the default): rewrite in the **retail order** of §2. For each dirty scene, allocate
   the new `SCEN` and its subtree in `SCEN::FWrite` order while the old one still exists, adopt
   it, write the new roll call and source list, delete the old chunks, collect garbage, then
@@ -486,7 +494,7 @@ Each one is sized for one agent, testable on its own, and merged with its tests 
 | # | Milestone | Done when |
 |---|---|---|
 | M0 ✓ | `mm-movie` encoders for every movie structure, plus a fixed-point `BR_LENGTH3`/`BrsDiv` port as needed | Codec symmetry tests (§8.1) pass on all 24 samples; the fuzz target is added. **Done 2026-11-29**: `mm_movie::encode` (every decoded chunk byte-identical except `TAG.pcrf`, `AEVADD` padding, GG padding and one stale 3-D text `cno`; `RichTextRecord` for exact rich text), `mm_math::brfixed`, `tests/codec_symmetry.rs`, fuzz target `codec`; see [formats/movie.md](formats/movie.md#encoding). |
-| M1 | `mm-edit` skeleton: `MovieDoc` open/save, lazy scenes, retail-order rewrite, GC, `semantic_diff`, `mmmovie diff` | §8.2 byte-identical untouched saves; §8.3 forced-rewrite saves equal in `semantic_diff` and `Player` output. |
+| M1 ✓ | `mm-edit` skeleton: `MovieDoc` open/save, lazy scenes, retail-order rewrite, GC, `semantic_diff`, `mmmovie diff` | §8.2 byte-identical untouched saves; §8.3 forced-rewrite saves equal in `semantic_diff` and `Player` output. **Done 2026-11-30**: all 24 samples save untouched byte for byte; with every scene rewritten they decode the same and all 16 926 pictures play identically; rewriting the scene each of the 21 Studio-saved samples wrote last reproduces retail's chunk numbers, graph and index creation order exactly. Stale user-sound tags are resolved on open (`MVIE::FResolveSndTag`; 4 in `THEBOOK.3MM`). See [edit.md](edit.md). |
 | M2 | Commands + undo framework; scene ops (new movie, add/delete/reorder scene, background with default sound, camera change, transition, pause, extend/chop); THUM generation; `mmedit` script CLI | Scripted movies reopen and play; undo/redo property test; the McZee's Cut CI plays a 3-scene fixture. |
 | M3 | `actor_edit` port: insert/merge/fill helpers, `FAddOnStageCore`, action, costume, rotate, size, pull, normalize, freeze, remove, delete; roll call | Operation goldens (§8.4), first checked against the original engine in McZee's Cut; invariants hold. |
 | M4 | Path recording: `FBeginRecord`/`FRecordMove`/`FEndRecord` (replace mode), the click-point driver, `FMoveRoute` | A recorded actor walks in our Player and in the original engine with matching captures. |
