@@ -1,0 +1,3 @@
+[alias]
+# `cargo xtask dist [--target TRIPLE] [--out DIR]`: see xtask/src/main.rs.
+xtask = "run --package xtask --"
