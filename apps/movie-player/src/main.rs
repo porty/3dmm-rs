@@ -21,6 +21,7 @@
 mod session;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use mm_content::Library;
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
@@ -42,8 +43,22 @@ struct MovieEntry {
     path: PathBuf,
 }
 
+/// A movie being loaded (off the UI thread where there are threads).
+struct Loading {
+    name: String,
+    /// Which load this is (a newer one supersedes it).
+    id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: std::sync::mpsc::Receiver<Result<Session, String>>,
+    /// Without threads: the bytes, loaded on the next tick (after "Loading…" is shown).
+    #[cfg(target_arch = "wasm32")]
+    bytes: Option<Vec<u8>>,
+}
+
 struct Player {
-    lib: Option<Library>,
+    lib: Option<Arc<Library>>,
+    loading: Option<Loading>,
+    loads: u64,
     movies: Vec<MovieEntry>,
     selected_movie: Option<usize>,
     session: Option<Session>,
@@ -196,14 +211,98 @@ impl Player {
         self.generation += 1;
     }
 
-    fn open_bytes(&mut self, name: String, bytes: Vec<u8>) {
-        let Some(lib) = self.lib.as_ref() else {
-            self.status =
-                format!("{name}: no content library (set MM_CONTENT_DIR or pass --content DIR)");
+    /// Open a movie synchronously (command line).
+    fn open_bytes_now(&mut self, name: String, bytes: Vec<u8>) {
+        let Some(lib) = self.lib.clone() else {
+            self.no_library(&name);
             return;
         };
-        match Session::open(lib, name.clone(), bytes, self.settings()) {
-            Ok(s) => {
+        let r = Session::open(&lib, name.clone(), bytes, self.settings());
+        self.opened(&name, r);
+    }
+
+    fn no_library(&mut self, name: &str) {
+        self.status =
+            format!("{name}: no content library (set MM_CONTENT_DIR or pass --content DIR)");
+    }
+
+    /// Start loading a movie; the UI keeps running and shows "Loading…".
+    fn open_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        let Some(lib) = self.lib.clone() else {
+            self.no_library(&name);
+            return;
+        };
+        self.loads += 1;
+        self.playing = false;
+        self.status = format!("Loading {name}…");
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let settings = self.settings();
+            let n = name.clone();
+            let spawned = std::thread::Builder::new()
+                .name("load-movie".into())
+                .spawn(move || {
+                    let _ = tx.send(Session::open(&lib, n, bytes, settings));
+                });
+            if let Err(e) = spawned {
+                self.status = format!("{name}: {e}");
+                return;
+            }
+            self.loading = Some(Loading {
+                name,
+                id: self.loads,
+                rx,
+            });
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            drop(lib);
+            self.loading = Some(Loading {
+                name,
+                id: self.loads,
+                bytes: Some(bytes),
+            });
+        }
+    }
+
+    /// Finish a load if it is done. Returns whether something changed.
+    fn poll_loading(&mut self) -> bool {
+        let Some(l) = self.loading.as_mut() else {
+            return false;
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        let r = match l.rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(format!("{}: loading failed", l.name))
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let r = {
+            let Some(bytes) = l.bytes.take() else {
+                return false;
+            };
+            match self.lib.clone() {
+                Some(lib) => Session::open(&lib, l.name.clone(), bytes, self.settings()),
+                None => Err(format!("{}: no content library", l.name)),
+            }
+        };
+        let Some(l) = self.loading.take() else {
+            return false;
+        };
+        if l.id == self.loads {
+            self.opened(&l.name, r);
+        }
+        true
+    }
+
+    fn opened(&mut self, name: &str, r: Result<Session, String>) {
+        match r {
+            Ok(mut s) => {
+                // Settings may have changed while it loaded.
+                s.set_settings(self.settings());
                 self.status = format!(
                     "{}: {} scenes, {} pictures, {}",
                     name,
@@ -226,24 +325,25 @@ impl Player {
         }
     }
 
-    fn open_path(&mut self, path: &std::path::Path) {
+    fn open_path(&mut self, path: &std::path::Path, now: bool) {
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
         match std::fs::read(path) {
+            Ok(bytes) if now => self.open_bytes_now(name, bytes),
             Ok(bytes) => self.open_bytes(name, bytes),
             Err(e) => self.status = format!("{}: {e}", path.display()),
         }
     }
 
     fn select_movie(&mut self, i: usize) {
-        if self.selected_movie == Some(i) && self.session.is_some() {
+        if self.selected_movie == Some(i) && (self.session.is_some() || self.loading.is_some()) {
             return;
         }
         self.selected_movie = Some(i);
         if let Some(p) = self.movies.get(i).map(|m| m.path.clone()) {
-            self.open_path(&p);
+            self.open_path(&p, false);
         }
     }
 
@@ -362,6 +462,9 @@ impl Player {
     }
 
     fn info(&self) -> String {
+        if let Some(l) = &self.loading {
+            return format!("Loading {}…", l.name);
+        }
         let Some(s) = self.session.as_ref() else {
             return "No movie".into();
         };
@@ -466,7 +569,9 @@ impl App for Player {
             status = args.errors.join("; ");
         }
         let mut p = Player {
-            lib,
+            lib: lib.map(Arc::new),
+            loading: None,
+            loads: 0,
             movies: find_movies(),
             selected_movie: None,
             session: None,
@@ -491,7 +596,7 @@ impl App for Player {
         };
         if let Some(m) = &args.movie {
             p.selected_movie = p.movies.iter().position(|e| &e.path == m);
-            p.open_path(m);
+            p.open_path(m, true);
         }
         if p.session.is_some() {
             if let Some((scene, frame)) = args.seek {
@@ -509,7 +614,11 @@ impl App for Player {
 
     fn tick(&mut self, t: &mut Ticker) -> bool {
         let now = t.clock();
-        let mut changed = false;
+        let mut changed = self.poll_loading();
+        if self.loading.is_some() {
+            // Poll the load.
+            t.wake_after(std::time::Duration::from_millis(30));
+        }
         if self.playing {
             let dt = self.last_clock.map_or(0.0, |l| (now - l).clamp(0.0, 1.0));
             self.pos_ms += dt * 1000.0 * self.speed;
@@ -629,14 +738,18 @@ impl App for Player {
                 s.set_speed(v)
             })
         });
+        let main_w = cx.layout_size("main").map_or(980.0, |[w, _]| w);
+        let two_rows = main_w < 760.0;
+        let compact = main_w < 420.0;
         let mut items = vec![
             toggle_button(
                 theme,
                 "play",
-                if self.playing {
-                    "❚❚ Pause"
-                } else {
-                    "▶ Play"
+                match (self.playing, compact) {
+                    (true, false) => "❚❚ Pause",
+                    (false, false) => "▶ Play",
+                    (true, true) => "❚❚",
+                    (false, true) => "▶",
                 },
                 self.playing,
                 |s: &mut Player| s.toggle_play(),
@@ -646,7 +759,7 @@ impl App for Player {
             button(theme, "next", "▶", |s: &mut Player| s.step_frame(true)),
         ];
         items.extend(speed_buttons);
-        items.extend([
+        let mut options = vec![
             toggle_button(
                 theme,
                 "smooth",
@@ -690,8 +803,17 @@ impl App for Player {
                 FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
                 |s: &mut Player, r| s.on_opened(r),
             ),
-        ]);
-        let controls = toolbar(theme, items);
+        ];
+        // Below ~1000 px windows the buttons no longer fit one row: two rows.
+        let controls = if two_rows {
+            col()
+                .w_full()
+                .child(toolbar(theme, items))
+                .child(toolbar_row(theme, "toolbar2", options))
+        } else {
+            items.append(&mut options);
+            toolbar(theme, items)
+        };
 
         // Timeline scrubber, as wide as its row.
         let total_s = self.session.as_ref().map_or(0.0, |s| s.total_ms / 1000.0) as f32;
@@ -743,10 +865,9 @@ impl App for Player {
             .gap(16.0)
             .center_y()
             .fill(theme.panel)
-            .child(label(theme, self.info()).max_lines(1))
-            .child(spacer())
-            .child(caption(theme, self.problems()).max_lines(1))
-            .child(caption(theme, self.status.clone()).max_lines(1));
+            .child(label(theme, self.info()).truncate().grow(1.0))
+            .child(caption(theme, self.problems()).truncate())
+            .child(caption(theme, self.status.clone()).truncate_middle());
 
         let main = col()
             .w_full()
@@ -782,6 +903,22 @@ impl App for Player {
                     .child(main),
             )
     }
+}
+
+/// A second toolbar row, styled like [`toolbar`].
+fn toolbar_row(theme: &Theme, key: &str, children: Vec<El>) -> El {
+    let mut bar = row()
+        .key(key)
+        .w_full()
+        .h(44.0)
+        .px(10.0)
+        .gap(8.0)
+        .center_y()
+        .fill(theme.panel);
+    for c in children {
+        bar = bar.child(c);
+    }
+    bar
 }
 
 fn main() {
