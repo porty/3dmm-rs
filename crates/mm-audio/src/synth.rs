@@ -22,9 +22,10 @@ use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use crate::mids::{MidiEvent, MidiStream};
 use crate::timeline::{Clip, MidiSegment, Timeline};
 
-/// The synthesizer's output level relative to waves (rustysynth's master volume). Chosen
-/// so that 3DMM's songs peak like its sound effects; see `docs/audio.md`.
-pub const MIDI_GAIN: f32 = 0.5;
+/// The synthesizer's output level relative to waves (rustysynth's master volume). The
+/// Windows synthesizer's level is unknown; this matches `mmmovie`'s FluidSynth path
+/// (`-g 0.6`) within 0.1 dB on the sample movies, so both engines sound alike.
+pub const MIDI_GAIN: f32 = 0.7;
 
 struct Current {
     cue: usize,
