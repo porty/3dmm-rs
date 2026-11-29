@@ -3,9 +3,9 @@
 //! - [`CpalOut`] (feature `cpal`): the default output device through `cpal`
 //!   (WASAPI, CoreAudio, ALSA, WebAudio). Its callback runs [`Renderer::fill`], which
 //!   never blocks.
-//! - [`CaptureOut`] (not on wasm): a thread that runs the renderer at the pace of the
-//!   wall clock and keeps what it produced, for checking real-time playback without a
-//!   sound card (`movie-player --audio-capture FILE`).
+//! - [`CaptureOut`]: a virtual device pumped by the caller's clock, keeping what it
+//!   produced, for checking real-time playback without a sound card
+//!   (`movie-player --audio-capture FILE`).
 
 /// A running audio output.
 pub trait AudioOut {
@@ -140,87 +140,61 @@ mod cpal_out {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub use self::capture::CaptureOut;
 
-#[cfg(not(target_arch = "wasm32"))]
 mod capture {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
     use super::AudioOut;
-    use crate::realtime::{Controller, channel_pair};
+    use crate::realtime::{Controller, Renderer, channel_pair};
 
-    /// Renders in real time into memory instead of a device.
+    /// A virtual device driven by the caller's clock: [`pump`](Self::pump) renders up to
+    /// a time, as a device would have consumed it. With the UI's (possibly virtual)
+    /// clock this records exactly what the player would have played.
     pub struct CaptureOut {
         rate: u32,
-        stop: Arc<AtomicBool>,
-        samples: Arc<Mutex<Vec<f32>>>,
-        thread: Option<std::thread::JoinHandle<()>>,
+        renderer: Renderer,
+        frames: u64,
+        /// Rendered and not yet taken (stereo interleaved).
+        pending: Vec<f32>,
+        buf: Vec<f32>,
     }
 
     /// Frames per simulated callback.
-    const PERIOD: usize = 512;
+    pub const PERIOD: usize = 512;
 
     impl CaptureOut {
-        /// Start capturing stereo at `rate` Hz.
-        pub fn open(rate: u32) -> Result<(CaptureOut, Controller), String> {
-            let (c, mut r) = channel_pair(rate);
-            let stop = Arc::new(AtomicBool::new(false));
-            let samples = Arc::new(Mutex::new(Vec::new()));
-            let (s, st) = (samples.clone(), stop.clone());
-            let thread = std::thread::Builder::new()
-                .name("audio-capture".into())
-                .spawn(move || {
-                    let start = Instant::now();
-                    let mut buf = vec![0f32; 2 * PERIOD];
-                    let mut frames: u64 = 0;
-                    while !st.load(Ordering::Relaxed) {
-                        // Keep one period ahead of the wall clock, like a device buffer.
-                        let due = start.elapsed().as_secs_f64() * f64::from(rate);
-                        if (frames as f64) < due + PERIOD as f64 {
-                            r.fill(&mut buf, 2);
-                            if let Ok(mut v) = s.lock() {
-                                v.extend_from_slice(&buf);
-                            }
-                            frames += PERIOD as u64;
-                        } else {
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                    }
-                })
-                .map_err(|e| e.to_string())?;
-            Ok((
+        /// A stereo capture at `rate` Hz.
+        pub fn open(rate: u32) -> (CaptureOut, Controller) {
+            let (c, renderer) = channel_pair(rate);
+            (
                 CaptureOut {
                     rate,
-                    stop,
-                    samples,
-                    thread: Some(thread),
+                    renderer,
+                    frames: 0,
+                    pending: Vec::new(),
+                    buf: vec![0.0; 2 * PERIOD],
                 },
                 c,
-            ))
+            )
         }
 
-        /// Stop and return what was rendered (stereo interleaved).
-        pub fn finish(mut self) -> Vec<f32> {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(t) = self.thread.take() {
-                let _ = t.join();
+        /// Render whole periods until `seconds` of output exist.
+        pub fn pump(&mut self, seconds: f64) {
+            let due = (seconds.max(0.0) * f64::from(self.rate)) as u64;
+            while self.frames + PERIOD as u64 <= due {
+                self.renderer.fill(&mut self.buf, 2);
+                self.pending.extend_from_slice(&self.buf);
+                self.frames += PERIOD as u64;
             }
-            self.samples
-                .lock()
-                .map(|mut v| std::mem::take(&mut *v))
-                .unwrap_or_default()
         }
-    }
 
-    impl Drop for CaptureOut {
-        fn drop(&mut self) {
-            self.stop.store(true, Ordering::Relaxed);
-            if let Some(t) = self.thread.take() {
-                let _ = t.join();
-            }
+        /// Frames rendered so far.
+        pub fn frames(&self) -> u64 {
+            self.frames
+        }
+
+        /// Take what was rendered since the last call.
+        pub fn take(&mut self) -> Vec<f32> {
+            std::mem::take(&mut self.pending)
         }
     }
 
