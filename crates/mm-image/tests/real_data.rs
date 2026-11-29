@@ -49,7 +49,7 @@ fn all_image_chunks_decode_and_roundtrip() {
             *counts.entry(c.id.tag.to_string()).or_default() += 1;
             match &dec {
                 ImageChunk::Mbmp(m) => {
-                    masks += m.mask as usize;
+                    masks += m.is_mask() as usize;
                     let img = m.to_image();
                     let (rx, ry) = m.reference_point();
                     let re = Mbmp::from_image(
@@ -57,9 +57,9 @@ fn all_image_chunks_decode_and_roundtrip() {
                         EncodeOptions {
                             ref_x: rx,
                             ref_y: ry,
-                            mask: m.mask,
-                            fill: m.fill,
-                            order: m.order,
+                            mask: m.is_mask(),
+                            fill: m.fill(),
+                            order: m.order(),
                         },
                     )
                     .unwrap();
@@ -67,7 +67,7 @@ fn all_image_chunks_decode_and_roundtrip() {
                     if re.to_bytes() == data[..] {
                         reencoded_same += 1;
                     } else if std::env::var_os("MM_VERBOSE").is_some() {
-                        eprintln!("re-encode differs: {what} rect {:?}", m.rect);
+                        eprintln!("re-encode differs: {what} rect {:?}", m.rect());
                     }
                     let h = img.histogram();
                     let e = index_use.entry(format!("MBMP {fname}")).or_insert([0; 256]);

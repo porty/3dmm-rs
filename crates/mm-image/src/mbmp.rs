@@ -74,19 +74,18 @@ pub struct EncodeOptions {
 
 /// A parsed masked bitmap. The RLE rows are kept as stored, so [`Mbmp::to_bytes`]
 /// reproduces the chunk exactly; [`Mbmp::to_image`] decodes the pixels.
+///
+/// The fields are private: [`Mbmp::parse`] validates the rows against the rectangle and
+/// the mask flag, and the decoders index the rows on that basis. Use the accessors, or
+/// [`Mbmp::from_image`] to build a different bitmap.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mbmp {
-    /// Byte order of the header and the row-length table.
-    pub order: ByteOrder,
-    /// Writer's osk.
-    pub osk: u16,
-    /// `fMask`: opaque pixels are not stored and draw as [`Mbmp::fill`].
-    pub mask: bool,
+    order: ByteOrder,
+    osk: u16,
+    mask: bool,
     mask_raw: u8,
-    /// `bFill`.
-    pub fill: u8,
-    /// Bounding rectangle relative to the reference point.
-    pub rect: Rect,
+    fill: u8,
+    rect: Rect,
     row_lens: Vec<u16>,
     rows: Vec<u8>,
 }
@@ -169,6 +168,41 @@ impl Mbmp {
         })
     }
 
+    /// Byte order of the header and the row-length table.
+    pub fn order(&self) -> ByteOrder {
+        self.order
+    }
+
+    /// Write the bitmap in another byte order (the rows are byte-order independent).
+    pub fn set_order(&mut self, order: ByteOrder) {
+        self.order = order;
+    }
+
+    /// Writer's osk.
+    pub fn osk(&self) -> u16 {
+        self.osk
+    }
+
+    /// `fMask`: opaque pixels are not stored and draw as [`Mbmp::fill`].
+    pub fn is_mask(&self) -> bool {
+        self.mask
+    }
+
+    /// `bFill`: the index mask pixels draw with.
+    pub fn fill(&self) -> u8 {
+        self.fill
+    }
+
+    /// Change `bFill` (only used by masks).
+    pub fn set_fill(&mut self, fill: u8) {
+        self.fill = fill;
+    }
+
+    /// Bounding rectangle relative to the reference point.
+    pub fn rect(&self) -> Rect {
+        self.rect
+    }
+
     /// Width of the bitmap (its rectangle).
     pub fn width(&self) -> u32 {
         self.rect.width()
@@ -189,7 +223,7 @@ impl Mbmp {
         HEADER_SIZE + self.row_lens.len() * 2 + self.rows.len()
     }
 
-    /// Serializes the bitmap (`MBMP::FWrite`), in [`Mbmp::order`].
+    /// Serializes the bitmap (`MBMP::FWrite`), in [`Mbmp::order`] (the stored byte order).
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = ByteWriter::with_capacity(self.order, self.byte_len());
         w.bytes(&self.order.bo_bytes()).u16(self.osk);
