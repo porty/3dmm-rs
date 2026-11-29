@@ -22,11 +22,18 @@
 //! # What is not blended
 //!
 //! A step is held (the earlier picture stays up until the later one, as 3DMM shows it)
-//! when anything other than the actors' poses changes between the two pictures: a camera
-//! change, a scene change or transition, a text box change (including credits scrolling), a
-//! pause (time, click or sound), a picture held longer or shorter than one frame period,
-//! an actor entering or leaving, or a body whose parts differ. Within a blended step:
+//! when the view changes between the two pictures (a camera change, a scene change or
+//! transition), on a pause (time, click or sound), or when the earlier picture is up for
+//! longer or shorter than one frame period. A step in which nothing moves (the pictures
+//! of one frame while its credits scroll or its text boxes change) is *still*: nothing to
+//! blend, not a hold. Text boxes are not blended: each output frame shows the text of the
+//! picture that is up at its time, so text changes and scrolling keep 3DMM's timing while
+//! the actors move. A picture that is up for no time at all (a text change at the end of
+//! a frame) is skipped: the actors blend from the frame before it to the frame after it.
+//! Within a blended step, actors are matched by `arid`:
 //!
+//! * an actor entering, leaving or changing body (no match with the same parts) is held:
+//!   it is drawn as in the earlier picture until the later one, the others still blend;
 //! * an actor whose root jumps further than its route step allows (a teleport: a new
 //!   subroute, a large `Move`) is held;
 //! * a part whose rotation turns more than [`SmoothOptions::max_turn_deg`] in the step
@@ -46,7 +53,7 @@ use mm_image::RgbaImage;
 use mm_math::{Mat34, Vec3};
 
 use crate::file::Transition;
-use crate::play::{ActorFrame, FRAME_MS, FramePart, FrameState, PartMaterial, ShotKind};
+use crate::play::{ActorFrame, FRAME_MS, FramePart, FrameState, PartMaterial};
 
 /// Tuning of [`Blender`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -76,8 +83,6 @@ impl Default for SmoothOptions {
 /// Why a step is not blended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Hold {
-    /// The next picture is not a movie frame (text change, credits scrolling).
-    NotFrame,
     /// The next picture comes in with a transition (a new scene).
     Transition,
     /// The picture has a pause.
@@ -86,26 +91,26 @@ pub enum Hold {
     Duration,
     /// Scene, background or camera change.
     Camera,
-    /// Text boxes change.
-    Text,
-    /// Actors enter, leave, or their bodies differ.
+    /// Every actor enters, leaves or changes body (none left to blend).
     Cast,
     /// Poses were not computed.
     Unposed,
+    /// Nothing moves between the two pictures (not counted as a hold: there is nothing
+    /// to blend).
+    Still,
 }
 
 impl Hold {
     /// Short description.
     pub fn name(self) -> &'static str {
         match self {
-            Hold::NotFrame => "text or scroll picture",
             Hold::Transition => "transition",
             Hold::Pause => "pause",
             Hold::Duration => "not one frame period",
             Hold::Camera => "camera or scene change",
-            Hold::Text => "text box change",
-            Hold::Cast => "actor enters or leaves",
+            Hold::Cast => "all actors enter or leave",
             Hold::Unposed => "not posed",
+            Hold::Still => "nothing moves",
         }
     }
 }
@@ -358,8 +363,12 @@ enum PartPlan {
     /// Blend the world matrix (the parent part is not drawn, so there is nothing to
     /// compose under).
     World(XfPair),
-    /// Keep the earlier picture's local matrix (composed under the blended parent).
+    /// Keep the earlier picture's local matrix (composed under the blended parent, or the
+    /// blended root for a top-level part).
     HoldLocal,
+    /// Keep the earlier picture's world matrix (the parent part is not drawn, so its
+    /// in-between transform is unknown).
+    HoldWorld,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +387,8 @@ enum ActorPlan {
 pub struct StepStats {
     pub actors_blended: u32,
     pub actors_teleported: u32,
+    /// Actors held because they enter, leave or change body.
+    pub actors_held: u32,
     pub parts_snapped: u32,
     pub parts_swapped: u32,
 }
@@ -453,12 +464,19 @@ impl Blender {
     }
 
     /// Whether `a` may be blended into `b` at all (the picture-level rules).
+    /// [`Hold::Still`] means nothing moves between them.
     pub fn check(a: &FrameState, b: &FrameState) -> Result<(), Hold> {
-        if b.kind != ShotKind::Frame {
-            return Err(Hold::NotFrame);
-        }
         if b.transition.is_some() {
             return Err(Hold::Transition);
+        }
+        if a.scene != b.scene || a.background != b.background || a.camera != b.camera {
+            return Err(Hold::Camera);
+        }
+        if !a.posed || !b.posed {
+            return Err(Hold::Unposed);
+        }
+        if same_poses(a, b) {
+            return Err(Hold::Still);
         }
         if a.pause.is_some() {
             return Err(Hold::Pause);
@@ -467,34 +485,14 @@ impl Blender {
         if tr > 0.0 || (a.hold_ms - FRAME_MS).abs() > 0.5 {
             return Err(Hold::Duration);
         }
-        if a.scene != b.scene || a.background != b.background || a.camera != b.camera {
-            return Err(Hold::Camera);
-        }
-        if a.text_boxes != b.text_boxes {
-            return Err(Hold::Text);
-        }
-        if !a.posed || !b.posed {
-            return Err(Hold::Unposed);
-        }
-        if a.actors.len() != b.actors.len() {
-            return Err(Hold::Cast);
-        }
-        for (x, y) in a.actors.iter().zip(&b.actors) {
-            if x.arid != y.arid
-                || !Arc::ptr_eq(&x.body, &y.body)
-                || x.parts.len() != y.parts.len()
-                || x.parts.iter().zip(&y.parts).any(|(p, q)| p.part != q.part)
-            {
-                return Err(Hold::Cast);
-            }
-        }
         Ok(())
     }
 
-    /// Plan the step from `a` to `b` (consecutive pictures), or say why it is held.
+    /// Plan the step from `a` to `b` (consecutive pictures, or with only pictures that
+    /// are up for no time between them), or say why it is held.
     pub fn plan(&mut self, a: Arc<FrameState>, b: Arc<FrameState>) -> Result<StepBlend, Hold> {
         if let Err(h) = Self::check(&a, &b) {
-            if h != Hold::Duration && h != Hold::Pause {
+            if !matches!(h, Hold::Duration | Hold::Pause | Hold::Still) {
                 self.moved.clear();
             }
             return Err(h);
@@ -503,9 +501,37 @@ impl Blender {
         let mut stats = StepStats::default();
         let mut actors = Vec::with_capacity(a.actors.len());
         let mut moved = HashMap::new();
-        for (x, y) in a.actors.iter().zip(&b.actors) {
+        let by_arid: HashMap<i32, &ActorFrame> = {
+            let mut m = HashMap::new();
+            let mut dup = Vec::new();
+            for y in &b.actors {
+                if m.insert(y.arid, y).is_some() {
+                    dup.push(y.arid);
+                }
+            }
+            // Two actors with one arid cannot be told apart: hold them.
+            for d in dup {
+                m.remove(&d);
+            }
+            m
+        };
+        let mut seen: HashMap<i32, u32> = HashMap::new();
+        for x in &a.actors {
+            *seen.entry(x.arid).or_default() += 1;
+        }
+        for x in a.actors.iter() {
+            let matched = by_arid.get(&x.arid).copied().filter(|y| {
+                seen.get(&x.arid) == Some(&1)
+                    && Arc::ptr_eq(&x.body, &y.body)
+                    && x.parts.len() == y.parts.len()
+                    && x.parts.iter().zip(&y.parts).all(|(p, q)| p.part == q.part)
+            });
+            let Some(y) = matched else {
+                stats.actors_held += 1;
+                actors.push(ActorPlan::Hold);
+                continue;
+            };
             let d = (y.root.translation_part() - x.root.translation_part()).length();
-            moved.insert(x.arid, d);
             let prev = self.moved.get(&x.arid).copied().unwrap_or(0.0);
             let step = x.step.max(y.step);
             let limit = (self.opts.teleport_steps * step)
@@ -513,10 +539,13 @@ impl Blender {
                 .max(self.opts.teleport_repeat * prev);
             let root = XfPair::new(&x.root, &y.root);
             if !d.is_finite() || d > limit + 1e-4 || root.turn_deg() > max_turn {
+                // A teleport is not a motion: it must not raise the next step's limit.
+                moved.insert(x.arid, prev);
                 stats.actors_teleported += 1;
                 actors.push(ActorPlan::Hold);
                 continue;
             }
+            moved.insert(x.arid, d);
             let parents = &x.body.template.parents;
             let mut slot_of: HashMap<usize, usize> = HashMap::new();
             for (i, p) in x.parts.iter().enumerate() {
@@ -540,19 +569,23 @@ impl Blender {
                         stats.parts_swapped += 1;
                     }
                     let top = parents.get(p.part).is_none_or(|&v| v < 0);
-                    let pair = if top || parent_slot[i].is_some() {
+                    let local = top || parent_slot[i].is_some();
+                    let pair = if local {
                         XfPair::new(&p.local, &q.local)
                     } else {
                         XfPair::new(&p.world, &q.world)
                     };
-                    if pair.turn_deg() > max_turn {
-                        stats.parts_snapped += 1;
-                        return PartPlan::HoldLocal;
-                    }
-                    if top || parent_slot[i].is_some() {
-                        PartPlan::Local(pair)
-                    } else {
-                        PartPlan::World(pair)
+                    match (pair.turn_deg() > max_turn, local) {
+                        (true, true) => {
+                            stats.parts_snapped += 1;
+                            PartPlan::HoldLocal
+                        }
+                        (true, false) => {
+                            stats.parts_snapped += 1;
+                            PartPlan::HoldWorld
+                        }
+                        (false, true) => PartPlan::Local(pair),
+                        (false, false) => PartPlan::World(pair),
                     }
                 })
                 .collect();
@@ -564,6 +597,9 @@ impl Blender {
             });
         }
         self.moved = moved;
+        if stats.actors_blended == 0 && stats.actors_held > 0 && stats.actors_teleported == 0 {
+            return Err(Hold::Cast);
+        }
         Ok(StepBlend {
             a,
             b,
@@ -571,6 +607,25 @@ impl Blender {
             stats,
         })
     }
+}
+
+/// Whether the actors of `a` and `b` are drawn the same (same actors, bodies, poses,
+/// models and materials).
+fn same_poses(a: &FrameState, b: &FrameState) -> bool {
+    a.actors.len() == b.actors.len()
+        && a.actors.iter().zip(&b.actors).all(|(x, y)| {
+            x.arid == y.arid
+                && Arc::ptr_eq(&x.body, &y.body)
+                && x.root == y.root
+                && x.shown == y.shown
+                && x.parts.len() == y.parts.len()
+                && x.parts.iter().zip(&y.parts).all(|(p, q)| {
+                    p.part == q.part
+                        && p.model == q.model
+                        && p.world == q.world
+                        && same_material(&p.material, &q.material)
+                })
+        })
 }
 
 impl StepBlend {
@@ -607,6 +662,7 @@ impl StepBlend {
                             }
                             PartPlan::World(pair) => (p.local, pair.at(u)),
                             PartPlan::HoldLocal => (p.local, p.local.then(&parent)),
+                            PartPlan::HoldWorld => (p.local, p.world),
                         };
                         world.push(w);
                         out.push(FramePart {
@@ -620,7 +676,7 @@ impl StepBlend {
                     for i in 0..out.len() {
                         if let Some(s) = parent_slot[i]
                             && s > i
-                            && !matches!(parts[i], PartPlan::World(_))
+                            && !matches!(parts[i], PartPlan::World(_) | PartPlan::HoldWorld)
                         {
                             out[i].world = out[i].local.then(&out[s].world);
                         }
@@ -697,12 +753,21 @@ pub struct SampleStats {
     pub blend_frames: u64,
     pub transition_frames: u64,
     pub black_frames: u64,
-    /// Steps blended, and steps held by reason.
+    /// Steps blended, steps in which nothing moves, and steps held by reason (never
+    /// [`Hold::Still`]).
     pub steps_blended: u64,
+    pub steps_still: u64,
     pub held: HashMap<Hold, u64>,
+    /// Actors held within blended steps: teleports, and entering, leaving or changing
+    /// body.
     pub actors_teleported: u64,
+    pub actors_held: u64,
     pub parts_snapped: u64,
 }
+
+/// Most pictures that are up for no time looked past for the next one (a step is held
+/// beyond that).
+const MAX_SKIP: usize = 64;
 
 /// The output frame that starts at or covers movie time `ms` (relative to the output's
 /// start) at `fps`: `round(ms · fps / 1000)`.
@@ -727,8 +792,8 @@ pub struct Sampler<I: Iterator<Item = FrameState>> {
     w0: Option<f64>,
     blender: Option<Blender>,
     prev: Option<Arc<Picture>>,
-    /// The next picture, already wrapped (lookahead).
-    next: Option<Arc<Picture>>,
+    /// The next pictures, already wrapped (lookahead).
+    ahead: std::collections::VecDeque<Arc<Picture>>,
     out: std::collections::VecDeque<OutFrames>,
     next_frame: i64,
     pub stats: SampleStats,
@@ -748,7 +813,7 @@ impl<I: Iterator<Item = FrameState>> Sampler<I> {
             w0: None,
             blender,
             prev: None,
-            next: None,
+            ahead: std::collections::VecDeque::new(),
             out: std::collections::VecDeque::new(),
             next_frame: 0,
             stats: SampleStats::default(),
@@ -756,10 +821,27 @@ impl<I: Iterator<Item = FrameState>> Sampler<I> {
     }
 
     fn take_picture(&mut self) -> Option<Arc<Picture>> {
-        if let Some(p) = self.next.take() {
+        if let Some(p) = self.ahead.pop_front() {
             return Some(p);
         }
         self.src.next().map(|f| Picture::new(Arc::new(f)))
+    }
+
+    /// The next picture that is up for some time (the pictures before it get no output
+    /// frames), reading ahead as needed.
+    fn step_target(&mut self) -> Option<Arc<FrameState>> {
+        let mut i = 0;
+        loop {
+            if i >= self.ahead.len() {
+                let f = self.src.next()?;
+                self.ahead.push_back(Picture::new(Arc::new(f)));
+            }
+            let p = &self.ahead[i];
+            if p.state.duration_ms() > 0.0 || i >= MAX_SKIP {
+                return Some(p.state.clone());
+            }
+            i += 1;
+        }
     }
 
     fn push(&mut self, k: i64, shot: Shot) {
@@ -808,26 +890,29 @@ impl<I: Iterator<Item = FrameState>> Sampler<I> {
         let k1 = frame_at(e, self.fps).max(k0);
         // The step to the next picture.
         let step = match self.blender.as_mut() {
-            Some(b) if k1 > k0 => {
-                if self.next.is_none() {
-                    self.next = self.src.next().map(|f| Picture::new(Arc::new(f)));
-                }
-                match &self.next {
-                    Some(n) => match b.plan(f.clone(), n.state.clone()) {
+            Some(_) if k1 > k0 => match self.step_target() {
+                Some(n) => {
+                    let b = self.blender.as_mut().expect("blender");
+                    match b.plan(f.clone(), n) {
                         Ok(st) => {
                             self.stats.steps_blended += 1;
                             self.stats.actors_teleported += u64::from(st.stats.actors_teleported);
+                            self.stats.actors_held += u64::from(st.stats.actors_held);
                             self.stats.parts_snapped += u64::from(st.stats.parts_snapped);
                             Some(Arc::new(st))
+                        }
+                        Err(Hold::Still) => {
+                            self.stats.steps_still += 1;
+                            None
                         }
                         Err(h) => {
                             *self.stats.held.entry(h).or_default() += 1;
                             None
                         }
-                    },
-                    None => None,
+                    }
                 }
-            }
+                None => None,
+            },
             _ => None,
         };
         for k in k0..k1 {
@@ -895,6 +980,7 @@ impl<I: Iterator<Item = FrameState>> Iterator for Sampler<I> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mm_chunky::ChunkId;
 
     fn close(a: &Mat34, b: &Mat34, eps: f32) -> bool {
         a.m.iter()
@@ -983,6 +1069,244 @@ mod tests {
         let w = XfPair::new(&wa, &wb).at(0.5);
         let elbow = pu.at(0.5).transform_point(Vec3::new(1.0, 0.0, 0.0));
         assert!((w.translation_part() - elbow).length() > 0.1);
+    }
+
+    // ---- synthetic actors -----------------------------------------------------------
+
+    /// A body whose template has the given part parents (no models).
+    fn body(parents: &[i16]) -> Arc<crate::load::Body> {
+        let bytes = mm_chunky::ChunkyWriter::new(mm_core::ChunkTag::new(b"TEST"))
+            .finish()
+            .unwrap();
+        let file = Arc::new(mm_chunky::ChunkyFile::from_bytes(bytes).unwrap());
+        let template = mm_model::ActorTemplate {
+            cno: mm_core::ChunkNumber(1),
+            name: "test".into(),
+            header: Default::default(),
+            parents: parents.to_vec(),
+            part_sets: vec![0; parents.len()],
+            set_count: 1,
+            costumes: Vec::new(),
+            costumes_rebuilt: false,
+            actions: Vec::new(),
+            models: Default::default(),
+            custom_materials: Default::default(),
+        };
+        Arc::new(crate::load::Body::new(
+            mm_core::Tag::default(),
+            file,
+            crate::load::Source::Movie,
+            template,
+            None,
+        ))
+    }
+
+    /// An actor with parts `(part, local)` composed under `root` by `body`'s parents
+    /// (parts whose parent is not listed get `world = local · root`).
+    fn actor(
+        arid: i32,
+        body: &Arc<crate::load::Body>,
+        root: Mat34,
+        parts: &[(usize, Mat34)],
+    ) -> ActorFrame {
+        let mut out: Vec<FramePart> = Vec::new();
+        for &(part, local) in parts {
+            let parent = usize::try_from(body.template.parents[part]).ok();
+            let pw = parent
+                .and_then(|pp| out.iter().find(|q| q.part == pp))
+                .map_or(root, |q| q.world);
+            out.push(FramePart {
+                part,
+                set: 0,
+                model: ChunkId::new(mm_core::ChunkTag::new(b"BMDL"), 1u32),
+                world: local.then(&pw),
+                local,
+                material: PartMaterial::None,
+            });
+        }
+        ActorFrame {
+            arid,
+            index: 0,
+            body: body.clone(),
+            action: 0,
+            cel: 0,
+            frozen: false,
+            root,
+            step: 1.0,
+            parts: out,
+            shown: arid as u64,
+        }
+    }
+
+    fn picture(index: u64, actors: Vec<ActorFrame>) -> FrameState {
+        FrameState {
+            index,
+            kind: crate::play::ShotKind::Frame,
+            scene: 0,
+            frame: index as i32,
+            time_ms: index as f64 * FRAME_MS,
+            transition: None,
+            hold_ms: FRAME_MS,
+            background: None,
+            camera: 0,
+            actors,
+            posed: true,
+            text_boxes: Vec::new(),
+            sounds_started: Vec::new(),
+            sounds_stopped: Vec::new(),
+            pause: None,
+            fade_out: None,
+            last: false,
+        }
+    }
+
+    fn at_x(x: f32) -> Mat34 {
+        Mat34::translation(Vec3::new(x, 0.0, 0.0))
+    }
+
+    #[test]
+    fn actors_are_matched_by_arid() {
+        // Actor 1 walks; actor 2 leaves and actor 3 enters (and the order changes): the
+        // step still blends actor 1, and holds the one that leaves.
+        let b = body(&[-1]);
+        let a = picture(
+            0,
+            vec![
+                actor(2, &b, at_x(5.0), &[(0, Mat34::IDENTITY)]),
+                actor(1, &b, at_x(0.0), &[(0, Mat34::IDENTITY)]),
+            ],
+        );
+        let c = picture(
+            1,
+            vec![
+                actor(3, &b, at_x(9.0), &[(0, Mat34::IDENTITY)]),
+                actor(1, &b, at_x(0.5), &[(0, Mat34::IDENTITY)]),
+            ],
+        );
+        let mut bl = Blender::new(SmoothOptions::default());
+        let st = bl.plan(Arc::new(a), Arc::new(c)).expect("blended");
+        assert_eq!(st.stats.actors_blended, 1);
+        assert_eq!(st.stats.actors_held, 1);
+        let mid = st.at(0.5);
+        assert_eq!(mid.actors.len(), 2);
+        assert_eq!(mid.actors[0].arid, 2);
+        assert_eq!(mid.actors[0].root, at_x(5.0));
+        assert!((mid.actors[1].root.translation_part().x - 0.25).abs() < 1e-5);
+        // Everyone leaves: held as a cast change.
+        let d = picture(2, vec![actor(4, &b, at_x(1.0), &[(0, Mat34::IDENTITY)])]);
+        let e = picture(3, vec![actor(5, &b, at_x(1.0), &[(0, Mat34::IDENTITY)])]);
+        assert_eq!(bl.plan(Arc::new(d), Arc::new(e)).err(), Some(Hold::Cast));
+    }
+
+    #[test]
+    fn still_steps_and_text_are_not_holds() {
+        let b = body(&[-1]);
+        let a = picture(0, vec![actor(1, &b, at_x(0.0), &[(0, Mat34::IDENTITY)])]);
+        // The same pose with other text boxes (a text change, scrolling): nothing moves.
+        let mut t = a.clone();
+        t.index = 1;
+        t.kind = crate::play::ShotKind::Scroll { step: 1 };
+        t.text_boxes = vec![crate::play::TextBoxFrame {
+            index: 0,
+            rect: [0, 0, 10, 10],
+            story: false,
+            scroll: 1,
+        }];
+        assert_eq!(Blender::check(&a, &t), Err(Hold::Still));
+        // A moving actor under changing text blends; the in-betweens keep A's text.
+        let mut c = picture(2, vec![actor(1, &b, at_x(0.5), &[(0, Mat34::IDENTITY)])]);
+        c.text_boxes = t.text_boxes.clone();
+        let st = Blender::new(SmoothOptions::default())
+            .plan(Arc::new(a.clone()), Arc::new(c))
+            .expect("blended");
+        assert!(st.at(0.5).text_boxes.is_empty());
+    }
+
+    #[test]
+    fn zero_length_pictures_are_skipped() {
+        // Frame 0, a text picture up for no time, frame 1: the actor blends 0 -> 1.
+        let b = body(&[-1]);
+        let a = picture(0, vec![actor(1, &b, at_x(0.0), &[(0, Mat34::IDENTITY)])]);
+        let mut t = a.clone();
+        t.index = 1;
+        t.kind = crate::play::ShotKind::Text;
+        t.time_ms = FRAME_MS;
+        t.hold_ms = 0.0;
+        let mut c = picture(2, vec![actor(1, &b, at_x(1.0), &[(0, Mat34::IDENTITY)])]);
+        c.time_ms = FRAME_MS;
+        c.last = true;
+        let pics = vec![a, t, c];
+        let s = Sampler::new(
+            pics.into_iter(),
+            24.0,
+            Some(Blender::new(SmoothOptions::default())),
+        );
+        let out: Vec<OutFrames> = s.collect();
+        let blends: Vec<f32> = out
+            .iter()
+            .filter_map(|o| match &o.shot {
+                Shot::Blend { step, u } => {
+                    Some(step.at(*u).actors[0].root.translation_part().x - *u as f32)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blends.len(), 3);
+        assert!(blends.iter().all(|d| d.abs() < 1e-5), "{blends:?}");
+        // Exact frames stay the pictures themselves.
+        assert!(matches!(&out[0].shot, Shot::Still(p) if p.state.index == 0));
+    }
+
+    #[test]
+    fn a_teleport_does_not_raise_the_next_limit() {
+        // An actor with a route step of 0.5: steady 0.1 steps, then two jumps of 100.
+        // Both jumps are teleports (the first must not raise the limit of the second to
+        // 3 x 100).
+        let b = body(&[-1]);
+        let mk = |i: u64, x: f32| {
+            let mut a = actor(1, &b, at_x(x), &[(0, Mat34::IDENTITY)]);
+            a.step = 0.5;
+            Arc::new(picture(i, vec![a]))
+        };
+        let mut bl = Blender::new(SmoothOptions::default());
+        let xs = [0.0, 0.1, 0.2, 100.2, 200.2, 200.3];
+        let mut tele = Vec::new();
+        for i in 0..xs.len() - 1 {
+            let st = bl
+                .plan(mk(i as u64, xs[i]), mk(i as u64 + 1, xs[i + 1]))
+                .expect("plan");
+            tele.push(st.stats.actors_teleported);
+        }
+        assert_eq!(tele, [0, 0, 1, 1, 0]);
+    }
+
+    #[test]
+    fn flip_under_an_undrawn_parent_holds_the_world_matrix() {
+        // Part 1's parent (part 0) has no model, so it is not posed: part 1 is blended in
+        // world space. When it flips (> 115°), it keeps A's world matrix, not its local
+        // matrix under the root (which would lose the parent's transform).
+        let b = body(&[-1, 0]);
+        let parent = Mat34::rotate_y(0.5).then(&at_x(3.0));
+        let wa = Mat34::rotate_z(0.1).then(&parent);
+        let wb = Mat34::rotate_z(3.0).then(&parent);
+        let part = |w: Mat34| FramePart {
+            part: 1,
+            set: 0,
+            model: ChunkId::new(mm_core::ChunkTag::new(b"BMDL"), 1u32),
+            world: w,
+            local: Mat34::rotate_z(0.1),
+            material: PartMaterial::None,
+        };
+        let mut x = actor(1, &b, at_x(0.0), &[]);
+        x.parts = vec![part(wa)];
+        let mut y = actor(1, &b, at_x(0.1), &[]);
+        y.parts = vec![part(wb)];
+        let st = Blender::new(SmoothOptions::default())
+            .plan(Arc::new(picture(0, vec![x])), Arc::new(picture(1, vec![y])))
+            .expect("blended");
+        assert_eq!(st.stats.parts_snapped, 1);
+        let mid = st.at(0.5);
+        assert_eq!(mid.actors[0].parts[0].world, wa);
     }
 
     #[test]

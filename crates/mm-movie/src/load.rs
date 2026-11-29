@@ -72,7 +72,7 @@ pub struct Body {
 }
 
 impl Body {
-    fn new(
+    pub(crate) fn new(
         tag: Tag,
         file: Arc<ChunkyFile>,
         source: Source,

@@ -1087,15 +1087,18 @@ pub fn video_cmd(
     );
     if smooth {
         out!(
-            "smooth motion: {} steps blended ({} in-between frames), held: {}; {} teleports, {} flips held",
+            "smooth motion: {} steps blended ({} in-between frames), {} still, held: {}; \
+             actors held: {} teleports, {} entering or leaving; {} flips held",
             stats.sample.steps_blended,
             stats.sample.blend_frames,
+            stats.sample.steps_still,
             if held.is_empty() {
                 "none".to_string()
             } else {
                 held.join(", ")
             },
             stats.sample.actors_teleported,
+            stats.sample.actors_held,
             stats.sample.parts_snapped
         );
     }
