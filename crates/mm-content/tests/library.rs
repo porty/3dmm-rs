@@ -24,19 +24,28 @@ fn memory_product() -> MemorySource {
     c.add(t(b"TMPL"), 0x1010u32, ChunkData::Raw(tm.into_vec()))
         .unwrap();
     c.set_name(t(b"TMPL"), 0x1010u32, "Rubber Duck").unwrap();
-    c.add(t(b"BKGD"), 3u32, ChunkData::Raw(vec![1, 0, 3, 3, 0, 0, 0, 0]))
-        .unwrap();
+    c.add(
+        t(b"BKGD"),
+        3u32,
+        ChunkData::Raw(vec![1, 0, 3, 3, 0, 0, 0, 0]),
+    )
+    .unwrap();
     c.set_name(t(b"BKGD"), 3u32, "Pond").unwrap();
     c.add(t(b"CAM "), 9u32, ChunkData::Raw(vec![0; 4])).unwrap();
-    c.add_child((t(b"BKGD"), 3u32), (t(b"CAM "), 9u32), 2).unwrap();
+    c.add_child((t(b"BKGD"), 3u32), (t(b"CAM "), 9u32), 2)
+        .unwrap();
     for (tag, n) in [(b"TMPL", 0x1010u32), (b"BKGD", 3)] {
         c.set_loner(t(tag), n, true).unwrap();
     }
     let content = c.finish().unwrap();
 
     let mut th = ChunkyWriter::new(t(b"CHMP"));
-    th.add(t(b"PRTH"), 0x1010u32, ChunkData::Raw(tfc(t(b"TMPL"), 0x1010)))
-        .unwrap();
+    th.add(
+        t(b"PRTH"),
+        0x1010u32,
+        ChunkData::Raw(tfc(t(b"TMPL"), 0x1010)),
+    )
+    .unwrap();
     th.add(t(b"GOKD"), 0x1000u32, ChunkData::Raw(vec![0; 52]))
         .unwrap();
     th.add(t(b"MBMP"), 0x1001u32, ChunkData::Raw(vec![0; 4]))
@@ -65,7 +74,10 @@ fn memory_library_indexes_and_resolves() {
     let mut lib = Library::new();
     lib.add_product(SID_3DMM, "3D Movie Maker", memory_product())
         .unwrap();
-    assert!(lib.add_product(SID_3DMM, "dup", MemorySource::new("x")).is_err());
+    assert!(
+        lib.add_product(SID_3DMM, "dup", MemorySource::new("x"))
+            .is_err()
+    );
     let p = lib.product(SID_3DMM).unwrap();
     let kinds: Vec<_> = p.files().map(|(_, k)| k).collect();
     assert!(kinds.contains(&FileKind::Content) && kinds.contains(&FileKind::Other));
@@ -84,15 +96,26 @@ fn memory_library_indexes_and_resolves() {
         .unwrap();
     assert_eq!(r.file_name, "TMPLS.3CN");
     assert_eq!(r.name(), Some("Rubber Duck"));
-    assert!(lib.resolve(&Tag::new(5, t(b"TMPL"), 0x1010u32)).unwrap().is_none());
-    assert!(lib.resolve(&Tag::new(SID_3DMM, t(b"TMPL"), 1u32)).unwrap().is_none());
+    assert!(
+        lib.resolve(&Tag::new(5, t(b"TMPL"), 0x1010u32))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        lib.resolve(&Tag::new(SID_3DMM, t(b"TMPL"), 1u32))
+            .unwrap()
+            .is_none()
+    );
 
     let ths = lib.thumbnails();
     assert_eq!(ths.len(), 3, "{ths:?}");
     let duck = lib.thumbnails_for(&e.tag).next().unwrap();
     assert_eq!(duck.gokd.map(|g| g.0), Some(0x1000));
     assert_eq!(duck.image.map(|i| i.number.0), Some(0x1001));
-    let cam = ths.iter().find(|t| t.id.tag == ChunkTag::new(b"CATH")).unwrap();
+    let cam = ths
+        .iter()
+        .find(|t| t.id.tag == ChunkTag::new(b"CATH"))
+        .unwrap();
     assert_eq!(
         cam.tfc,
         Tfc::Child {
@@ -154,7 +177,11 @@ fn real_content() {
     assert!(!tpl.actions.is_empty());
 
     // Every thumbnail that names content resolves (TMTH -> TMPL etc.).
-    assert!(lib.thumbnail_errors().is_empty(), "{:?}", lib.thumbnail_errors());
+    assert!(
+        lib.thumbnail_errors().is_empty(),
+        "{:?}",
+        lib.thumbnail_errors()
+    );
     let mut resolved = 0;
     let mut unresolved = Vec::new();
     for th in lib.thumbnails() {
@@ -167,7 +194,10 @@ fn real_content() {
             None => unresolved.push(format!("{} {} {:?}", th.file_name, th.id, th.tfc)),
         }
     }
-    eprintln!("thumbnails resolved: {resolved}, unresolved: {}", unresolved.len());
+    eprintln!(
+        "thumbnails resolved: {resolved}, unresolved: {}",
+        unresolved.len()
+    );
     for u in unresolved.iter().take(20) {
         eprintln!("  unresolved {u}");
     }

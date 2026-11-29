@@ -1,0 +1,111 @@
+# The content library: products, tags and thumbnails
+
+3D Movie Maker does not load content files one at a time. It treats every content file of a
+*product* as one big pool of chunks. Movies and studio browsers refer to chunks in that pool
+through tags. This document describes how the original does it and how `crates/mm-content`
+models it. References are to `Microsoft-3D-Movie-Maker`: `SRC/ENGINE/TAGMAN.CPP`,
+`INC/TAGMAN.H`, `SRC/STUDIO/BROWSER.CPP`, `INC/BROWSER.H`, `SRC/STUDIO/UTEST.CPP` and
+`SETUP/U/SETUP.STF`.
+
+## Products and sids
+
+A *source* (product) is a directory of content, identified by a numeric `sid`. Setup
+registers products under
+`HKLM\Software\Microsoft\Microsoft Kids\3D Movie Maker\Products`: each value is
+`sid = "Long Name/SHORTNAME"`. 3D Movie Maker registers `2 = "3D Movie Maker/3DMovie"`
+(`SETUP.STF` line 158). `APP::_FReadTitlesFromReg` loads these entries, and
+`TAGM::FMergeGstSource` merges them (movies also carry their own list, `MOVIE.CPP`). The
+product directory is found under the `Microsoft Kids` (or `MSKIDS`) directory by either
+name (`TAGM::_FBuildFniHD`, `APP::_FFindMsKidsDir`). A CD uses the short name.
+
+The installed layout is therefore:
+
+```
+Microsoft Kids/                 (or MSKIDS)
+  3D Movie Maker/  or 3DMOVIE/  sid 2: *.3CN content, *.3TH thumbnails, *.CHK app files
+  <other product>/              add-ons with their own sid
+```
+
+`TAGM::_PcrmSourceNew` opens *every* `*.3cn` file (`kftgContent`) in the product directory
+into one `CRM` (chunky resource manager). `CRM::PcrfFindChunk` returns the first file, in
+enumeration order, that contains a requested `(ctg, cno)`. Chunk numbers are allocated so
+that the shipped files do not collide.
+
+| File | Holds |
+|------|-------|
+| `tmpls.3cn` | 66 `TMPL` (45 actors, 21 props) with their models, materials, actions |
+| `mtrls.3cn` | 48 generic `MTRL` (+ `TMAP`) for the material browser |
+| `bkgds.3cn` | 12 `BKGD` with cameras, palettes, lights, pictures, Z buffers |
+| `snds.3cn`  | 714 `MSND` (+ `WAVE`/`MIDS`) |
+| `tdfs.3cn`  | 5 `TDF ` 3-D fonts |
+| `*.3th`     | browser thumbnails (below) |
+| `3dmovie.ms`| the sample movie; its 63 `TMPL`s are 3-D text (`TDT `) |
+
+## Tags (`TAG`, `INC/TAGMAN.H`)
+
+```
+struct TAG { long sid; PCRF pcrf; CTG ctg; CNO cno; }   // 16 bytes on file
+```
+
+`sid = ksidUseCrf (0)` means the chunk lives in `pcrf`, the file that holds the reference.
+That is how a movie embeds its own 3-D text and imported sounds. `ksidInvalid (-1)` marks an
+empty tag. On disk the `pcrf` field is meaningless. `TAGM::PbacoFetch` resolves a tag by
+searching the source's CRM for `(ctg, cno)`. `TAGM::FBuildChildTag` resolves child
+`(chid, ctg)` of a tag's chunk within the same source.
+
+## Thumbnail files (`*.3th`, `kftgThumbDesc`)
+
+The studio browsers (`BCL::_FBuildThd`) enumerate `*.3th` files in the product directory
+(`FNET`), then in every sibling product directory. Each browsable item is a loner chunk whose
+tag ends in `TH`. Its data is a `TFC` (12 bytes, `kbomTfc = 0x5f000000`):
+
+```
+struct TFC { short bo; short osk; union {
+    struct { CTG ctg; CNO cno; };            // the content shown
+    struct { ulong grfontMask, grfont; };    // text style toggles (TYTH)
+    struct { CTG ctg; CHID chid; };          // child of the parent item's content
+}; };
+```
+
+`BCL::_FAddGokdToThd` reads the TFC and turns it into a tag (sid of the directory, ctg,
+cno). The item's `GOKD` child with chid 0 is the browser frame, and the `GOKD`'s `MBMP`
+child (chid 0x10000) is the picture. If an item has no `GOKD`, the browser falls back to
+the named parent chunk.
+
+| File | Item tag | TFC refers to |
+|------|----------|---------------|
+| `actor.3th` | `TMTH` | `TMPL` (actors) |
+| `prop.3th` | `PRTH` | `TMPL` (props) |
+| `mtrl.3th` | `MTTH` | `MTRL` in `mtrls.3cn` |
+| `bkgds.3th` | `BKTH` | `BKGD` |
+| `bkgds.3th` | `CATH` (child of `BKTH`) | `{'CAM ', chid}`: a camera under the background |
+| `sound.3th` | `SFTH`, `SMTH`, `SVTH` | `MSND` (sound effects, music, speech). The items are named. |
+| `tbox.3th`, `actresl.3th` | `TBTH`, `TCTH`, `TZTH`, `TSTH` | `ctg = '....'` and a value (text box options) |
+| `tbox.3th` | `TYTH` | `{grfontMask, grfont}` |
+| `actresl.3th` | `TFTH` | `TDF ` fonts |
+
+The thumbnail CNO usually equals the content CNO (`TMTH 0x2010` → `TMPL 0x2010`), but only
+the TFC is authoritative.
+
+## `mm-content`
+
+* `ContentSource` is a trait (`describe`, `list`, `read`) with two implementations:
+  `MemorySource` (any target, including wasm) and `DirSource` (not on wasm).
+  `find_product_dirs` accepts a product directory, a directory containing `3D Movie
+  Maker`/`3DMOVIE`, or a `Microsoft Kids`/`MSKIDS` tree. `Library::open_dir` gives the 3DMM
+  product sid 2 and any further products 3, 4, …
+* Files are listed once and opened lazily on first use (`OnceLock`). Lookups by file name
+  are case-insensitive, so the uppercase CD layout (`TMPLS.3CN`) works. Content files are
+  searched in case-insensitive name order.
+* `Library::resolve(&Tag)` follows `TAGM` semantics. `child_tag` corresponds to
+  `FBuildChildTag`.
+* `Library::entries()` indexes, across all products: templates (actor, prop or 3-D text,
+  from `grftmpl` and a `TDT ` child), `BKGD`, `MSND`, root `MTRL`s and `TDF `s. Each entry
+  has its name, tag and file. `find_template` and `find_by_name` match names
+  case-insensitively, and `find_template` also accepts a chunk number.
+* `Library::thumbnails()` indexes every `*TH` item with its decoded `TFC`, `GOKD` and
+  picture. `resolve_thumbnail` follows content and child references.
+
+The real-data test (`crates/mm-content/tests/library.rs`) indexes 45 actors, 21 props,
+12 backgrounds, 714 sounds, 48 materials and 5 fonts. It finds 1,085 thumbnail items, and
+all 1,033 that reference content resolve.
