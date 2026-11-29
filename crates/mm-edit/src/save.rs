@@ -243,11 +243,25 @@ impl MovieDoc {
                 _ => None,
             })
             .collect();
+        // Chunks of the loaded file that open scenes still use (a copied scene's kept
+        // thumbnail, embedded templates, unknown children) must outlive the deletion of
+        // the scene they came from: hold them as loners until every scene is written.
+        let pins = self.pin_used_chunks(&mut w)?;
+        self.relink_scenes(&mut w)?;
         if dirty.is_empty() {
             self.autosave(&mut w, None, true)?;
         }
         for (n, (i, s)) in dirty.iter().enumerate() {
             self.autosave(&mut w, Some((*i, s)), n + 1 == dirty.len())?;
+        }
+        for (id, loner) in pins {
+            // adopting clears the loner flag; otherwise give the chunk its own back
+            if w.doc.get(id).is_some_and(|c| c.loner) {
+                w.doc.set_loner(id, loner)?;
+                if !loner && w.doc.parent_count(id) == 0 {
+                    w.doc.delete(id)?;
+                }
+            }
         }
         self.collect_garbage(&mut w)?;
         if opts.purge_unused_sounds {
@@ -268,6 +282,89 @@ impl MovieDoc {
         let bytes = self.to_bytes(opts)?;
         *self = MovieDoc::open(bytes.clone())?;
         Ok(bytes)
+    }
+
+    /// Give the loaded `SCEN`s the chids of their scenes' new positions after scenes were
+    /// inserted, removed or moved (`MVIE::_MoveChids`, `ChangeChid` in `FSetCmvi`), and
+    /// delete removed scenes (`FRemScenCore`'s `DeleteChild`), as retail does at the time
+    /// of the edit, before any scene is written.
+    fn relink_scenes(&self, w: &mut Session) -> Result<()> {
+        let want: Vec<Option<ChunkId>> = self
+            .scenes
+            .iter()
+            .map(|s| match s {
+                SceneSlot::Stored(id) => Some(*id),
+                SceneSlot::Open(d) => d.origin,
+            })
+            .collect();
+        let unchanged = want.len() == self.loaded_scenes.len()
+            && want
+                .iter()
+                .zip(&self.loaded_scenes)
+                .all(|(a, b)| *a == Some(*b));
+        if unchanged {
+            return Ok(());
+        }
+        let mvie = self.mvie;
+        for (chid, id) in self.loaded_scenes.iter().enumerate() {
+            w.doc.remove_kid(mvie, *id, chid as u32);
+        }
+        for (chid, id) in want.iter().enumerate() {
+            if let Some(id) = id {
+                w.doc.adopt_child(mvie, *id, chid as u32)?;
+            }
+        }
+        for id in &self.loaded_scenes {
+            if !want.contains(&Some(*id)) && w.doc.contains(*id) && w.doc.parent_count(*id) == 0 {
+                w.doc.delete(*id)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Make the chunks open scenes use from outside their own `SCEN` loners for the time
+    /// of the save; returns them with their own loner flags. (A scene's own chunks are
+    /// taken over by its new `SCEN` before the old one is deleted, as in retail, so they
+    /// need no protection, and their numbers are freed as retail frees them.)
+    fn pin_used_chunks(&self, w: &mut Session) -> Result<Vec<(ChunkId, bool)>> {
+        let mut out: Vec<(ChunkId, bool)> = Vec::new();
+        for (origin, id) in self.open_scene_chunks() {
+            if out.iter().any(|(p, _)| *p == id)
+                || origin.is_some_and(|o| w.doc.is_descendant(id, o))
+            {
+                continue;
+            }
+            if let Some(c) = w.doc.get(id) {
+                out.push((id, c.loner));
+                w.doc.set_loner(id, true)?;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Chunks of the loaded file that open scenes keep using when written (kept
+    /// thumbnails, embedded templates and unknown children), with the `SCEN` each scene
+    /// was decoded from.
+    fn open_scene_chunks(&self) -> Vec<(Option<ChunkId>, ChunkId)> {
+        let mut out = Vec::new();
+        for s in &self.scenes {
+            let SceneSlot::Open(d) = s else { continue };
+            let mut ids = Vec::new();
+            if let Thumb::Kept(id) = d.thumbnail {
+                ids.push(id);
+            }
+            ids.extend(d.extra_kids.iter().map(|k| k.id));
+            for a in &d.actors {
+                ids.extend(a.template_chunk);
+                ids.extend(a.extra_kids.iter().map(|k| k.id));
+            }
+            for t in &d.tboxes {
+                ids.extend(t.extra_kids.iter().map(|k| k.id));
+                ids.extend(t.rtxt_extra_kids.iter().map(|k| k.id));
+            }
+            out.extend(ids.into_iter().map(|id| (d.origin, id)));
+        }
+        out
     }
 
     /// One `MVIE::FAutoSave`, with the scene `scene` open.

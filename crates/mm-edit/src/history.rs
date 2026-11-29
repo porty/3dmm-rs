@@ -1,0 +1,616 @@
+//! Commands and multi-level undo (`docs/editor-design.md` §5).
+//!
+//! Undo follows retail's design: a command keeps **snapshots of the units it changes**
+//! and undoing swaps them back in, as `AUND` swaps a copy of the whole actor and `SUNC`
+//! a saved scene (`SRC/ENGINE/ACTREDIT.CPP`, `SCENE.CPP`). The units are one scene
+//! ([`SceneSlot`]: a stored scene stays a cheap chunk reference), the scene list
+//! (insert, remove and move record only the position and the slot, like `MUNS`), and
+//! the movie-level parts (title, roll call, sources). Applying the snapshots of an
+//! entry returns the snapshots that redo it, so undo and redo are exact: the document
+//! saves to the same bytes as before the command and after it.
+//!
+//! Retail keeps one level (`SetCundbMax(1)`, `MOVIE.CPP`) and clears it on Save. The
+//! [`Editor`] keeps [`Editor::DEFAULT_LIMIT`] levels within a byte budget, and saving
+//! (which doesn't change the document) keeps them.
+
+use mm_core::{Error, Result};
+use mm_movie::file::{RollCallEntry, Transition, Wait};
+
+use crate::doc::{MovieDoc, SceneDoc, SceneSlot};
+use crate::ops::BackgroundInfo;
+
+/// Where the user is: the scene and frame an edit happened at (`MUNB::_iscen`,
+/// `_nfrm`). Undo goes back there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Cursor {
+    /// The current scene, if the movie has any.
+    pub scene: Option<usize>,
+    pub frame: i32,
+}
+
+/// What a command changed, for views to refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effect {
+    /// Nothing.
+    None,
+    /// One scene's contents.
+    Scene(usize),
+    /// The scene list.
+    SceneList,
+    /// Movie-level parts (title).
+    Movie,
+}
+
+/// The movie-level parts a command may change.
+#[derive(Debug, Clone, PartialEq)]
+struct MovieState {
+    title: String,
+    roll_call: Vec<RollCallEntry>,
+    sources: Vec<(i32, String)>,
+    arid_lim: i32,
+    dirty: bool,
+}
+
+/// One reversible change. [`Change::apply`] performs it and returns its inverse.
+#[derive(Debug, Clone)]
+enum Change {
+    /// Swap scene `i`'s slot with this one.
+    Slot(usize, Box<SceneSlot>),
+    /// Insert this slot at `i`.
+    Insert(usize, Box<SceneSlot>),
+    /// Remove the slot at `i`.
+    Remove(usize),
+    /// Move the slot at `from` to `to`.
+    Move(usize, usize),
+    /// Swap the movie-level parts.
+    Movie(Box<MovieState>),
+}
+
+impl MovieDoc {
+    fn movie_state(&self) -> MovieState {
+        MovieState {
+            title: self.title.clone(),
+            roll_call: self.roll_call.clone(),
+            sources: self.sources.clone(),
+            arid_lim: self.arid_lim,
+            dirty: self.dirty,
+        }
+    }
+
+    fn swap_movie_state(&mut self, s: &mut MovieState) {
+        std::mem::swap(&mut self.title, &mut s.title);
+        std::mem::swap(&mut self.roll_call, &mut s.roll_call);
+        std::mem::swap(&mut self.sources, &mut s.sources);
+        std::mem::swap(&mut self.arid_lim, &mut s.arid_lim);
+        std::mem::swap(&mut self.dirty, &mut s.dirty);
+    }
+}
+
+impl Change {
+    fn apply(self, doc: &mut MovieDoc) -> Change {
+        match self {
+            Change::Slot(i, mut s) => {
+                std::mem::swap(&mut doc.scenes[i], &mut *s);
+                Change::Slot(i, s)
+            }
+            Change::Insert(i, s) => {
+                doc.scenes.insert(i, *s);
+                Change::Remove(i)
+            }
+            Change::Remove(i) => Change::Insert(i, Box::new(doc.scenes.remove(i))),
+            Change::Move(from, to) => {
+                let s = doc.scenes.remove(from);
+                doc.scenes.insert(to, s);
+                Change::Move(to, from)
+            }
+            Change::Movie(mut m) => {
+                doc.swap_movie_state(&mut m);
+                Change::Movie(m)
+            }
+        }
+    }
+
+    /// Rough memory use, for the history's byte budget.
+    fn bytes(&self) -> usize {
+        let scene = |s: &SceneSlot| match s {
+            SceneSlot::Stored(_) => 16,
+            SceneSlot::Open(d) => scene_bytes(d),
+        };
+        match self {
+            Change::Slot(_, s) | Change::Insert(_, s) => 32 + scene(s),
+            Change::Remove(_) | Change::Move(..) => 32,
+            Change::Movie(m) => {
+                64 + m.title.len()
+                    + m.roll_call.iter().map(|e| 64 + e.name.len()).sum::<usize>()
+                    + m.sources.iter().map(|s| 16 + s.1.len()).sum::<usize>()
+            }
+        }
+    }
+}
+
+fn scene_bytes(d: &SceneDoc) -> usize {
+    let actors: usize = d
+        .actors
+        .iter()
+        .map(|a| 256 + a.actor.events.len() * 96 + a.actor.route.len() * 24)
+        .sum();
+    let tboxes: usize = d
+        .tboxes
+        .iter()
+        .map(|t| 256 + t.text_box.text.text.len() * 4)
+        .sum();
+    let thumb = match &d.thumbnail {
+        crate::Thumb::Fresh(b) => b.len(),
+        _ => 0,
+    };
+    256 + d.start.len() * 48 + d.frame.len() * 96 + actors + tboxes + thumb
+}
+
+/// A command in progress: the document, the cursor, and the snapshots taken so far.
+/// Commands change the document through it so that what they touch is recorded first.
+pub struct Edit<'a> {
+    doc: &'a mut MovieDoc,
+    /// The cursor; commands move it to where their result is.
+    pub cursor: &'a mut Cursor,
+    /// Inverse changes, in the order they were recorded.
+    undo: Vec<Change>,
+    /// Scenes snapshotted since the last change to the scene list.
+    saved_scenes: Vec<usize>,
+    movie_saved: bool,
+}
+
+impl<'a> Edit<'a> {
+    /// The document, read-only.
+    pub fn doc(&self) -> &MovieDoc {
+        self.doc
+    }
+
+    /// Scene `i`'s slot is about to change: snapshot it (once until the scene list
+    /// changes), and give access to the document.
+    pub fn touch_scene(&mut self, i: usize) -> Result<&mut MovieDoc> {
+        let slot = self
+            .doc
+            .scenes
+            .get(i)
+            .ok_or_else(|| Error::not_found(format!("scene {i}")))?;
+        if !self.saved_scenes.contains(&i) {
+            self.undo.push(Change::Slot(i, Box::new(slot.clone())));
+            self.saved_scenes.push(i);
+        }
+        Ok(self.doc)
+    }
+
+    /// The movie-level parts (title, roll call, sources) are about to change.
+    pub fn touch_movie(&mut self) -> &mut MovieDoc {
+        if !self.movie_saved {
+            self.undo
+                .push(Change::Movie(Box::new(self.doc.movie_state())));
+            self.movie_saved = true;
+        }
+        self.doc
+    }
+
+    /// Insert a scene at `at` (`MVIE::FInsScenCore`; `MUNS` records it).
+    pub fn insert_scene(&mut self, at: usize, scene: SceneDoc) -> Result<()> {
+        self.touch_movie();
+        self.doc.insert_scene(at, scene)?;
+        self.undo.push(Change::Remove(at));
+        self.saved_scenes.clear();
+        Ok(())
+    }
+
+    /// Remove scene `at` (`MVIE::FRemScenCore`).
+    pub fn remove_scene(&mut self, at: usize) -> Result<()> {
+        self.touch_movie();
+        let slot = self.doc.remove_scene(at)?;
+        self.undo.push(Change::Insert(at, Box::new(slot)));
+        self.saved_scenes.clear();
+        Ok(())
+    }
+
+    /// Move scene `from` to `to`.
+    pub fn move_scene(&mut self, from: usize, to: usize) -> Result<()> {
+        self.touch_movie();
+        self.doc.move_scene(from, to)?;
+        self.undo.push(Change::Move(to, from));
+        self.saved_scenes.clear();
+        Ok(())
+    }
+}
+
+/// An editing command (`docs/editor-design.md` §5).
+pub trait Command {
+    /// For the Undo/Redo menu items.
+    fn label(&self) -> String;
+    /// Change the document through `ed`, which records what is touched.
+    fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect>;
+}
+
+/// One undoable step.
+#[derive(Debug, Clone)]
+struct Entry {
+    label: String,
+    /// Changes that, applied in order, revert (or redo) the step.
+    changes: Vec<Change>,
+    /// Where the edit happened (undo goes back there) and where it left the user.
+    before: Cursor,
+    after: Cursor,
+    bytes: usize,
+}
+
+impl Entry {
+    /// Apply the changes; the entry then holds their inverses (in the order that reverts
+    /// them).
+    fn flip(&mut self, doc: &mut MovieDoc) {
+        let changes = std::mem::take(&mut self.changes);
+        let mut inv: Vec<Change> = changes.into_iter().map(|c| c.apply(doc)).collect();
+        inv.reverse();
+        self.changes = inv;
+    }
+}
+
+/// A document with a cursor and an undo history.
+#[derive(Debug, Clone)]
+pub struct Editor {
+    doc: MovieDoc,
+    cursor: Cursor,
+    undo: Vec<Entry>,
+    redo: Vec<Entry>,
+    limit: usize,
+    byte_limit: usize,
+    /// The history depth at the last save, if that state is still reachable.
+    saved_at: Option<usize>,
+}
+
+impl Editor {
+    /// History length kept by default.
+    pub const DEFAULT_LIMIT: usize = 100;
+    /// Memory the history may use by default.
+    pub const DEFAULT_BYTE_LIMIT: usize = 64 << 20;
+
+    pub fn new(doc: MovieDoc) -> Editor {
+        let cursor = Cursor {
+            scene: (doc.scene_count() > 0).then_some(0),
+            frame: doc.scene_info(0).map(|i| i.first_frame).unwrap_or(1),
+        };
+        Editor {
+            doc,
+            cursor,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            limit: Self::DEFAULT_LIMIT,
+            byte_limit: Self::DEFAULT_BYTE_LIMIT,
+            saved_at: Some(0),
+        }
+    }
+
+    /// Set the history limits (entries, bytes); at least one entry is kept.
+    pub fn set_limits(&mut self, entries: usize, bytes: usize) {
+        self.limit = entries.max(1);
+        self.byte_limit = bytes;
+        self.trim();
+    }
+
+    pub fn doc(&self) -> &MovieDoc {
+        &self.doc
+    }
+
+    /// The document, for changes outside the history (which is cleared).
+    pub fn doc_mut(&mut self) -> &mut MovieDoc {
+        self.undo.clear();
+        self.redo.clear();
+        self.saved_at = None;
+        &mut self.doc
+    }
+
+    pub fn into_doc(self) -> MovieDoc {
+        self.doc
+    }
+
+    pub fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    /// Go to a scene and frame (not an edit).
+    pub fn set_cursor(&mut self, c: Cursor) {
+        self.cursor = c;
+    }
+
+    /// Run a command; on failure the document is left as it was.
+    pub fn run(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
+        let before = self.cursor;
+        let mut ed = Edit {
+            doc: &mut self.doc,
+            cursor: &mut self.cursor,
+            undo: Vec::new(),
+            saved_scenes: Vec::new(),
+            movie_saved: false,
+        };
+        let res = cmd.apply(&mut ed);
+        let undo = std::mem::take(&mut ed.undo);
+        let mut entry = Entry {
+            label: cmd.label(),
+            bytes: undo.iter().map(Change::bytes).sum(),
+            changes: undo.into_iter().rev().collect(),
+            before,
+            after: self.cursor,
+        };
+        match res {
+            Ok(effect) => {
+                if !entry.changes.is_empty() {
+                    if self.saved_at.is_some_and(|d| d > self.undo.len()) {
+                        self.saved_at = None; // the saved state was in the redo list
+                    }
+                    self.redo.clear();
+                    self.undo.push(entry);
+                    self.trim();
+                }
+                Ok(effect)
+            }
+            Err(e) => {
+                entry.flip(&mut self.doc);
+                self.cursor = before;
+                Err(e)
+            }
+        }
+    }
+
+    fn trim(&mut self) {
+        let mut bytes: usize = self.undo.iter().map(|e| e.bytes).sum();
+        while self.undo.len() > self.limit || (self.undo.len() > 1 && bytes > self.byte_limit) {
+            let e = self.undo.remove(0);
+            bytes -= e.bytes;
+            self.saved_at = match self.saved_at {
+                Some(0) | None => None,
+                Some(d) => Some(d - 1),
+            };
+        }
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    /// The label of the step [`Editor::undo`] would revert.
+    pub fn undo_label(&self) -> Option<&str> {
+        self.undo.last().map(|e| e.label.as_str())
+    }
+
+    /// The label of the step [`Editor::redo`] would repeat.
+    pub fn redo_label(&self) -> Option<&str> {
+        self.redo.last().map(|e| e.label.as_str())
+    }
+
+    /// Revert the last step and go back to where it happened. Returns false if there is
+    /// nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        let Some(mut e) = self.undo.pop() else {
+            return false;
+        };
+        e.flip(&mut self.doc);
+        self.cursor = e.before;
+        self.redo.push(e);
+        true
+    }
+
+    /// Repeat the last undone step.
+    pub fn redo(&mut self) -> bool {
+        let Some(mut e) = self.redo.pop() else {
+            return false;
+        };
+        e.flip(&mut self.doc);
+        self.cursor = e.after;
+        self.undo.push(e);
+        true
+    }
+
+    /// Whether the document changed since it was opened or last [marked
+    /// saved](Editor::mark_saved).
+    pub fn is_modified(&self) -> bool {
+        self.saved_at != Some(self.undo.len())
+    }
+
+    /// The document was saved in its current state (the history is kept).
+    pub fn mark_saved(&mut self) {
+        self.saved_at = Some(self.undo.len());
+    }
+}
+
+/// The scene operations of milestone M2 as commands.
+#[derive(Debug, Clone)]
+pub enum SceneCommand {
+    /// `MVIE::FAddScen`: a new scene from a background at position `at`, then (as the
+    /// splot machine does) a camera change to `camera` at its first frame.
+    Add {
+        at: usize,
+        background: BackgroundInfo,
+        camera: i32,
+    },
+    /// `MVIE::FRemScen`.
+    Remove { scene: usize },
+    /// Copy a scene to position `at`.
+    Duplicate { scene: usize, at: usize },
+    /// The scene sorter: move a scene.
+    Move { from: usize, to: usize },
+    /// `SCEN::FSetBkgd` at `frame`.
+    SetBackground {
+        scene: usize,
+        background: BackgroundInfo,
+        frame: i32,
+    },
+    /// `SCEN::FChangeCam` at `frame` (check the camera exists with [`check_camera`]).
+    Camera {
+        scene: usize,
+        frame: i32,
+        camera: i32,
+    },
+    /// `SCEN::FSetTransition`.
+    Transition {
+        scene: usize,
+        transition: Transition,
+    },
+    /// `SCEN::FPause` at `frame` ([`Wait::None`] removes the pause).
+    Pause {
+        scene: usize,
+        frame: i32,
+        wait: Wait,
+    },
+    /// `SCEN::FGotoFrm` past an end: the scene is extended to `frame`.
+    Extend { scene: usize, frame: i32 },
+    /// `SCEN::FChop` at `frame`.
+    Chop { scene: usize, frame: i32 },
+    /// `SCEN::FChopBack` at `frame`.
+    ChopBack { scene: usize, frame: i32 },
+    /// `SCEN::FSetName`.
+    Rename { scene: usize, name: String },
+    /// The movie title (the `MVIE` name).
+    Title(String),
+}
+
+impl Command for SceneCommand {
+    fn label(&self) -> String {
+        match self {
+            SceneCommand::Add { .. } => "New Scene",
+            SceneCommand::Remove { .. } => "Delete Scene",
+            SceneCommand::Duplicate { .. } => "Duplicate Scene",
+            SceneCommand::Move { .. } => "Move Scene",
+            SceneCommand::SetBackground { .. } => "Background",
+            SceneCommand::Camera { .. } => "Camera View",
+            SceneCommand::Transition { .. } => "Transition",
+            SceneCommand::Pause { .. } => "Pause",
+            SceneCommand::Extend { .. } => "Add Frames",
+            SceneCommand::Chop { .. } => "Chop",
+            SceneCommand::ChopBack { .. } => "Chop Back",
+            SceneCommand::Rename { .. } => "Rename Scene",
+            SceneCommand::Title(_) => "Title",
+        }
+        .to_string()
+    }
+
+    fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect> {
+        let at_frame = |ed: &mut Edit<'_>, scene: usize, frame: i32| {
+            *ed.cursor = Cursor {
+                scene: Some(scene),
+                frame,
+            };
+        };
+        match self {
+            SceneCommand::Add {
+                at,
+                background,
+                camera,
+            } => {
+                check_camera(background, *camera)?;
+                ed.insert_scene(*at, SceneDoc::new())?;
+                let doc = ed.touch_scene(*at)?;
+                doc.set_background(*at, background, 1)?;
+                doc.change_camera(*at, 1, *camera)?;
+                at_frame(ed, *at, 1);
+                Ok(Effect::SceneList)
+            }
+            SceneCommand::Remove { scene } => {
+                ed.remove_scene(*scene)?;
+                let n = ed.doc().scene_count();
+                let s = (n > 0).then(|| (*scene).min(n - 1));
+                let frame = s
+                    .and_then(|s| ed.doc().scene_info(s).ok())
+                    .map_or(1, |i| i.first_frame);
+                *ed.cursor = Cursor { scene: s, frame };
+                Ok(Effect::SceneList)
+            }
+            SceneCommand::Duplicate { scene, at } => {
+                // Opening the source scene is not a change, but its slot is restored too.
+                let src = *scene;
+                ed.touch_scene(src)?.open_scene(src)?;
+                let copy = ed.doc().scene(src).cloned().expect("opened above");
+                let mut copy = copy;
+                copy.origin = None;
+                ed.insert_scene(*at, copy)?;
+                let first = ed.doc().scene(*at).map_or(1, |s| s.first_frame);
+                at_frame(ed, *at, first);
+                Ok(Effect::SceneList)
+            }
+            SceneCommand::Move { from, to } => {
+                ed.move_scene(*from, *to)?;
+                let frame = ed.cursor.frame;
+                at_frame(ed, *to, frame);
+                Ok(Effect::SceneList)
+            }
+            SceneCommand::SetBackground {
+                scene,
+                background,
+                frame,
+            } => {
+                ed.touch_movie();
+                ed.touch_scene(*scene)?
+                    .set_background(*scene, background, *frame)?;
+                at_frame(ed, *scene, *frame);
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::Camera {
+                scene,
+                frame,
+                camera,
+            } => {
+                ed.touch_scene(*scene)?
+                    .change_camera(*scene, *frame, *camera)?;
+                at_frame(ed, *scene, *frame);
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::Transition { scene, transition } => {
+                ed.touch_scene(*scene)?
+                    .set_transition(*scene, *transition)?;
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::Pause { scene, frame, wait } => {
+                ed.touch_scene(*scene)?.set_pause(*scene, *frame, *wait)?;
+                at_frame(ed, *scene, *frame);
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::Extend { scene, frame } => {
+                ed.touch_scene(*scene)?.extend_scene(*scene, *frame)?;
+                at_frame(ed, *scene, *frame);
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::Chop { scene, frame } => {
+                ed.touch_scene(*scene)?.chop(*scene, *frame)?;
+                at_frame(ed, *scene, *frame);
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::ChopBack { scene, frame } => {
+                ed.touch_scene(*scene)?.chop_back(*scene, *frame)?;
+                at_frame(ed, *scene, *frame);
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::Rename { scene, name } => {
+                ed.touch_scene(*scene)?.set_scene_name(*scene, name)?;
+                Ok(Effect::Scene(*scene))
+            }
+            SceneCommand::Title(t) => {
+                let doc = ed.touch_movie();
+                if doc.title() != t {
+                    doc.set_title(t.clone());
+                }
+                Ok(Effect::Movie)
+            }
+        }
+    }
+}
+
+/// `SCEN::FChangeCam` builds the tag of the background's `CAM` child and fails if there
+/// is none.
+pub fn check_camera(bkgd: &BackgroundInfo, camera: i32) -> Result<()> {
+    if camera < 0 || camera as usize >= bkgd.cameras {
+        return Err(Error::invalid(format!(
+            "{} has {} camera views (0..{}); no camera {camera}",
+            bkgd.name,
+            bkgd.cameras,
+            bkgd.cameras.saturating_sub(1)
+        )));
+    }
+    Ok(())
+}

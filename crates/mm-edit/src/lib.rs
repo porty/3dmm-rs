@@ -13,6 +13,10 @@
 //!   deletes the old chunks, `_FDoMtrlTmplGC` collects unused embedded materials and
 //!   templates, and `CFL::FSave` lays the file out (data in index order, no free map,
 //!   the index's data area in creation order). Scenes nobody touched keep their chunks.
+//! * [`ops`] ports retail's scene operations (`MVIE::FAddScen`, `FRemScenCore`,
+//!   `SCEN::FSetBkgdCore`, `FChangeCamCore`, `FPauseCore`, `FChopCore`, ...), and
+//!   [`history`] runs them as [`Command`]s in an [`Editor`] with multi-level undo made of
+//!   retail-style snapshots, exact down to the saved bytes.
 //! * [`diff`] compares two movies semantically: decoded structures with chunk numbers
 //!   and child ids factored out, and the bytes of every chunk the decoder does not
 //!   interpret, found by `(ctg, chid)` paths from `MVIE`.
@@ -24,6 +28,8 @@
 
 pub mod diff;
 pub mod doc;
+pub mod history;
+pub mod ops;
 mod save;
 
 pub use diff::{Difference, playback_diff, semantic_diff};
@@ -31,4 +37,6 @@ pub use doc::{
     ActorDoc, MovieDoc, Problem, SceneDoc, SceneInfo, SceneSlot, StartEvent, StartKind, TboxDoc,
     Thumb, UserSound,
 };
+pub use history::{Command, Cursor, Edit, Editor, Effect, SceneCommand, check_camera};
+pub use ops::{BackgroundInfo, DefaultSound};
 pub use save::SaveOptions;

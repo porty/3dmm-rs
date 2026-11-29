@@ -2046,6 +2046,7 @@ dependencies = [
 name = "mm-edit"
 version = "0.1.0"
 dependencies = [
+ "mm-bkgd",
  "mm-chunky",
  "mm-content",
  "mm-core",

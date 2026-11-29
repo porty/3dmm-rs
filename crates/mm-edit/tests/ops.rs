@@ -1,0 +1,568 @@
+//! Scene operations and undo (editor milestone M2) on the synthetic movie and on new
+//! movies; no sample files needed.
+
+mod common;
+
+use mm_chunky::ChunkyFile;
+use mm_core::Tag;
+use mm_edit::{
+    BackgroundInfo, DefaultSound, Editor, MovieDoc, SaveOptions, SceneCommand, SceneDoc, SceneSlot,
+    StartKind, Thumb,
+};
+use mm_movie::MovieFile;
+use mm_movie::file::{NFRM_INVALID, SceneEvent, SceneEventKind, SoundType, Transition, Wait, tags};
+use proptest::prelude::*;
+
+fn bkgd(cno: u32, name: &str, sound: bool) -> BackgroundInfo {
+    BackgroundInfo {
+        tag: Tag::new(2, tags::BKGD, cno),
+        name: name.into(),
+        cameras: 4,
+        sound: sound.then(|| DefaultSound {
+            tag: Tag::new(2, tags::MSND, 0x100 + cno),
+            volume: 0x8000,
+            looping: true,
+            sty: SoundType::Music,
+        }),
+    }
+}
+
+fn bytes(doc: &MovieDoc) -> Vec<u8> {
+    doc.to_bytes(&SaveOptions::default()).unwrap()
+}
+
+/// The saved movie decodes without warnings and reopens to the same bytes.
+fn check_saved(b: &[u8]) {
+    let f = ChunkyFile::from_bytes(b.to_vec()).unwrap();
+    let m = MovieFile::parse(&f).unwrap();
+    assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+    let mut again = MovieDoc::open(b.to_vec()).unwrap();
+    assert_eq!(again.save(&SaveOptions::default()).unwrap(), b);
+    assert!(again.validate().is_empty(), "{:?}", again.validate());
+}
+
+/// Run `cmd`; undo must give back the bytes and cursor of before, redo those of after.
+fn run_checked(ed: &mut Editor, mut cmd: SceneCommand) -> mm_core::Result<()> {
+    let (before, cur) = (bytes(ed.doc()), ed.cursor());
+    let res = ed.run(&mut cmd);
+    if res.is_err() {
+        assert_eq!(
+            bytes(ed.doc()),
+            before,
+            "a failed {cmd:?} changed the document"
+        );
+        assert_eq!(ed.cursor(), cur);
+        return res.map(|_| ());
+    }
+    assert!(
+        ed.doc().validate().is_empty(),
+        "{cmd:?}: {:?}",
+        ed.doc().validate()
+    );
+    let (after, cur_after) = (bytes(ed.doc()), ed.cursor());
+    check_saved(&after);
+    if ed.undo() {
+        assert_eq!(bytes(ed.doc()), before, "undo of {cmd:?}");
+        assert_eq!(ed.cursor(), cur);
+        assert!(ed.redo());
+        assert_eq!(bytes(ed.doc()), after, "redo of {cmd:?}");
+        assert_eq!(ed.cursor(), cur_after);
+    } else {
+        assert_eq!(
+            after, before,
+            "{cmd:?} recorded nothing but changed the document"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn new_movie_is_retail_shaped() {
+    let doc = MovieDoc::new("Hello").unwrap();
+    assert!(doc.is_dirty());
+    assert_eq!(doc.scene_count(), 0);
+    let b = bytes(&doc);
+    check_saved(&b);
+    let f = ChunkyFile::from_bytes(b).unwrap();
+    // MVIE (MFP) with the roll call (chid 0) and sources (chid 1), written by the first
+    // Save after _FMakeCrfValid's autosave.
+    let mvie = f.chunks_with_tag(tags::MVIE).next().unwrap();
+    assert_eq!(mvie.name.as_deref(), Some("Hello"));
+    assert!(mvie.flags.loner());
+    assert_eq!(f.data(mvie).unwrap().len(), 8);
+    let kids: Vec<_> = f
+        .children(mvie.id)
+        .map(|(c, chid)| (c.id.tag, chid.0))
+        .collect();
+    assert_eq!(kids, vec![(tags::GST, 0), (tags::GST, 1)]);
+    let m = MovieFile::parse(&f).unwrap();
+    assert_eq!(m.sources, vec![(2, "3D Movie Maker/3DMovie".to_string())]);
+    assert!(m.roll_call.is_empty());
+    assert_eq!(f.header().creator, mm_core::ChunkTag::new(b"SOC "));
+}
+
+#[test]
+fn add_scene_like_faddscen() {
+    let mut ed = Editor::new(MovieDoc::new("T").unwrap());
+    let b = bkgd(6, "HH-Exterior Background", true);
+    run_checked(
+        &mut ed,
+        SceneCommand::Add {
+            at: 0,
+            background: b.clone(),
+            camera: 2,
+        },
+    )
+    .unwrap();
+    let s = ed.doc().scene(0).unwrap();
+    assert_eq!(s.name, "HH-Exterior Background");
+    assert_eq!((s.first_frame, s.last_frame), (1, 1));
+    assert_eq!(s.transition, Transition::Dissolve);
+    assert_eq!(s.start.len(), 1);
+    assert_eq!(s.start[0].kind, StartKind::Background(b.tag));
+    // the default sound (FSetBkgdCore), then the camera (FChangeCam)
+    assert_eq!(s.frame.len(), 2);
+    assert!(matches!(&s.frame[0].kind, SceneEventKind::Sound(x)
+        if x.looping && x.volume == 0x8000 && x.sty == SoundType::Music && x.sounds == vec![(0, b.sound.unwrap().tag)]));
+    assert_eq!(s.frame[1].kind, SceneEventKind::Camera(2));
+    assert_eq!(ed.cursor().scene, Some(0));
+    // camera 0 stores no camera change; a camera the background lacks is refused
+    run_checked(
+        &mut ed,
+        SceneCommand::Add {
+            at: 1,
+            background: bkgd(7, "Other", false),
+            camera: 0,
+        },
+    )
+    .unwrap();
+    assert!(ed.doc().scene(1).unwrap().frame.is_empty());
+    assert!(
+        run_checked(
+            &mut ed,
+            SceneCommand::Add {
+                at: 1,
+                background: b,
+                camera: 4,
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(ed.doc().scene_count(), 2);
+}
+
+#[test]
+fn camera_changes_follow_fchangecamcore() {
+    let mut s = SceneDoc::new();
+    s.set_background(&bkgd(1, "B", false), 1);
+    s.extend_to(20);
+    let cams = |s: &SceneDoc| -> Vec<(i32, i32)> {
+        s.frame
+            .iter()
+            .filter_map(|e| match e.kind {
+                SceneEventKind::Camera(c) => Some((e.frame, c)),
+                _ => None,
+            })
+            .collect()
+    };
+    assert!(!s.change_camera(1, 0).unwrap()); // already camera 0
+    assert!(s.change_camera(5, 2).unwrap());
+    assert!(s.change_camera(10, 3).unwrap());
+    assert_eq!(cams(&s), vec![(5, 2), (10, 3)]);
+    assert!(!s.change_camera(7, 2).unwrap()); // view already in effect
+    assert!(s.change_camera(10, 1).unwrap()); // replaced in place
+    assert_eq!(cams(&s), vec![(5, 2), (10, 1)]);
+    assert!(s.change_camera(10, 2).unwrap()); // back to the previous view: removed
+    assert_eq!(cams(&s), vec![(5, 2)]);
+    assert!(s.change_camera(15, 3).unwrap());
+    // a change at 3 to view 3 makes the later change to 3 redundant... only if it is the
+    // next one: here the next change (5 → 2) differs, so both stay
+    assert!(s.change_camera(3, 3).unwrap());
+    assert_eq!(cams(&s), vec![(3, 3), (5, 2), (15, 3)]);
+    // a change at 12 to 3 removes the next one (15 → 3)
+    assert!(s.change_camera(12, 3).unwrap());
+    assert_eq!(cams(&s), vec![(3, 3), (5, 2), (12, 3)]);
+    assert_eq!(s.camera_at(11), 2);
+    assert_eq!(s.camera_at(20), 3);
+    assert!(s.change_camera(21, 0).is_err());
+}
+
+#[test]
+fn pauses_extend_and_chop() {
+    let mut s = SceneDoc::new();
+    s.set_background(&bkgd(1, "B", true), 1);
+    s.extend_to(30);
+    assert_eq!(s.last_frame, 30);
+    s.change_camera(1, 2).unwrap();
+    assert_eq!(s.set_pause(10, Wait::UntilClick).unwrap(), Wait::None);
+    assert_eq!(s.set_pause(10, Wait::UntilSound).unwrap(), Wait::UntilClick);
+    assert_eq!(s.set_pause(20, Wait::UntilClick).unwrap(), Wait::None);
+    assert_eq!(s.set_pause(20, Wait::None).unwrap(), Wait::UntilClick);
+    assert_eq!(s.set_pause(20, Wait::None).unwrap(), Wait::None); // nothing stored
+    let kinds = |s: &SceneDoc| -> Vec<(i32, String)> {
+        s.frame
+            .iter()
+            .map(|e| (e.frame, format!("{:?}", std::mem::discriminant(&e.kind))))
+            .collect()
+    };
+    assert_eq!(s.frame.len(), 3, "{:?}", kinds(&s));
+    // _MoveBackFirstFrame: the first frame's camera change moves, the sound stays
+    s.extend_to(-4);
+    assert_eq!(s.first_frame, -4);
+    assert_eq!(
+        s.frame[0],
+        SceneEvent {
+            frame: -4,
+            kind: SceneEventKind::Camera(2)
+        }
+    );
+    assert_eq!(s.frame[1].frame, 1);
+    // chop back at 5: the latest camera change moves to 5, earlier events go
+    s.chop_back(5).unwrap();
+    assert_eq!(s.first_frame, 5);
+    assert_eq!(s.frame.len(), 2);
+    assert_eq!(s.frame[0].frame, 5);
+    assert_eq!(s.frame[0].kind, SceneEventKind::Camera(2));
+    assert_eq!(s.frame[1].kind, SceneEventKind::Pause(Wait::UntilSound));
+    // chop at 8: the pause at 10 goes
+    s.chop(8).unwrap();
+    assert_eq!(s.last_frame, 8);
+    assert_eq!(s.frame.len(), 1);
+}
+
+#[test]
+fn chop_text_boxes_and_refuse_actors() {
+    let mut doc = MovieDoc::open(common::synthetic()).unwrap();
+    // scene 0: an actor living frames 1..=3, a text box from frame 1 to the end
+    let s = doc.open_scene(0).unwrap().clone();
+    assert_eq!(s.tboxes[0].text_box.first_frame, 1);
+    let mut c = s.clone();
+    assert!(c.chop_back(2).is_err(), "the actor lives before frame 2");
+    assert!(c.chop(2).is_err(), "the actor lives after frame 2");
+    assert_eq!(c, s, "failed chops change nothing");
+    c.chop(5).unwrap();
+    assert_eq!(c.last_frame, 5);
+    assert_eq!(c.tboxes[0].text_box.end_frame, NFRM_INVALID);
+    let mut c = s.clone();
+    c.actors.clear();
+    c.start.retain(|e| !matches!(e.kind, StartKind::Actor(_)));
+    c.chop_back(4).unwrap();
+    assert_eq!(c.tboxes[0].text_box.first_frame, 4);
+    // a text box that ends before the cut goes
+    let mut c2 = c.clone();
+    c2.tboxes[0].text_box.end_frame = 6;
+    c2.chop_back(7).unwrap();
+    assert!(c2.tboxes.is_empty());
+    assert!(
+        !c2.start
+            .iter()
+            .any(|e| matches!(e.kind, StartKind::TextBox(_)))
+    );
+    // one that starts after the cut goes too
+    let mut c3 = c.clone();
+    c3.tboxes[0].text_box.first_frame = 8;
+    c3.chop(7).unwrap();
+    assert!(c3.tboxes.is_empty());
+}
+
+#[test]
+fn every_scene_command_undoes_exactly() {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    let b = bkgd(9, "Nine", true);
+    let cmds = vec![
+        SceneCommand::Transition {
+            scene: 1,
+            transition: Transition::FadeToBlack,
+        },
+        SceneCommand::Camera {
+            scene: 0,
+            frame: 4,
+            camera: 3,
+        },
+        SceneCommand::Pause {
+            scene: 0,
+            frame: 6,
+            wait: Wait::UntilClick,
+        },
+        SceneCommand::Extend {
+            scene: 1,
+            frame: 25,
+        },
+        SceneCommand::Extend {
+            scene: 1,
+            frame: -3,
+        },
+        SceneCommand::Rename {
+            scene: 0,
+            name: "Renamed".into(),
+        },
+        SceneCommand::Title("New title".into()),
+        SceneCommand::Duplicate { scene: 0, at: 2 },
+        SceneCommand::Move { from: 0, to: 2 },
+        SceneCommand::Add {
+            at: 1,
+            background: b.clone(),
+            camera: 1,
+        },
+        SceneCommand::SetBackground {
+            scene: 0,
+            background: b,
+            frame: 1,
+        },
+        SceneCommand::Extend {
+            scene: 1,
+            frame: 12,
+        },
+        SceneCommand::Chop { scene: 1, frame: 5 },
+        SceneCommand::ChopBack { scene: 1, frame: 2 },
+        SceneCommand::Remove { scene: 3 },
+        SceneCommand::Remove { scene: 0 },
+    ];
+    for c in cmds {
+        run_checked(&mut ed, c).unwrap();
+    }
+    // undo everything: the file as loaded
+    while ed.undo() {}
+    assert_eq!(bytes(ed.doc()), common::synthetic());
+    assert!(!ed.is_modified());
+    while ed.redo() {}
+    assert!(ed.is_modified());
+    check_saved(&bytes(ed.doc()));
+}
+
+#[test]
+fn scene_list_and_roll_call() {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    // both scenes hold actor arid 0 ("Billy"): two references
+    let refs = |ed: &Editor| {
+        ed.doc()
+            .roll_call()
+            .iter()
+            .map(|e| e.ref_count)
+            .collect::<Vec<_>>()
+    };
+    let before = refs(&ed);
+    let arid = ed.doc().scene_arids(0).unwrap()[0];
+    let i = ed
+        .doc()
+        .roll_call()
+        .iter()
+        .position(|e| e.arid == arid)
+        .unwrap();
+    run_checked(&mut ed, SceneCommand::Duplicate { scene: 0, at: 2 }).unwrap();
+    assert_eq!(refs(&ed)[i], before[i] + 1);
+    run_checked(&mut ed, SceneCommand::Remove { scene: 0 }).unwrap();
+    run_checked(&mut ed, SceneCommand::Remove { scene: 0 }).unwrap();
+    assert_eq!(refs(&ed)[i], before[i]);
+    // the copy keeps the original's thumbnail data and is the only scene left
+    let saved = bytes(ed.doc());
+    let f = ChunkyFile::from_bytes(saved.clone()).unwrap();
+    let m = MovieFile::parse(&f).unwrap();
+    assert_eq!(m.scenes.len(), 1);
+    assert_eq!(m.scenes[0].name, "Scene 0");
+    let th = m.scenes[0].thumbnail.unwrap();
+    assert_eq!(&*f.data_of(th.tag, th.number).unwrap(), b"thumbnail 0");
+    // only the copy's chunks are left: the removed scenes were deleted
+    assert_eq!(f.chunks_with_tag(tags::SCEN).count(), 1);
+    // the roll call entry is kept while referenced
+    assert_eq!(m.roll_call.iter().filter(|e| e.arid == 0).count(), 1);
+}
+
+#[test]
+fn moving_scenes_relinks_stored_scenes() {
+    let mut doc = MovieDoc::open(common::synthetic()).unwrap();
+    doc.move_scene(1, 0).unwrap();
+    let b = bytes(&doc);
+    let f = ChunkyFile::from_bytes(b.clone()).unwrap();
+    let m = MovieFile::parse(&f).unwrap();
+    let names: Vec<_> = m.scenes.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names, ["Scene 1", "Scene 0"]);
+    // no scene was rewritten: the same SCEN chunks, swapped chids
+    let orig = ChunkyFile::from_bytes(common::synthetic()).unwrap();
+    let scen = |f: &ChunkyFile| {
+        f.chunks_with_tag(tags::SCEN)
+            .map(|c| c.id)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(scen(&f), scen(&orig));
+    check_saved(&b);
+    let back = {
+        let mut d = MovieDoc::open(b).unwrap();
+        d.move_scene(0, 1).unwrap();
+        bytes(&d)
+    };
+    // the same as saving the movie unchanged (which cleans the roll call, collects
+    // the unused material)
+    let mut same = MovieDoc::open(common::synthetic()).unwrap();
+    same.set_title("Synthetic");
+    let (x, y) = (
+        ChunkyFile::from_bytes(back).unwrap(),
+        ChunkyFile::from_bytes(bytes(&same)).unwrap(),
+    );
+    let d = mm_edit::semantic_diff(&x, &y).unwrap();
+    assert!(d.is_empty(), "{d:?}");
+}
+
+#[test]
+fn history_limits_and_failures() {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    ed.set_limits(2, usize::MAX);
+    for f in [11, 12, 13] {
+        run_checked(&mut ed, SceneCommand::Extend { scene: 0, frame: f }).unwrap();
+    }
+    assert!(ed.undo() && ed.undo());
+    assert!(!ed.undo(), "only two levels kept");
+    assert!(ed.is_modified(), "the oldest step can't be undone any more");
+    // a failing command records nothing
+    let n = bytes(ed.doc());
+    assert!(
+        ed.run(&mut SceneCommand::Camera {
+            scene: 0,
+            frame: 99,
+            camera: 1
+        })
+        .is_err()
+    );
+    assert_eq!(bytes(ed.doc()), n);
+    assert!(ed.can_redo(), "a failed command keeps the redo list");
+    assert_eq!(ed.redo_label(), Some("Add Frames"));
+}
+
+#[test]
+fn new_scene_saved_like_fwrite() {
+    let mut doc = MovieDoc::new("Saved").unwrap();
+    doc.add_scene(0, &bkgd(6, "HH-Exterior Background", true))
+        .unwrap();
+    doc.change_camera(0, 1, 2).unwrap();
+    doc.open_scene(0).unwrap().thumbnail = Thumb::Fresh(b"thumb".to_vec());
+    let b = bytes(&doc);
+    check_saved(&b);
+    let f = ChunkyFile::from_bytes(b).unwrap();
+    let mvie = f.chunks_with_tag(tags::MVIE).next().unwrap();
+    let mut kids: Vec<_> = f
+        .children(mvie.id)
+        .map(|(c, chid)| (c.id.tag, chid.0))
+        .collect();
+    kids.sort();
+    assert_eq!(kids, vec![(tags::GST, 0), (tags::GST, 1), (tags::SCEN, 0)]);
+    let scen = f.chunks_with_tag(tags::SCEN).next().unwrap();
+    assert_eq!(scen.name.as_deref(), Some("HH-Exterior Background"));
+    assert_eq!(f.data(scen).unwrap().len(), 16);
+    let mut sk: Vec<_> = f
+        .children(scen.id)
+        .map(|(c, chid)| (c.id.tag, chid.0))
+        .collect();
+    sk.sort();
+    assert_eq!(sk, vec![(tags::GGFR, 0), (tags::GGST, 1), (tags::THUM, 0)]);
+    // the first save of a new movie replaces the roll call and source list: GST 2, 3
+    let gsts: Vec<u32> = f
+        .chunks_with_tag(tags::GST)
+        .map(|c| c.id.number.0)
+        .collect();
+    assert_eq!(gsts, vec![2, 3]);
+    let m = MovieFile::parse(&f).unwrap();
+    assert_eq!(m.scenes[0].frame_events.len(), 2);
+}
+
+#[derive(Debug, Clone)]
+enum Step {
+    Cmd(u8, u8, u8, i8),
+    Undo,
+    Redo,
+}
+
+fn command(doc: &MovieDoc, k: u8, a: u8, b: u8, f: i8) -> SceneCommand {
+    let n = doc.scene_count().max(1);
+    let (sa, sb) = (a as usize % n, b as usize % n);
+    let frame = i32::from(f);
+    match k % 11 {
+        0 => SceneCommand::Add {
+            at: a as usize % (doc.scene_count() + 1),
+            background: bkgd(u32::from(b % 3), "Bg", b.is_multiple_of(2)),
+            camera: i32::from(b % 3),
+        },
+        1 => SceneCommand::Remove { scene: sa },
+        2 => SceneCommand::Duplicate {
+            scene: sa,
+            at: b as usize % (doc.scene_count() + 1),
+        },
+        3 => SceneCommand::Move { from: sa, to: sb },
+        4 => SceneCommand::Camera {
+            scene: sa,
+            frame,
+            camera: i32::from(b % 4),
+        },
+        5 => SceneCommand::Transition {
+            scene: sa,
+            transition: Transition::from_raw(i32::from(b % 6) - 1),
+        },
+        6 => SceneCommand::Pause {
+            scene: sa,
+            frame,
+            wait: [Wait::None, Wait::UntilClick, Wait::UntilSound][b as usize % 3],
+        },
+        7 => SceneCommand::Extend { scene: sa, frame },
+        8 => SceneCommand::Chop { scene: sa, frame },
+        9 => SceneCommand::ChopBack { scene: sa, frame },
+        _ => SceneCommand::SetBackground {
+            scene: sa,
+            background: bkgd(u32::from(b % 3), "Bg", true),
+            frame,
+        },
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    /// Random command sequences with undo and redo: the invariants hold after every step,
+    /// failures change nothing, and undoing everything gives back the file as loaded.
+    #[test]
+    fn random_sequences_undo_exactly(steps in prop::collection::vec(
+        prop_oneof![
+            8 => (any::<u8>(), any::<u8>(), any::<u8>(), -6i8..30).prop_map(|(k, a, b, f)| Step::Cmd(k, a, b, f)),
+            1 => Just(Step::Undo),
+            1 => Just(Step::Redo),
+        ], 1..14)) {
+        let orig = common::synthetic();
+        let mut ed = Editor::new(MovieDoc::open(orig.clone()).unwrap());
+        for s in steps {
+            match s {
+                Step::Cmd(k, a, b, f) => {
+                    if ed.doc().scene_count() == 0 && k % 11 != 0 {
+                        continue;
+                    }
+                    let c = command(ed.doc(), k, a, b, f);
+                    let _ = run_checked(&mut ed, c);
+                }
+                Step::Undo => { ed.undo(); }
+                Step::Redo => { ed.redo(); }
+            }
+            prop_assert!(ed.doc().validate().is_empty(), "{:?}", ed.doc().validate());
+        }
+        let last = bytes(ed.doc());
+        check_saved(&last);
+        let mut n = 0;
+        while ed.undo() {
+            n += 1;
+        }
+        prop_assert!(bytes(ed.doc()) == orig, "undoing everything");
+        for _ in 0..n {
+            ed.redo();
+        }
+        prop_assert!(bytes(ed.doc()) == last, "redoing everything");
+    }
+}
+
+#[test]
+fn stored_slots_stay_cheap() {
+    // undo snapshots of untouched scenes are chunk references
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    ed.run(&mut SceneCommand::Move { from: 0, to: 1 }).unwrap();
+    assert!(
+        ed.doc()
+            .scenes()
+            .iter()
+            .all(|s| matches!(s, SceneSlot::Stored(_)))
+    );
+}

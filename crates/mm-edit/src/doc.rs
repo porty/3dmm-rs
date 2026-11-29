@@ -37,6 +37,9 @@ pub struct MovieDoc {
     pub(crate) sources: Vec<(i32, String)>,
     pub(crate) arid_lim: i32,
     pub(crate) scenes: Vec<SceneSlot>,
+    /// The `SCEN` chunks of the loaded file, by chid: saving relinks them when scenes
+    /// were inserted, removed or moved.
+    pub(crate) loaded_scenes: Vec<ChunkId>,
     pub(crate) sounds: Vec<UserSound>,
     /// Movie-level changes (title, roll call, sources).
     pub(crate) dirty: bool,
@@ -247,6 +250,13 @@ impl MovieDoc {
         while let Some(id) = scen_kids.get(&(scenes.len() as u32)) {
             scenes.push(SceneSlot::Stored(*id));
         }
+        let loaded_scenes = scenes
+            .iter()
+            .filter_map(|s| match s {
+                SceneSlot::Stored(id) => Some(*id),
+                SceneSlot::Open(_) => None,
+            })
+            .collect();
         let mut sounds = Vec::new();
         for (c, chid) in file.children(mvie_id) {
             if c.id.tag == tags::MSND
@@ -269,6 +279,7 @@ impl MovieDoc {
             sources,
             arid_lim,
             scenes,
+            loaded_scenes,
             sounds,
             dirty: false,
         })
