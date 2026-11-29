@@ -22,8 +22,9 @@ References are to `Microsoft-3D-Movie-Maker/SRC/ENGINE`: `MOVIE.CPP` (`MVIE::Pla
 2. Start the sounds queued while advancing to this frame (`MSQ::PlayMsq`).
 3. If a credits text box is at its first frame and its text doesn't fit, scroll it one pixel
    every 5 ticks (83.3 ms) until it fits (`TBOX::FNeedToScroll`, `kdtsScrolling`).
-4. Run the frame's pause: until a click, until no non-looping sound is playing (checked
-   every clock pass), or for a number of ticks.
+4. Run the frame's pause: until a click, until no non-looping sound is playing (polled by
+   a 1-tick alarm, so it ends on the first tick after the sounds), or for a number of
+   ticks (at least one: `CLOK::FSetAlarm` never waits less).
 5. Set the next frame command 10 ticks later, then advance: either `FGotoFrm(n + 1)` or, on
    the scene's last frame, switch to the next scene (or stop at the end of the movie).
 6. Render. The advanced frame goes on screen right away: the application loop flushes
@@ -49,10 +50,12 @@ from the old picture to the new scene's first frame:
 
 The new scene's first frame command runs when the transition is over, or 10 ticks after the
 switch if that is later. At the very beginning, the first frame is already on screen when
-play starts, so it is replaced as soon as the first command has run (0 s unless it has a
-pause). At the end, the last picture stays one more frame period; if sounds are still
-playing, the master volume then fades out in 12 or 13 steps of a quarter second
-(`kdtimVlmFade`) and everything stops (`FadeOut` on the last state).
+play starts; `MVIE::Play` sets the first alarm to 0, which the clock makes one tick, so the
+first frame command runs 1/60 s later (a one-frame opening scene lasts 17 ms). At the end,
+the movie checks whether any sound is playing as it advances past the last frame; the
+last picture stays one more frame period, then, if something was playing, the master
+volume fades out in 12 or 13 steps of a quarter second (`kdtimVlmFade`) and everything
+stops (`FadeOut` on the last state).
 
 Movie time is kept in milliseconds as `f64`; durations are exact multiples of 1/60 s
 except sound waits.
@@ -109,15 +112,15 @@ volume, loop, expected end) and `SoundStop`s.
 
 | Part | Status |
 |------|--------|
-| Frame timing, scene switches, transitions, pauses (time, sound), end fade | Same rules as the engine. Checked against McZee's Cut, which runs the real engine headless: transition times of all six of its test movies within 60 ms (its clock advances in 5 ms ticks) and the movie end within 70 ms, except movies with long credits (below). |
+| Frame timing, scene switches, transitions, pauses (time, sound), end fade | Same rules as the engine. Checked against McZee's Cut, which runs the real engine headless: every scene start and every movie end of its six test movies within 55 ms (its clock advances in 5 ms ticks; table below). |
 | Actor positions, orientations, cels, costumes, camera changes | Ported line by line. All 3654 actor captures (every body part's world matrix) of Venus31 and the 3-D text of City Tour match the real engine's, as do all camera changes. |
 | 3-D text templates | Generated as `TDT.CPP` does, in `f32` instead of fixed point (< 0.01 units off). |
 | Wait-for-click pauses | Nobody clicks: they last `PlayerOptions::click_pause_ms` (3 s, as McZee's Cut). |
-| Credits scrolling | Approximate: its length depends on Windows' font metrics. Line heights use the real fonts' metrics (Comic Sans MS, Arial, Times New Roman, Courier New); widths, and so line breaks, are estimated. The first credits of Venus31 end within 20 ms of the real engine; long credits differ by up to ~1.6 s. |
-| Text box drawing | Approximate: drawn with the bundled Inter font, at the original size and line heights, colours from the palette. 3DMM uses Windows fonts. |
+| Credits scrolling | Laid out by a port of Kauai's line breaking (`CHR`, `TXTG::_CalcLine`) with the GDI metrics of the fonts 3DMM used (Comic Sans MS, Arial, Times New Roman, Courier New: hinted widths from their `hdmx` tables, heights from `VDMX`; only the metrics are bundled, `crates/mm-movie/data`). Exact where the fonts list hinted widths for the size; otherwise widths are rounded linear ones (within a pixel per character). Venus31's opening credits scroll 596 px, as in the real engine; its closing credits and Space's are within one pixel (83 ms). |
+| Text box drawing | Each character is drawn with the bundled Inter font in the cell GDI gives it (same lines, positions, size), colours from the palette. Black text is drawn yellow, as 3DMM does (`TBXG::_FetchChp`). |
 | Transition pictures | `render::transition_frame` dissolves in a fixed pseudo-random pixel order; the original's order depends on a random seed and the real time elapsed. |
 | Prerendering | 3DMM bakes still actors into the background between camera cuts (an optimisation); not needed here and not visible. |
-| Sound output | Not produced (cues only). |
+| Sound output | Not produced (cues only). `mmmovie video` mixes WAVE sounds and, with FluidSynth and a General MIDI SoundFont, the MIDI music. |
 
 ## Verification
 
@@ -128,6 +131,31 @@ mostly equal to recomputed ones. With `MM_CI_DIR` pointing at an extracted McZee
 run (`git archive origin/ci-results runs/<rev>/render`), it also compares poses, cameras and
 transition times with the real engine as described above.
 
-Movie lengths (s) as played: Bongo 28.0, Booooo 32.0, City Tour 68.3, Graveyard 49.3,
-Haunted 83.2, Hospital 136.5, Jungle 129.3, Message 140.0, Space 203.7, Sprog 336.3,
-Terror 642.1, The Book 248.2, The Lodge 44.0, The Thief 150.9, Venus31 210.2, Where 135.7.
+Movie lengths (s) as played: Bongo 28.0, Booooo 32.0, City Tour 68.4, Graveyard 49.4,
+Haunted 83.2, Hospital 136.5, Jungle 129.4, Message 140.0, Space 202.4, Sprog 339.8,
+Terror 643.7, The Book 248.2, The Lodge 44.0, The Thief 153.7, Venus31 211.8, Where 136.8.
+
+Against McZee's Cut's capture of the real engine (end of the movie, s):
+
+| Movie | Real engine | Here | Difference |
+|-------|-------------|------|------------|
+| City Tour | 68.370 | 68.350 | -0.020 |
+| Hospital | 136.555 | 136.517 | -0.038 |
+| Jungle | 129.395 | 129.350 | -0.045 |
+| Space | 202.390 | 202.350 | -0.040 |
+| The Book | 248.235 | 248.183 | -0.052 |
+| Venus31 | 211.790 | 211.767 | -0.023 |
+
+The remaining differences grow by a few ms per transition: the capture's clock rounds
+to 5 ms.
+
+`cargo test -p mm-movie --test synthetic` checks the timing rules on small movies built in
+the test, without content or sample movies.
+
+## Seeking
+
+`Player::seek_picture(k)` plays (without posing) up to picture `k` and returns it posed,
+whatever its kind (text and scroll pictures included); `Player::seek(scene, frame)` does
+the same for the first movie-frame picture at or after a frame. Both rewind only if the
+picture was already returned or made unposed, and pictures after it are posed
+(`FrameState::posed`).
