@@ -48,7 +48,7 @@ jobs:
         run: >
           cargo clippy --locked --target wasm32-unknown-unknown
           -p mm-core -p mm-chunky -p mm-math -p mm-image -p mm-bkgd -p mm-model
-          -p mm-content -p mm-render -p mm-movie -p mm-audio -p mm-gui -p mm-web
+          -p mm-content -p mm-render -p mm-movie -p mm-edit -p mm-audio -p mm-gui -p mm-web
           -p gui-demo -p movie-player -p actor-viewer -p bkgd-viewer -- -D warnings
 
   test:
@@ -120,7 +120,7 @@ jobs:
       CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=/ --env MM_CONTENT_DIR --env MM_MOVIES_DIR
       LIBS: >-
         -p mm-core -p mm-chunky -p mm-math -p mm-image -p mm-bkgd -p mm-model
-        -p mm-content -p mm-render -p mm-movie
+        -p mm-content -p mm-render -p mm-movie -p mm-edit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
