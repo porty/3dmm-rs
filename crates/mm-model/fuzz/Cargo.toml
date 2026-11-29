@@ -1,0 +1,30 @@
+[package]
+name = "mm-model-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: not part of the 3dmm-rs workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mm-model = { path = ".." }
+mm-chunky = { path = "../../mm-chunky" }
+
+[[bin]]
+name = "records"
+path = "fuzz_targets/records.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "template_file"
+path = "fuzz_targets/template_file.rs"
+test = false
+doc = false
+bench = false

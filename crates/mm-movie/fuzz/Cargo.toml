@@ -1,0 +1,24 @@
+[package]
+name = "mm-movie-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: not part of the 3dmm-rs workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mm-movie = { path = ".." }
+mm-chunky = { path = "../../mm-chunky" }
+mm-content = { path = "../../mm-content" }
+
+[[bin]]
+name = "movie"
+path = "fuzz_targets/movie.rs"
+test = false
+doc = false
+bench = false
