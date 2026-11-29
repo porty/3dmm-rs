@@ -315,7 +315,31 @@ impl Controller {
         self.rate
     }
 
-    fn send(&mut self, c: Cmd) {
+    fn send(&mut self, mut c: Cmd) {
+        if self.tx.is_abandoned() {
+            // The renderer is gone (its output closed): nobody will take it. Dropped
+            // here, mixers included.
+            self.backlog.clear();
+            return;
+        }
+        // While the ring is full, a newer command of a kind replaces an older one still
+        // waiting (only the last load, position and speed matter): the backlog stays
+        // a few commands long however long the renderer is away.
+        let replaces = |old: &Cmd| {
+            matches!(
+                (old, &c),
+                (Cmd::Load(..), Cmd::Load(..))
+                    | (Cmd::Transport { .. }, Cmd::Transport { .. })
+                    | (Cmd::Speed(_), Cmd::Speed(_))
+            )
+        };
+        if let Some(i) = self.backlog.iter().position(replaces)
+            && let Some(old) = self.backlog.remove(i)
+            && let (Cmd::Transport { jump: true, .. }, Cmd::Transport { jump, .. }) = (&old, &mut c)
+        {
+            // The jump still has to restart what was rendered.
+            *jump = true;
+        }
         self.backlog.push_back(c);
         self.flush();
     }
@@ -901,6 +925,43 @@ mod tests {
         c.update(0.0, true, 1.0);
         fill_at(&mut r, 0.01, 80);
         assert!(!c.midi_failed());
+    }
+
+    #[test]
+    fn the_backlog_stays_short_while_the_renderer_is_away() {
+        let (mut c, mut r) = channel_pair_manual(8000);
+        c.load(mixer());
+        // The renderer stops taking commands: the ring fills, then the backlog keeps
+        // only the newest of each kind.
+        for k in 0..5000 {
+            c.seek();
+            c.update(
+                f64::from(k % 900),
+                k % 3 != 0,
+                if k % 2 == 0 { 1.0 } else { 2.0 },
+            );
+            if k % 1000 == 0 {
+                c.load(mixer());
+            }
+        }
+        assert!(c.backlog.len() <= 3, "{}", c.backlog.len());
+        // When it is back it plays the last position, as a jump.
+        c.update(500.0, true, 1.0);
+        let mut out = vec![0f32; 2 * 80];
+        for _ in 0..30 {
+            r.fill(&mut out, 2);
+            c.collect();
+        }
+        assert!(c.backlog.is_empty());
+        assert_eq!(r.cmd, c.seq);
+        // Its output closed: commands are dropped, nothing piles up.
+        drop(r);
+        for k in 0..1000 {
+            c.seek();
+            c.update(f64::from(k), true, 1.0);
+        }
+        c.load(mixer());
+        assert!(c.backlog.is_empty());
     }
 
     fn midi_mixer(font: &Arc<SoundFont>) -> Mixer {
