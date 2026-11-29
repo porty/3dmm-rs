@@ -3,8 +3,9 @@
 //! A [`Kernel`] is a table of windowed-sinc filters (Blackman window, [`TAPS`] taps,
 //! [`PHASES`] fractional phases). Evaluating a sound at source position `x` sums the
 //! [`TAPS`] samples around it, so a voice can start, loop and be sought anywhere with
-//! the same result: every output sample is a pure function of its time. All arithmetic
-//! is `f32` in a fixed order, so the output is the same on every platform.
+//! the same result: every output sample is a pure function of its time. The table is
+//! computed with the pure-Rust `libm` (not the platform's, whose last bits differ), and
+//! the filtering is `f32` in a fixed order, so the output is the same on every platform.
 
 /// Filter length (samples of the source around a position).
 pub const TAPS: usize = 16;
@@ -23,7 +24,7 @@ fn sinc(x: f64) -> f64 {
         1.0
     } else {
         let px = std::f64::consts::PI * x;
-        px.sin() / px
+        libm::sin(px) / px
     }
 }
 
@@ -52,7 +53,7 @@ impl Kernel {
                         0.0
                     } else {
                         let a = std::f64::consts::PI * (w + 1.0);
-                        0.42 - 0.5 * a.cos() + 0.08 * (2.0 * a).cos()
+                        0.42 - 0.5 * libm::cos(a) + 0.08 * libm::cos(2.0 * a)
                     };
                     *c = fc * sinc(fc * t) * window;
                     sum += *c;
@@ -110,6 +111,25 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn table_is_the_same_everywhere() {
+        // FNV-1a of the coefficients' bits: a platform libm would change the last bits.
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for (a, b) in [(11025, 44100), (22050, 48000), (44100, 22050)] {
+            for row in &Kernel::new(a, b).table {
+                for c in row {
+                    for byte in c.to_bits().to_le_bytes() {
+                        h ^= u64::from(byte);
+                        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(h, TABLE_HASH, "kernel table changed: {h:#018x}");
+    }
+
+    const TABLE_HASH: u64 = 0xf80a_7c12_ab51_2fd1;
 
     #[test]
     fn integer_positions_reproduce_the_samples() {

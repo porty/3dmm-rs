@@ -140,13 +140,13 @@ jobs:
           cargo build --locked --target wasm32-unknown-unknown $LIBS -p mm-audio
       - name: Build web apps (wasm32-unknown-unknown)
         run: cargo build --locked --target wasm32-unknown-unknown -p gui-demo -p movie-player
-      # Library test suites, golden render hashes and the content tests under wasmtime.
-      # mm-audio is left out until its golden_mix hash is the same on wasm (resample.rs uses
-      # f64::sin, whose last bits differ between libms).
+      # Library test suites, golden render and mix hashes and the content tests under
+      # wasmtime. The mix's golden hash is platform-independent: its test tones use no libm
+      # and the resampler's table uses the pure-Rust `libm` crate.
       - name: Test libraries (wasm32-wasip1)
         run: | # $LIBS is a word list
           # shellcheck disable=SC2086
-          cargo test --locked --target wasm32-wasip1 $LIBS
+          cargo test --locked --target wasm32-wasip1 $LIBS -p mm-audio
 
   deny:
     name: cargo deny

@@ -65,8 +65,9 @@ What the engine does, and what `mm-audio` does:
 Every wave sample is a pure function of its time: each voice is resampled at its exact
 position (16-tap Blackman-windowed sinc, 512 phases, cutoff 0.95 × the lower Nyquist
 rate), so rendering any range gives the same samples whatever was rendered before, and
-the output is the same on every platform (`f32`, fixed summation order; the golden test
-hash is the same in debug, release and on i686). MIDI goes through a synthesizer, which
+the output is the same on every platform (filter table from the pure-Rust `libm`, `f32`
+in a fixed summation order; the golden test hash is the same in debug, release, on i686
+and on wasm32). MIDI goes through a synthesizer, which
 has state: rendering is continuous from where it starts, and starting elsewhere (a seek)
 catches the stream up like `MSMIX` resuming a stream, so notes held across the seek point
 are not heard until struck again. Events are applied at `rustysynth`'s 64-sample blocks

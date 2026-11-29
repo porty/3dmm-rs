@@ -8,12 +8,35 @@ use mm_audio::timeline::{Clip, Cue, Fade, Timeline};
 use mm_audio::wave::Pcm;
 use mm_audio::{Mixer, wav};
 
-fn tone(rate: u32, hz: f32, ms: f64, amp: f32) -> Arc<Pcm> {
+/// `sin(2π turns)` from basic arithmetic only (no libm, whose last bits differ between
+/// platforms): the inputs of the golden hash are the same everywhere.
+fn sin_turns(turns: f64) -> f64 {
+    let q = turns - turns.floor();
+    // Into [-1/4, 1/4] by symmetry, then a Taylor series (error < 1e-7 there).
+    let q = if q > 0.75 {
+        q - 1.0
+    } else if q > 0.25 {
+        0.5 - q
+    } else {
+        q
+    };
+    let x = q * std::f64::consts::TAU;
+    let x2 = x * x;
+    x * (1.0
+        - x2 / 6.0
+            * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0)))))
+}
+
+fn tone(rate: u32, hz: u32, ms: f64, amp: f32) -> Arc<Pcm> {
     let n = (ms * f64::from(rate) / 1000.0) as usize;
     Arc::new(Pcm {
         rate,
-        samples: (0..n)
-            .map(|i| amp * (std::f32::consts::TAU * hz * i as f32 / rate as f32).sin())
+        samples: (0..n as u64)
+            .map(|i| {
+                // The phase exactly, in integers.
+                let turns = (u64::from(hz) * i % u64::from(rate)) as f64 / f64::from(rate);
+                amp * sin_turns(turns) as f32
+            })
             .collect(),
     })
 }
@@ -34,9 +57,9 @@ fn cue(id: u64, start: f64, end: f64, pcm: &Arc<Pcm>) -> Cue {
 /// A movie-like timeline: 11025 and 22050 Hz sounds, overlapping, an offset, a loop
 /// stopped early, a quiet one, and the end fade.
 fn timeline() -> Arc<Timeline> {
-    let a = tone(11025, 440.0, 700.0, 0.5);
-    let b = tone(22050, 660.0, 300.0, 0.6);
-    let c = tone(11025, 220.0, 250.0, 0.4);
+    let a = tone(11025, 440, 700.0, 0.5);
+    let b = tone(22050, 660, 300.0, 0.6);
+    let c = tone(11025, 220, 250.0, 0.4);
     let mut cues = vec![
         cue(1, 100.0, 800.0, &a),
         cue(2, 400.0, 700.0, &b),
@@ -95,8 +118,9 @@ fn golden_mix() {
     );
 }
 
-/// FNV-1a of the 16-bit output of [`golden_mix`].
-const GOLDEN: u64 = 0xbfad_e9fe_935a_9f95;
+/// FNV-1a of the 16-bit output of [`golden_mix`]. Waves only: MIDI goes through
+/// `rustysynth`, which uses the platform's libm.
+const GOLDEN: u64 = 0xa457_b154_ed73_6d89;
 
 #[test]
 fn any_range_renders_the_same() {

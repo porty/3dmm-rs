@@ -18,7 +18,7 @@ development machine (Arch Linux x86_64, Rust 1.100.1). CI is `.github/workflows/
 | `aarch64-apple-darwin` | non-GUI | – | CI (`macos-latest`) | CI builds them; needs the macOS SDK |
 | `x86_64-apple-darwin` | non-GUI | – | – | release workflow cross-builds on `macos-latest` |
 | `wasm32-unknown-unknown` | libraries, `mm-gui`, `gui-demo`, `movie-player` (clippy clean) | same | – (no runner) | `gui-demo`, `movie-player` (see [rune.md](rune.md#web-build-tested)); `actor-viewer`, `bkgd-viewer` are native-only |
-| `wasm32-wasip1` | libraries, all targets | same | all library test suites **including the golden render hashes** and the content tests, under wasmtime 51 | n/a |
+| `wasm32-wasip1` | libraries, all targets | same | all library test suites **including the golden render and mix hashes** and the content tests, under wasmtime 51 | n/a |
 | `s390x-unknown-linux-gnu` (big-endian) | libraries | same, via `cross` | all library test suites, golden hashes and content tests, under qemu | n/a |
 
 "Non-GUI" is every package except `mm-gui`, `gui-demo`, `actor-viewer`, `bkgd-viewer` and
@@ -29,9 +29,6 @@ test give the same results on x86_64, aarch64, i686, wasm32 and big-endian s390x
 
 ### Known issues
 
-- `mm-audio`'s `golden_mix` test fails on `wasm32-wasip1`: the hash differs because
-  `resample.rs` uses `f64::sin`, whose last bits depend on the platform's libm. CI leaves
-  `mm-audio` out of the WASI tests until that is fixed. It passes on i686.
 - With real-time audio, `movie-player` (through cpal) needs ALSA headers for the target to
   build on Linux. For cross builds that means a multiarch `libasound2-dev:<arch>`.
 - 32-bit Windows GUI is blocked on Rune (see the table). 32-bit Linux GUI should work with
@@ -45,6 +42,11 @@ test give the same results on x86_64, aarch64, i686, wasm32 and big-endian s390x
   they are now available on WASI, where `std::fs` works. Only `wasm32-unknown-unknown`
   lacks them.
 - Two tests used `std::env::temp_dir`/`process::id`, which panic on WASI.
+- `mm-audio`'s `golden_mix` hash differed on `wasm32-wasip1`: its test tones were made
+  with `f32::sin`, whose last bits depend on the platform's libm. The tones now use basic
+  arithmetic only, and the resampler's filter table the pure-Rust `libm` crate (checked by
+  a hash of the table). The mix hash is the same on x86_64, i686 and wasm32; it covers
+  waves only, since `rustysynth` (MIDI) uses the platform's libm.
 - An `mmmovie` test expected `./-b.wav`; on Windows the argument is `.\-b.wav`.
 - clippy on wasm32: `drop(File)` before a rename (needed on Windows) is a no-op type there.
 
@@ -83,7 +85,7 @@ CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUNNER=wine WINEDEBUG=-all \
 
 # WASI under wasmtime; --dir=/ maps the host file system, --env passes the content paths
 CARGO_TARGET_WASM32_WASIP1_RUNNER="wasmtime run --dir=/ --env MM_CONTENT_DIR --env MM_MOVIES_DIR" \
-  cargo test $LIBS --target wasm32-wasip1
+  cargo test $LIBS -p mm-audio --target wasm32-wasip1
 
 # Big-endian, with cross (Docker). Mount the content at the same path.
 CROSS_CONTAINER_OPTS="-v $MM_CONTENT_DIR:$MM_CONTENT_DIR:ro -v $MM_MOVIES_DIR:$MM_MOVIES_DIR:ro" \

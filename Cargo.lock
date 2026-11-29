@@ -1944,6 +1944,7 @@ name = "mm-audio"
 version = "0.1.0"
 dependencies = [
  "cpal",
+ "libm",
  "mm-chunky",
  "mm-content",
  "mm-core",
