@@ -721,6 +721,20 @@ impl Player {
             }
             None => (0, 0, 0, Vec::new(), Vec::new(), None),
         };
+        // A camera the background has no CAM child for (BKGD::FSetCamera fails).
+        if self.scene.is_some()
+            && let Some(b) = movie.scenes.get(scene).and_then(|l| l.background.as_ref())
+            && usize::try_from(camera).map_or(true, |c| c >= b.background.cameras.len())
+        {
+            let msg = format!(
+                "scene {scene}: background {} has no camera {camera} ({} views)",
+                b.background.name,
+                b.background.cameras.len()
+            );
+            if !self.warnings.contains(&msg) && self.warnings.len() < 1000 {
+                self.warnings.push(msg);
+            }
+        }
         let st = FrameState {
             index: self.index,
             kind,

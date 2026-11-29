@@ -220,6 +220,33 @@ fn bad_edits_are_refused() {
             "{args:?} changed the file"
         );
     }
+    // without the content the camera can't be checked: refused unless --force
+    let err = fails(
+        bin()
+            .env_remove("MM_CONTENT_DIR")
+            .arg("scene")
+            .arg(&out)
+            .args(["cam", "0", "99"]),
+    );
+    assert!(err.contains("--force"), "{err}");
+    assert!(std::fs::read(&out).unwrap() == before);
+    ok(bin()
+        .env_remove("MM_CONTENT_DIR")
+        .arg("scene")
+        .arg(&out)
+        .args(["cam", "0", "99", "--force"]));
+    // and the player warns about the view the background doesn't have
+    let err = fails(bin().args(["--content", &c, "check"]).arg(&out));
+    assert!(err.contains("1 playback warnings"), "{err}");
+    let lib = mm_content::Library::open_dir(&c).unwrap();
+    let movie = mm_movie::Movie::load_bytes(&lib, std::fs::read(&out).unwrap()).unwrap();
+    let mut p = mm_movie::play::Player::new(std::sync::Arc::new(movie), Default::default());
+    for _ in p.by_ref() {}
+    assert!(
+        p.warnings().iter().any(|w| w.contains("has no camera 99")),
+        "{:?}",
+        p.warnings()
+    );
 }
 
 const ACTOR_SCRIPT: &str = r#"

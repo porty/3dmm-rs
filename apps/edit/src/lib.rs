@@ -81,13 +81,17 @@ pub enum Op {
         #[arg(long)]
         frame: Option<i32>,
     },
-    /// Switch to a camera view at a frame
+    /// Switch to a camera view at a frame (checked against the background in the
+    /// content)
     Cam {
         scene: usize,
         cam: i32,
         /// Frame (default: the first frame)
         #[arg(long)]
         frame: Option<i32>,
+        /// Store the change even if the background can't be found to check the view
+        #[arg(long)]
+        force: bool,
     },
     /// Set the transition played when the scene ends
     Transition { scene: usize, kind: TransitionArg },
@@ -461,16 +465,30 @@ impl Session {
                     frame,
                 }
             }
-            Op::Cam { scene, cam, frame } => {
+            Op::Cam {
+                scene,
+                cam,
+                frame,
+                force,
+            } => {
                 let frame = match frame {
                     Some(f) => f,
                     None => self.first_frame(scene)?,
                 };
                 // FChangeCam needs the background's CAM child.
-                if let Some(lib) = self.lib.clone()
-                    && let Some(tag) = self.editor()?.doc().scene_background(scene)?
-                {
-                    check_camera(&BackgroundInfo::from_library(&lib, tag)?, cam)?;
+                let tag = self.editor()?.doc().scene_background(scene)?;
+                let bkgd = match (self.lib.clone(), tag) {
+                    (Some(lib), Some(tag)) => BackgroundInfo::from_library(&lib, tag)
+                        .map_err(|e| format!("scene {scene}'s background: {e}")),
+                    (None, _) => Err("the camera views can't be checked without the content \
+                                      (pass --content DIR or set MM_CONTENT_DIR)"
+                        .to_string()),
+                    (_, None) => Err(format!("scene {scene} has no background")),
+                };
+                match bkgd {
+                    Ok(b) => check_camera(&b, cam)?,
+                    Err(e) if !force => return fail(format!("{e}; --force stores it anyway")),
+                    Err(_) => {}
                 }
                 SceneCommand::Camera {
                     scene,
@@ -1169,6 +1187,26 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names, ["m.3mm"], "temporary files left");
+    }
+
+    #[test]
+    fn camera_changes_need_the_background() {
+        let mut s = Session::new(None);
+        s.new_movie("T").unwrap();
+        let mut scene = mm_edit::SceneDoc::new();
+        let bkgd = BackgroundInfo {
+            tag: mm_core::Tag::new(2, mm_movie::file::tags::BKGD, 1),
+            name: "B".into(),
+            cameras: 1,
+            sound: None,
+        };
+        scene.set_background(&bkgd, 1);
+        s.editor().unwrap().doc_mut().insert_scene(0, scene).unwrap();
+        let e = s.run_script("scene cam 0 3").unwrap_err();
+        assert!(e.0.contains("without the content"), "{e}");
+        assert!(!s.editor().unwrap().can_undo());
+        s.run_script("scene cam 0 3 --force").unwrap();
+        assert_eq!(s.editor().unwrap().doc().scene(0).unwrap().camera_at(1), 3);
     }
 
     #[test]

@@ -329,7 +329,10 @@ Actor commands need the content. `--frame` defaults to the actor's first frame (
 scene's for `add`); `info` lists each scene's actors. With the content, `scene chop` also
 cuts the actors' paths.
 
-Backgrounds are found by their `BKGD` name in the content or by chunk number. Each save
+Backgrounds are found by their `BKGD` name in the content or by chunk number. `cam` checks
+the view against the scene's background in the content and is refused when the
+background can't be found (or there is no content) unless `--force` is given; the player
+warns about a camera the background has no `CAM` for. Each save
 redraws the thumbnails of the changed scenes when the content is available, checks that
 the file reads back, and writes through a temporary file. A script has one command per
 line, `#` comments and `"quoted words"`; errors name the line.
