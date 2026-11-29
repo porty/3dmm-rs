@@ -92,6 +92,17 @@ impl TemplateHeader {
     pub fn only_custom_costumes(&self) -> bool {
         self.flags & FTMPL_ONLY_CUSTOM_COSTUMES != 0
     }
+    /// The rest orientation as a matrix, built like `ACTR::_MatrixRotUpdate`:
+    /// `BrMatrix34PostRotateX(xa)`, then `PostRotateY(ya)`, then
+    /// `PostRotateZ(za)` on the identity (row vectors: rotate about X first).
+    pub fn rest_matrix(&self) -> mm_math::Mat34 {
+        use mm_math::{Angle, Mat34};
+        let [x, y, z] = self.rest.map(|a| Angle(a).to_radians());
+        Mat34::rotate_x(x)
+            .then(&Mat34::rotate_y(y))
+            .then(&Mat34::rotate_z(z))
+    }
+
     /// Rest orientation in radians.
     pub fn rest_radians(&self) -> [f32; 3] {
         self.rest

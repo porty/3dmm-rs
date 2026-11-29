@@ -1,0 +1,24 @@
+[package]
+name = "mm-actors"
+description = "mmactor: list, inspect, pose and export 3D Movie Maker actors and props (OBJ, glTF)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "mmactor"
+path = "src/main.rs"
+
+[dependencies]
+mm-core = { path = "../../crates/mm-core" }
+mm-chunky = { path = "../../crates/mm-chunky" }
+mm-math = { path = "../../crates/mm-math" }
+mm-image = { path = "../../crates/mm-image", features = ["png"] }
+mm-model = { path = "../../crates/mm-model" }
+mm-content = { path = "../../crates/mm-content" }
+clap = { version = "4", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
