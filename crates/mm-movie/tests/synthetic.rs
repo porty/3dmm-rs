@@ -371,3 +371,66 @@ fn oversized_render_settings_are_refused() {
         assert_eq!(r.settings(), ok);
     }
 }
+
+#[test]
+fn output_layouts() {
+    use mm_movie::render::{Fit, RenderSettings};
+    let at = |w, h, fit| {
+        let l = RenderSettings {
+            size: Some((w, h)),
+            fit,
+            ..Default::default()
+        }
+        .layout();
+        (l.x, l.y, l.stage_width, l.stage_height)
+    };
+    // 544x306 is exactly 16:9.
+    assert_eq!(at(1920, 1080, Fit::Letterbox), (0, 0, 1920, 1080));
+    assert_eq!(at(3840, 2160, Fit::Crop), (0, 0, 3840, 2160));
+    // 4:3: bars above and below, or the sides cut off.
+    assert_eq!(at(1440, 1080, Fit::Letterbox), (0, 135, 1440, 810));
+    assert_eq!(at(1440, 1080, Fit::Crop), (-240, 0, 1920, 1080));
+    assert_eq!(at(1440, 1080, Fit::Stretch), (0, 0, 1440, 1080));
+    // Taller than wide: pillarbox... of a 16:9 stage, bars above and below.
+    assert_eq!(at(1080, 1920, Fit::Letterbox), (0, 656, 1080, 608));
+    // Ultra-wide: bars on the sides.
+    assert_eq!(at(2560, 1080, Fit::Letterbox), (320, 0, 1920, 1080));
+    // Without a size: 544x306 times the scale.
+    let l = RenderSettings {
+        scale: 2,
+        ..Default::default()
+    }
+    .layout();
+    assert_eq!(
+        (l.width, l.height, l.stage_width, l.stage_height),
+        (1088, 612, 1088, 612)
+    );
+    assert!(
+        RenderSettings {
+            size: Some((8, 8)),
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn letterboxed_render_has_bars() {
+    use mm_movie::render::{FrameRenderer, RenderSettings};
+    let m = movie(&[scene(0, 3)], &[]);
+    let f = Player::new(m.clone(), PlayerOptions::default())
+        .next_frame()
+        .unwrap();
+    let mut r = FrameRenderer::new(
+        m,
+        RenderSettings {
+            size: Some((320, 240)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let img = r.render(&f);
+    assert_eq!((img.width, img.height), (320, 240));
+    assert!(img.rgba.chunks(4).all(|p| p[3] == 255));
+}

@@ -176,6 +176,7 @@ pub fn settings(args: &RenderArgs) -> RenderSettings {
         },
         supersample: args.supersample,
         text: !args.no_text,
+        ..RenderSettings::default()
     }
 }
 

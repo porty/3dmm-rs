@@ -322,6 +322,7 @@ impl Player {
             mode: self.mode,
             supersample: if self.mode == Mode::Smooth { 2 } else { 1 },
             text: self.text,
+            ..RenderSettings::default()
         }
     }
 

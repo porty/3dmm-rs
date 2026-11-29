@@ -9,7 +9,7 @@
 //! Inter font (SIL OFL 1.1, `assets/Inter-LICENSE.txt`).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use mm_chunky::{ChunkId, ChunkyFile};
@@ -40,16 +40,78 @@ pub enum Mode {
     Smooth,
 }
 
+/// How the 544×306 stage (16:9) is fitted into an output of another shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
+pub enum Fit {
+    /// Scaled to fit inside, black bars on the sides left over (letterbox or pillarbox).
+    #[default]
+    Letterbox,
+    /// Scaled to cover the whole output, the overflow cut off.
+    Crop,
+    /// Stretched to the output's shape.
+    Stretch,
+}
+
+impl Fit {
+    pub fn name(self) -> &'static str {
+        match self {
+            Fit::Letterbox => "letterbox",
+            Fit::Crop => "crop",
+            Fit::Stretch => "stretch",
+        }
+    }
+}
+
+pub use mm_image::scale::Filter as Upscale;
+
 /// Output settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderSettings {
-    /// Output is `544*scale x 306*scale`.
+    /// Output is `544*scale x 306*scale` (when [`size`](Self::size) is `None`).
     pub scale: u32,
     pub mode: Mode,
     /// Supersampling factor for the 3-D part (rendered larger and box filtered).
     pub supersample: u32,
     /// Draw text boxes.
     pub text: bool,
+    /// Any output size (overrides `scale`); the stage is placed in it by `fit`.
+    pub size: Option<(u32, u32)>,
+    pub fit: Fit,
+    /// How the pre-rendered background is resampled to the stage's output size. Smooth
+    /// mode only (faithful frames are palette indices and always nearest); depth is
+    /// always nearest so occlusion is as at 544×306.
+    pub upscale: Upscale,
+}
+
+/// Where the stage goes in the output picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// The output picture.
+    pub width: u32,
+    pub height: u32,
+    /// The stage's rectangle in it (may extend past it with [`Fit::Crop`]).
+    pub x: i32,
+    pub y: i32,
+    pub stage_width: u32,
+    pub stage_height: u32,
+}
+
+impl Layout {
+    /// Stage pixels per 3DMM pixel, horizontally and vertically.
+    pub fn stage_scale(&self) -> (f32, f32) {
+        (
+            self.stage_width as f32 / STAGE.0 as f32,
+            self.stage_height as f32 / STAGE.1 as f32,
+        )
+    }
+
+    /// Whether the stage is the whole output.
+    pub fn is_full(&self) -> bool {
+        self.x == 0
+            && self.y == 0
+            && self.stage_width == self.width
+            && self.stage_height == self.height
+    }
 }
 
 impl RenderSettings {
@@ -57,15 +119,67 @@ impl RenderSettings {
     pub const MAX_SCALE: u32 = 16;
     /// Largest supersampling factor.
     pub const MAX_SUPERSAMPLE: u32 = 8;
+    /// Largest output side.
+    pub const MAX_SIDE: u32 = 8192;
 
-    /// The size of the 3-D render target: the output size times the supersampling.
-    pub fn target_size(&self) -> (u64, u64) {
-        let k = u64::from(self.scale) * u64::from(self.supersample);
-        (u64::from(STAGE.0) * k, u64::from(STAGE.1) * k)
+    /// The output size and where the stage goes in it.
+    pub fn layout(&self) -> Layout {
+        let Some((w, h)) = self.size else {
+            let (w, h) = (STAGE.0 * self.scale, STAGE.1 * self.scale);
+            return Layout {
+                width: w,
+                height: h,
+                x: 0,
+                y: 0,
+                stage_width: w,
+                stage_height: h,
+            };
+        };
+        let (w, h) = (w.max(1), h.max(1));
+        let (sw, sh) = match self.fit {
+            Fit::Stretch => (w, h),
+            Fit::Letterbox | Fit::Crop => {
+                let kx = f64::from(w) / f64::from(STAGE.0);
+                let ky = f64::from(h) / f64::from(STAGE.1);
+                let k = if self.fit == Fit::Letterbox {
+                    kx.min(ky)
+                } else {
+                    kx.max(ky)
+                };
+                // Exactly the output's side on the fitted axis.
+                let sw = if (k - kx).abs() < 1e-12 {
+                    w
+                } else {
+                    (f64::from(STAGE.0) * k).round().max(1.0) as u32
+                };
+                let sh = if (k - ky).abs() < 1e-12 {
+                    h
+                } else {
+                    (f64::from(STAGE.1) * k).round().max(1.0) as u32
+                };
+                (sw, sh)
+            }
+        };
+        Layout {
+            width: w,
+            height: h,
+            x: (i64::from(w) - i64::from(sw)).div_euclid(2) as i32,
+            y: (i64::from(h) - i64::from(sh)).div_euclid(2) as i32,
+            stage_width: sw,
+            stage_height: sh,
+        }
     }
 
-    /// Checks the scale and supersampling are in range and the render target fits in
-    /// [`mm_render::MAX_PIXELS`].
+    /// The size of the 3-D render target: the stage's output size times the
+    /// supersampling.
+    pub fn target_size(&self) -> (u64, u64) {
+        let l = self.layout();
+        let k = u64::from(self.supersample);
+        (u64::from(l.stage_width) * k, u64::from(l.stage_height) * k)
+    }
+
+    /// Checks the scale, size and supersampling are in range and the render target fits
+    /// in [`mm_render::MAX_PIXELS`].
     pub fn validate(&self) -> Result<()> {
         if !(1..=Self::MAX_SCALE).contains(&self.scale) {
             return Err(Error::invalid(format!(
@@ -81,12 +195,28 @@ impl RenderSettings {
                 Self::MAX_SUPERSAMPLE
             )));
         }
+        if let Some((w, h)) = self.size
+            && !((16..=Self::MAX_SIDE).contains(&w) && (16..=Self::MAX_SIDE).contains(&h))
+        {
+            return Err(Error::invalid(format!(
+                "output size {w}x{h}: each side must be in 16..={}",
+                Self::MAX_SIDE
+            )));
+        }
+        let l = self.layout();
+        if l.stage_width > 4 * Self::MAX_SIDE || l.stage_height > 4 * Self::MAX_SIDE {
+            return Err(Error::invalid(format!(
+                "output size {}x{} crops the stage to {}x{}; too large",
+                l.width, l.height, l.stage_width, l.stage_height
+            )));
+        }
         let (w, h) = self.target_size();
         if w * h > mm_render::MAX_PIXELS as u64 {
             return Err(Error::invalid(format!(
-                "scale {} x supersample {} needs a {w}x{h} render target, more than {} pixels; \
-                 lower one of them",
-                self.scale,
+                "a {}x{} stage x supersample {} needs a {w}x{h} render target, more than {} \
+                 pixels; lower one of them",
+                l.stage_width,
+                l.stage_height,
                 self.supersample,
                 mm_render::MAX_PIXELS
             )));
@@ -102,6 +232,9 @@ impl Default for RenderSettings {
             mode: Mode::Faithful,
             supersample: 1,
             text: true,
+            size: None,
+            fit: Fit::Letterbox,
+            upscale: Upscale::Nearest,
         }
     }
 }
@@ -136,11 +269,23 @@ impl FileIds {
     }
 }
 
+/// Camera views (background picture, depth, upscaled colour, lights), shared by a
+/// renderer and its [forks](FrameRenderer::fork). Upscaled pictures are large (32 MB at
+/// 4K), so only the most recently made [`VIEW_CACHE`] are kept.
+#[derive(Default)]
+struct ViewCache {
+    map: HashMap<(Tag, i32), Option<Arc<View>>>,
+    order: std::collections::VecDeque<(Tag, i32)>,
+}
+
+/// Views kept by [`ViewCache`].
+const VIEW_CACHE: usize = 8;
+
 /// Draws frames of one movie, caching backgrounds, meshes and materials.
 pub struct FrameRenderer {
     movie: Arc<Movie>,
     settings: RenderSettings,
-    views: HashMap<(Tag, i32), Option<View>>,
+    views: Arc<Mutex<ViewCache>>,
     files: FileIds,
     meshes: HashMap<(usize, ChunkId), Mesh>,
     materials: HashMap<MatKey, Material>,
@@ -173,7 +318,7 @@ impl FrameRenderer {
         Ok(FrameRenderer {
             movie,
             settings,
-            views: HashMap::new(),
+            views: Arc::default(),
             files: FileIds::default(),
             meshes: HashMap::new(),
             materials: HashMap::new(),
@@ -184,17 +329,37 @@ impl FrameRenderer {
         })
     }
 
+    /// Another renderer with the same settings that shares this one's camera views (the
+    /// background pictures, upscaled once), for rendering on several threads. Meshes,
+    /// materials and errors are its own.
+    pub fn fork(&self) -> FrameRenderer {
+        FrameRenderer {
+            movie: self.movie.clone(),
+            settings: self.settings,
+            views: self.views.clone(),
+            files: FileIds::default(),
+            meshes: HashMap::new(),
+            materials: HashMap::new(),
+            default_material: Material::brender_default(),
+            font: FontRef::try_from_slice(INTER).ok(),
+            layouts: LayoutCache::default(),
+            errors: Vec::new(),
+        }
+    }
+
     /// The settings.
     pub fn settings(&self) -> RenderSettings {
         self.settings
     }
 
-    /// Change mode/scale (clears per-mode caches). Invalid settings are refused and the
-    /// old ones kept.
+    /// Change the settings (clears the view cache when the views depend on them). Invalid
+    /// settings are refused and the old ones kept.
     pub fn set_settings(&mut self, s: RenderSettings) -> Result<()> {
         s.validate()?;
-        if s.mode != self.settings.mode {
-            self.views.clear();
+        let o = self.settings;
+        if s.mode != o.mode || s.upscale != o.upscale || s.layout() != o.layout() {
+            // A fresh cache: forks keep the old one with the old settings.
+            self.views = Arc::default();
         }
         self.settings = s;
         Ok(())
@@ -202,7 +367,8 @@ impl FrameRenderer {
 
     /// Output size.
     pub fn size(&self) -> (u32, u32) {
-        (STAGE.0 * self.settings.scale, STAGE.1 * self.settings.scale)
+        let l = self.settings.layout();
+        (l.width, l.height)
     }
 
     fn options(&self) -> RenderOptions {
@@ -212,38 +378,69 @@ impl FrameRenderer {
         }
     }
 
-    fn view(&mut self, tag: Tag, camera: i32) -> Option<&View> {
+    fn view(&mut self, tag: Tag, camera: i32) -> Option<Arc<View>> {
+        let key = (tag, camera);
+        if let Ok(c) = self.views.lock()
+            && let Some(v) = c.map.get(&key)
+        {
+            return v.clone();
+        }
+        // Made outside the lock (upscaling takes a while); a view another thread made
+        // meanwhile wins.
+        let v = self.make_view(tag, camera).map(Arc::new);
+        let mut c = self.views.lock().ok()?;
+        if let Some(v) = c.map.get(&key) {
+            return v.clone();
+        }
+        c.map.insert(key, v.clone());
+        c.order.push_back(key);
+        while c.order.len() > VIEW_CACHE {
+            if let Some(old) = c.order.pop_front() {
+                c.map.remove(&old);
+            }
+        }
+        v
+    }
+
+    fn make_view(&mut self, tag: Tag, camera: i32) -> Option<View> {
         let opts = self.options();
         let movie = self.movie.clone();
-        let errors = &mut self.errors;
-        self.views
-            .entry((tag, camera))
-            .or_insert_with(|| {
-                let b = movie
-                    .scenes
-                    .iter()
-                    .filter_map(|s| s.background.as_ref())
-                    .find(|b| b.tag == tag)?;
-                let idx = usize::try_from(camera).ok()?;
-                let cam = b.background.cameras.get(idx).or_else(|| {
-                    errors.push(format!("background has no camera {camera}"));
-                    None
-                })?;
-                let v = match b.background.view(&b.file, idx) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        errors.push(format!("camera {camera}: {e}"));
-                        return None;
-                    }
-                };
-                Some(View {
-                    backdrop: Backdrop::from_view(&v),
-                    camera: Camera::from_record(&cam.record),
-                    lights: Light::from_background(&b.background),
-                    renderer: Renderer::new(b.background.screen_palette(&Palette::studio()), opts),
-                })
-            })
-            .as_ref()
+        let b = movie
+            .scenes
+            .iter()
+            .filter_map(|s| s.background.as_ref())
+            .find(|b| b.tag == tag)?;
+        let idx = usize::try_from(camera).ok()?;
+        let Some(cam) = b.background.cameras.get(idx) else {
+            self.errors
+                .push(format!("background has no camera {camera}"));
+            return None;
+        };
+        let v = match b.background.view(&b.file, idx) {
+            Ok(v) => v,
+            Err(e) => {
+                self.errors.push(format!("camera {camera}: {e}"));
+                return None;
+            }
+        };
+        let renderer = Renderer::new(b.background.screen_palette(&Palette::studio()), opts);
+        let mut backdrop = Backdrop::from_view(&v);
+        let l = self.settings.layout();
+        if self.settings.mode == Mode::Smooth && self.settings.upscale != Upscale::Nearest {
+            let rgba = backdrop.to_rgba(renderer.palette());
+            backdrop.color = Some(Arc::new(mm_image::scale::resize(
+                &rgba,
+                l.stage_width,
+                l.stage_height,
+                self.settings.upscale,
+            )));
+        }
+        Some(View {
+            backdrop,
+            camera: Camera::from_record(&cam.record),
+            lights: Light::from_background(&b.background),
+            renderer,
+        })
     }
 
     /// The palette of a frame (background palette over the studio palette).
@@ -307,9 +504,40 @@ impl FrameRenderer {
         Some(k)
     }
 
-    /// Draw `f` (the complete picture, after any transition).
+    /// Draw `f` (the complete picture, after any transition) at the output size: the
+    /// stage where [`RenderSettings::layout`] puts it, black around it.
     pub fn render(&mut self, f: &FrameState) -> RgbaImage {
-        let (w, h) = self.size();
+        let l = self.settings.layout();
+        let stage = self.render_stage(f, l.stage_width, l.stage_height);
+        if l.is_full() {
+            return stage;
+        }
+        let mut img = RgbaImage {
+            width: l.width,
+            height: l.height,
+            rgba: vec![0; (l.width as usize) * (l.height as usize) * 4],
+        };
+        for p in img.rgba.as_chunks_mut::<4>().0 {
+            p[3] = 255;
+        }
+        // Copy the visible rows and columns of the stage.
+        let x0 = l.x.max(0) as usize;
+        let sx0 = (-l.x).max(0) as usize;
+        let cols = (l.stage_width as usize - sx0).min(l.width as usize - x0);
+        for sy in 0..l.stage_height as usize {
+            let y = sy as i64 + i64::from(l.y);
+            if y < 0 || y >= i64::from(l.height) {
+                continue;
+            }
+            let d = (y as usize * l.width as usize + x0) * 4;
+            let s = (sy * l.stage_width as usize + sx0) * 4;
+            img.rgba[d..d + cols * 4].copy_from_slice(&stage.rgba[s..s + cols * 4]);
+        }
+        img
+    }
+
+    /// The stage alone, `w × h`.
+    fn render_stage(&mut self, f: &FrameState, w: u32, h: u32) -> RgbaImage {
         let ss = self.settings.supersample;
         let mode = self.options().mode;
         let mut img = RgbaImage {
@@ -351,8 +579,8 @@ impl FrameRenderer {
                 items.push((fk, p.model, p.world, mk));
             }
         }
-        if let Some(tag) = f.background {
-            let camera = f.camera;
+        let view = f.background.and_then(|tag| self.view(tag, f.camera));
+        if let Some(v) = view {
             // Build objects borrowing the caches.
             let meshes = &self.meshes;
             let materials = &self.materials;
@@ -370,14 +598,12 @@ impl FrameRenderer {
                     })
                 })
                 .collect();
-            let views = &mut self.views;
-            if let Some(Some(v)) = views.get(&(tag, camera)) {
+            {
                 let Some(mut target) = Target::new(w * ss, h * ss, mode) else {
                     self.errors.push(format!(
-                        "{}x{} pixels (scale {}, supersample {ss}) is too large to render",
+                        "{}x{} pixels (supersample {ss}) is too large to render",
                         w * ss,
                         h * ss,
-                        self.settings.scale
                     ));
                     return img;
                 };
@@ -420,18 +646,21 @@ impl FrameRenderer {
         pal: &Palette,
     ) {
         let Some(font) = &self.font else { return };
-        let s = self.settings.scale as i32;
+        // 3DMM pixels to stage pixels (GDI's positions and sizes, scaled).
+        let (sx, sy) = self.settings.layout().stage_scale();
+        let px = |v: i32| (v as f32 * sx).round() as i32;
+        let py = |v: i32| (v as f32 * sy).round() as i32;
         let colors: Vec<[u8; 3]> = pal.colors.to_vec();
         // Stay in a sane range whatever the file says.
         let [bl, bt, br, bb] = rect.map(|v| v.clamp(-4096, 4096));
         let rect = [bl, bt, br, bb];
         // Document background.
         if let Some(c) = text.background.rgb(&colors) {
-            fill(img, [bl * s, bt * s, br * s, bb * s], c);
+            fill(img, [px(bl), py(bt), px(br), py(bb)], c);
         }
         let area = text_area(rect);
         let [l, t, r, b] = area;
-        let clip = [(bl + 5) * s, (bt + 5) * s, (br - 5) * s, (bb - 5) * s];
+        let clip = [px(bl + 5), py(bt + 5), px(br - 5), py(bb - 5)];
         let lines = self.layouts.get(text, r - l);
         // Glyphs come in text order, so the run of the previous glyph (or the next one) is
         // almost always the right one: start the search there.
@@ -450,7 +679,6 @@ impl FrameRenderer {
             run_ix = i;
             Some(&runs[i])
         };
-        let sf = s as f32;
         for line in lines.iter() {
             let y_top = t.saturating_add(line.top).saturating_sub(scroll);
             if y_top > b || y_top.saturating_add(line.height) < t - 5 {
@@ -466,10 +694,10 @@ impl FrameRenderer {
                     fill_clipped(
                         img,
                         [
-                            (x * sf) as i32,
-                            y_top * s,
-                            ((x + a) * sf) as i32,
-                            y_top.saturating_add(line.height) * s,
+                            (x * sx) as i32,
+                            py(y_top),
+                            ((x + a) * sx) as i32,
+                            py(y_top.saturating_add(line.height)),
                         ],
                         bg,
                         clip,
@@ -486,23 +714,25 @@ impl FrameRenderer {
                 }) else {
                     continue;
                 };
-                if p.size <= 0 || p.size * s > 2048 {
+                if p.size <= 0 || p.size as f32 * sy > 2048.0 {
                     continue;
                 }
                 // Inter in the Windows font's cell: centred, narrowed if too wide.
-                let em = p.size as f32 * sf;
-                let mut px = em_scale(font, em);
+                let em = p.size as f32 * sy;
+                let mut scale = em_scale(font, em);
+                // Stretched output: glyphs stretch with it.
+                scale.x *= sx / sy;
                 let gid = font.glyph_id(g.ch);
-                let inter_adv = font.as_scaled(px).h_advance(gid);
-                let cell = a * sf;
+                let inter_adv = font.as_scaled(scale).h_advance(gid);
+                let cell = a * sx;
                 if inter_adv > cell && inter_adv > 0.0 {
-                    px.x *= (cell / inter_adv).max(0.6);
+                    scale.x *= (cell / inter_adv).max(0.6);
                 }
-                let w = font.as_scaled(px).h_advance(gid);
-                let gx = x * sf + (cell - w) / 2.0;
+                let w = font.as_scaled(scale).h_advance(gid);
+                let gx = x * sx + (cell - w) / 2.0;
                 let glyph = gid.with_scale_and_position(
-                    px,
-                    ab_glyph::point(gx, (baseline - p.offset as f32) * sf),
+                    scale,
+                    ab_glyph::point(gx, (baseline - p.offset as f32) * sy),
                 );
                 let bold = p.style & style::BOLD != 0;
                 let italic = p.style & style::ITALIC != 0;
@@ -511,7 +741,7 @@ impl FrameRenderer {
                     o.draw(|gx, gy, cov| {
                         let yy = bb.min.y as i32 + gy as i32;
                         let shear = if italic {
-                            ((baseline * sf - yy as f32) * 0.2) as i32
+                            ((baseline * sy - yy as f32) * 0.2) as i32
                         } else {
                             0
                         };
@@ -523,10 +753,15 @@ impl FrameRenderer {
                     });
                 }
                 if p.style & style::UNDERLINE != 0 {
-                    let uy = (baseline as i32 + 2) * s;
+                    let uy = py(baseline as i32 + 2);
                     fill_clipped(
                         img,
-                        [(x * sf) as i32, uy, ((x + a) * sf) as i32, uy + s.max(1)],
+                        [
+                            (x * sx) as i32,
+                            uy,
+                            ((x + a) * sx) as i32,
+                            uy + (sy.round() as i32).max(1),
+                        ],
                         fg,
                         clip,
                     );
