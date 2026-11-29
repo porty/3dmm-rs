@@ -1,0 +1,44 @@
+[package]
+name = "mm-chunky-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: not part of the 3dmm-rs workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mm-chunky = { path = ".." }
+mm-core = { path = "../../mm-core" }
+
+[[bin]]
+name = "chunky_file"
+path = "fuzz_targets/chunky_file.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_decode"
+path = "fuzz_targets/codec_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "codec_roundtrip"
+path = "fuzz_targets/codec_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "groups"
+path = "fuzz_targets/groups.rs"
+test = false
+doc = false
+bench = false

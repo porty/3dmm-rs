@@ -1,0 +1,171 @@
+//! Hand-built fixtures and "malformed input never panics" property tests.
+
+use mm_chunky::codec::{self, Format};
+use mm_chunky::forest;
+use mm_chunky::group::{AnyGroup, GroupKind};
+use mm_chunky::{ChunkData, ChunkyFile, ChunkyWriter, IndexFormat};
+use mm_core::{ByteOrder, ChildId, ChunkTag};
+use proptest::prelude::*;
+
+const MVIE: ChunkTag = ChunkTag::new(b"MVIE");
+const SCEN: ChunkTag = ChunkTag::new(b"SCEN");
+const GST: ChunkTag = ChunkTag::new(b"GST ");
+const THUM: ChunkTag = ChunkTag::new(b"THUM");
+
+fn fixture(order: ByteOrder, format: Option<IndexFormat>) -> Vec<u8> {
+    let mut w = ChunkyWriter::new(ChunkTag::new(b"CHMP"));
+    w.set_byte_order(order).set_index_format(format);
+    w.add(MVIE, 0, ChunkData::Raw(b"movie root".to_vec()))
+        .unwrap();
+    w.set_name(MVIE, 0, "Caf\u{e9} movie").unwrap();
+    w.add(SCEN, 1, ChunkData::Compress(vec![7u8; 3000], Format::Kcdc))
+        .unwrap();
+    w.add(
+        SCEN,
+        2,
+        ChunkData::Compress(b"abcabcabcabcabcabcabcabc".repeat(50), Format::Kcd2),
+    )
+    .unwrap();
+    w.add(THUM, 9, ChunkData::Raw(Vec::new())).unwrap();
+    let gst = mm_chunky::group::write_gst(
+        order,
+        mm_core::Osk::SbWin,
+        0,
+        &[("hello", &[]), ("world", &[])],
+    )
+    .unwrap();
+    w.add(GST, 3, ChunkData::Raw(gst)).unwrap();
+    w.set_name(GST, 3, "\u{65e5}\u{672c}").unwrap(); // forces a UTF-16 name
+    w.add_child((MVIE, 0), (SCEN, 1), 0).unwrap();
+    w.add_child((MVIE, 0), (SCEN, 2), 1).unwrap();
+    w.add_child((SCEN, 1), (GST, 3), 0).unwrap();
+    w.add_child((SCEN, 2), (GST, 3), 0).unwrap();
+    w.add_child((MVIE, 0), (THUM, 9), 5).unwrap();
+    w.finish().unwrap()
+}
+
+fn exercise(bytes: &[u8]) {
+    if let Ok(f) = ChunkyFile::from_bytes(bytes.to_vec()) {
+        for c in f.chunks() {
+            if let Ok(d) = f.data(c) {
+                let _ = AnyGroup::detect(&d, GroupKind::guess_from_tag(c.id.tag));
+                let _ = forest::parse_forest(&d);
+            }
+            let _ = f.parents(c.id).count();
+            let _ = f.children(c.id).count();
+        }
+        let _ = f.validate();
+        if let Ok(w) = ChunkyWriter::from_file(&f) {
+            let _ = w.finish();
+        }
+    }
+}
+
+#[test]
+fn fixture_reads_back() {
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        for fmt in [None, Some(IndexFormat::Big)] {
+            let f = ChunkyFile::from_bytes(fixture(order, fmt)).unwrap();
+            assert!(f.validate().is_empty(), "{:?}", f.validate());
+            assert_eq!(f.header().order, order);
+            assert_eq!(f.header().index_format, fmt.unwrap_or(IndexFormat::Small));
+            assert_eq!(f.len(), 5);
+            let m = f.get(MVIE, 0).unwrap();
+            assert_eq!(m.name.as_deref(), Some("Caf\u{e9} movie"));
+            assert!(m.flags.loner());
+            assert_eq!(f.children(m.id).count(), 3);
+            let s1 = f.get(SCEN, 1).unwrap();
+            assert!(s1.flags.packed());
+            assert_eq!(&*f.data(s1).unwrap(), &[7u8; 3000][..]);
+            let g = f.get(GST, 3).unwrap();
+            assert_eq!(g.ref_count, 2);
+            assert!(!g.flags.loner());
+            assert_eq!(g.name.as_deref(), Some("\u{65e5}\u{672c}"));
+            assert_eq!(f.parents(g.id).count(), 2);
+            let d = f.data(g).unwrap();
+            let AnyGroup::Strings(_, t) = AnyGroup::detect(&d, Some(GroupKind::Gst)).unwrap()
+            else {
+                panic!("not a GST")
+            };
+            assert_eq!(t.get(1).unwrap().text, "world");
+            assert_eq!(f.child_by_chid(m.id, ChildId(5), THUM).unwrap().size, 0);
+            assert_eq!(f.roots().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn writer_rejects_cycles_and_dangling() {
+    let mut w = ChunkyWriter::new(ChunkTag::new(b"TEST"));
+    w.add(MVIE, 0, ChunkData::Raw(vec![1])).unwrap();
+    w.add(SCEN, 0, ChunkData::Raw(vec![2])).unwrap();
+    assert!(w.add(MVIE, 0, ChunkData::Raw(vec![1])).is_err());
+    assert!(w.add_child((MVIE, 0), (SCEN, 7), 0).is_err());
+    w.add_child((MVIE, 0), (SCEN, 0), 0).unwrap();
+    w.add_child((SCEN, 0), (MVIE, 0), 0).unwrap();
+    assert!(w.finish().is_err());
+    assert!(w.add(THUM, 0, ChunkData::Packed(b"junk".to_vec())).is_err());
+}
+
+#[test]
+fn every_truncation_and_byte_flip_is_handled() {
+    let b = fixture(ByteOrder::Little, None);
+    for n in 0..b.len() {
+        exercise(&b[..n]);
+    }
+    for i in 0..b.len() {
+        for x in [0x01u8, 0x80, 0xff] {
+            let mut m = b.clone();
+            m[i] ^= x;
+            exercise(&m);
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(2000))]
+
+    #[test]
+    fn random_bytes_never_panic(data in proptest::collection::vec(any::<u8>(), 0..600)) {
+        exercise(&data);
+        for f in [Format::Kcdc, Format::Kcd2] {
+            let _ = codec::decode(f, &data, data.len().max(1) * 3);
+        }
+        let _ = codec::decompress(&data);
+        for k in GroupKind::ALL {
+            let _ = AnyGroup::parse(k, &data);
+        }
+        let _ = forest::parse_forest(&data);
+        let _ = mm_core::stn::decode_stn(&data);
+    }
+
+    #[test]
+    fn mutated_files_never_panic(edits in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..8)) {
+        let mut b = fixture(ByteOrder::Little, None);
+        for (i, v) in edits {
+            let at = i.index(b.len());
+            b[at] = v;
+        }
+        exercise(&b);
+    }
+
+    #[test]
+    fn codec_roundtrips(data in proptest::collection::vec(prop_oneof![Just(0u8), Just(1u8), any::<u8>()], 1..5000)) {
+        for f in [Format::Kcdc, Format::Kcd2] {
+            let s = codec::encode(f, &data);
+            prop_assert_eq!(codec::decode(f, &s, data.len()).unwrap(), data.clone());
+        }
+    }
+
+    #[test]
+    fn corrupted_streams_never_panic(data in proptest::collection::vec(any::<u8>(), 1..2000), flips in proptest::collection::vec(any::<prop::sample::Index>(), 1..6)) {
+        for f in [Format::Kcdc, Format::Kcd2] {
+            let mut s = codec::encode(f, &data);
+            for i in &flips {
+                let at = i.index(s.len());
+                s[at] = s[at].wrapping_add(0x5b);
+            }
+            let _ = codec::decode(f, &s, data.len());
+        }
+    }
+}
