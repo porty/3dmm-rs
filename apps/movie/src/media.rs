@@ -570,6 +570,173 @@ pub fn mix_plan(
     runs
 }
 
+/// The chroma subsampling of a YUV pixel format (`(2, 2)` for 4:2:0), `(1, 1)` for 4:4:4,
+/// RGB and grey formats.
+pub fn chroma_subsampling(pix_fmt: &str) -> (u32, u32) {
+    let f = pix_fmt.to_ascii_lowercase();
+    let has = |k: &str| f.contains(k);
+    if has("410") {
+        (4, 4)
+    } else if has("411") {
+        (4, 1)
+    } else if has("420") || f.starts_with("nv12") || f.starts_with("nv21") || f.starts_with("p01") {
+        (2, 2)
+    } else if has("440") {
+        (1, 2)
+    } else if has("422")
+        || f.starts_with("nv16")
+        || f.starts_with("p21")
+        || f.starts_with("y21")
+        || f.starts_with("uyvy")
+        || f.starts_with("yuyv")
+        || f.starts_with("v210")
+    {
+        (2, 1)
+    } else {
+        (1, 1)
+    }
+}
+
+/// Fails, suggesting the nearest size that works, if `w × h` does not divide into
+/// `pix_fmt`'s chroma blocks (an odd size with 4:2:0, which the encoders refuse).
+pub fn check_size_for(pix_fmt: &str, w: u32, h: u32) -> Res<()> {
+    let (dx, dy) = chroma_subsampling(pix_fmt);
+    if w.is_multiple_of(dx) && h.is_multiple_of(dy) {
+        return Ok(());
+    }
+    let near = |v: u32, d: u32| (((v + d / 2) / d) * d).max(d);
+    Err(format!(
+        "output size {w}x{h}: pixel format {pix_fmt} needs a width divisible by {dx} and a \
+         height divisible by {dy}; use --size {}x{} (or --pix-fmt yuv444p)",
+        near(w, dx),
+        near(h, dy)
+    ))
+}
+
+/// Whether ffmpeg stores `pix_fmt` as luma and chroma (then the RGB frames are converted
+/// with a matrix and the stream is tagged).
+fn is_yuv(pix_fmt: &str) -> bool {
+    let f = pix_fmt.to_ascii_lowercase();
+    [
+        "yuv", "nv", "p01", "p21", "p41", "y21", "uyvy", "yuyv", "ayuv", "vuya", "v210", "xv",
+    ]
+    .iter()
+    .any(|k| f.starts_with(k))
+}
+
+/// The colour conversion and tags for `pix_fmt`: BT.709 (HD and 4K are SDR video; BT.2020
+/// is for wide-gamut HDR, which 3DMM's sRGB pictures are not), limited range unless the
+/// format is a full-range `yuvj` one. Without this, ffmpeg converts with BT.601 and tags
+/// nothing, and players guess (usually BT.709 for HD: shifted colours). The transfer is
+/// tagged `bt709`: the frames are display-referred sRGB pictures, and `bt709` is what
+/// players treat as ordinary SDR (`iec61966-2-1` is ignored or mishandled by several,
+/// QuickTime among them). RGB formats (`bgr0`, `gbrp` for lossless FFV1) are stored as is.
+pub fn color_args(pix_fmt: &str) -> Vec<String> {
+    if !is_yuv(pix_fmt) {
+        return Vec::new();
+    }
+    let full = pix_fmt.to_ascii_lowercase().starts_with("yuvj");
+    let range = if full { "pc" } else { "tv" };
+    [
+        "-vf".to_string(),
+        // `setparams` marks the frames themselves: recent ffmpeg takes the stream's tags
+        // from the frames, not from the options below (kept for older versions).
+        format!(
+            "scale=out_color_matrix=bt709:out_range={}:flags=accurate_rnd+full_chroma_int,\
+             format={pix_fmt},setparams=colorspace=bt709:color_primaries=bt709:\
+             color_trc=bt709:range={range}",
+            if full { "full" } else { "limited" }
+        ),
+        "-colorspace".into(),
+        "bt709".into(),
+        "-color_primaries".into(),
+        "bt709".into(),
+        "-color_trc".into(),
+        "bt709".into(),
+        "-color_range".into(),
+        range.into(),
+    ]
+    .to_vec()
+}
+
+/// ffmpeg's muxer for a container (file extension), so the file can be written under
+/// another name.
+fn muxer(container: &str) -> Option<&'static str> {
+    Some(match container {
+        "mp4" | "m4v" => "mp4",
+        "mov" => "mov",
+        "mkv" => "matroska",
+        "webm" => "webm",
+        "avi" => "avi",
+        "nut" => "nut",
+        "ts" => "mpegts",
+        "flv" => "flv",
+        "ogv" => "ogg",
+        _ => return None,
+    })
+}
+
+/// Where an export is written until it is complete: `<target>.part` beside the target
+/// (`<target>.part.<ext>` for a container [`muxer`] does not know, so ffmpeg still
+/// guesses it from the name). Dropped without [`commit`](Self::commit), it is removed,
+/// so a failed or cancelled export leaves nothing behind and never touches an existing
+/// target.
+struct Part {
+    path: PathBuf,
+    target: PathBuf,
+    dir: bool,
+    done: bool,
+}
+
+impl Part {
+    fn new(target: &Path, dir: bool, known_muxer: bool) -> Part {
+        let mut name = target.file_name().unwrap_or_default().to_os_string();
+        name.push(".part");
+        if !dir
+            && !known_muxer
+            && let Some(e) = target.extension()
+        {
+            name.push(".");
+            name.push(e);
+        }
+        Part {
+            path: target.with_file_name(name),
+            target: target.to_path_buf(),
+            dir,
+            done: false,
+        }
+    }
+
+    /// Move the complete export to the target: a file replaces it; a PNG sequence's
+    /// frames replace the target directory's earlier frames.
+    fn commit(mut self) -> Res<()> {
+        let err = |e: std::io::Error| format!("{}: {e}", self.target.display());
+        if self.dir {
+            prepare_png_dir(&self.target)?;
+            for e in std::fs::read_dir(&self.path).map_err(err)?.flatten() {
+                std::fs::rename(e.path(), self.target.join(e.file_name())).map_err(err)?;
+            }
+            let _ = std::fs::remove_dir(&self.path);
+        } else {
+            std::fs::rename(&self.path, &self.target).map_err(err)?;
+        }
+        self.done = true;
+        Ok(())
+    }
+}
+
+impl Drop for Part {
+    fn drop(&mut self) {
+        if !self.done {
+            if self.dir {
+                let _ = std::fs::remove_dir_all(&self.path);
+            } else {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+}
+
 struct VideoSink {
     stdin: Option<ChildStdin>,
     frames: u64,
@@ -598,31 +765,39 @@ impl FrameSink for VideoSink {
     }
 }
 
-/// PNG frames `frame_000000.png`... (a repeated picture is encoded once and copied).
+/// PNG frames `frame_000000.png`... (encoded on the render threads; a repeated picture
+/// is encoded once and written again).
 struct PngSequence {
     dir: PathBuf,
     frames: u64,
 }
 
-impl FrameSink for PngSequence {
-    fn frames(&mut self, img: &RgbaImage, count: u64) -> Res<()> {
-        let mut first: Option<PathBuf> = None;
+impl PngSequence {
+    fn write(&mut self, data: &[u8], count: u64) -> Res<()> {
         for _ in 0..count {
             proc::check_interrupt()?;
             let p = self.dir.join(format!("frame_{:06}.png", self.frames));
-            match &first {
-                None => {
-                    mm_image::png::save_rgba(&p, img)
-                        .map_err(|e| format!("{}: {e}", p.display()))?;
-                    first = Some(p);
-                }
-                Some(f) => {
-                    std::fs::copy(f, &p).map_err(|e| format!("{}: {e}", p.display()))?;
-                }
-            }
+            std::fs::write(&p, data).map_err(|e| format!("{}: {e}", p.display()))?;
             self.frames += 1;
         }
         Ok(())
+    }
+}
+
+fn encode_png(img: &RgbaImage) -> Res<Vec<u8>> {
+    mm_image::png::frame_to_vec(img).map_err(|e| format!("PNG: {e}"))
+}
+
+impl FrameSink for PngSequence {
+    fn frames(&mut self, img: &RgbaImage, count: u64) -> Res<()> {
+        let data = encode_png(img)?;
+        self.write(&data, count)
+    }
+    fn encoder(&self) -> Option<export::Encode> {
+        Some(Arc::new(encode_png))
+    }
+    fn encoded(&mut self, data: &[u8], count: u64) -> Res<()> {
+        self.write(data, count)
     }
 }
 
@@ -632,7 +807,7 @@ fn prepare_png_dir(dir: &Path) -> Res<()> {
     let rd = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
-        if n.starts_with("frame_") && n.ends_with(".png") {
+        if (n.starts_with("frame_") && n.ends_with(".png")) || n == "audio.wav" {
             std::fs::remove_file(e.path()).map_err(|e| format!("{n}: {e}"))?;
         }
     }
@@ -852,16 +1027,24 @@ pub fn video_cmd(
         if let Some(n) = &enc.note {
             eprintln!("mmmovie: note: {n}");
         }
+        let l = settings.layout();
+        check_size_for(&enc.pix_fmt, l.width, l.height)?;
         (Some(ff), Some(enc))
     };
+    let part = Part::new(output, v.png_sequence, muxer(&container).is_some());
     if v.png_sequence {
-        prepare_png_dir(output)?;
+        if std::fs::symlink_metadata(&part.path).is_ok() {
+            std::fs::remove_dir_all(&part.path)
+                .map_err(|e| format!("{}: {e}", part.path.display()))?;
+        }
+        std::fs::create_dir_all(&part.path).map_err(|e| format!("{}: {e}", part.path.display()))?;
     }
     if v.ctrl_c {
         proc::install_interrupt_handler();
     }
     progress(VideoProgress::Audio);
     let plan = output::plan(&movie, args)?;
+    proc::check_interrupt()?;
     let work = match &v.work {
         Some(p) => {
             prepare_work_dir(p)?;
@@ -885,6 +1068,7 @@ pub fn video_cmd(
         work_path.join("events.txt"),
         output::events_text(&movie, &plan, &spans),
     );
+    proc::check_interrupt()?;
 
     let mut midi_names: Vec<String> = spans
         .iter()
@@ -899,6 +1083,7 @@ pub fn video_cmd(
     let mut mixed = 0usize;
     if v.audio && v.engine == crate::AudioEngine::Native {
         let mut mix = crate::audio::mix(&plan, v.soundfont.as_deref())?;
+        proc::check_interrupt()?;
         crate::audio::report(&mix, "video");
         if mix.midi_missing.is_some() {
             midi_left_out = midi_names.len();
@@ -913,7 +1098,10 @@ pub fn video_cmd(
             let p = work_path.join("audio.wav");
             match crate::audio::write_wav(&mut mix, &p) {
                 Ok(()) => audio = Some(p),
-                Err(e) => eprintln!("mmmovie: warning: {e}; making the video without audio"),
+                Err(e) => {
+                    proc::check_interrupt()?;
+                    eprintln!("mmmovie: warning: {e}; making the video without audio");
+                }
             }
         }
     } else if v.audio {
@@ -954,6 +1142,7 @@ pub fn video_cmd(
         }
     }
 
+    proc::check_interrupt()?;
     let (w, h) = {
         let l = settings.layout();
         (l.width, l.height)
@@ -966,7 +1155,7 @@ pub fn video_cmd(
     let mut on_frames = |p: &export::Progress| progress(VideoProgress::Frames(*p));
     let (stats, frames) = if v.png_sequence {
         let mut sink = PngSequence {
-            dir: output.to_path_buf(),
+            dir: part.path.clone(),
             frames: 0,
         };
         let stats = export::render_frames(
@@ -978,9 +1167,11 @@ pub fn video_cmd(
             &mut on_frames,
         )?;
         if let Some(a) = &audio {
-            let dst = output.join("audio.wav");
+            let dst = part.path.join("audio.wav");
             std::fs::copy(a, &dst).map_err(|e| format!("{}: {e}", dst.display()))?;
         }
+        proc::check_interrupt()?;
+        part.commit()?;
         (stats, sink.frames)
     } else {
         let (Some(ff), Some(enc)) = (ff, enc) else {
@@ -1000,10 +1191,14 @@ pub fn video_cmd(
             cmd.args(audio_codec(&container, codec));
         }
         cmd.args(&enc.args).args(["-pix_fmt", &enc.pix_fmt]);
+        cmd.args(color_args(&enc.pix_fmt));
         if matches!(container.as_str(), "mp4" | "mov" | "m4v") {
             cmd.args(["-movflags", "+faststart"]);
         }
-        cmd.arg(arg_path(output)).stdin(Stdio::piped());
+        if let Some(m) = muxer(&container) {
+            cmd.args(["-f", m]);
+        }
+        cmd.arg(arg_path(&part.path)).stdin(Stdio::piped());
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("starting {}: {e}", ff.display()))?;
@@ -1050,6 +1245,7 @@ pub fn video_cmd(
         proc::check_interrupt()?;
         let stats = res?;
         done?;
+        part.commit()?;
         out!(
             "encoder: {} ({}), {}x{} at {fps} fps",
             enc.name,
@@ -1203,6 +1399,101 @@ mod tests {
         let d = std::env::temp_dir().join(format!("mmmovie-unit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d
+    }
+
+    #[test]
+    fn odd_sizes_are_refused_up_front_for_subsampled_formats() {
+        assert_eq!(chroma_subsampling("yuv420p"), (2, 2));
+        assert_eq!(chroma_subsampling("yuv422p10le"), (2, 1));
+        assert_eq!(chroma_subsampling("nv12"), (2, 2));
+        assert_eq!(chroma_subsampling("yuv444p"), (1, 1));
+        assert_eq!(chroma_subsampling("bgr0"), (1, 1));
+        assert_eq!(chroma_subsampling("yuv411p"), (4, 1));
+        assert!(check_size_for("yuv420p", 1920, 1080).is_ok());
+        let e = check_size_for("yuv420p", 1919, 1081).unwrap_err();
+        assert!(e.contains("--size 1920x1082"), "{e}");
+        let e = check_size_for("yuv422p10le", 1001, 999).unwrap_err();
+        assert!(e.contains("--size 1002x999"), "{e}");
+        assert!(check_size_for("yuv444p", 1919, 1081).is_ok());
+        assert!(check_size_for("bgr0", 17, 17).is_ok());
+    }
+
+    #[test]
+    fn yuv_output_is_converted_and_tagged_bt709() {
+        let a = color_args("yuv420p");
+        let i = a.iter().position(|x| x == "-vf").unwrap();
+        assert!(
+            a[i + 1].contains("out_color_matrix=bt709") && a[i + 1].contains("out_range=limited")
+        );
+        assert!(a[i + 1].contains("format=yuv420p,setparams="));
+        for (k, v) in [
+            ("-colorspace", "bt709"),
+            ("-color_primaries", "bt709"),
+            ("-color_trc", "bt709"),
+            ("-color_range", "tv"),
+        ] {
+            let j = a.iter().position(|x| x == k).unwrap();
+            assert_eq!(a[j + 1], v);
+        }
+        assert!(color_args("yuvj420p").iter().any(|x| x == "pc"));
+        assert!(color_args("yuv422p10le").iter().any(|x| x == "bt709"));
+        assert!(color_args("bgr0").is_empty());
+        assert!(color_args("gbrp").is_empty());
+    }
+
+    #[test]
+    fn part_files_replace_the_target_only_when_complete() {
+        let d = scratch("part");
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("movie.mp4");
+        std::fs::write(&target, b"old").unwrap();
+        // Failed: the part file goes, the old file stays.
+        {
+            let p = Part::new(&target, false, true);
+            assert_eq!(p.path, d.join("movie.mp4.part"));
+            std::fs::write(&p.path, b"half").unwrap();
+        }
+        assert!(!d.join("movie.mp4.part").exists());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        // Complete: it replaces the target.
+        let p = Part::new(&target, false, true);
+        std::fs::write(&p.path, b"new").unwrap();
+        p.commit().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!d.join("movie.mp4.part").exists());
+        // An unknown container keeps its extension last.
+        assert_eq!(
+            Part::new(&d.join("m.xyz"), false, false).path,
+            d.join("m.xyz.part.xyz")
+        );
+        // PNG sequences: earlier frames are replaced only on success; other files stay.
+        let out = d.join("frames");
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("frame_000000.png"), b"old0").unwrap();
+        std::fs::write(out.join("frame_000001.png"), b"old1").unwrap();
+        std::fs::write(out.join("notes.txt"), b"mine").unwrap();
+        {
+            let p = Part::new(&out, true, false);
+            std::fs::create_dir_all(&p.path).unwrap();
+            std::fs::write(p.path.join("frame_000000.png"), b"x").unwrap();
+        }
+        assert!(!d.join("frames.part").exists());
+        assert_eq!(
+            std::fs::read(out.join("frame_000001.png")).unwrap(),
+            b"old1"
+        );
+        let p = Part::new(&out, true, false);
+        std::fs::create_dir_all(&p.path).unwrap();
+        std::fs::write(p.path.join("frame_000000.png"), b"new0").unwrap();
+        p.commit().unwrap();
+        assert_eq!(
+            std::fs::read(out.join("frame_000000.png")).unwrap(),
+            b"new0"
+        );
+        assert!(!out.join("frame_000001.png").exists());
+        assert_eq!(std::fs::read(out.join("notes.txt")).unwrap(), b"mine");
+        assert!(!d.join("frames.part").exists());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

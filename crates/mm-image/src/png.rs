@@ -103,6 +103,45 @@ pub fn rgba_to_vec(img: &RgbaImage) -> Result<Vec<u8>> {
     Ok(v)
 }
 
+/// Encodes a video frame to PNG bytes quickly: an opaque image as RGB (alpha dropped),
+/// with fast compression (`fdeflate`; a few times faster than the default level, files
+/// somewhat larger).
+pub fn frame_to_vec(img: &RgbaImage) -> Result<Vec<u8>> {
+    let n = (img.width as usize) * (img.height as usize);
+    let px = img
+        .rgba
+        .get(..n * 4)
+        .ok_or_else(|| enc_err("short pixel data"))?;
+    let opaque = px.as_chunks::<4>().0.iter().all(|p| p[3] == 255);
+    let mut v = Vec::new();
+    if opaque {
+        let rgb: Vec<u8> = px
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        write_raw(
+            &mut v,
+            img.width,
+            img.height,
+            png::ColorType::Rgb,
+            |e| e.set_compression(png::Compression::Fast),
+            &rgb,
+        )?;
+    } else {
+        write_raw(
+            &mut v,
+            img.width,
+            img.height,
+            png::ColorType::Rgba,
+            |e| e.set_compression(png::Compression::Fast),
+            px,
+        )?;
+    }
+    Ok(v)
+}
+
 /// Writes an RGBA image to a PNG file.
 pub fn save_rgba(path: impl AsRef<std::path::Path>, img: &RgbaImage) -> Result<()> {
     let f = std::io::BufWriter::new(std::fs::File::create(path)?);
@@ -135,5 +174,37 @@ mod tests {
         let mut v = Vec::new();
         write_paletted(&mut v, &img, &Palette::studio(), Some(0)).unwrap();
         assert!(v.starts_with(b"\x89PNG"));
+    }
+
+    #[test]
+    fn frames_round_trip() {
+        let dec = |bytes: &[u8]| {
+            let mut r = png::Decoder::new(std::io::Cursor::new(bytes))
+                .read_info()
+                .unwrap();
+            let mut buf = vec![0; r.output_buffer_size().unwrap()];
+            let info = r.next_frame(&mut buf).unwrap();
+            buf.truncate(info.buffer_size());
+            (info.color_type, buf)
+        };
+        let mut img = RgbaImage {
+            width: 3,
+            height: 2,
+            rgba: (0..24)
+                .map(|i| if i % 4 == 3 { 255 } else { i * 10 })
+                .collect(),
+        };
+        let (ct, px) = dec(&frame_to_vec(&img).unwrap());
+        assert_eq!(ct, png::ColorType::Rgb);
+        let rgb: Vec<u8> = img
+            .rgba
+            .chunks(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        assert_eq!(px, rgb);
+        img.rgba[3] = 7;
+        let (ct, px) = dec(&frame_to_vec(&img).unwrap());
+        assert_eq!(ct, png::ColorType::Rgba);
+        assert_eq!(px, img.rgba);
     }
 }

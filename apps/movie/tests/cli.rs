@@ -570,3 +570,74 @@ fn smooth_png_sequence_keeps_exact_frames() {
     assert!((0..12).any(|k| k % 4 != 0 && held[k] != smooth[k]));
     let _ = std::fs::remove_dir_all(&d);
 }
+
+/// Videos are converted with BT.709 and tagged; odd sizes for 4:2:0 are refused before any
+/// work; a failed export leaves an existing file as it was and no `.part` behind.
+#[test]
+fn video_colour_tags_sizes_and_failures() {
+    let Some(h) = hospital() else { return };
+    if !has_content() {
+        return;
+    }
+    if !have("ffmpeg") || !have("ffprobe") {
+        eprintln!("ffmpeg/ffprobe not found; skipping");
+        return;
+    }
+    let d = tmp("tags");
+    let run = |out: &Path, extra: &[&str]| {
+        bin()
+            .args([
+                "video",
+                "--scene",
+                "7",
+                "--to",
+                "6",
+                "--fps",
+                "12",
+                "--no-audio",
+            ])
+            .args(extra)
+            .arg("-o")
+            .arg(out)
+            .arg(&h)
+            .output()
+            .unwrap()
+    };
+    let mp4 = d.join("tagged.mp4");
+    let o = run(&mp4, &["--size", "320x180"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!d.join("tagged.mp4.part").exists());
+    let probe = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v",
+            "-show_entries",
+            "stream=pix_fmt,color_space,color_primaries,color_transfer,color_range",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(&mp4)
+        .output()
+        .unwrap();
+    let s = String::from_utf8_lossy(&probe.stdout);
+    assert_eq!(s.trim(), "yuv420p,tv,bt709,bt709,bt709", "{s}");
+
+    // Odd size: refused at once, with the nearest size that works.
+    let odd = d.join("odd.mp4");
+    let o = run(&odd, &["--size", "321x181"]);
+    assert!(!o.status.success());
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(e.contains("--size 322x182"), "{e}");
+    assert!(!odd.exists() && !d.join("odd.mp4.part").exists());
+
+    // The encoder fails: the existing file is untouched.
+    let keep = d.join("keep.mp4");
+    std::fs::write(&keep, b"old").unwrap();
+    let o = run(&keep, &["--size", "320x180", "--pix-fmt", "no_such_format"]);
+    assert!(!o.status.success());
+    assert_eq!(std::fs::read(&keep).unwrap(), b"old");
+    assert!(!d.join("keep.mp4.part").exists());
+    let _ = std::fs::remove_dir_all(&d);
+}

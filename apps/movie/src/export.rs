@@ -5,8 +5,10 @@
 //! Each job renders one run of identical output frames (a held picture, a blended
 //! in-between, a transition picture, black). Pictures are rendered once even when a
 //! held run and the transitions on either side need them ([`Picture::image`]). At most
-//! `threads + 2` jobs are in flight, so memory stays bounded; finished frames wait in a
-//! small reorder buffer until the ones before them are written.
+//! `threads + 2` jobs are submitted and not yet written ([`Window`]): a slow job holds
+//! back new ones rather than letting finished frames pile up behind it, so memory stays
+//! bounded. A sink may have the frames encoded on the render threads too
+//! ([`FrameSink::encoder`], PNG sequences).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -23,10 +25,71 @@ use mm_movie::{FrameState, Movie, Player};
 use crate::Res;
 use crate::output::Plan;
 
+/// Encodes a frame on a render thread.
+pub type Encode = Arc<dyn Fn(&RgbaImage) -> Res<Vec<u8>> + Send + Sync>;
+
 /// Receives the output frames in order.
 pub trait FrameSink {
     /// `img` is the next `count` output frames.
     fn frames(&mut self, img: &RgbaImage, count: u64) -> Res<()>;
+
+    /// An encoder to run on the render threads; then [`encoded`](Self::encoded) gets
+    /// the frames instead of [`frames`](Self::frames).
+    fn encoder(&self) -> Option<Encode> {
+        None
+    }
+
+    /// The next `count` output frames, as [`encoder`](Self::encoder) made them.
+    fn encoded(&mut self, data: &[u8], count: u64) -> Res<()> {
+        let _ = (data, count);
+        Err("this sink takes images".into())
+    }
+}
+
+/// The jobs submitted and not yet written, in order: job `seq` may be submitted only
+/// while fewer than `limit` jobs before it are unwritten, so the reorder buffer and the
+/// jobs running together never hold more than `limit` results.
+#[derive(Debug)]
+struct Window<T> {
+    limit: u64,
+    next_seq: u64,
+    next_write: u64,
+    pending: BTreeMap<u64, T>,
+}
+
+impl<T> Window<T> {
+    fn new(limit: usize) -> Self {
+        Window {
+            limit: limit.max(1) as u64,
+            next_seq: 0,
+            next_write: 0,
+            pending: BTreeMap::new(),
+        }
+    }
+    /// Whether another job may be submitted.
+    fn open(&self) -> bool {
+        self.next_seq - self.next_write < self.limit
+    }
+    /// Jobs submitted and not written.
+    fn unwritten(&self) -> u64 {
+        self.next_seq - self.next_write
+    }
+    /// Number the next job.
+    fn submit(&mut self) -> u64 {
+        let s = self.next_seq;
+        self.next_seq += 1;
+        s
+    }
+    /// A job finished.
+    fn finish(&mut self, seq: u64, r: T) {
+        self.pending.insert(seq, r);
+    }
+    /// The next result in order, if it is in.
+    fn pop(&mut self) -> Option<T> {
+        let r = self.pending.remove(&self.next_write)?;
+        self.next_write += 1;
+        Some(r)
+    }
 }
 
 /// How to make the frames.
@@ -71,25 +134,37 @@ impl FrameStats {
     }
 }
 
-/// Memory the workers may use together (their render targets) unless a thread count is
-/// asked for.
+/// Memory the workers may use together (render targets, frames waiting to be written,
+/// camera views and their upscaling) unless a thread count is asked for.
 const MEMORY_BUDGET: u64 = 8 << 30;
 
 /// Worker threads for `settings`: `requested`, or with 0 the machine's parallelism, at
-/// most as many render targets as fit in [`MEMORY_BUDGET`].
+/// most as many as fit in [`MEMORY_BUDGET`].
 pub fn worker_threads(settings: &RenderSettings, requested: usize) -> usize {
     if requested > 0 {
         return requested.min(256);
     }
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let (fixed, per) = memory_use(settings);
+    let fit = (MEMORY_BUDGET.saturating_sub(fixed) / per.max(1)).max(1) as usize;
+    cores.clamp(1, 256).min(fit)
+}
+
+/// Bytes the export takes whatever the thread count, and per worker thread.
+fn memory_use(settings: &RenderSettings) -> (u64, u64) {
     let (tw, th) = settings.target_size();
     let l = settings.layout();
-    // Colour + depth (+ indexed colour and coverage), the resolved stage and the picture.
-    let per = tw * th * 10
-        + u64::from(l.stage_width) * u64::from(l.stage_height) * 4
-        + u64::from(l.width) * u64::from(l.height) * 8;
-    let fit = (MEMORY_BUDGET / per.max(1)).max(1) as usize;
-    cores.clamp(1, 256).min(fit)
+    let out = u64::from(l.width) * u64::from(l.height) * 4;
+    let stage = u64::from(l.stage_width) * u64::from(l.stage_height) * 4;
+    let (view, upscaling) = FrameRenderer::view_bytes(settings);
+    // Per thread: colour + depth (+ indexed colour and coverage) of the target, the
+    // resolved stage, the picture and its transition or blend, a view being upscaled
+    // (each thread may be making one), and its share of the frames in the reorder
+    // window (`threads + 2`).
+    let per = tw * th * 10 + stage + out * 3 + upscaling;
+    // The camera views kept, and the window's two extra frames.
+    let fixed = view * mm_movie::render::VIEW_CACHE as u64 + out * 2;
+    (fixed, per)
 }
 
 /// The selected pictures, posed, from a shared player.
@@ -127,16 +202,21 @@ impl Iterator for Selection {
 enum Done {
     Image(RgbaImage),
     Picture(Arc<Picture>),
+    Encoded(Vec<u8>),
 }
 
 impl Done {
-    fn image(&self) -> &RgbaImage {
+    fn image(&self) -> Option<&RgbaImage> {
         match self {
-            Done::Image(i) => i,
-            Done::Picture(p) => p.image.get().expect("rendered"),
+            Done::Image(i) => Some(i),
+            Done::Picture(p) => p.image.get(),
+            Done::Encoded(_) => None,
         }
     }
 }
+
+/// A job's result: what it made, or why it failed.
+type JobResult = (Result<Done, String>, u64);
 
 fn black(w: u32, h: u32) -> RgbaImage {
     let mut img = RgbaImage {
@@ -214,27 +294,28 @@ pub fn render_frames(
     let mut sampler = Sampler::new(sel, opts.fps, blender);
     let total = mm_movie::smooth::frame_at(plan.total_ms, opts.fps).max(1) as u64;
 
-    let (tx, rx) = mpsc::channel::<(u64, Result<Done, String>, u64)>();
-    let max_in_flight = threads + 2;
-    let mut in_flight = 0usize;
-    let mut pending: BTreeMap<u64, (Result<Done, String>, u64)> = BTreeMap::new();
-    let mut next_write = 0u64;
-    let mut seq = 0u64;
+    let (tx, rx) = mpsc::channel::<(u64, JobResult)>();
+    let mut win: Window<JobResult> = Window::new(threads + 2);
+    let encode = sink.encoder();
     let mut written = 0u64;
     let mut images = 0u64;
     let mut failure: Option<String> = None;
 
-    let mut flush = |pending: &mut BTreeMap<u64, (Result<Done, String>, u64)>,
-                     next_write: &mut u64,
-                     written: &mut u64,
-                     failure: &mut Option<String>| {
-        while let Some((r, count)) = pending.remove(next_write) {
-            *next_write += 1;
-            if failure.is_some() {
-                continue;
-            }
-            match r {
-                Ok(d) => match sink.frames(d.image(), count) {
+    // Write the results that are next in order.
+    let mut flush =
+        |win: &mut Window<JobResult>, written: &mut u64, failure: &mut Option<String>| {
+            while let Some((r, count)) = win.pop() {
+                if failure.is_some() {
+                    continue;
+                }
+                let res = r.and_then(|d| match &d {
+                    Done::Encoded(b) => sink.encoded(b, count),
+                    _ => match d.image() {
+                        Some(img) => sink.frames(img, count),
+                        None => Err("a frame was not rendered".into()),
+                    },
+                });
+                match res {
                     Ok(()) => {
                         *written += count;
                         progress(&Progress {
@@ -244,11 +325,9 @@ pub fn render_frames(
                         });
                     }
                     Err(e) => *failure = Some(e),
-                },
-                Err(e) => *failure = Some(e),
+                }
             }
-        }
-    };
+        };
 
     loop {
         if failure.is_none()
@@ -262,49 +341,51 @@ pub fn render_frames(
             None
         };
         let Some(out) = next else { break };
-        while in_flight >= max_in_flight {
-            let Ok((s, r, c)) = rx.recv() else { break };
-            in_flight -= 1;
-            pending.insert(s, (r, c));
-            flush(&mut pending, &mut next_write, &mut written, &mut failure);
+        while !win.open() {
+            let Ok((s, r)) = rx.recv() else { break };
+            win.finish(s, r);
+            flush(&mut win, &mut written, &mut failure);
         }
         let tx = tx.clone();
         let renderers = renderers.clone();
         let base_settings = settings;
         let movie = movie.clone();
+        let encode = encode.clone();
         let count = out.count;
         let shot = out.shot;
-        let id = seq;
+        let id = win.submit();
         images += 1;
         pool.spawn(move || {
-            let mut r = renderers
-                .lock()
-                .ok()
-                .and_then(|mut v| v.pop())
-                .or_else(|| FrameRenderer::new(movie, base_settings).ok());
-            let res = match r.as_mut() {
-                Some(r) => {
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_job(shot, r)))
-                        .map_err(|_| "a render thread panicked".to_string())
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut r = match renderers.lock().ok().and_then(|mut v| v.pop()) {
+                    Some(r) => r,
+                    None => FrameRenderer::new(movie, base_settings).map_err(|e| e.to_string())?,
+                };
+                let done = run_job(shot, &mut r);
+                if let Ok(mut v) = renderers.lock() {
+                    v.push(r);
                 }
-                None => Err("no renderer".to_string()),
-            };
-            if let Some(r) = r
-                && let Ok(mut v) = renderers.lock()
-            {
-                v.push(r);
-            }
-            let _ = tx.send((id, res, count));
+                match (&encode, done.image()) {
+                    (Some(enc), Some(img)) => enc(img).map(Done::Encoded),
+                    _ => Ok(done),
+                }
+            }))
+            .unwrap_or_else(|p| {
+                let why = p
+                    .downcast_ref::<&str>()
+                    .map(|s| s.to_string())
+                    .or_else(|| p.downcast_ref::<String>().cloned())
+                    .unwrap_or_default();
+                Err(format!("a render thread panicked: {why}"))
+            });
+            let _ = tx.send((id, (res, count)));
         });
-        seq += 1;
-        in_flight += 1;
     }
     drop(tx);
-    while in_flight > 0 {
-        let Ok((s, r, c)) = rx.recv() else { break };
-        in_flight -= 1;
-        pending.insert(s, (r, c));
-        flush(&mut pending, &mut next_write, &mut written, &mut failure);
+    while win.unwritten() > 0 {
+        let Ok((s, r)) = rx.recv() else { break };
+        win.finish(s, r);
+        flush(&mut win, &mut written, &mut failure);
     }
     if let Some(e) = failure {
         return Err(e);
@@ -343,6 +424,54 @@ pub fn render_frames(
 mod tests {
     use super::*;
 
+    /// Jobs finishing in the worst order (the oldest last) never leave more than
+    /// `limit` results submitted and unwritten, and are written in order.
+    #[test]
+    fn the_reorder_window_is_bounded() {
+        let limit = 5;
+        let mut win: Window<u64> = Window::new(limit);
+        // Running jobs (seq), and a deterministic schedule: each round finishes the
+        // newest running job, except every 7th round, which finishes the oldest.
+        let mut running: Vec<u64> = Vec::new();
+        let mut written = Vec::new();
+        let total = 200u64;
+        let mut round = 0u64;
+        while written.len() < total as usize {
+            while win.open() && win.next_seq < total {
+                running.push(win.submit());
+            }
+            assert!(win.unwritten() <= limit as u64);
+            assert!(win.pending.len() + running.len() <= limit);
+            round += 1;
+            let i = if round.is_multiple_of(7) {
+                0
+            } else {
+                running.len() - 1
+            };
+            let s = running.remove(i);
+            win.finish(s, s * 10);
+            while let Some(v) = win.pop() {
+                written.push(v);
+            }
+        }
+        assert_eq!(written, (0..total).map(|s| s * 10).collect::<Vec<_>>());
+        // The oldest job stuck: nothing more is submitted.
+        let mut win: Window<u64> = Window::new(3);
+        let a = win.submit();
+        let b = win.submit();
+        let c = win.submit();
+        assert!(!win.open());
+        win.finish(c, 0);
+        win.finish(b, 0);
+        assert!(win.pop().is_none() && !win.open());
+        win.finish(a, 0);
+        assert_eq!(
+            (win.pop(), win.pop(), win.pop()),
+            (Some(0), Some(0), Some(0))
+        );
+        assert!(win.open());
+    }
+
     #[test]
     fn threads_fit_the_memory_budget() {
         let s4k = RenderSettings {
@@ -354,6 +483,16 @@ mod tests {
         assert!(n >= 1);
         let (w, h) = s4k.target_size();
         assert!(n as u64 * w * h * 10 <= MEMORY_BUDGET);
+        // Upscaled views and their temporaries count too.
+        let x = RenderSettings {
+            mode: mm_movie::render::Mode::Smooth,
+            upscale: mm_movie::render::Upscale::Xbrz,
+            ..s4k
+        };
+        let (fixed, per) = memory_use(&x);
+        assert!(per > memory_use(&s4k).1 && fixed > 8 * 3840 * 2160 * 4);
+        let n = worker_threads(&x, 0);
+        assert!(n == 1 || fixed + n as u64 * per <= MEMORY_BUDGET);
         assert_eq!(worker_threads(&s4k, 3), 3);
     }
 }

@@ -219,6 +219,14 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
         };
+        // Cancelled while mixing the sound: nothing is left behind.
+        let mut ui = ExportUi::default();
+        let early = tmp.join("early.mp4");
+        ui.start(movie.clone(), "Hospital", early.clone());
+        ui.cancel();
+        wait(&mut ui);
+        assert!(ui.last.contains("cancelled"), "{}", ui.last);
+        assert!(!early.exists() && !tmp.join("early.mp4.part").exists());
         // Cancelled as soon as it renders.
         let mut ui = ExportUi {
             preset: Preset::Smooth1080p,
@@ -234,6 +242,7 @@ mod tests {
         ui.cancel();
         wait(&mut ui);
         assert!(ui.last.contains("cancelled"), "{}", ui.last);
+        assert!(!tmp.join("cancel.mp4").exists() && !tmp.join("cancel.mp4.part").exists());
         // A whole export.
         let mut ui = ExportUi {
             preset: Preset::Faithful,
