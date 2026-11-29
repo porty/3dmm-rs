@@ -262,6 +262,9 @@ fn midi_from_a_start_does_not_depend_on_history() {
     assert_ne!(got, want);
 }
 
+// Needs unwinding: on targets where panics abort (wasm32-wasip1, wasm32-unknown-unknown)
+// the mixer cannot catch a synthesizer panic, so there is nothing to test.
+#[cfg(panic = "unwind")]
 #[test]
 fn a_synthesizer_panic_silences_midi_instead_of_unwinding() {
     // The test font with its sample's rate set to ~16.8 MHz (found by fuzzing): it loads,
