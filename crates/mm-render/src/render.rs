@@ -949,12 +949,16 @@ fn light_index(a: &ActiveLight, m: &Material, p: Vec3, n: Vec3, eye: Vec3) -> f3
     }
 }
 
-/// Clips a triangle to the view volume (hither, yon, guard band) in homogeneous space;
+/// Clips a triangle to the view volume (z' >= 0 as BRender's hither, yon, guard band) in
+/// homogeneous space;
 /// returns the polygon's vertex count (0 if outside).
 fn clip_triangle(tri: [ClipVert; 3], out: &mut [ClipVert; 16]) -> usize {
     type Plane = fn(&[f32; 4]) -> f32;
     const PLANES: [Plane; 6] = [
-        |p| p[3] + p[2], // hither: z' >= -1
+        // Hither: BRender's outcode is `screen z > 0` (`OUTCODE_POINT`, `fw/fw.h`), with
+        // its screen z the negation of ours, and `ZbClipFaceToZero` clips to z' = 0, i.e.
+        // d = 2·yon·hither/(yon+hither) (≈ 2 units for 3DMM's 1/5000), not d = hither.
+        |p| p[2],
         |p| p[3] - p[2], // yon: z' <= 1
         |p| GUARD * p[3] + p[0],
         |p| GUARD * p[3] - p[0],

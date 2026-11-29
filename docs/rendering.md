@@ -58,9 +58,8 @@ depth.
 test. The test is `z <= zbuffer`, so a later write wins a tie, as in BRender's PIZ2 inner
 loops.
 
-*Approximation:* BRender compares the words unsigned. Geometry nearer than ~2 units has a
-negative word, which wraps to ≥ 0x8000 and loses against all scenery. We treat it as
-"near". This only matters for something pressed against the lens.
+No actor depth is ever negative: BRender's near clip is at the word-0 distance, not at
+hither (next section), so geometry nearer than ~2 units is clipped away, in both modes.
 
 Screen mapping (`zb/zbrendr.c`): `x = W/2 + 0.5 + W/2·sx/sw`, `y = H/2 + 0.5 − H/2·sy/sw`.
 We sample pixel centres at `i + ½` instead. That can shift edges by up to half a pixel
@@ -73,9 +72,13 @@ the buffer's.
   `n · eye_model ≥ d` (`zb/zbmesh.c` `ZbFindVisibleFaces`), unless the material is
   `BR_MATF_TWO_SIDED`, which 3DMM never sets. Front faces wind counter-clockwise. We
   recompute `d` from the vertices because it is stale in 3-D font glyphs.
-* Polygons are clipped in homogeneous space against hither and yon (`zb/zbclip.c`). We also
-  clip against a ×2 guard band in x/y. BRender clips against the viewport and has outcodes.
-  The visible result is the same.
+* Polygons are clipped in homogeneous space (`zb/zbclip.c`). The near plane is **not**
+  hither: `OUTCODE_POINT` (`fw/fw.h`) flags a vertex when its screen z (the negation of
+  ours) is `> 0`, and `ZbClipFaceToZero` clips there, i.e. at `z' = A − B/d = 0`, distance
+  `d = 2·yon·hither/(yon+hither)` (≈ 2 units for 3DMM's 1 / 5000 planes). We clip at
+  `z' ≥ 0` too, in faithful *and* smooth mode, so both modes keep the same geometry (smooth
+  mode only changes shading). The far plane is yon (`z' ≤ 1`). We also clip against a ×2
+  guard band in x/y; BRender clips against the viewport. The visible result is the same.
 
 ## Models (`fw/prepmesh.c`)
 
@@ -177,7 +180,6 @@ fixed point with a top-left fill rule, so shared edges have no gaps or double hi
 * Sub-pixel placement can differ by up to ½ pixel (see above). BRender's fixed-point
   arithmetic rounds differently from our `f32`, so individual edge pixels and ramp steps can
   differ.
-* Near geometry (< ~2 units) is not wrapped "behind everything".
 * Half-resolution modes (`_fHalfX/Y`), the highlight material, `BR_MATF_FORCE_Z_0`, and
   prerendered actors (`BWLD::Prerender`) are not modelled. Prerendering would just reuse the
   output as a new backdrop.

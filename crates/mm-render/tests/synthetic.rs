@@ -577,6 +577,19 @@ fn draw_one(r: &Renderer, mesh: &Mesh, m: &Material, background: Option<&Backdro
 }
 
 #[test]
+fn near_clip_is_at_brender_screen_z_zero() {
+    // BRender clips at z' = 0: d = 2·yon·hither/(yon+hither) ≈ 2 for hither 1, yon 5000.
+    let m = Material::solid(26, 14);
+    for opts in [RenderOptions::faithful(), RenderOptions::smooth()] {
+        let r = Renderer::new(Palette::studio(), opts);
+        for (d, visible) in [(1.5, false), (1.9, false), (2.1, true), (10.0, true)] {
+            let s = draw_one(&r, &tri_at(d), &m, None);
+            assert_eq!(s.pixels_written > 0, visible, "d = {d}: {s:?}");
+        }
+    }
+}
+
+#[test]
 fn invalid_faces_and_short_buffers_do_not_panic() {
     let m = Material::solid(26, 14);
     let r = Renderer::default();
