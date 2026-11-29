@@ -80,6 +80,7 @@ impl Demo {
 impl App for Demo {
     const TITLE: &'static str = "mm-gui demo";
     const SIZE: (f32, f32) = (1100.0, 700.0);
+    const APP_ID: &'static str = "3dmm-rs.gui-demo";
 
     fn init() -> Self {
         Demo {

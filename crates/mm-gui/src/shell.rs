@@ -53,6 +53,9 @@ pub trait App: Sized + 'static {
     const SIZE: (f32, f32) = (1024.0, 700.0);
     /// Smallest window size in points.
     const MIN_SIZE: (f32, f32) = (480.0, 360.0);
+    /// Desktop application id (Wayland `app_id`, X11 `WM_CLASS`) for `.desktop` matching and
+    /// window rules.
+    const APP_ID: &'static str = "3dmm-rs";
 
     fn init() -> Self;
 
@@ -111,5 +114,6 @@ pub fn spec<A: App>() -> AppSpec<A> {
 /// feature) this also understands Rune's headless flags: `--snap out.png`, `--tree`,
 /// `--script`, `--video`, `--size WxH`, `--scale N`, `--scene NAME`.
 pub fn run<A: App>() {
+    rune::set_app_id(A::APP_ID);
     rune::run(spec::<A>());
 }
