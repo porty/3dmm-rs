@@ -26,6 +26,7 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-bkgd | `records` | BKGD, CAM, GLLT, BDS; each must write back byte for byte |
 | mm-bkgd | `background_file` | a chunky file: list and load the backgrounds, decode every camera view |
 | mm-movie | `movie` | a `.3mm`: decode, load against an empty in-memory 3DMM product, play 300 frames with posing, render 3, seek |
+| mm-movie | `codec` | a `.3mm`: decode, rebuild every decoded chunk with `mm_movie::encode`, decode again: the same `MovieFile`; every stored rich text writes back unchanged |
 | mm-audio | `wave_decode` | RIFF WAVE decoding (PCM, float, MS/IMA ADPCM): samples finite and in [-1, 1] |
 | mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
 | mm-audio | `soundfont` | `soundfont::validate`, then, if it accepts, rustysynth's reader and a few rendered notes under `-malloc_limit_mb` (an allocation the size of a corrupt length would crash) |
@@ -53,6 +54,11 @@ libFuzzer with ASan, seeded as above. No crashes, leaks or timeouts.
 | mm-bkgd `records` | 136 417 | 27 420 014 | 468 | 893 |
 | mm-bkgd `background_file` | 43 | 8 754 | 1 105 | 2 596 |
 | mm-movie `movie` | 211 | 42 463 | 4 955 | 16 666 |
+| mm-movie `codec` | 527 | 158 873 | 5 225 | 24 495 |
+
+`codec` was run on 2026-11-29 for 300 s (nightly, ASan), seeded with the 24 sample
+movies: no failures. Its first runs found that rich-text sprms the decoder does not
+understand have no values to write back; the target now leaves them out of the comparison.
 
 The mm-audio targets were run on 2026-11-29 for 120 s each (nightly-2026-11-28,
 `-malloc_limit_mb=512`), seeded with 40 of the library's and movies' waves and the
