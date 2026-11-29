@@ -344,19 +344,13 @@ impl SceneDoc {
         }
         let mut i = 0;
         while i < self.tboxes.len() {
-            let t = &mut self.tboxes[i].text_box;
-            if t.end_frame >= t.first_frame && t.first_frame > frame {
+            let life = tbox_lifetime(&self.tboxes[i].text_box, self.last_frame);
+            if life.is_some_and(|(start, _)| start > frame) {
                 self.remove_tbox(i);
                 continue;
             }
-            // FGetLifetime's last frame: the scene's last frame for "to the end".
-            let last = if t.end_frame == NFRM_INVALID {
-                self.last_frame
-            } else {
-                t.end_frame - 1
-            };
-            if t.end_frame >= t.first_frame && last >= frame {
-                t.end_frame = NFRM_INVALID;
+            if life.is_some_and(|(_, last)| last >= frame) {
+                self.tboxes[i].text_box.end_frame = NFRM_INVALID;
             }
             i += 1;
         }
@@ -384,17 +378,12 @@ impl SceneDoc {
         }
         let mut i = 0;
         while i < self.tboxes.len() {
-            let scene_last = self.last_frame;
-            let t = &mut self.tboxes[i].text_box;
-            let last = if t.end_frame == NFRM_INVALID {
-                scene_last
-            } else {
-                t.end_frame - 1
-            };
-            if t.end_frame >= t.first_frame && last < frame {
+            let life = tbox_lifetime(&self.tboxes[i].text_box, self.last_frame);
+            if life.is_some_and(|(_, last)| last < frame) {
                 self.remove_tbox(i);
                 continue;
             }
+            let t = &mut self.tboxes[i].text_box;
             if t.first_frame < frame {
                 t.first_frame = frame;
             }
@@ -415,6 +404,21 @@ impl SceneDoc {
         self.dirty = true;
         Ok(())
     }
+}
+
+/// `TBOX::FGetLifetime`: the first and last frame a text box is shown, or `None` when its
+/// lifetime is invalid (`_nfrmMax < _nfrmFirst`). "To the end" (`klwMax`) lasts to the
+/// scene's last frame.
+fn tbox_lifetime(t: &mm_movie::file::TextBoxFile, scene_last: i32) -> Option<(i32, i32)> {
+    if t.end_frame < t.first_frame {
+        return None;
+    }
+    let last = if t.end_frame == NFRM_INVALID {
+        scene_last
+    } else {
+        t.end_frame.checked_sub(1)?
+    };
+    Some((t.first_frame, last))
 }
 
 impl Default for SceneDoc {

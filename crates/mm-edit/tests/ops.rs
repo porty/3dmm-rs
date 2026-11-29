@@ -263,6 +263,21 @@ fn chop_text_boxes_and_refuse_actors() {
     c3.tboxes[0].text_box.first_frame = 8;
     c3.chop(7).unwrap();
     assert!(c3.tboxes.is_empty());
+    // an invalid lifetime (TBOX::FGetLifetime fails: end before start) is neither
+    // removed nor extended, and the end frame - 1 of i32::MIN doesn't overflow
+    for (first, end) in [(i32::MIN, i32::MIN), (3, i32::MIN), (5, 2)] {
+        let mut c4 = c.clone();
+        c4.tboxes[0].text_box.first_frame = first;
+        c4.tboxes[0].text_box.end_frame = end;
+        c4.chop(7).unwrap();
+        assert_eq!(c4.tboxes.len(), 1);
+        assert_eq!(c4.tboxes[0].text_box.end_frame, end);
+        let mut c5 = c.clone();
+        c5.tboxes[0].text_box.first_frame = first;
+        c5.tboxes[0].text_box.end_frame = end;
+        c5.chop_back(5).unwrap();
+        assert_eq!(c5.tboxes.len(), 1);
+    }
 }
 
 #[test]
