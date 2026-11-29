@@ -13,7 +13,12 @@
 //!
 //! Events are applied between render calls, which `rustysynth` quantises to its
 //! 64-sample blocks (1.5 ms at 44.1 kHz). Rendering is deterministic for a given start:
-//! a seek resets the synthesizer and catches up from scratch.
+//! a render that does not continue the previous one starts on a *fresh* synthesizer
+//! (`Synthesizer::reset` keeps the chorus' modulation phase, so the output would depend
+//! on what was rendered before) and catches the streams up from scratch. In real time
+//! ([`MidiBus::set_realtime`]) the bus never allocates: it switches to a spare
+//! synthesizer made beforehand off the audio thread, and hands the old one back
+//! ([`MidiBus::take_retired`]) to be freed there.
 
 use std::sync::Arc;
 
@@ -27,6 +32,10 @@ use crate::timeline::{Clip, MidiSegment, Timeline};
 /// (`-g 0.6`) within 0.1 dB on the sample movies, so both engines sound alike.
 pub const MIDI_GAIN: f32 = 0.7;
 
+/// Controller slots caught up per channel: 0..120 controllers, program, channel
+/// pressure, pitch wheel.
+const SLOTS: usize = 123;
+
 struct Current {
     cue: usize,
     stream: Arc<MidiStream>,
@@ -37,35 +46,111 @@ struct Current {
     loops: u64,
 }
 
+/// A new synthesizer for `font` at `rate` Hz, set up as the MIDI bus uses it.
+pub fn new_synth(font: &Arc<SoundFont>, rate: u32) -> Result<Box<Synthesizer>, String> {
+    let mut settings = SynthesizerSettings::new(rate as i32);
+    settings.enable_reverb_and_chorus = true;
+    let mut synth = Synthesizer::new(font, &settings).map_err(|e| e.to_string())?;
+    synth.set_master_volume(MIDI_GAIN);
+    Ok(Box::new(synth))
+}
+
 /// The MIDI bus of a mixer.
 pub struct MidiBus {
-    synth: Synthesizer,
+    synth: Box<Synthesizer>,
+    /// A fresh synthesizer for the next restart.
+    spare: Option<Box<Synthesizer>>,
+    /// The one replaced at the last restart, not yet freed (real time).
+    retired: Option<Box<Synthesizer>>,
+    font: Arc<SoundFont>,
     rate: u32,
+    /// `synth` has rendered or played something since it was made.
+    used: bool,
+    /// Never allocate while rendering.
+    realtime: bool,
     cur: Option<Current>,
     left: Vec<f32>,
     right: Vec<f32>,
+    /// Scratch for the catch-up (`start_stream`), allocated once.
+    keys: Vec<usize>,
 }
 
 impl MidiBus {
     /// A bus at `rate` Hz (16 kHz to 192 kHz), or why there can't be one.
     pub fn new(font: &Arc<SoundFont>, rate: u32) -> Result<MidiBus, String> {
-        let mut settings = SynthesizerSettings::new(rate as i32);
-        settings.enable_reverb_and_chorus = true;
-        let mut synth = Synthesizer::new(font, &settings).map_err(|e| e.to_string())?;
-        synth.set_master_volume(MIDI_GAIN);
         Ok(MidiBus {
-            synth,
+            synth: new_synth(font, rate)?,
+            spare: None,
+            retired: None,
+            font: font.clone(),
             rate,
+            used: false,
+            realtime: false,
             cur: None,
             left: vec![0.0; 256],
             right: vec![0.0; 256],
+            keys: Vec::with_capacity(16 * SLOTS),
         })
     }
 
-    /// Forget everything (before rendering from somewhere else).
+    /// The SoundFont and rate, to make spares with ([`new_synth`]).
+    pub fn factory(&self) -> (Arc<SoundFont>, u32) {
+        (self.font.clone(), self.rate)
+    }
+
+    /// Real time: rendering never allocates nor frees. A restart then needs a spare
+    /// ([`give_spare`](Self::give_spare)); without one it falls back to
+    /// `Synthesizer::reset`, which keeps the chorus phase. Makes the first spare.
+    pub fn set_realtime(&mut self, on: bool) {
+        self.realtime = on;
+        if on && self.spare.is_none() {
+            self.spare = new_synth(&self.font, self.rate).ok();
+        }
+    }
+
+    /// Whether a spare synthesizer is wanted.
+    pub fn wants_spare(&self) -> bool {
+        self.spare.is_none()
+    }
+
+    /// Keep `s` as the spare; it is given back if there already is one.
+    pub fn give_spare(&mut self, s: Box<Synthesizer>) -> Option<Box<Synthesizer>> {
+        if self.spare.is_none() {
+            self.spare = Some(s);
+            None
+        } else {
+            Some(s)
+        }
+    }
+
+    /// The synthesizer replaced by the last restart, to be freed elsewhere.
+    pub fn take_retired(&mut self) -> Option<Box<Synthesizer>> {
+        self.retired.take()
+    }
+
+    /// Start over from silence (before rendering from somewhere else): a fresh
+    /// synthesizer, no stream playing.
     pub fn reset(&mut self) {
-        self.synth.reset();
         self.cur = None;
+        if !self.used {
+            return;
+        }
+        if self.retired.is_none()
+            && let Some(s) = self.spare.take()
+        {
+            self.retired = Some(std::mem::replace(&mut self.synth, s));
+            if !self.realtime {
+                self.retired = None;
+            }
+        } else if !self.realtime
+            && let Ok(s) = new_synth(&self.font, self.rate)
+        {
+            self.synth = s;
+        } else {
+            self.synth.reset();
+            return;
+        }
+        self.used = false;
     }
 
     fn send(&mut self, e: &MidiEvent) {
@@ -107,8 +192,10 @@ impl MidiBus {
         // _FGetKeyEvents: the latest program, pressure, pitch wheel and controller of
         // each channel before the position, in their order.
         let first = stream.events.partition_point(|e| (e.time_ms as f64) < pos);
-        let mut seen = [[false; 128]; 16]; // per channel: 0..120 controllers, 120 program, 121 pressure, 122 pitch
-        let mut keys: Vec<usize> = Vec::new();
+        let mut seen = [[false; SLOTS]; 16]; // per channel: 0..120 controllers, 120 program, 121 pressure, 122 pitch
+        // At most one per slot: within the capacity, so no allocation.
+        let mut keys = std::mem::take(&mut self.keys);
+        keys.clear();
         for i in (0..first).rev() {
             let e = &stream.events[i];
             let ch = usize::from(e.status & 0x0F);
@@ -129,6 +216,7 @@ impl MidiBus {
             let e = stream.events[i];
             self.send(&e);
         }
+        self.keys = keys;
         self.cur = Some(Current {
             cue: seg.cue,
             stream,
@@ -192,6 +280,7 @@ impl MidiBus {
         if !continuous {
             self.reset();
         }
+        self.used = true;
         let end = n0 + (out.len() / 2) as u64;
         let mut n = n0;
         while n < end {

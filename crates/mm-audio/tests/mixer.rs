@@ -23,8 +23,7 @@ fn sin_turns(turns: f64) -> f64 {
     let x = q * std::f64::consts::TAU;
     let x2 = x * x;
     x * (1.0
-        - x2 / 6.0
-            * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0)))))
+        - x2 / 6.0 * (1.0 - x2 / 20.0 * (1.0 - x2 / 42.0 * (1.0 - x2 / 72.0 * (1.0 - x2 / 110.0)))))
 }
 
 fn tone(rate: u32, hz: u32, ms: f64, amp: f32) -> Arc<Pcm> {
@@ -179,4 +178,86 @@ fn saturates_before_the_master_volume() {
     let s = Mixer::new(tl.clone(), 44100, None).render_range(0.0, 240.0);
     let peak = s.iter().fold(0f32, |m, v| m.max(v.abs()));
     assert!((peak - 11.0 / 12.0).abs() < 1e-3, "{peak}");
+}
+
+/// A MIDI cue: a note every 100 ms on program 0, looping every second.
+fn midi_timeline() -> Arc<Timeline> {
+    use mm_audio::mids::{MidiEvent, MidiStream};
+    let ev = |t: u64, status: u8, d0: u8, d1: u8| MidiEvent {
+        time_ms: t,
+        status,
+        data: [d0, d1],
+        len: if status & 0xF0 == 0xC0 { 2 } else { 3 },
+    };
+    // Program 0, volume, chorus and reverb sends up (their state is what a reset keeps).
+    let mut events = vec![
+        ev(0, 0xC0, 0, 0),
+        ev(0, 0xB0, 7, 100),
+        ev(0, 0xB0, 93, 127),
+        ev(0, 0xB0, 91, 127),
+    ];
+    for k in 0..10u64 {
+        events.push(ev(k * 100, 0x90, 60 + k as u8, 100));
+        events.push(ev(k * 100 + 80, 0x80, 60 + k as u8, 0));
+    }
+    let stream = Arc::new(MidiStream {
+        events,
+        duration_ms: 1000,
+    });
+    let cue = Cue {
+        looping: true,
+        clip: Clip::Midi(stream),
+        ..cue(1, 0.0, 3000.0, &tone(11025, 440, 10.0, 0.1))
+    };
+    Arc::new(Timeline::new(vec![cue], None, 3000.0))
+}
+
+#[test]
+fn midi_from_a_start_does_not_depend_on_history() {
+    let font = mm_audio::soundfont::parse(&mm_audio::soundfont::test_font()).unwrap();
+    let tl = midi_timeline();
+    let fresh = |realtime: bool| {
+        let mut m = Mixer::new(tl.clone(), 44100, Some(&font));
+        assert!(m.midi_notice.is_none());
+        if realtime {
+            m.set_realtime();
+        }
+        m
+    };
+    let from = 44_100 + 123; // a second in, mid-note
+    let mut want = vec![0f32; 2 * 20_000];
+    fresh(false).render(from, &mut want);
+    assert!(
+        want.iter().any(|&v| v.abs() > 1e-3),
+        "the test font is heard"
+    );
+    for realtime in [false, true] {
+        // Render elsewhere first (notes, reverb and chorus running), then jump.
+        let mut m = fresh(realtime);
+        let mut junk = vec![0f32; 2 * 30_000];
+        for at in [5_000, 90_000] {
+            m.render(at, &mut junk);
+            if realtime {
+                // What the real-time controller does off the audio thread.
+                let bus = m.midi_mut().unwrap();
+                let _ = bus.take_retired();
+                if bus.wants_spare() {
+                    let (f, rate) = bus.factory();
+                    bus.give_spare(mm_audio::synth::new_synth(&f, rate).unwrap());
+                }
+            }
+        }
+        let mut got = vec![0f32; 2 * 20_000];
+        m.render(from, &mut got);
+        assert_eq!(got, want, "realtime {realtime}");
+    }
+    // Real time without a spare falls back to Synthesizer::reset, which keeps the
+    // chorus phase: close, but not the same.
+    let mut m = fresh(true);
+    let mut junk = vec![0f32; 2 * 30_000];
+    m.render(5_000, &mut junk);
+    m.render(90_000, &mut junk);
+    let mut got = vec![0f32; 2 * 20_000];
+    m.render(from, &mut got);
+    assert_ne!(got, want);
 }

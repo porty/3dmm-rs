@@ -4,8 +4,9 @@
 //! `n / rate` seconds. Waves are a pure function of time (each voice is resampled at its
 //! exact position, [`Kernel`]), so rendering a range gives the same samples whatever
 //! was rendered before. MIDI goes through a synthesizer, which has state: rendering
-//! is continuous from a starting frame, and starting anywhere else catches the streams
-//! up as Kauai does when a stream resumes (no notes restruck; see [`crate::synth`]).
+//! is continuous from a starting frame, and starting anywhere else starts a fresh
+//! synthesizer and catches the streams up as Kauai does when a stream resumes (no notes
+//! restruck; see [`crate::synth`]), so the output from a given start is always the same.
 //!
 //! The mix is mono for waves (AudioMan mixed to 22050 Hz mono), saturated at full scale
 //! as the 16-bit mixer did and then scaled by the master volume (the wave device's
@@ -95,6 +96,19 @@ impl Mixer {
 
     pub fn rate(&self) -> u32 {
         self.rate
+    }
+
+    /// Real time: [`render`](Self::render) never allocates or frees (see
+    /// [`MidiBus::set_realtime`]). Call before handing the mixer to the audio thread.
+    pub fn set_realtime(&mut self) {
+        if let Some(m) = self.midi.as_mut() {
+            m.set_realtime(true);
+        }
+    }
+
+    /// The MIDI bus, if MIDI is played.
+    pub fn midi_mut(&mut self) -> Option<&mut MidiBus> {
+        self.midi.as_mut()
     }
 
     pub fn timeline(&self) -> &Arc<Timeline> {

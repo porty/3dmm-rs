@@ -69,9 +69,13 @@ the output is the same on every platform (filter table from the pure-Rust `libm`
 in a fixed summation order; the golden test hash is the same in debug, release, on i686
 and on wasm32). MIDI goes through a synthesizer, which
 has state: rendering is continuous from where it starts, and starting elsewhere (a seek)
-catches the stream up like `MSMIX` resuming a stream, so notes held across the seek point
-are not heard until struck again. Events are applied at `rustysynth`'s 64-sample blocks
-(1.5 ms at 44.1 kHz).
+starts a fresh synthesizer and catches the stream up like `MSMIX` resuming a stream, so
+notes held across the seek point are not heard until struck again. The output from a
+given start is therefore always the same, whatever was rendered before
+(`Synthesizer::reset` alone would keep the chorus' modulation phase). In real time the
+fresh synthesizer is a spare made beforehand on the UI thread (see
+[Real-time playback](#real-time-playback)). Events are applied at `rustysynth`'s
+64-sample blocks (1.5 ms at 44.1 kHz).
 
 ## MIDI
 
