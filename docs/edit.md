@@ -272,6 +272,55 @@ group has retail's layout, not only its index.
 (the scene and the movie-level parts are snapshotted, like retail's `AUND`), sets the
 cursor to the scene and frame, and returns `Effect::Actor { scene, arid }`.
 
+## Paths
+
+`path.rs` records, moves and tweaks paths (milestone M4) with the port of the `ACTR`
+functions in `play/actor_edit.rs`: `FIsRecordValid`, `FBeginRecord`, `FRecordMove` and
+`FEndRecord` in replace mode, `_FGetDwrRecord`, `FMoveRoute` (without `fmafOrient`) and
+`FTweakRoute`. While recording, playback runs no events, doesn't move the actor back to
+`Step`/`Actn` events inside a step, and leaves the lifetime for the end (`_fModeRecord`).
+
+`PathOp::Record { arid, input, freeze, ground }` is the Studio's record tool
+(`toolRecordSameAction` in `MVU::_MouseDown`/`_MouseDrag`/`_MouseUp`):
+
+1. The press: `FSetAction` with the actor's current action and cel (`freeze` is Shift),
+   and the clock starts (`SetTsInsert`).
+2. Each mouse motion: once `FIsRecordValid` (2 units from the press or 750 ms after it)
+   the recording starts at the current location (`FBeginRecord`: a node is inserted if
+   the actor is between two), and the rest of the subroute goes (`DeleteFwdCore(fFalse)`).
+   `FRecordMove` gets the motion at most once a frame (166 ms, `kdtsFrame`). It smooths
+   it with the motion of the last node (`(raw + 2·d) / 3`, truncated), and if that
+   reaches the step (the cel's distance times the size) it puts a node one step along
+   it (`BrsDiv(step, |d|)`, `_GetXyzOnLine`), gives the previous node that step as its
+   `dwr`, and goes on a frame; if the mouse rests 750 ms it stands a frame (`Step 0`).
+   Shift toggles `Freeze`; `ground` stops the path at the floor (`fmafGround`).
+3. The release: `FEndRecord` ends the subroute there (`Freeze 1`, `Step 0`); a press that
+   never became a recording puts back the end-of-path `Freeze`.
+
+The scene grows to the last recorded frame (`SCEN::FGotoFrm`), and the cursor goes there.
+Recording from a frame in the middle of a path re-records the rest of it. Retail's
+mouse is relative (`MVU::MouseToWorld`: screen axes, 0.2 units a pixel while recording,
+the camera's mouse matrix, a factor for the actor's distance); the input here is already
+in the world:
+
+| `PathInput` | What it is |
+|---|---|
+| `Drags(Vec<Drag { time, delta, freeze }>)` | The motions `FRecordMove` gets: world motion since the cursor was last reset (`AdjustCursor` after each node). |
+| `Mouse(Vec<MouseSample { time, point, freeze }>)` | Timed mouse positions; the first is the press. The motion is measured from where the mouse was at the last node, as the relative cursor does. |
+| `Points(Vec<PathPoint { at, hold }>)` | Clicked points. A synthetic mouse moves each frame from the actor's last node to the next point, so there is a node a frame, one step apart, smoothed as retail smooths; a point less than a step away is reached, and the actor stands `hold` frames there (the mouse resting). |
+
+A recording that stays on one point is what the samples' single-point actors with
+`Freeze 0` are: the press's `FSetAction` replaced the first `Actn` and the stand left
+`Freeze 0` and `Step 0` in the first frame and `Freeze 1`, `Step 0` frames later.
+
+`PathOp::Move { arid, delta, scope, ground }` is `FMoveRoute`: `MoveScope::FromHere`
+adds a `Move` event (the rest of this subroute moves), `Subroute` changes the `Add`
+offset (`fmafEntireSubrte`, Shift), `Scene` the actor's origin (`fmafEntireScene`).
+`PathOp::Tweak` is `FTweakRoute` (Compose with Ctrl): a `Tweak` event that shows the
+actor moved at this route location only. `PathCommand { env, scene, frame, op }` runs
+them as undoable commands, and `MovieDoc::actor_position` tells where an actor is and
+its recording step at a frame.
+
 ## Thumbnails
 
 `thumb.rs` (feature `render`) draws a scene's thumbnail as `SCEN::_UpdateThumbnail` does
@@ -324,10 +373,17 @@ mmedit actor street.3mm size 0 0 1.5               # also: stretch X Y Z, normal
 mmedit actor street.3mm freeze 0 0 --frame 10      # also: unfreeze, exit, cut [--all], del
 mmedit actor street.3mm enter 0 0 --frame 20       # on stage again; roll: from the roll call
 mmedit actor street.3mm rename 0 "Charles"
+mmedit actor street.3mm path record 0 0 --to 0,20 --to 15,20@3 [--relative] [--frame N]
+mmedit actor street.3mm path mouse 0 0 --at 0:0,0,0 --at 200:4,0,0 ...   # MS:X,Y,Z
+mmedit actor street.3mm path move 0 0 1,0,2 [--subroute | --all] [--ground]
+mmedit actor street.3mm path tweak 0 0 0,2,0 --frame 5
 ```
 
 Actor commands need the content. `--frame` defaults to the actor's first frame (the
-scene's for `add`); `info` lists each scene's actors. With the content, `scene chop` also
+scene's for `add`); `info` lists each scene's actors. Path positions are world units
+(`X,Z` on the floor or `X,Y,Z`; `@N` stands N frames at a point); with `--relative`
+they are offsets from where the actor is at the frame. `--freeze` keeps the cel and
+`--ground` keeps the path above the floor. With the content, `scene chop` also
 cuts the actors' paths.
 
 Backgrounds are found by their `BKGD` name in the content or by chunk number. `cam` checks
@@ -446,6 +502,14 @@ M3 adds these tests (they need `MM_CONTENT_DIR`; the sample ones also `MM_MOVIES
 `BONGO.3MM` itself breaks an invariant: its actor has one `Freeze` out of route order
 (retail wrote it so). Edits are checked for new problems only.
 
+M4 adds these tests:
+
+| Test | Checks |
+|---|---|
+| `tests/path_samples.rs` | Recorded sample actors (one subroute; 95 with several nodes and 48 that stood on one point) rebuilt by recording, with the input worked out from their stored nodes: for each node a smoothed motion that `BrsDiv`/`BrsMul` take exactly to the next node, the raw motion that smooths to it, resting motions for the frames stood, and a press wherever an `Actn` shows the user pressed again (going on from the end, or re-recording over a path when the `Actn` comes before the frame's `Freeze`). An input is found for 135 of the 143, and 99 paths come out byte for byte (`PATH`); of the 44 whose other events only use ported operations, 26 have the same `GGAE` too, data order included (14 standing on one point). The others were recorded with another action than the one they have now, re-recorded with rejoining, moved with `fmafOrient`, or cut back (a first node away from the origin). Path edits on two actors of a scene of every sample (112: re-recording from a frame through two points, moving from a frame, moving the subroute, tweaking): each undoes and redoes by bytes and adds no invariant problems; the movies decode, reopen unchanged, play with no new warnings and undo back to the original files. |
+| `tests/paths.rs` | A new movie: recording through clicked points (a node a frame, each `dwr` the step, the stand, the end events, the scene and cursor at the end), deterministically; re-recording from a frame at a node and between two nodes (a node inserted where the actor is); moving in the three scopes with the ground; tweaking; a recording in place from mouse samples (`Freeze 0`, `Step 0`, and the end after as many frames as it rested); failures change nothing. Every edit undoes and redoes by bytes, and the movie plays without warnings. |
+| `apps/edit/tests/cli.rs` | A script recording, moving, tweaking, re-recording and recording from mouse samples plays without warnings and equals the same one-shot `mmedit actor path` commands; bad path edits leave the file alone. |
+
 ## Limits
 
 - Retail's real numbering depends on the order in which the user visited the scenes.
@@ -457,9 +521,12 @@ M3 adds these tests (they need `MM_CONTENT_DIR`; the sample ones also `MM_MOVIES
 - Retail updates events' `nfrm` whenever it plays an actor, so the stored values of
   events after the last frame the user visited can be stale. An operation here plays the
   actor only to its frame, so the same holds.
-- Not ported yet: path recording and moving (`FBeginRecord`/`FRecordMove`/`FEndRecord`,
-  `FMoveRoute`, `FTweakRoute`; M4), actor sounds (`FSetSnd`; M5), chopping back across
-  actors (`DeleteBackCore`), copy and paste, sooner/later, and new 3-D text actors.
+- Not ported yet: re-recording that rejoins the old path and motion fill (`FEndRecord`
+  with `_fRejoin`), moving with `fmafOrient` (the place tool), actor sounds (`FSetSnd`;
+  M5), chopping back across actors (`DeleteBackCore`), copy and paste, sooner/later, and
+  new 3-D text actors.
+- A recording's input is world motion; turning mouse pixels into it
+  (`MVU::MouseToWorld`) is the UI's business.
 - The placement point cycle (`GetActorPlacePoint`) is session state in retail; here the
   caller chooses the point. Library sounds' `AEVSND.chid` (uninitialised stack in retail)
   is written as 0.
