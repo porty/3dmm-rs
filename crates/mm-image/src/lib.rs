@@ -8,6 +8,7 @@
 //! * [`Tmap`] — `TMAP` BRender pixel-map textures.
 //! * [`Zbmp`] — `ZBMP` 16-bit depth buffers.
 //! * [`decode_chunk`] — decode any of the above from a chunk tag and payload.
+//! * [`scale`] — resampling: nearest, bilinear, Lanczos-3 and an xBRZ-style upscaler.
 //! * `png` (feature `png`) — PNG writers; `image` feature — `image` crate conversions.
 //!
 //! All parsing is bounds checked, size limited ([`image::MAX_PIXELS`]) and never panics on
@@ -21,6 +22,7 @@ pub mod mbmp;
 pub mod palette;
 #[cfg(feature = "png")]
 pub mod png;
+pub mod scale;
 mod socpal;
 pub mod tmap;
 pub mod zbmp;
