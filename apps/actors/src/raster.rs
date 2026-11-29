@@ -93,7 +93,9 @@ pub fn render<M>(
         };
         let mut target =
             mm_render::Target::new(panel, panel, ColorMode::TrueColor).ok_or("tile too large")?;
-        renderer.render(&scene, &mut target);
+        renderer
+            .render(&scene, &mut target)
+            .map_err(|e| format!("render: {e}"))?;
         let mut tile = target.to_rgba(&palette);
         if wire {
             for o in &objects {

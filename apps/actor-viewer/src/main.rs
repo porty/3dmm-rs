@@ -393,7 +393,10 @@ impl Viewer {
                         lights: &lights,
                         objects: &objects,
                     };
-                    stats = Some(renderer.render(&scene, &mut target));
+                    match renderer.render(&scene, &mut target) {
+                        Ok(s) => stats = Some(s),
+                        Err(e) => self.status = format!("render: {e}"),
+                    }
                 }
                 Err(e) => self.status = format!("{}: {e}", t.name),
             }
@@ -406,7 +409,9 @@ impl Viewer {
                 lights: &lights,
                 objects: &[],
             };
-            renderer.render(&scene, &mut target);
+            if let Err(e) = renderer.render(&scene, &mut target) {
+                self.status = format!("render: {e}");
+            }
         }
         let img = target.resolve(ss, renderer.palette());
         self.fb.resize(img.width, img.height);

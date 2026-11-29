@@ -316,8 +316,10 @@ impl FrameRenderer {
                         lights: &v.lights,
                         objects: &objects,
                     };
-                    v.renderer.render(&scene, &mut target);
-                    img = target.resolve(ss, v.renderer.palette());
+                    match v.renderer.render(&scene, &mut target) {
+                        Ok(_) => img = target.resolve(ss, v.renderer.palette()),
+                        Err(e) => self.errors.push(format!("render: {e}")),
+                    }
                 }
             }
         }

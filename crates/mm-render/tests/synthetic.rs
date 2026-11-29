@@ -109,7 +109,7 @@ fn render(opts: RenderOptions, w: u32, h: u32) -> (Target, RenderStats) {
     };
     let r = Renderer::new(Palette::studio(), opts);
     let mut t = Target::new(w, h, opts.mode).unwrap();
-    let stats = r.render(&scene, &mut t);
+    let stats = r.render(&scene, &mut t).unwrap();
     (t, stats)
 }
 
@@ -223,7 +223,7 @@ fn faces_towards_the_light_are_brighter() {
             objects: &objects,
         };
         let mut t = Target::new(32, 32, ColorMode::Indexed).unwrap();
-        r.render(&scene, &mut t);
+        r.render(&scene, &mut t).unwrap();
         centre.push(t.indices().unwrap()[16 * 32 + 16]);
     }
     // Head-on: l = ka + kd = 1.0 → base + range; grazing: dimmer; from behind: ka only.
@@ -278,7 +278,7 @@ fn backdrop_depth_occludes() {
     };
     let r = Renderer::default();
     let mut t = Target::new(w, h, ColorMode::Indexed).unwrap();
-    r.render(&scene, &mut t);
+    r.render(&scene, &mut t).unwrap();
     let px = t.indices().unwrap();
     let row = &px[(h / 2 * w) as usize..((h / 2 + 1) * w) as usize];
     assert!(row[..(w / 2) as usize].iter().all(|&c| c == 7), "{row:?}");
@@ -339,7 +339,7 @@ fn culling_and_two_sided() {
             },
         );
         let mut t = Target::new(32, 32, ColorMode::Indexed).unwrap();
-        r.render(&scene, &mut t).pixels_written
+        r.render(&scene, &mut t).unwrap().pixels_written
     };
     assert_eq!(count(&m, true), 0);
     assert!(count(&m, false) > 50);
@@ -436,7 +436,7 @@ fn degenerate_input_never_panics() {
                 let r = Renderer::new(Palette::studio(), opts);
                 for (w, h) in [(1, 1), (7, 3), (64, 64)] {
                     let mut t = Target::new(w, h, opts.mode).unwrap();
-                    r.render(&scene, &mut t);
+                    r.render(&scene, &mut t).unwrap();
                 }
             }
         }
@@ -468,7 +468,9 @@ fn degenerate_input_never_panics() {
             objects: &objects,
         };
         let mut t = Target::new(16, 16, ColorMode::TrueColor).unwrap();
-        Renderer::default().render(&scene, &mut t);
+        Renderer::new(Palette::studio(), RenderOptions::smooth())
+            .render(&scene, &mut t)
+            .unwrap();
     }
     assert!(Target::new(0, 5, ColorMode::Indexed).is_none());
     assert!(Target::new(u32::MAX, u32::MAX, ColorMode::Indexed).is_none());
@@ -524,7 +526,117 @@ fn near_plane_clipping_keeps_visible_part() {
         objects: &objects,
     };
     let mut t = Target::new(32, 32, ColorMode::Indexed).unwrap();
-    let stats = Renderer::default().render(&scene, &mut t);
+    let stats = Renderer::default().render(&scene, &mut t).unwrap();
     // Exactly the bottom half (below the horizon) is covered.
     assert_eq!(stats.pixels_written, 32 * 16, "{stats:?}");
+}
+
+/// A small triangle `d` units in front of a camera at the origin looking down −Z.
+fn tri_at(d: f32) -> Mesh {
+    let pos = [
+        Vec3::new(-0.2, -0.2, -d),
+        Vec3::new(0.2, -0.2, -d),
+        Vec3::new(0.0, 0.2, -d),
+    ];
+    Mesh::build(
+        &pos,
+        &[[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        &[Triangle {
+            vertices: [0, 1, 2],
+            smoothing: 0,
+        }],
+    )
+}
+
+fn origin_camera() -> Camera {
+    Camera {
+        to_world: Mat34::IDENTITY,
+        hither: 1.0,
+        yon: 5000.0,
+        fov: 1.0,
+        aspect: 1.0,
+    }
+}
+
+fn draw_one(r: &Renderer, mesh: &Mesh, m: &Material, background: Option<&Backdrop>) -> RenderStats {
+    let objects = [Object {
+        mesh,
+        to_world: Mat34::IDENTITY,
+        material: m,
+    }];
+    let lights = Light::default_rig();
+    let scene = SceneDesc {
+        camera: origin_camera(),
+        background,
+        clear: Clear::Transparent,
+        lights: &lights,
+        objects: &objects,
+    };
+    let mut t = Target::new(64, 64, r.options.mode).unwrap();
+    r.render(&scene, &mut t).unwrap()
+}
+
+#[test]
+fn invalid_faces_and_short_buffers_do_not_panic() {
+    let m = Material::solid(26, 14);
+    let r = Renderer::default();
+    let mut mesh = tri_at(3.0);
+    mesh.faces.push(MeshFace {
+        vertices: [0, 1, 99],
+        ..mesh.faces[0]
+    });
+    let s = draw_one(&r, &mesh, &m, None);
+    assert_eq!(s.faces_invalid, 1, "{s:?}");
+    assert!(s.pixels_written > 0);
+    // A backdrop whose pixel and depth vectors are shorter than its size.
+    let bd = Backdrop {
+        image: IndexedImage {
+            width: 64,
+            height: 64,
+            pixels: vec![7; 10],
+            opaque: None,
+        },
+        depth: {
+            let mut z = Zbmp::new(64, 64).unwrap();
+            z.depth.truncate(10);
+            z
+        },
+    };
+    draw_one(&r, &tri_at(3.0), &m, Some(&bd));
+}
+
+#[test]
+fn huge_texture_coordinates_wrap() {
+    for (u, v) in [
+        (3.0e9, -3.0e9),
+        (f32::MAX, f32::MIN),
+        (f32::INFINITY, f32::NAN),
+        (1.0e30, 5.0),
+    ] {
+        let mut mesh = tri_at(3.0);
+        for vx in &mut mesh.vertices {
+            vx.uv = [u, v];
+        }
+        let (_, mut tex) = materials();
+        tex.ks = 0.0;
+        for opts in [RenderOptions::faithful(), RenderOptions::smooth()] {
+            let r = Renderer::new(Palette::studio(), opts);
+            draw_one(&r, &mesh, &tex, None);
+        }
+    }
+}
+
+#[test]
+fn target_mode_must_match_the_options() {
+    let scene = SceneDesc {
+        camera: origin_camera(),
+        background: None,
+        clear: Clear::Transparent,
+        lights: &[],
+        objects: &[],
+    };
+    let mut t = Target::new(8, 8, ColorMode::TrueColor).unwrap();
+    assert!(Renderer::default().render(&scene, &mut t).is_err());
+    let mut t = Target::new(8, 8, ColorMode::Indexed).unwrap();
+    assert!(Renderer::default().render(&scene, &mut t).is_ok());
 }

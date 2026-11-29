@@ -29,7 +29,7 @@
 //!     objects,
 //! };
 //! let mut target = Target::new(544, 306, ColorMode::Indexed).unwrap();
-//! renderer.render(&scene, &mut target);
+//! renderer.render(&scene, &mut target).expect("target mode matches the options");
 //! let image = target.to_rgba(renderer.palette());
 //! # }
 //! ```

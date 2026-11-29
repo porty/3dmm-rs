@@ -94,7 +94,7 @@ fn main() {
             };
             let mut t = Target::new(w * f, h * f, opts.mode).unwrap();
             time(&format!("{name} {w}x{h} x{f}"), 10, || {
-                r.render(&scene, &mut t)
+                r.render(&scene, &mut t).unwrap()
             });
         }
     }
@@ -148,7 +148,7 @@ fn main() {
             time(
                 &format!("{name} 544x306 x{f} (incl. backdrop clear)"),
                 20,
-                || r.render(&scene, &mut tg),
+                || r.render(&scene, &mut tg).unwrap(),
             );
             let t0 = Instant::now();
             let img = tg.resolve(f, r.palette());

@@ -14,6 +14,7 @@
 //!    or palette index `floor(i)` for ramp materials.
 
 use mm_bkgd::View;
+use mm_core::{Error, Result};
 use mm_image::{IndexedImage, Palette, Zbmp};
 use mm_math::{Mat34, Vec3};
 
@@ -150,6 +151,8 @@ pub struct RenderStats {
     pub objects_skipped: usize,
     pub faces: usize,
     pub faces_culled: usize,
+    /// Faces skipped because they name a vertex the mesh does not have.
+    pub faces_invalid: usize,
     /// Faces entirely outside the view volume.
     pub faces_clipped_away: usize,
     pub triangles_rasterised: usize,
@@ -215,7 +218,16 @@ impl Renderer {
     }
 
     /// Renders `scene` into `target` (cleared first: background or `scene.clear`).
-    pub fn render(&self, scene: &SceneDesc<'_>, target: &mut Target) -> RenderStats {
+    ///
+    /// Fails, drawing nothing, if the target's colour mode is not `options.mode`.
+    pub fn render(&self, scene: &SceneDesc<'_>, target: &mut Target) -> Result<RenderStats> {
+        if target.mode() != self.options.mode {
+            return Err(Error::invalid(format!(
+                "target is {:?} but the renderer's options are {:?}",
+                target.mode(),
+                self.options.mode
+            )));
+        }
         let mut stats = RenderStats::default();
         self.clear(scene, target);
         let frame = Frame::new(self, scene, target);
@@ -225,7 +237,7 @@ impl Renderer {
                 stats.objects_skipped += 1;
             }
         }
-        stats
+        Ok(stats)
     }
 
     /// Convenience: renders at `factor`× the given size and box-filters down to RGBA.
@@ -242,7 +254,7 @@ impl Renderer {
             height.checked_mul(f)?,
             self.options.mode,
         )?;
-        let stats = self.render(scene, &mut t);
+        let stats = self.render(scene, &mut t).ok()?;
         Some((t.resolve(f, &self.palette), stats))
     }
 
@@ -279,17 +291,19 @@ impl Renderer {
             .collect();
         for y in 0..h {
             let by = ((y as u64 * bh as u64) / h as u64) as u32;
+            let (by, bw) = (by as u64, bw as u64);
             for x in 0..w {
                 let i = (y * w + x) as usize;
                 let mut px = None;
                 let mut depth = f32::INFINITY;
                 if let Some(b) = bg {
                     let bx = cols[x as usize];
-                    let bi = (by * bw + bx) as usize;
+                    let bi = (by * bw + bx as u64) as usize;
+                    // The fields are public: a short pixel vector leaves those pixels clear.
                     if b.image.is_opaque(bi) {
-                        px = Some(b.image.pixels[bi]);
+                        px = b.image.pixels.get(bi).copied();
                     }
-                    depth = b.depth_at(bx, by);
+                    depth = b.depth_at(bx, by as u32);
                 }
                 t.depth[i] = depth;
                 if indexed {
@@ -569,7 +583,15 @@ impl<'r> Frame<'r> {
                 stats.faces_culled += 1;
                 continue;
             }
-            let [a, b, c] = f.vertices.map(|i| verts[i as usize]);
+            // `Mesh` fields are public: skip faces with out-of-range indices.
+            let (Some(&a), Some(&b), Some(&c)) = (
+                verts.get(f.vertices[0] as usize),
+                verts.get(f.vertices[1] as usize),
+                verts.get(f.vertices[2] as usize),
+            ) else {
+                stats.faces_invalid += 1;
+                continue;
+            };
             let flat = (!mat.smooth).then(|| {
                 let i = light_fn(mesh.vertices[f.vertices[0] as usize].position, f.normal);
                 // LightingFaceIndex returns BrScalarToInt(comp[C_I]).
@@ -732,7 +754,10 @@ impl<'r> Frame<'r> {
         if indexed {
             let c = match sh.texture {
                 Some(tex) => {
-                    let texel = tex.texel(u.floor() as i32, v.floor() as i32);
+                    let texel = tex.texel(
+                        wrap_coord(u, tex.width).floor() as i32,
+                        wrap_coord(v, tex.height).floor() as i32,
+                    );
                     if texel == 0 && tex.has_zeros {
                         return false;
                     }
@@ -764,7 +789,10 @@ impl<'r> Frame<'r> {
                     )
                 };
                 if r.options.bilinear {
-                    let (fu, fv) = (u - 0.5, v - 0.5);
+                    let (fu, fv) = (
+                        wrap_coord(u - 0.5, tex.width),
+                        wrap_coord(v - 0.5, tex.height),
+                    );
                     let (iu, iv) = (fu.floor(), fv.floor());
                     let (tu, tv) = (fu - iu, fv - iv);
                     let (iu, iv) = (iu as i32, iv as i32);
@@ -791,7 +819,10 @@ impl<'r> Frame<'r> {
                     }
                     acc.map(|c| c / wsum)
                 } else {
-                    let texel = tex.texel(u.floor() as i32, v.floor() as i32);
+                    let texel = tex.texel(
+                        wrap_coord(u, tex.width).floor() as i32,
+                        wrap_coord(v, tex.height).floor() as i32,
+                    );
                     if texel == 0 && tex.has_zeros {
                         return false;
                     }
@@ -819,6 +850,24 @@ impl<'r> Frame<'r> {
         ];
         true
     }
+}
+
+/// Texture coordinates far outside the texture are wrapped by the texture size while still
+/// in floating point, so converting them to `i32` (and stepping to the next texel) cannot
+/// saturate or overflow; non-finite ones become 0. Ordinary coordinates (|c| < 2²³, where
+/// `f32` still has whole texels) are returned unchanged, so results there are bit-exact.
+#[inline]
+fn wrap_coord(c: f32, size: u32) -> f32 {
+    const EXACT: f32 = 8_388_608.0; // 2^23
+    if c.abs() < EXACT {
+        return c;
+    }
+    if !c.is_finite() || size == 0 {
+        return 0.0;
+    }
+    // Beyond 2^23 an f32 is a whole number, so the remainder is exact and in [0, size).
+    let r = c.rem_euclid(size as f32);
+    if r >= size as f32 { 0.0 } else { r }
 }
 
 #[inline]

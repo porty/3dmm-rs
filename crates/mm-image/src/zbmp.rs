@@ -165,8 +165,13 @@ impl Zbmp {
 
     /// Depth at `(x, y)`.
     pub fn get(&self, x: u32, y: u32) -> Option<u16> {
-        (x < self.width as u32 && y < self.height as u32)
-            .then(|| self.depth[y as usize * self.width as usize + x as usize])
+        if x >= self.width as u32 || y >= self.height as u32 {
+            return None;
+        }
+        // `depth` is a public field: tolerate one shorter than `width × height`.
+        self.depth
+            .get(y as usize * self.width as usize + x as usize)
+            .copied()
     }
 
     /// Smallest and largest depth that isn't [`Zbmp::EMPTY`], if any.

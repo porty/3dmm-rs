@@ -74,7 +74,7 @@ fn every_template_renders_isolated() {
             objects: &objects,
         };
         let mut target = Target::new(272, 153, ColorMode::Indexed).unwrap();
-        let stats = renderer.render(&scene, &mut target);
+        let stats = renderer.render(&scene, &mut target).unwrap();
         assert_eq!(stats.objects_skipped, 0, "{}", t.name);
         assert!(stats.pixels_written > 100, "{}: {stats:?}", t.name);
         pixels += stats.pixels_written;

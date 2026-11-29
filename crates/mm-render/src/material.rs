@@ -51,9 +51,17 @@ impl Texture {
     /// The texel at integer coordinates, wrapping like BRender's arbitrary-width mappers.
     #[inline]
     pub fn texel(&self, u: i32, v: i32) -> u8 {
-        let x = u.rem_euclid(self.width as i32) as usize;
-        let y = v.rem_euclid(self.height as i32) as usize;
-        self.pixels[y * self.width as usize + x]
+        // The fields are public: a zero size or short `pixels` reads as texel 0.
+        let (w, h) = (
+            self.width.min(i32::MAX as u32),
+            self.height.min(i32::MAX as u32),
+        );
+        if w == 0 || h == 0 {
+            return 0;
+        }
+        let x = u.rem_euclid(w as i32) as usize;
+        let y = v.rem_euclid(h as i32) as usize;
+        self.pixels.get(y * w as usize + x).copied().unwrap_or(0)
     }
 }
 

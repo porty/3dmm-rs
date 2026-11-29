@@ -235,7 +235,9 @@ fn run(cli: Cli) -> Res<()> {
             lights: &lights,
             objects: &objects,
         };
-        renderer.render(&scene, &mut target);
+        renderer
+            .render(&scene, &mut target)
+            .map_err(|e| format!("render: {e}"))?;
         let img = target.resolve(ss, renderer.palette());
         let path = cli.output.join(format!("frame_{frame:04}.png"));
         mm_image::png::save_rgba(&path, &img).map_err(|e| format!("{}: {e}", path.display()))?;
