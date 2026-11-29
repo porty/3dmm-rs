@@ -11,8 +11,10 @@ original source in `Microsoft-3D-Movie-Maker`: `SRC/ENGINE/{MODL,MTRL,TMPL,BODY,
 ![mmactor render](../img/mmactor-alexander-kick.png)
 
 *`mmactor render Alexander --rest --action "Karate Kick" --cel 14 --costume 1`: front, side,
-top and three-quarter orthographic views of a posed actor. Costume 1 puts on the hat from an
-accessory body part set.*
+top and three-quarter views of a posed actor drawn by mm-render (near-orthographic by default,
+`--projection perspective` otherwise). Costume 1 puts on the hat from an accessory body part
+set. `mmactor export` writes the same pose as OBJ or glTF with indexed vertices and the
+prepared (smoothing-group) vertex normals.*
 
 All numbers are little endian in the shipped data, but every structure starts with `bo`, and
 the decoders honour big-endian data as well. BRender in 3DMM is built with `BASED_FIXED`

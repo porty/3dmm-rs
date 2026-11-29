@@ -59,6 +59,19 @@ fn list_info_export_render() {
     );
     let o = std::fs::read_to_string(&obj).unwrap();
     assert!(o.contains("mtllib car.mtl") && o.lines().any(|l| l.starts_with("f ")));
+    // Indexed: fewer vertices than triangle corners, one normal per vertex, and smooth
+    // normals (not every face's three corners share one normal).
+    let count = |p: &str| o.lines().filter(|l| l.starts_with(p)).count();
+    let (v, vn, f) = (count("v "), count("vn "), count("f "));
+    assert_eq!(v, vn);
+    assert!(v < f * 3, "{v} vertices for {f} faces");
+    let normals: Vec<&str> = o.lines().filter(|l| l.starts_with("vn ")).collect();
+    let distinct: std::collections::HashSet<_> = normals.iter().collect();
+    assert!(distinct.len() > f / 2, "smooth normals vary per vertex");
+    // No grey placeholder: every part draws with a template material (inherited when a
+    // part has none of its own).
+    let mtl = std::fs::read_to_string(dir.join("car.mtl")).unwrap();
+    assert!(!mtl.contains("brender_default"), "{mtl}");
 
     let png = dir.join("r.png");
     assert!(
@@ -70,6 +83,18 @@ fn list_info_export_render() {
             .success()
     );
     assert_eq!(&std::fs::read(&png).unwrap()[1..4], b"PNG");
+    for args in [["--wire", "--projection=perspective"], ["--costume", "1"]] {
+        assert!(
+            bin()
+                .args(["render", "Alexander", "--size", "48"])
+                .args(args)
+                .arg("-o")
+                .arg(&png)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(

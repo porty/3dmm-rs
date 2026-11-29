@@ -12,7 +12,7 @@ use clap::{Parser, Subcommand};
 use mm_content::{Entry, EntryKind, Library};
 use mm_image::Palette;
 use mm_math::Mat34;
-use mm_model::ActorTemplate;
+use mm_model::{ActorTemplate, Body, Outfit};
 
 type Res<T> = Result<T, String>;
 
@@ -53,7 +53,8 @@ struct PoseArgs {
     /// Cel number (wraps around)
     #[arg(long, default_value_t = 0)]
     cel: i64,
-    /// Costume variant: use the N-th costume of every body part set
+    /// Costume variant: put the N-th costume of every body part set on (over the
+    /// default costume, as a costume change in the studio would)
     #[arg(long, default_value_t = 0)]
     costume: usize,
     /// Apply the template's rest orientation (xa, ya, za)
@@ -92,9 +93,12 @@ enum Cmd {
         /// Tile size in pixels
         #[arg(long, default_value_t = 320)]
         size: u32,
-        /// Draw triangle edges
+        /// Draw triangle edges on top
         #[arg(long)]
         wire: bool,
+        /// Projection of the views
+        #[arg(long, value_enum, default_value_t = raster::Projection::Ortho)]
+        projection: raster::Projection,
     },
 }
 
@@ -254,7 +258,9 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Export { pose, output } => {
             let (e, r, t) = load(&lib, &pose.name)?;
-            let sc = posed_scene(&t, &r, &pose)?;
+            let mut body = posed_body(&t, &pose)?;
+            let parts: Vec<_> = body.parts(&t).map_err(|e| e.to_string())?.collect();
+            let sc = scene::build(&parts, &r.file, &Palette::studio());
             let ext = output
                 .extension()
                 .and_then(|x| x.to_str())
@@ -286,12 +292,21 @@ fn run(cli: Cli) -> Res<()> {
             output,
             size,
             wire,
+            projection,
         } => {
             let (_, r, t) = load(&lib, &pose.name)?;
-            let sc = posed_scene(&t, &r, &pose)?;
-            let img = raster::render(&sc, &raster::standard_views(), size.clamp(16, 4096), wire);
+            let mut body = posed_body(&t, &pose)?;
+            let parts: Vec<_> = body.parts(&t).map_err(|e| e.to_string())?.collect();
+            let img = raster::render(
+                &parts,
+                &r.file,
+                &raster::standard_views(),
+                size.clamp(16, 4096),
+                wire,
+                projection,
+            )?;
             mm_image::png::save_rgba(&output, &img).map_err(|e| e.to_string())?;
-            if let Some((lo, hi)) = sc.bounds() {
+            if let Some((lo, hi)) = scene::build(&parts, &r.file, &Palette::studio()).bounds() {
                 out!("bounds {lo:.2?} .. {hi:.2?}");
             }
             out!("wrote {}", output.display());
@@ -312,7 +327,9 @@ fn depth_of(parents: &[i16], mut i: usize) -> usize {
     d
 }
 
-fn posed_scene(t: &ActorTemplate, r: &mm_content::ChunkRef, pose: &PoseArgs) -> Res<scene::Scene> {
+/// A body wearing the default costume, then the chosen costume variant, posed at the
+/// chosen cel (`TMPL::PbodyCreate`, costume events, `FSetActnCel`, `LocateOrient`).
+fn posed_body(t: &ActorTemplate, pose: &PoseArgs) -> Res<Body> {
     let action = match pose.action.parse::<usize>() {
         Ok(i) => i,
         Err(_) => t
@@ -324,9 +341,13 @@ fn posed_scene(t: &ActorTemplate, r: &mm_content::ChunkRef, pose: &PoseArgs) -> 
     } else {
         Mat34::IDENTITY
     };
-    let costume = t.costume_variant(pose.costume);
-    let parts = t
-        .pose_with(action, pose.cel, &costume, &root)
+    let mut body = Body::new(t)
+        .or_else(|_| Body::bare(t))
         .map_err(|e| e.to_string())?;
-    Ok(scene::build(&parts, &r.file, &Palette::studio()))
+    body.wear(t, &Outfit::from(&t.costume_variant(pose.costume)))
+        .map_err(|e| e.to_string())?;
+    body.set_action_cel(t, action, pose.cel)
+        .map_err(|e| e.to_string())?;
+    body.locate(root);
+    Ok(body)
 }

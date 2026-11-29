@@ -1,11 +1,12 @@
-//! Turning posed templates (`mm_model::PosedPart`) into [`Object`]s, with caching.
+//! Turning posed templates (`mm_model::PosedPart`, or `mm_model::BodyPart` from a
+//! persistent `mm_model::Body`) into [`Object`]s, with caching.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use mm_chunky::{ChunkId, ChunkyFile};
 use mm_math::Vec3;
-use mm_model::{ActorTemplate, PosedPart};
+use mm_model::{ActorTemplate, BodyPart, Model, PartMaterial, PosedPart};
 
 use crate::material::{Material, Texture};
 use crate::mesh::{Mesh, bounds_of};
@@ -39,33 +40,86 @@ impl Assets {
     /// was loaded from.
     pub fn prepare(&mut self, file: &ChunkyFile, parts: &[PosedPart<'_>]) {
         for p in parts {
-            self.meshes
-                .entry(p.model_chunk)
-                .or_insert_with(|| Mesh::from_model(p.model));
-            if let Some(m) = p.material
-                && !self.materials.contains_key(&m.cno.0)
-            {
-                let tex = m.texture.and_then(|id| {
-                    self.textures
-                        .entry(id)
-                        .or_insert_with(|| {
-                            match m.load_texture(file).and_then(|t| match t {
-                                Some(t) => Texture::from_tmap(&t).map(Some),
-                                None => Ok(None),
-                            }) {
-                                Ok(t) => t.map(Arc::new),
-                                Err(e) => {
-                                    self.errors.push(format!("{id}: {e}"));
-                                    None
-                                }
-                            }
-                        })
-                        .clone()
-                });
-                self.materials
-                    .insert(m.cno.0, Material::from_mtrl(m, tex, self.shade_rows));
-            }
+            self.prepare_one(file, p.model_chunk, p.model, p.material);
         }
+    }
+
+    /// [`prepare`](Self::prepare) for the parts of a `mm_model::Body`. Generic materials
+    /// (`PartMaterial::Generic`) live in other files; prepare those with an `Assets` of
+    /// their own (or [`Material::from_mtrl`]) and hand them to
+    /// [`body_objects`](Self::body_objects).
+    pub fn prepare_body<M>(&mut self, file: &ChunkyFile, parts: &[BodyPart<'_, M>]) {
+        for p in parts {
+            self.prepare_one(file, p.model_chunk, p.model, p.material.custom());
+        }
+    }
+
+    fn prepare_one(
+        &mut self,
+        file: &ChunkyFile,
+        model_chunk: ChunkId,
+        model: &Model,
+        material: Option<&mm_model::Material>,
+    ) {
+        self.meshes
+            .entry(model_chunk)
+            .or_insert_with(|| model.prepare());
+        if let Some(m) = material
+            && !self.materials.contains_key(&m.cno.0)
+        {
+            let tex = m.texture.and_then(|id| {
+                self.textures
+                    .entry(id)
+                    .or_insert_with(|| {
+                        match m.load_texture(file).and_then(|t| match t {
+                            Some(t) => Texture::from_tmap(&t).map(Some),
+                            None => Ok(None),
+                        }) {
+                            Ok(t) => t.map(Arc::new),
+                            Err(e) => {
+                                self.errors.push(format!("{id}: {e}"));
+                                None
+                            }
+                        }
+                    })
+                    .clone()
+            });
+            self.materials
+                .insert(m.cno.0, Material::from_mtrl(m, tex, self.shade_rows));
+        }
+    }
+
+    /// The prepared material of an `MTRL` chunk number (after a `prepare*`).
+    pub fn material(&self, cno: u32) -> Option<&Material> {
+        self.materials.get(&cno)
+    }
+
+    /// Objects for the parts of a `mm_model::Body` (call
+    /// [`prepare_body`](Self::prepare_body) first; unprepared parts are skipped). The parts
+    /// already carry BRender's inherited material; `generic` maps a generic material handle
+    /// to its prepared material, and anything unresolved uses BRender's default material.
+    pub fn body_objects<'a, M>(
+        &'a self,
+        parts: &[BodyPart<'_, M>],
+        generic: impl Fn(&M) -> Option<&'a Material>,
+    ) -> Vec<Object<'a>> {
+        parts
+            .iter()
+            .filter_map(|p| {
+                let mesh = self.meshes.get(&p.model_chunk)?;
+                let material = match p.material {
+                    PartMaterial::Custom { material, .. } => self.materials.get(&material.cno.0),
+                    PartMaterial::Generic(g) => generic(g),
+                    PartMaterial::None => None,
+                }
+                .unwrap_or(&self.default_material);
+                Some(Object {
+                    mesh,
+                    to_world: p.world,
+                    material,
+                })
+            })
+            .collect()
     }
 
     /// The prepared mesh of a model chunk.

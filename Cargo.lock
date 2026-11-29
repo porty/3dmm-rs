@@ -1839,6 +1839,7 @@ dependencies = [
  "mm-image",
  "mm-math",
  "mm-model",
+ "mm-render",
  "serde_json",
 ]
 

@@ -1,4 +1,5 @@
-//! OBJ (+ MTL + PNG textures) and binary glTF 2.0 (`.glb`) writers.
+//! OBJ (+ MTL + PNG textures) and binary glTF 2.0 (`.glb`) writers: indexed vertices
+//! with smooth (prepared) vertex normals.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -64,15 +65,9 @@ pub fn write_obj(scene: &Scene, path: &Path, title: &str) -> Res<Vec<std::path::
         for n in &m.normals {
             let _ = writeln!(obj, "vn {:.5} {:.5} {:.5}", n[0], n[1], n[2]);
         }
-        for t in 0..m.positions.len() / 3 {
-            let i = base + t * 3;
-            let _ = writeln!(
-                obj,
-                "f {0}/{0}/{0} {1}/{1}/{1} {2}/{2}/{2}",
-                i,
-                i + 1,
-                i + 2
-            );
+        for t in &m.triangles {
+            let [a, b, c] = t.map(|i| base + i as usize);
+            let _ = writeln!(obj, "f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}");
         }
         base += m.positions.len();
     }
@@ -169,10 +164,20 @@ pub fn write_glb(scene: &Scene, path: &Path, title: &str) -> Res<()> {
             json!({"bufferView": uvv, "componentType": 5126, "count": count, "type": "VEC2"}),
         );
         let ua = accessors.len() - 1;
+        let idx: Vec<u8> = m
+            .triangles
+            .iter()
+            .flatten()
+            .flat_map(|i| i.to_le_bytes())
+            .collect();
+        let iv = push_view(&mut bin, &idx, Some(34963));
+        accessors.push(json!({"bufferView": iv, "componentType": 5125, "count": m.triangles.len() * 3, "type": "SCALAR"}));
+        let ia = accessors.len() - 1;
         meshes.push(json!({
             "name": m.name,
             "primitives": [{
                 "attributes": {"POSITION": pa, "NORMAL": na, "TEXCOORD_0": ua},
+                "indices": ia,
                 "material": m.material,
                 "mode": 4
             }]
