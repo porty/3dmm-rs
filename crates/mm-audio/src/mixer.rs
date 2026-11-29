@@ -114,6 +114,12 @@ impl Mixer {
         self.midi_failed
     }
 
+    /// Make the next [`render`](Self::render) a fresh start (MIDI restarted, as after a
+    /// seek) even if it continues the last one.
+    pub fn restart(&mut self) {
+        self.next = None;
+    }
+
     /// The MIDI bus, if MIDI is played.
     pub fn midi_mut(&mut self) -> Option<&mut MidiBus> {
         self.midi.as_mut()

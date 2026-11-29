@@ -27,7 +27,7 @@
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, fence};
 
 use rtrb::{Consumer, Producer, RingBuffer};
 use rustysynth::{SoundFont, Synthesizer};
@@ -88,6 +88,9 @@ enum Cmd {
         pos_ms: f64,
         at: Option<f64>,
         seq: u64,
+        /// A discontinuity (a seek, a resync): nothing rendered before is reused, and
+        /// MIDI restarts as from a fresh start.
+        jump: bool,
     },
     Speed(f64),
     /// A spare MIDI synthesizer for mixer generation `.0`.
@@ -108,13 +111,14 @@ struct Shared {
     clock: Clock,
     /// Movie time of the next frame the renderer produces (f64 bits).
     pos_ms: AtomicU64,
-    /// The last callback: its first frame's movie time and its clock (f64 bits), under
-    /// a sequence lock (`cb_seq` odd while written).
+    /// The last callback that played, under a sequence lock (`cb_seq` odd while
+    /// written): the transport command it played under, its first frame's movie time,
+    /// its clock (f64 bits, NaN without a clock) and the movie time after it.
     cb_seq: AtomicU64,
+    cb_cmd: AtomicU64,
     cb_pos_ms: AtomicU64,
     cb_at: AtomicU64,
-    /// The last transport command the renderer applied.
-    applied: AtomicU64,
+    cb_end_ms: AtomicU64,
     /// Rate correction for drift (f64 bits).
     slew: AtomicU64,
     /// The MIDI bus wants a spare synthesizer.
@@ -127,25 +131,61 @@ struct Shared {
     callbacks: AtomicU64,
 }
 
+/// What the last callback that played reports ([`Shared::last_callback`]).
+#[derive(Debug, Clone, Copy)]
+struct Stamp {
+    /// The transport command it played under.
+    cmd: u64,
+    /// Movie time of its first frame.
+    pos_ms: f64,
+    /// Its clock, if there is one.
+    at: Option<f64>,
+    /// Movie time after its last frame.
+    end_ms: f64,
+}
+
 impl Shared {
     fn f64(a: &AtomicU64) -> f64 {
         f64::from_bits(a.load(Ordering::Relaxed))
     }
 
-    /// The last callback's (first frame ms, clock), if it has a time stamp.
-    fn last_callback(&self) -> Option<(f64, f64)> {
+    /// The last callback that played, if any (and if a consistent copy is read soon).
+    fn last_callback(&self) -> Option<Stamp> {
         for _ in 0..8 {
             let s = self.cb_seq.load(Ordering::Acquire);
             if s & 1 == 1 {
+                std::hint::spin_loop();
                 continue;
             }
-            let p = Self::f64(&self.cb_pos_ms);
-            let t = Self::f64(&self.cb_at);
-            if self.cb_seq.load(Ordering::Acquire) == s {
-                return (s > 0 && t.is_finite()).then_some((p, t));
+            let cmd = self.cb_cmd.load(Ordering::Relaxed);
+            let pos_ms = Self::f64(&self.cb_pos_ms);
+            let at = Self::f64(&self.cb_at);
+            let end_ms = Self::f64(&self.cb_end_ms);
+            // The data loads above must complete before the sequence is read again.
+            fence(Ordering::Acquire);
+            if self.cb_seq.load(Ordering::Relaxed) == s {
+                return (s > 0).then_some(Stamp {
+                    cmd,
+                    pos_ms,
+                    at: at.is_finite().then_some(at),
+                    end_ms,
+                });
             }
         }
         None
+    }
+
+    /// Publish a callback's [`Stamp`] (the renderer is the only writer).
+    fn stamp(&self, st: Stamp) {
+        self.cb_seq.fetch_add(1, Ordering::Relaxed);
+        // The data stores below must not become visible before the odd sequence.
+        fence(Ordering::Release);
+        self.cb_cmd.store(st.cmd, Ordering::Relaxed);
+        self.cb_pos_ms.store(st.pos_ms.to_bits(), Ordering::Relaxed);
+        self.cb_at
+            .store(st.at.unwrap_or(f64::NAN).to_bits(), Ordering::Relaxed);
+        self.cb_end_ms.store(st.end_ms.to_bits(), Ordering::Relaxed);
+        self.cb_seq.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -181,6 +221,8 @@ pub struct Renderer {
     shared: Arc<Shared>,
     mixer: Option<Box<Mixer>>,
     generation: u64,
+    /// The last transport command applied.
+    cmd: u64,
     /// A spare was asked for and has not come yet.
     spare_asked: bool,
     playing: bool,
@@ -217,9 +259,10 @@ fn channel_pair_with(rate: u32, clock: Clock) -> (Controller, Renderer) {
         clock,
         pos_ms: zero(),
         cb_seq: AtomicU64::new(0),
+        cb_cmd: AtomicU64::new(0),
         cb_pos_ms: zero(),
         cb_at: zero(),
-        applied: AtomicU64::new(0),
+        cb_end_ms: zero(),
         slew: zero(),
         spare_wanted: AtomicBool::new(false),
         latency_ms: zero(),
@@ -250,6 +293,7 @@ fn channel_pair_with(rate: u32, clock: Clock) -> (Controller, Renderer) {
             shared,
             mixer: None,
             generation: 0,
+            cmd: 0,
             spare_asked: false,
             playing: false,
             speed: 1.0,
@@ -367,7 +411,7 @@ impl Controller {
         self.shared.slew.store(s.to_bits(), Ordering::Relaxed);
     }
 
-    fn transport(&mut self, playing: bool, pos_ms: f64, at: Option<f64>) {
+    fn transport(&mut self, playing: bool, pos_ms: f64, at: Option<f64>, jump: bool) {
         self.seq += 1;
         self.drift = None;
         self.set_slew(0.0);
@@ -377,6 +421,7 @@ impl Controller {
             pos_ms,
             at,
             seq,
+            jump,
         });
     }
 
@@ -392,9 +437,10 @@ impl Controller {
         } else {
             1.0
         };
-        // A new speed is also a jump to the current position: the drift estimate needs
-        // the speed constant since the last callback.
-        let mut seek = std::mem::take(&mut self.seek);
+        // A new speed also resends the current position (the drift estimate needs the
+        // speed constant since the last callback), but it is not a discontinuity.
+        let jump = std::mem::take(&mut self.seek);
+        let mut seek = jump;
         if speed != self.speed {
             self.speed = speed;
             self.send(Cmd::Speed(speed));
@@ -406,7 +452,7 @@ impl Controller {
             if self.playing || seek || self.paused_at != Some(pos_ms) {
                 self.playing = false;
                 self.paused_at = Some(pos_ms);
-                self.transport(false, pos_ms, now);
+                self.transport(false, pos_ms, now, jump);
             }
             return;
         }
@@ -414,27 +460,30 @@ impl Controller {
             self.playing = true;
             self.paused_at = None;
             // The renderer adds the time until its callback and the output latency.
-            self.transport(true, pos_ms, now);
+            self.transport(true, pos_ms, now, jump);
             // Until the renderer has seen it, it reports the old position.
             self.shared
                 .pos_ms
                 .store((pos_ms + lead).to_bits(), Ordering::Relaxed);
             return;
         }
-        if self.shared.applied.load(Ordering::Acquire) != self.seq {
-            return; // the renderer has not applied the last jump yet
-        }
+        // Only a callback that played the last transport command says where the audio
+        // is: an older one (even while the renderer is applying the command) would make
+        // the same jump twice.
+        let Some(cb) = self.shared.last_callback().filter(|cb| cb.cmd == self.seq) else {
+            return;
+        };
         // How far the audio is from where it should be: from the last callback's
         // time-stamped position when there is a clock, else from where it rendered to.
-        let (drift, stamped) = match (now, self.shared.last_callback()) {
-            (Some(t), Some((p0, at))) => {
+        let (drift, stamped) = match (now, cb.at) {
+            (Some(t), Some(at)) => {
                 let want = pos_ms - (t - at).max(0.0) * 1000.0 * speed + lead;
-                (p0 - want, true)
+                (cb.pos_ms - want, true)
             }
-            _ => (self.audio_pos_ms() - (pos_ms + lead), false),
+            _ => (cb.end_ms - (pos_ms + lead), false),
         };
         if drift.abs() > RESYNC_MS + lead {
-            self.transport(true, pos_ms, now);
+            self.transport(true, pos_ms, now, true);
             self.shared
                 .pos_ms
                 .store((pos_ms + lead).to_bits(), Ordering::Relaxed);
@@ -509,6 +558,7 @@ impl Renderer {
                     pos_ms,
                     at,
                     seq,
+                    jump,
                 } => {
                     self.playing = playing;
                     let pos_ms = if playing {
@@ -522,10 +572,17 @@ impl Renderer {
                     } else {
                         pos_ms
                     };
-                    if let Some(m) = &self.mixer {
+                    if let Some(m) = self.mixer.as_mut() {
                         self.pos = (pos_ms.max(0.0) * f64::from(m.rate()) / 1000.0).round();
+                        if jump {
+                            // Even onto the next frame: as if started there.
+                            self.buf_len = 0;
+                            m.restart();
+                        }
                     }
-                    self.shared.applied.store(seq, Ordering::Release);
+                    // Published with the next callback's stamp, not before: the
+                    // controller must not take an older stamp for this command's.
+                    self.cmd = seq;
                 }
                 Cmd::Speed(s) => self.speed = s,
                 Cmd::Spare(generation, s) => {
@@ -640,15 +697,16 @@ impl Renderer {
         }
         out[frames * channels..].fill(0.0);
         self.gain = target;
-        let ms = |p: f64| (p * 1000.0 / rate).to_bits();
-        self.shared.pos_ms.store(ms(self.pos), Ordering::Relaxed);
-        if let Some(t) = now {
-            let s = &self.shared;
-            s.cb_seq.fetch_add(1, Ordering::AcqRel);
-            s.cb_pos_ms.store(ms(p0), Ordering::Relaxed);
-            s.cb_at.store(t.to_bits(), Ordering::Relaxed);
-            s.cb_seq.fetch_add(1, Ordering::AcqRel);
-        }
+        let ms = |p: f64| p * 1000.0 / rate;
+        self.shared
+            .pos_ms
+            .store(ms(self.pos).to_bits(), Ordering::Relaxed);
+        self.shared.stamp(Stamp {
+            cmd: self.cmd,
+            pos_ms: ms(p0),
+            at: now,
+            end_ms: ms(self.pos),
+        });
         self.maintain_midi();
     }
 }
@@ -776,6 +834,91 @@ mod tests {
     }
 
     #[test]
+    fn a_tick_while_the_callback_applies_a_seek_does_not_jump_again() {
+        // The UI ticks after the renderer took a seek but before it stamped the
+        // callback: the stamp it sees is the one before the seek. 20 trials, the tick
+        // at different times and off by up to the picture's frame quantisation.
+        let mut at_target = 0;
+        for k in 0..20 {
+            let (mut c, mut r) = channel_pair_manual(8000);
+            c.load(mixer());
+            c.update(100.0, true, 1.0);
+            fill_at(&mut r, 0.0, 80);
+            r.set_clock(0.010);
+            c.update(110.0, true, 1.0);
+            let seq = c.seq;
+            // Seek to 500 ms at 10 ms.
+            c.seek();
+            c.update(500.0, true, 1.0);
+            // The callback at 10 ms takes the command ...
+            r.commands(r.shared.clock.now());
+            // ... the UI ticks meanwhile (shown a little off: frame-accurate) ...
+            let dt = 0.0005 * f64::from(k);
+            r.set_clock(0.010 + dt);
+            c.update(500.0 + dt * 1000.0 + f64::from(k % 5) * 8.0, true, 1.0);
+            // ... and the callback plays and stamps.
+            r.set_clock(0.010);
+            let mut out = vec![0f32; 160];
+            r.fill(&mut out, 2);
+            assert_eq!(c.seq, seq + 1, "trial {k}: one jump, not two");
+            r.set_clock(0.020);
+            c.update(510.0, true, 1.0);
+            fill_at(&mut r, 0.020, 80);
+            if c.seq == seq + 1 && (c.audio_pos_ms() - 520.0).abs() < 1e-9 {
+                at_target += 1;
+            }
+        }
+        assert_eq!(at_target, 20);
+    }
+
+    fn midi_mixer(font: &Arc<SoundFont>) -> Mixer {
+        use crate::mids::{MidiEvent, MidiStream};
+        let note = |time_ms, status, key, vel| MidiEvent {
+            time_ms,
+            status,
+            data: [key, vel],
+            len: 3,
+        };
+        let stream = MidiStream {
+            events: vec![note(0, 0x90, 60, 100), note(900, 0x80, 60, 0)],
+            duration_ms: 1000,
+        };
+        let cue = Cue {
+            id: 0,
+            start_ms: 0.0,
+            end_ms: 1000.0,
+            offset_ms: 0.0,
+            volume: 1.0,
+            looping: false,
+            clip: Clip::Midi(Arc::new(stream)),
+            name: "m".into(),
+        };
+        let tl = Arc::new(Timeline::new(vec![cue], None, 1000.0));
+        Mixer::new(tl, 44100, Some(font))
+    }
+
+    #[test]
+    fn a_seek_restarts_midi_even_into_what_was_rendered() {
+        let font = crate::soundfont::parse(&crate::soundfont::test_font()).unwrap();
+        // To 15 ms (inside the audio rendered ahead) and to 10 ms (the very next frame):
+        // as if the movie had been started there, the held note not heard.
+        for (to_ms, frame) in [(15.0, 662), (10.0, 441)] {
+            let (mut c, mut r) = channel_pair_manual(44100);
+            c.load(midi_mixer(&font));
+            c.update(0.0, true, 1.0);
+            let mut out = vec![0f32; 2 * 441];
+            r.fill(&mut out, 2);
+            assert!(out.iter().any(|&v| v != 0.0));
+            c.seek();
+            c.update(to_ms, true, 1.0);
+            r.fill(&mut out, 2);
+            let mut want = vec![0f32; 2 * 441];
+            midi_mixer(&font).render(frame, &mut want);
+            assert_eq!(out, want, "seek to {to_ms} ms");
+        }
+    }
+
+    #[test]
     fn steady_drift_is_slewed_not_jumped() {
         let (mut c, mut r) = channel_pair_manual(8000);
         c.load(mixer());
@@ -795,7 +938,8 @@ mod tests {
         // Corrected by reading slower, within the deadband, and never a jump.
         assert!(max_slew > 0.0 && max_slew <= MAX_SLEW);
         assert_eq!(c.seq, 1, "no resync jump");
-        let (p0, at) = c.shared.last_callback().unwrap();
+        let cb = c.shared.last_callback().unwrap();
+        let (p0, at) = (cb.pos_ms, cb.at.unwrap());
         let want = t * 1000.0 - (t - at) * 1000.0;
         assert!((p0 - want).abs() < DEADBAND_MS + 1.0, "{p0} vs {want}");
     }

@@ -140,9 +140,13 @@ that would add to it wait for a later callback.
 - **Clock.** The UI's movie clock is the master. Every tick the player calls
   `Controller::update(position, playing, speed)`. Navigation (scrubber, frame steps,
   scene jumps, rewind, ending a click pause) calls `Controller::seek()` first, so the
-  new position is sent however close it is. Otherwise commands go out only on a change,
-  or when the audio is more than 150 ms (+ latency) away from the picture, and then the
-  audio jumps there. Commands are time-stamped (the system's monotonic clock; a capture's
+  new position is sent however close it is, and the audio starts afresh there (nothing
+  rendered ahead is reused, MIDI restarts and catches up), as it would from a fresh start,
+  even onto the very next frame. Otherwise commands go out only on a change, or when the
+  audio is more than 150 ms (+ latency) away from the picture, and then the audio jumps
+  there (also afresh). The drift is measured only from a callback that played the last
+  command (its stamp carries the command's number), so a UI tick while the callback is
+  applying a jump does not jump again. Commands are time-stamped (the system's monotonic clock; a capture's
   own clock): the renderer applies one at its next callback advanced by the time that
   passed since, and leads by the output latency (cpal's callback and playback
   timestamps), so what is heard lines up with what is shown. On `wasm32-unknown-unknown`
