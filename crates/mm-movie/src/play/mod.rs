@@ -120,6 +120,9 @@ pub struct FramePart {
     pub model: ChunkId,
     /// Model-to-world matrix.
     pub world: Mat34,
+    /// The part's matrix relative to its parent part (or to [`ActorFrame::root`] for a
+    /// top-level part): `world = local · parent world`.
+    pub local: Mat34,
     /// The material, after BRender's inheritance from parent parts.
     pub material: PartMaterial,
 }
@@ -137,6 +140,10 @@ pub struct ActorFrame {
     pub frozen: bool,
     /// The body's root matrix (orientation, scale and position).
     pub root: Mat34,
+    /// How far the actor tried to move along its route to reach this frame (the cel's
+    /// step or the forced `Step`, times its size; world units). Smooth motion takes a
+    /// larger jump of the root as a teleport.
+    pub step: f32,
     /// Posed parts with models, in BRender's drawing order
     /// ([`mm_model::Body::draw_order`]; empty when posing is off or failed).
     pub parts: Vec<FramePart>,
@@ -629,6 +636,7 @@ fn pose_actor(a: &mut ActorPlay, warnings: &mut Vec<String>) -> Vec<FramePart> {
             set: p.part_set,
             model: p.model_chunk,
             world: p.world,
+            local: p.local,
             material: match p.material {
                 mm_model::body::PartMaterial::None => PartMaterial::None,
                 mm_model::body::PartMaterial::Custom { cmid, index, .. } => {
@@ -657,6 +665,7 @@ fn actor_frames(s: &mut ScenePlay, pose: bool, warnings: &mut Vec<String>) -> Ve
             cel: a.celn_cur,
             frozen: a.frozen,
             root: a.root,
+            step: crate::fixed::to_f32(a.last_dwr).abs(),
             parts: if pose {
                 pose_actor(a, warnings)
             } else {

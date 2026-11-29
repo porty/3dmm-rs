@@ -119,6 +119,9 @@ pub struct ActorPlay {
     pub frozen: bool,
     use_bmat34_cur: bool,
     dwr_step: Brs,
+    /// The distance the last frame tried to move along the route (`_FGetDwrPlay`, 16.16
+    /// world units): what smooth motion compares a jump with.
+    pub last_dwr: Brs,
     pub anid_cur: i32,
     ccel_cur: i32,
     pub celn_cur: i32,
@@ -181,6 +184,7 @@ impl ActorPlay {
             frozen: false,
             use_bmat34_cur: false,
             dwr_step: 0,
+            last_dwr: 0,
             anid_cur: 0,
             ccel_cur: 0,
             celn_cur: 0,
@@ -372,6 +376,7 @@ impl ActorPlay {
         let xyz_old = self.xyz_cur;
         let mut freeze_this_cel = self.frozen;
         let dwr = self.dwr_play(sink);
+        self.last_dwr = dwr;
         let mut rtel = self.rtel_cur;
         let end_route = self.advance_rtel(dwr, &mut rtel, self.iaev_cur, self.nfrm_cur);
         self.rtel_cur = rtel;

@@ -10,8 +10,11 @@
 //!   yields one [`FrameState`] per picture with exact durations, posed actors, text boxes
 //!   and sound cues. No GUI or audio dependency; the same states drive the player app and
 //!   video export.
+//! * [`smooth`] — smooth motion: in-between pictures blended from consecutive
+//!   [`FrameState`]s, and the mapping of the played pictures onto a constant output frame
+//!   rate ([`smooth::Sampler`]).
 //! * `render` (feature `render`, on by default) — draws a [`FrameState`] with
-//!   `mm-render`, including approximate text boxes.
+//!   `mm-render` at any output size, including approximate text boxes.
 //!
 //! ```no_run
 //! # fn demo(lib: &mm_content::Library, bytes: Vec<u8>) -> mm_core::Result<()> {
@@ -35,6 +38,7 @@ pub mod load;
 pub mod play;
 #[cfg(feature = "render")]
 pub mod render;
+pub mod smooth;
 pub mod sound;
 pub mod tdt;
 pub mod text;
