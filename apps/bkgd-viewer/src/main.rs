@@ -2,12 +2,15 @@
 //! pre-rendered picture (or its depth buffer) with the right palette, and the palette itself.
 //!
 //! The file comes from `MM_BKGD_FILE`, else `$MM_CONTENT_DIR/bkgds.3cn`, or the Open button.
+//! In a browser the site's original `bkgds.3cn` is downloaded (and cached) at start.
 //! Keys: Left/Right camera, Up/Down background (when the list isn't focused), D depth,
 //! P palette. Headless: `bkgd-viewer --snap docs/img/bkgd-viewer.png --size 1200x720`.
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
+use std::path::Path;
+use std::path::PathBuf;
 
 use mm_bkgd::Background;
 use mm_chunky::ChunkyFile;
@@ -35,8 +38,12 @@ struct Viewer {
     pal_fb: Framebuffer,
     pal_view: FramebufferView,
     status: String,
+    /// The download of the site's `bkgds.3cn`, while it runs.
+    #[cfg(target_arch = "wasm32")]
+    download: Option<mm_gui::web::Progress>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn default_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MM_BKGD_FILE") {
         return Some(PathBuf::from(p));
@@ -53,6 +60,7 @@ fn default_path() -> Option<PathBuf> {
 }
 
 impl Viewer {
+    #[cfg(not(target_arch = "wasm32"))]
     fn load(&mut self, path: &Path) {
         let name = path.file_name().map_or_else(
             || path.display().to_string(),
@@ -220,14 +228,42 @@ impl App for Viewer {
             pal_fb: Framebuffer::new(96, 96),
             pal_view: FramebufferView::new(),
             status: "Open a bkgds.3cn (or set MM_CONTENT_DIR)".into(),
+            #[cfg(target_arch = "wasm32")]
+            download: None,
         };
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(p) = default_path() {
             v.load(&p);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let progress = mm_gui::web::Progress::new();
+            v.download = Some(progress.clone());
+            mm_web::fetch_content_file::<Viewer>("bkgds.3cn", progress, |s, r| {
+                s.download = None;
+                match r {
+                    Ok((name, bytes)) => s.load_bytes(name, None, bytes),
+                    Err(e) => s.status = format!("{e} (Open… a bkgds.3cn instead)"),
+                }
+            });
         }
         v
     }
 
     fn tick(&mut self, _t: &mut Ticker) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        if let Some(p) = &self.download {
+            let (done, total) = p.get();
+            self.status = format!(
+                "Downloading the original backgrounds (bkgds.3cn): {} of {}",
+                mm_web::mb(done),
+                mm_web::mb(total)
+            );
+            _t.wake_after(std::time::Duration::from_millis(100));
+            if !self.redraw {
+                return true;
+            }
+        }
         if self.redraw {
             self.redraw = false;
             self.render();

@@ -48,8 +48,8 @@ jobs:
         run: >
           cargo clippy --locked --target wasm32-unknown-unknown
           -p mm-core -p mm-chunky -p mm-math -p mm-image -p mm-bkgd -p mm-model
-          -p mm-content -p mm-render -p mm-movie -p mm-audio -p mm-gui
-          -p gui-demo -p movie-player -- -D warnings
+          -p mm-content -p mm-render -p mm-movie -p mm-audio -p mm-gui -p mm-web
+          -p gui-demo -p movie-player -p actor-viewer -p bkgd-viewer -- -D warnings
 
   test:
     name: test (${{ matrix.name }})
@@ -139,7 +139,9 @@ jobs:
           # shellcheck disable=SC2086
           cargo build --locked --target wasm32-unknown-unknown $LIBS -p mm-audio
       - name: Build web apps (wasm32-unknown-unknown)
-        run: cargo build --locked --target wasm32-unknown-unknown -p gui-demo -p movie-player
+        run: >
+          cargo build --locked --target wasm32-unknown-unknown
+          -p gui-demo -p movie-player -p actor-viewer -p bkgd-viewer
       # Library test suites, golden render and mix hashes and the content tests under
       # wasmtime. The mix's golden hash is platform-independent: its test tones use no libm
       # and the resampler's table uses the pure-Rust `libm` crate.

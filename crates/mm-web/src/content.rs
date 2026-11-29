@@ -52,16 +52,42 @@ pub fn fetch_soundfont<S: 'static>(
     progress: Progress,
     on: impl FnOnce(&mut S, Result<(String, Vec<u8>), String>) + 'static,
 ) {
+    fetch_set_file("soundfont", None, progress, on);
+}
+
+/// Download one file of the site's original content (`data/content/`, sharing the cache
+/// that "Load original" fills) and hand its name and bytes to `on`.
+pub fn fetch_content_file<S: 'static>(
+    name: &str,
+    progress: Progress,
+    on: impl FnOnce(&mut S, Result<(String, Vec<u8>), String>) + 'static,
+) {
+    fetch_set_file("content", Some(name.to_string()), progress, on);
+}
+
+/// File `name` (case-insensitive; the first when `None`) of data set `set`, cached.
+fn fetch_set_file<S: 'static>(
+    set: &'static str,
+    name: Option<String>,
+    progress: Progress,
+    on: impl FnOnce(&mut S, Result<(String, Vec<u8>), String>) + 'static,
+) {
     web::spawn::<S, _, _>(async move {
         let r = async {
-            let m = manifest("soundfont").await?;
-            let f = m
-                .files
-                .first()
-                .ok_or("data/soundfont/files.tsv lists no file")?;
-            let cache = cache_name("soundfont", &m);
-            web::prune_caches("3dmm-soundfont-", &cache).await;
-            let url = data_url(&format!("soundfont/{}", f.name));
+            let m = manifest(set).await?;
+            let f = match &name {
+                Some(n) => m.files.iter().find(|f| f.name.eq_ignore_ascii_case(n)),
+                None => m.files.first(),
+            }
+            .ok_or_else(|| {
+                format!(
+                    "data/{set}/files.tsv lists no {}",
+                    name.as_deref().unwrap_or("file")
+                )
+            })?;
+            let cache = cache_name(set, &m);
+            web::prune_caches(&format!("3dmm-{set}-"), &cache).await;
+            let url = data_url(&format!("{set}/{}", f.name));
             let total = f.size as f64;
             let got = web::fetch(&url, Some(&cache), move |l, _| progress.set(l, total)).await?;
             Ok((f.name.clone(), got.bytes))
@@ -370,15 +396,16 @@ impl Content {
 
     /// The content panel: status and the three ways to load content.
     pub fn view<S: 'static>(&self, theme: &Theme, get: Get<S>) -> El {
-        let buttons = row()
+        // Two rows, so it fits a 200 px sidebar.
+        let original = button(
+            theme,
+            "content-original",
+            "Load original content",
+            move |s: &mut S| get(s).load_original(get),
+        );
+        let own = row()
             .w_full()
             .gap(6.0)
-            .child(button(
-                theme,
-                "content-original",
-                "Load original",
-                move |s: &mut S| get(s).load_original(get),
-            ))
             .child(open_file_button(
                 theme,
                 "content-zip",
@@ -397,7 +424,8 @@ impl Content {
             .w_full()
             .gap(6.0)
             .child(heading(theme, "Content"))
-            .child(buttons)
+            .child(original)
+            .child(own)
             .child(caption(theme, self.status()).wrap())
     }
 }

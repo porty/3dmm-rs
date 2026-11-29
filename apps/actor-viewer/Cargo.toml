@@ -17,5 +17,9 @@ mm-model = { path = "../../crates/mm-model" }
 mm-content = { path = "../../crates/mm-content" }
 mm-render = { path = "../../crates/mm-render" }
 
+# The browser front: the content library in memory (wasm32 only).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+mm-web = { path = "../../crates/mm-web" }
+
 [lints]
 workspace = true

@@ -118,6 +118,7 @@ dependencies = [
  "mm-math",
  "mm-model",
  "mm-render",
+ "mm-web",
 ]
 
 [[package]]
@@ -549,6 +550,7 @@ dependencies = [
  "mm-chunky",
  "mm-gui",
  "mm-image",
+ "mm-web",
 ]
 
 [[package]]

@@ -2,13 +2,15 @@
 //! animated at 3DMM's 6 cels per second and rendered by `mm-render` — either BRender-faithful
 //! 8-bit or truecolor — isolated (orbit camera) or placed in a background camera view.
 //!
-//! Content comes from `MM_CONTENT_DIR` or the Open folder button. Mouse: drag to orbit (in a
+//! Content comes from `MM_CONTENT_DIR` or the Open folder button; in a browser from the
+//! Content panel (`mm-web`: the site's original content, a zip or a picked folder). Mouse: drag to orbit (in a
 //! background: to turn the actor), wheel to zoom. Keys: Space play/pause, Left/Right step a
 //! cel, `,`/`.` previous/next action, C next costume, T indexed/truecolor, B background.
 //! Headless: `actor-viewer --snap docs/img/actor-viewer.png --size 1400x800 --scene isolated`.
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -16,8 +18,7 @@ use mm_bkgd::Background;
 use mm_chunky::ChunkyFile;
 use mm_content::{EntryKind, Library};
 use mm_gui::widgets::{
-    button, button_tx, caption, heading, label, list, sidebar_layout, slider, spacer,
-    toggle_button, toolbar,
+    button, caption, heading, label, list, sidebar_layout, slider, spacer, toggle_button, toolbar,
 };
 use mm_gui::{
     App, Cx, El, Framebuffer, FramebufferView, Key, KeyEvent, Scaling, Scenes, Theme, Ticker,
@@ -60,7 +61,7 @@ struct Stage {
 }
 
 struct Viewer {
-    lib: Option<Library>,
+    lib: Option<Arc<Library>>,
     items: Vec<Item>,
     selected: Option<usize>,
     loaded: Option<Loaded>,
@@ -86,6 +87,10 @@ struct Viewer {
     stage_px: std::cell::Cell<(u32, u32)>,
     /// `stage_px` when the current frame was rendered.
     rendered_for: (u32, u32),
+    /// The browser's content panel, the generation of it last taken over, and its status
+    /// as last shown.
+    #[cfg(target_arch = "wasm32")]
+    web: (mm_web::Content, u64, String),
 }
 
 /// The largest 544:306 size that fits `space` (device pixels), clamped to 272×153 ..
@@ -100,14 +105,31 @@ fn fit_stage(space: (u32, u32)) -> (u32, u32) {
     ((STAGE.0 as f32 * k) as u32, (STAGE.1 as f32 * k) as u32)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn content_dir() -> Option<PathBuf> {
     std::env::var_os("MM_CONTENT_DIR").map(PathBuf::from)
 }
 
 impl Viewer {
+    #[cfg(not(target_arch = "wasm32"))]
     fn open(&mut self, dir: &Path) {
         match Library::open_dir(dir) {
             Ok(lib) => {
+                let name = dir.file_name().map_or_else(
+                    || dir.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                self.open_library(Arc::new(lib), &name);
+            }
+            Err(e) => self.status = format!("{}: {e}", dir.display()),
+        }
+        self.redraw = true;
+    }
+
+    /// Show the actors and props of `lib` (`name` says where it came from).
+    fn open_library(&mut self, lib: Arc<Library>, name: &str) {
+        {
+            {
                 let mut items: Vec<Item> = lib
                     .entries()
                     .iter()
@@ -136,11 +158,7 @@ impl Viewer {
                         })
                     });
                 self.status = format!(
-                    "{}: {} actors and props, {} backgrounds",
-                    dir.file_name().map_or_else(
-                        || dir.display().to_string(),
-                        |n| n.to_string_lossy().into_owned()
-                    ),
+                    "{name}: {} actors and props, {} backgrounds",
                     items.len(),
                     stage.as_ref().map_or(0, |s| s.backgrounds.len())
                 );
@@ -153,7 +171,6 @@ impl Viewer {
                     self.select(0);
                 }
             }
-            Err(e) => self.status = format!("{}: {e}", dir.display()),
         }
         self.redraw = true;
     }
@@ -302,7 +319,7 @@ impl Viewer {
     }
 
     fn render(&mut self) {
-        let t0 = std::time::Instant::now();
+        let t0 = mm_gui::rune::time::Instant::now();
         // Faithful mode renders the 544×306 stage (scaled up with hard pixels, as 3DMM
         // showed it); truecolor renders at the stage's on-screen size, 2× supersampled.
         let (w, h) = if self.truecolor {
@@ -444,8 +461,9 @@ impl Viewer {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn open_folder_button(theme: &Theme) -> El {
-    button_tx(theme, "open", "Open folder…", |tx| {
+    mm_gui::widgets::button_tx(theme, "open", "Open folder…", |tx| {
         tx.open_folder(
             mm_gui::rune::FileDialogOptions {
                 title: "Open 3D Movie Maker content folder".into(),
@@ -491,15 +509,46 @@ impl App for Viewer {
             info: String::new(),
             stage_px: std::cell::Cell::new((0, 0)),
             rendered_for: (0, 0),
+            #[cfg(target_arch = "wasm32")]
+            web: (mm_web::Content::new(), 0, String::new()),
         };
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(d) = content_dir() {
             v.open(&d);
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            v.status = "Load the content (left)".into();
+            v.web.0.start::<Viewer>(|s| &mut s.web.0);
         }
         v
     }
 
     fn tick(&mut self, t: &mut Ticker) -> bool {
         let now = t.clock();
+        #[allow(unused_mut)]
+        let mut changed = false;
+        #[cfg(target_arch = "wasm32")]
+        {
+            if self.web.0.generation != self.web.1 {
+                self.web.1 = self.web.0.generation;
+                if let Some(lib) = self.web.0.lib.clone()
+                    && !self.lib.as_ref().is_some_and(|l| Arc::ptr_eq(l, &lib))
+                {
+                    let name = self.web.0.source.clone();
+                    self.open_library(lib, &name);
+                }
+                changed = true;
+            }
+            if self.web.0.busy() {
+                t.wake_after(std::time::Duration::from_millis(100));
+            }
+            let status = self.web.0.status();
+            if status != self.web.2 {
+                self.web.2 = status;
+                changed = true;
+            }
+        }
         if self.playing {
             let period = 1.0 / (CELS_PER_SECOND * self.speed.max(0.05) as f64);
             if now >= self.next_cel_at {
@@ -521,7 +570,7 @@ impl App for Viewer {
             self.render();
             return true;
         }
-        false
+        changed
     }
 
     fn key(&mut self, e: &KeyEvent) -> bool {
@@ -583,9 +632,10 @@ impl App for Viewer {
 
     fn view(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
         let count = self.items.len();
-        let sidebar = col()
-            .h_full()
-            .gap(8.0)
+        let sidebar = col().h_full().gap(8.0);
+        #[cfg(target_arch = "wasm32")]
+        let sidebar = sidebar.child(self.web.0.view::<Viewer>(theme, |s| &mut s.web.0));
+        let sidebar = sidebar
             .child(heading(theme, "Actors & props"))
             .child(list(
                 theme,
@@ -735,6 +785,7 @@ impl App for Viewer {
                     },
                 ),
                 spacer(),
+                #[cfg(not(target_arch = "wasm32"))]
                 open_folder_button(theme),
             ],
         );
