@@ -316,7 +316,7 @@ fn sample_actor_edits_undo_save_and_play() {
                     if frame > s.last_frame {
                         continue;
                     }
-                    let before = doc_bytes(ed.doc());
+                    let (before, depth) = (doc_bytes(ed.doc()), ed.undo_count());
                     let what = format!("{name} scene {si} {op:?} at {frame}");
                     match ed.run(&mut ActorCommand::new(&env, si, frame, op)) {
                         Ok(_) => {}
@@ -324,6 +324,11 @@ fn sample_actor_edits_undo_save_and_play() {
                         Err(e) => panic!("{what}: {e}"),
                     }
                     let after = doc_bytes(ed.doc());
+                    if ed.undo_count() == depth {
+                        // a command that changes nothing records no step
+                        assert!(after == before, "{what}: changed but not recorded");
+                        continue;
+                    }
                     // Retail's own files break some invariants (BONGO.3MM has an
                     // event out of route order): an edit may not add problems.
                     let problems: Vec<_> = ed
