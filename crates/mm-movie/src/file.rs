@@ -27,7 +27,7 @@ use std::collections::BTreeMap;
 use mm_chunky::group::{Group, List, StringTable};
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_content::Tag;
-use mm_core::{ByteOrder, ByteReader, ChildId, ChunkNumber, ChunkTag, Error, Result};
+use mm_core::{ByteOrder, ByteReader, ChildId, ChunkNumber, Error, Result};
 
 use crate::fixed::Brs;
 use crate::sound::SoundInfo;
@@ -715,11 +715,7 @@ impl MovieFile {
 
 /// Read a 16-byte on-file `TAG` (`sid`, `pcrf` (ignored), `ctg`, `cno`).
 pub fn read_tag(r: &mut ByteReader<'_>) -> Result<Tag> {
-    let sid = r.i32()?;
-    let _pcrf = r.u32()?;
-    let ctg = ChunkTag(r.u32()?);
-    let cno = ChunkNumber(r.u32()?);
-    Ok(Tag { sid, ctg, cno })
+    Tag::read(r)
 }
 
 struct Decoder<'f> {

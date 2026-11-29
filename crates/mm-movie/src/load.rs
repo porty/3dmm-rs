@@ -1,11 +1,12 @@
 //! [`Movie`]: a decoded movie with its content resolved against a [`Library`].
 //!
 //! Tags are resolved the way the movie engine does (`TAGM`, `SRC/ENGINE/TAGMAN.CPP`):
-//! a tag with a product sid is looked up in that product's content files; a tag with
-//! sid 0 (`ksidUseCrf`) means "in the movie file itself": 3-D text templates are the
-//! `TMPL` child of the actor, and user sounds are the MSND child of the *scene* with the
-//! sound event's chid (`MVIE::FResolveSndTag`). sid-0 tags are never looked up in the
-//! library.
+//! a tag with a product sid is looked up in that product's content files (the movie's
+//! source list, `kchidGstSource`, is registered with the library first, since add-on sids
+//! differ between installs); a tag with sid 0 (`ksidUseCrf`) means "in the movie file
+//! itself" and is resolved in it (`Library::resolve_in` with the movie as the `Crf`): 3-D
+//! text templates are the `TMPL` child of the actor, and user sounds are the MSND child of
+//! the *scene* with the sound event's chid (`MVIE::FResolveSndTag`).
 //!
 //! Missing content is not fatal: the affected actor, background or sound is left out
 //! and a warning recorded (3DMM would refuse the scene).
@@ -15,7 +16,7 @@ use std::sync::Arc;
 
 use mm_bkgd::Background;
 use mm_chunky::{ChunkId, ChunkyFile};
-use mm_content::{Library, SID_USE_CRF, Tag};
+use mm_content::{Crf, Library, SID_USE_CRF, Tag};
 use mm_core::{Error, Result};
 use mm_model::{ActorTemplate, Model};
 
@@ -242,6 +243,18 @@ impl Movie {
     }
 
     fn resolve(&mut self, lib: &Library) {
+        // Add-on products have install-specific sids: map the movie's to the library's.
+        for (sid, title) in &self.data.sources {
+            lib.register_source(*sid, title);
+        }
+        let crf = Crf::new(
+            if self.data.title.is_empty() {
+                "movie".to_string()
+            } else {
+                self.data.title.clone()
+            },
+            self.file.clone(),
+        );
         let mut bodies: HashMap<Tag, Option<Arc<Body>>> = HashMap::new();
         let mut bkgds: HashMap<Tag, Option<Arc<LoadedBackground>>> = HashMap::new();
         let mut scenes = Vec::with_capacity(self.data.scenes.len());
@@ -251,7 +264,7 @@ impl Movie {
             if let Some(t) = scene.background() {
                 let b = bkgds
                     .entry(t)
-                    .or_insert_with(|| match load_background(lib, &t) {
+                    .or_insert_with(|| match load_background(lib, &crf, &t) {
                         Ok(b) => Some(Arc::new(b)),
                         Err(e) => {
                             warnings.push(format!("scene {si}: background {}: {e}", show_tag(&t)));
@@ -266,10 +279,9 @@ impl Movie {
             for actor in &scene.actors {
                 // Movie-local (sid 0) templates are distinct per cno, so the tag is a key.
                 let key = actor.template;
-                let file = &self.file;
                 let body = bodies
                     .entry(key)
-                    .or_insert_with(|| match load_body(lib, file, &actor.template) {
+                    .or_insert_with(|| match load_body(lib, &crf, &actor.template) {
                         Ok(b) => Some(Arc::new(b)),
                         Err(e) => {
                             warnings.push(format!(
@@ -287,7 +299,7 @@ impl Movie {
                     match &ev.kind {
                         ActorEventKind::Sound(s) => resolve_sound(
                             lib,
-                            &self.file,
+                            &crf,
                             &self.data,
                             &mut self.sounds,
                             (si, s.chid, &s.tag),
@@ -296,7 +308,7 @@ impl Movie {
                         ActorEventKind::Costume {
                             custom: false, tag, ..
                         } if !self.materials.contains_key(tag) => {
-                            match load_material(lib, &self.file, tag) {
+                            match load_material(lib, &crf, tag) {
                                 Ok(m) => {
                                     self.materials.insert(*tag, Arc::new(m));
                                 }
@@ -313,7 +325,7 @@ impl Movie {
                     for (chid, tag) in &s.sounds {
                         resolve_sound(
                             lib,
-                            &self.file,
+                            &crf,
                             &self.data,
                             &mut self.sounds,
                             (si, *chid, tag),
@@ -332,7 +344,7 @@ impl Movie {
 
 fn resolve_sound(
     lib: &Library,
-    file: &Arc<ChunkyFile>,
+    crf: &Crf,
     data: &MovieFile,
     sounds: &mut BTreeMap<SoundKey, Arc<ResolvedSound>>,
     (scene, chid, tag): (usize, u32, &Tag),
@@ -346,49 +358,62 @@ fn resolve_sound(
     if sounds.contains_key(&key) {
         return;
     }
-    let r = if tag.sid == SID_USE_CRF {
-        // MVIE::FResolveSndTag: the scene's MSND child with this chid (the tag's own cno
-        // does not matter; without that child the sound is skipped).
-        data.scenes
-            .get(scene)
-            .and_then(|s| s.sounds.get(&chid))
-            .copied()
-            .ok_or_else(|| Error::not_found(format!("scene MSND chid {chid}")))
-            .and_then(|cno| {
-                let c = file
-                    .get(tags::MSND, cno)
-                    .ok_or_else(|| Error::not_found(format!("MSND {cno}")))?;
-                Ok(ResolvedSound {
-                    tag: Tag::new(SID_USE_CRF, tags::MSND, cno),
-                    source: Source::Movie,
-                    file: file.clone(),
-                    info: SoundInfo::from_chunk(file, c)?,
-                })
-            })
+    // MVIE::FResolveSndTag: a user sound is the scene's MSND child with this chid (the
+    // tag's own cno does not matter; without that child the sound is skipped).
+    let tag = if tag.sid == SID_USE_CRF {
+        match data.scenes.get(scene).and_then(|s| s.sounds.get(&chid)) {
+            Some(&cno) => Tag::new(SID_USE_CRF, tags::MSND, cno),
+            None => {
+                warnings.push(format!(
+                    "scene {scene}: sound {}: no scene MSND with chid {chid}",
+                    show_tag(tag)
+                ));
+                return;
+            }
+        }
     } else {
-        lib.resolve(tag).and_then(|r| {
-            let r = r.ok_or_else(|| Error::not_found("not in the library"))?;
-            let c = r
-                .chunk()
-                .ok_or_else(|| Error::not_found("chunk vanished"))?
-                .clone();
-            Ok(ResolvedSound {
-                tag: *tag,
-                source: Source::Library {
-                    sid: r.sid,
-                    file: r.file_name.clone(),
-                },
-                info: SoundInfo::from_chunk(&r.file, &c)?,
-                file: r.file,
-            })
-        })
+        *tag
     };
+    let r = lib.resolve_in(&tag, crf).and_then(|r| {
+        let r = r.ok_or_else(|| Error::not_found("not in the library"))?;
+        let c = r
+            .chunk()
+            .ok_or_else(|| Error::not_found("chunk vanished"))?
+            .clone();
+        Ok(ResolvedSound {
+            tag,
+            source: source_of(&r),
+            info: SoundInfo::from_chunk(&r.file, &c)?,
+            file: r.file,
+        })
+    });
     match r {
         Ok(s) => {
             sounds.insert(key, Arc::new(s));
         }
-        Err(e) => warnings.push(format!("scene {scene}: sound {}: {e}", show_tag(tag))),
+        Err(e) => warnings.push(format!("scene {scene}: sound {}: {e}", show_tag(&tag))),
     }
+}
+
+fn source_of(r: &mm_content::ChunkRef) -> Source {
+    if r.sid == SID_USE_CRF {
+        Source::Movie
+    } else {
+        Source::Library {
+            sid: r.sid,
+            file: r.file_name.clone(),
+        }
+    }
+}
+
+fn resolve_in(lib: &Library, crf: &Crf, tag: &Tag) -> Result<mm_content::ChunkRef> {
+    lib.resolve_in(tag, crf)?.ok_or_else(|| {
+        Error::not_found(if tag.sid == SID_USE_CRF {
+            "not in the movie"
+        } else {
+            "not in the library"
+        })
+    })
 }
 
 /// `sid:CTG:cno` for messages.
@@ -396,15 +421,8 @@ pub fn show_tag(t: &Tag) -> String {
     format!("{}:{}:{:#x}", t.sid, t.ctg, t.cno.0)
 }
 
-fn load_background(lib: &Library, tag: &Tag) -> Result<LoadedBackground> {
-    if tag.sid == SID_USE_CRF {
-        return Err(Error::unsupported(
-            "backgrounds stored in the movie are not loadable (3DMM neither)",
-        ));
-    }
-    let r = lib
-        .resolve(tag)?
-        .ok_or_else(|| Error::not_found("not in the library"))?;
+fn load_background(lib: &Library, crf: &Crf, tag: &Tag) -> Result<LoadedBackground> {
+    let r = resolve_in(lib, crf, tag)?;
     let background = Background::load(&r.file, r.id.number)?;
     Ok(LoadedBackground {
         tag: *tag,
@@ -413,82 +431,50 @@ fn load_background(lib: &Library, tag: &Tag) -> Result<LoadedBackground> {
     })
 }
 
-fn load_material(lib: &Library, movie: &Arc<ChunkyFile>, tag: &Tag) -> Result<LoadedMaterial> {
-    let (file, cno) = if tag.sid == SID_USE_CRF {
-        (movie.clone(), tag.cno)
-    } else {
-        let r = lib
-            .resolve(tag)?
-            .ok_or_else(|| Error::not_found("not in the library"))?;
-        (r.file, r.id.number)
-    };
-    let material = mm_model::Material::load(&file, cno)?;
+fn load_material(lib: &Library, crf: &Crf, tag: &Tag) -> Result<LoadedMaterial> {
+    let r = resolve_in(lib, crf, tag)?;
+    let material = mm_model::Material::load(&r.file, r.id.number)?;
     Ok(LoadedMaterial {
         tag: *tag,
-        file,
+        file: r.file,
         material,
     })
 }
 
-/// Load the template an actor refers to.
-pub fn load_body(lib: &Library, movie: &Arc<ChunkyFile>, tag: &Tag) -> Result<Body> {
-    if tag.sid != SID_USE_CRF {
-        let r = lib
-            .resolve(tag)?
-            .ok_or_else(|| Error::not_found("not in the library"))?;
-        let template = ActorTemplate::load(&r.file, r.id.number)?;
+/// Load the template an actor refers to: a template of the library, or one in the
+/// movie (3-D text, built from its `TDT` and 3-D font; unusually, a whole template).
+pub fn load_body(lib: &Library, crf: &Crf, tag: &Tag) -> Result<Body> {
+    let r = resolve_in(lib, crf, tag)?;
+    let source = source_of(&r);
+    if let Ok(info) = TdtInfo::load(&r.file, r.id) {
+        let c = r
+            .chunk()
+            .ok_or_else(|| Error::not_found(format!("{}", r.id)))?;
+        let fr = lib
+            .resolve_in(&info.font, crf)?
+            .ok_or_else(|| Error::not_found(format!("3-D font {}", show_tag(&info.font))))?;
+        let name = c.name.clone().unwrap_or_default();
+        let (template, missing) = tdt::build_template(
+            r.id.number,
+            &r.file.data(c)?,
+            &name,
+            info.shape,
+            &fr.file,
+            fr.id.number,
+        )?;
         return Ok(Body::new(
             *tag,
-            r.file.clone(),
-            Source::Library {
-                sid: r.sid,
-                file: r.file_name,
-            },
+            fr.file.clone(),
+            source,
             template,
-            None,
+            Some(TextBody {
+                text: name,
+                shape: info.shape,
+                font: info.font,
+                missing_chars: missing,
+            }),
         ));
     }
-    // In the movie: 3-D text (or, unusually, a whole embedded template).
-    let id = ChunkId::new(tags::TMPL, tag.cno);
-    let c = movie
-        .get_id(id)
-        .ok_or_else(|| Error::not_found(format!("{id} in the movie")))?;
-    match TdtInfo::load(movie, id) {
-        Ok(info) => {
-            let fr = lib
-                .resolve(&info.font)?
-                .ok_or_else(|| Error::not_found(format!("3-D font {}", show_tag(&info.font))))?;
-            let name = c.name.clone().unwrap_or_default();
-            let (template, missing) = tdt::build_template(
-                tag.cno,
-                &movie.data(c)?,
-                &name,
-                info.shape,
-                &fr.file,
-                fr.id.number,
-            )?;
-            Ok(Body::new(
-                *tag,
-                fr.file.clone(),
-                Source::Movie,
-                template,
-                Some(TextBody {
-                    text: name,
-                    shape: info.shape,
-                    font: info.font,
-                    missing_chars: missing,
-                }),
-            ))
-        }
-        Err(_) => {
-            let template = ActorTemplate::load(movie, tag.cno)?;
-            Ok(Body::new(
-                *tag,
-                movie.clone(),
-                Source::Movie,
-                template,
-                None,
-            ))
-        }
-    }
+    let template = ActorTemplate::load(&r.file, r.id.number)?;
+    Ok(Body::new(*tag, r.file.clone(), source, template, None))
 }
