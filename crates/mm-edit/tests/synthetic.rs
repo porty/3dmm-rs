@@ -242,7 +242,11 @@ fn stray_actors_and_text_boxes_do_not_collide() {
     let mut doc = MovieDoc::open(bytes.clone()).unwrap();
     let s = doc.open_scene(0).unwrap();
     assert_eq!((s.actors.len(), s.tboxes.len()), (1, 1));
-    assert!(strays.iter().all(|id| s.extra_kids.iter().any(|k| k.id == *id)));
+    assert!(
+        strays
+            .iter()
+            .all(|id| s.extra_kids.iter().any(|k| k.id == *id))
+    );
     doc.mark_scene_dirty(0).unwrap();
     let out = doc.to_bytes(&SaveOptions::default()).unwrap();
     let f = file(&out);

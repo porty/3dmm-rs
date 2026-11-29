@@ -85,9 +85,9 @@ impl Session {
             .get(scen)
             .map(|c| c.kids.iter().map(|k| (k.id.tag, k.chid.0)).collect())
             .unwrap_or_default();
-        let (keep, moved): (Vec<Kid>, Vec<Kid>) = kids.iter().partition(|k| {
-            !renumbered.contains(&k.id.tag) || taken.insert((k.id.tag, k.chid.0))
-        });
+        let (keep, moved): (Vec<Kid>, Vec<Kid>) = kids
+            .iter()
+            .partition(|k| !renumbered.contains(&k.id.tag) || taken.insert((k.id.tag, k.chid.0)));
         self.adopt_extras(scen, &keep)?;
         for k in moved {
             if !self.doc.contains(k.id) {
@@ -247,8 +247,7 @@ impl Session {
 /// A blank 144 × 81 thumbnail in retail's form (`MBMP::PmbmpNew` of the thumbnail
 /// offscreen, index 250 transparent): black, studio index 0.
 pub fn blank_thumbnail() -> Result<Vec<u8>> {
-    let img = mm_image::IndexedImage::from_pixels(144, 81, vec![0; 144 * 81])?
-        .with_color_key(250);
+    let img = mm_image::IndexedImage::from_pixels(144, 81, vec![0; 144 * 81])?.with_color_key(250);
     Ok(mm_image::Mbmp::from_image(&img, mm_image::mbmp::EncodeOptions::default())?.to_bytes())
 }
 

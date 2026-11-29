@@ -63,7 +63,10 @@ fn run_checked(ed: &mut Editor, mut cmd: SceneCommand) -> mm_core::Result<()> {
     check_saved(&after);
     // (with the history full, a new step drops the oldest and the count stays)
     if ed.undo_count() > depth || after != before {
-        assert!(ed.undo(), "{cmd:?} changed the document but recorded nothing");
+        assert!(
+            ed.undo(),
+            "{cmd:?} changed the document but recorded nothing"
+        );
         assert_eq!(bytes(ed.doc()), before, "undo of {cmd:?}");
         assert_eq!(ed.cursor(), cur);
         assert!(ed.redo());
@@ -191,7 +194,14 @@ fn pauses_extend_and_chop() {
     // the reader's limits: no klwMax, no frame numbers past 2^30, at most
     // MAX_SCENE_FRAMES frames; a refused extension changes nothing
     let before = s.clone();
-    for f in [i32::MAX, i32::MIN, 1 << 30, -(1 << 30) - 1, 1_000_001, -999_999] {
+    for f in [
+        i32::MAX,
+        i32::MIN,
+        1 << 30,
+        -(1 << 30) - 1,
+        1_000_001,
+        -999_999,
+    ] {
         assert!(s.extend_to(f).is_err(), "extend to {f}");
         assert_eq!(s, before);
     }

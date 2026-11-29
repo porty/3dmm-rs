@@ -198,7 +198,10 @@ pub fn redraw_thumbnails(
             }
         }
         if !missing.is_empty() {
-            warnings.push(keep(i, &format!("content missing ({})", missing.join("; "))));
+            warnings.push(keep(
+                i,
+                &format!("content missing ({})", missing.join("; ")),
+            ));
             continue;
         }
         // a fresh player, so that its warnings are this scene's

@@ -33,7 +33,10 @@ fn run(ed: &mut Editor, mut cmd: SceneCommand, name: &str) {
     let after = bytes(ed.doc());
     if ed.undo_count() == depth {
         // a command that changes nothing (the camera already in effect) records nothing
-        assert!(after == before, "{name}: {cmd:?} changed the document unrecorded");
+        assert!(
+            after == before,
+            "{name}: {cmd:?} changed the document unrecorded"
+        );
         return;
     }
     assert!(ed.undo());
