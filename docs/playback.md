@@ -84,10 +84,12 @@ in the original, so they reach each place in the same frame:
   (`_CalcRteOrient`, `_UpdateXyzTan`, `_ApplyRotFromVec`), or the `Add` event's angles on a
   single-point subroute and for 3-D text. The body's root is that matrix translated to the
   route origin + subroute translation (`Add` + `Move`s) + the point (or the `Tweak`).
-- Costumes: each subroute starts with the template's default costume; `Costume` events apply
-  a custom material (to the set the CMTL names, including accessory models) or a generic
-  material (materials only). Parts without a material inherit their parent part's, as
-  BRender does.
+- Body: each actor keeps an `mm_model::Body` (`BODY`), driven as `ACTR` drives it: the
+  default costume on each `Add` (and on rewinds), the cel installed (`TMPL::FSetActnCel`)
+  on `Add` and `Action` events and on every frame shown, `Costume` events applying a
+  custom material (to the set the CMTL names, accessory models included) or a generic
+  material (materials only). A part whose cel has no model (`chidNil`) keeps the model it
+  had; parts without a model or material use their parent's, as BRender does.
 
 The actor's last frame can be recomputed from its events (`play::computed_last_frame`,
 `_FComputeLifetime`) and compared with the value stored in the file: 345 of the 351 actors

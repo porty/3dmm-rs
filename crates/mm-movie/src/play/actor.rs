@@ -33,27 +33,19 @@ const AET_ACTN: i32 = 1;
 const AET_SND: i32 = 6;
 const AET_STEP: i32 = 10;
 
-/// What a body part set wears.
+/// A material put on a whole body part set (`BODY::SetPartSetMtrl`): the generic
+/// material of a costume event, or 3-D text's solid default. Custom materials (`CMTL`s)
+/// are [`mm_model::PartSetMaterial::Cmtl`].
 #[derive(Debug, Clone)]
 pub enum SetMaterial {
-    /// Nothing applied (BRender default / inherited).
-    None,
-    /// A custom material (`CMTL` under the template) by cmid.
-    Custom(u32),
     /// A generic material.
     Generic(Arc<LoadedMaterial>),
     /// The solid default of 3-D text (`MTRL::PmtrlNew`: palette 15, 15 shades).
     Solid { base: u8, range: u8 },
 }
 
-/// Costume state of one body part set.
-#[derive(Debug, Clone)]
-pub struct SetCostume {
-    /// The last CMTL applied: its accessory models stay even when a generic material is
-    /// applied later (`BODY::SetPartSetMtrl` only changes materials).
-    pub model_cmid: Option<u32>,
-    pub material: SetMaterial,
-}
+/// The persistent body (`BODY`): installed models, materials and matrices.
+pub type BodyState = mm_model::Body<SetMaterial>;
 
 /// Rotation/scale state (`XFRM`).
 #[derive(Debug, Clone, Copy)]
@@ -135,7 +127,11 @@ pub struct ActorPlay {
     xfrm: Xfrm,
     grfactn: u32,
     smm: Vec<ActorSound>,
-    pub costume: Vec<SetCostume>,
+    /// The body: cels, costumes and placement installed as the original does (`None` if
+    /// the template's part tree is unusable).
+    pub state: Option<BodyState>,
+    /// Why the last cel could not be installed (the actor is then not drawn).
+    pub cel_error: Option<String>,
     /// The body's root matrix as last positioned (`BODY::LocateOrient`).
     pub root: Mat34,
 }
@@ -155,6 +151,13 @@ impl ActorPlay {
             .collect();
         let last = a.last_frame.unwrap_or(NFRM_INVALID);
         let grfactn = body.template.actions.first().map(|x| x.flags).unwrap_or(0);
+        let state = if body.is_text() {
+            BodyState::bare(&body.template).ok()
+        } else {
+            BodyState::new(&body.template)
+                .or_else(|_| BodyState::bare(&body.template))
+                .ok()
+        };
         let mut s = ActorPlay {
             body,
             arid: a.arid,
@@ -184,7 +187,8 @@ impl ActorPlay {
             xfrm: Xfrm::init(),
             grfactn,
             smm: Vec::new(),
-            costume: Vec::new(),
+            state,
+            cel_error: None,
             root: Mat34::IDENTITY,
         };
         s.set_default_costume();
@@ -221,26 +225,36 @@ impl ActorPlay {
 
     /// `TMPL::FSetDefaultCost` / `TDT::FSetDefaultCost`.
     fn set_default_costume(&mut self) {
-        let t = &self.body.template;
-        if self.body.is_text() {
-            self.costume = vec![SetCostume {
-                model_cmid: None,
-                material: SetMaterial::Solid {
-                    base: 15,
-                    range: 15,
-                },
-            }];
-            return;
+        let body = self.body.clone();
+        let Some(b) = self.state.as_mut() else { return };
+        if body.is_text() {
+            for set in 0..b.set_count() {
+                let _ = b.set_part_set_mtrl(
+                    set,
+                    SetMaterial::Solid {
+                        base: 15,
+                        range: 15,
+                    },
+                );
+            }
+        } else {
+            // All or nothing, as the original (a template without defaults keeps what
+            // it wears).
+            let _ = b.set_default_costume(&body.template);
         }
-        self.costume = (0..t.set_count)
-            .map(|s| {
-                let cmid = t.costumes.get(s).and_then(|l| l.first().copied());
-                SetCostume {
-                    model_cmid: cmid,
-                    material: cmid.map_or(SetMaterial::None, SetMaterial::Custom),
-                }
-            })
-            .collect();
+    }
+
+    /// `TMPL::FSetActnCel`: install the current cel on the body.
+    fn install_cel(&mut self) {
+        let body = self.body.clone();
+        let Some(b) = self.state.as_mut() else { return };
+        let r = usize::try_from(self.anid_cur)
+            .map_err(|_| format!("action {}", self.anid_cur))
+            .and_then(|anid| {
+                b.set_action_cel(&body.template, anid, i64::from(self.celn_cur))
+                    .map_err(|e| e.to_string())
+            });
+        self.cel_error = r.err();
     }
 
     // ---- state ------------------------------------------------------------------
@@ -433,6 +447,9 @@ impl ActorPlay {
             let xyz = self.xyz_cur;
             self.position_body(xyz);
             *dirty = false;
+            if self.on_stage {
+                self.install_cel();
+            }
         } else if *dirty {
             let xyz = self.xyz_cur;
             let _ = self.matrix_rot_update(xyz);
@@ -503,6 +520,7 @@ impl ActorPlay {
                 if let Some(g) = self.grfactn_of(anid) {
                     self.grfactn = g;
                 }
+                self.install_cel();
             }
             ActorEventKind::Add { offset, rotation } => {
                 self.set_default_costume();
@@ -520,6 +538,8 @@ impl ActorPlay {
                 self.rtel_cur = ertel;
                 self.xyz_cur = self.xyz_from_rtel(&ertel);
                 self.on_stage = true;
+                // Put the actor on stage: set up the models.
+                self.install_cel();
             }
             ActorEventKind::Remove => self.hide(),
             ActorEventKind::Costume {
@@ -529,20 +549,16 @@ impl ActorPlay {
                 tag,
             } => {
                 if custom {
-                    let Some(cm) = u32::try_from(cmid)
-                        .ok()
-                        .and_then(|c| self.body.template.custom_materials.get(&c))
-                    else {
+                    let Ok(cmid) = u32::try_from(cmid) else {
                         sink.warn(format!("actor {}: no costume cmid {cmid}", self.arid));
                         return;
                     };
                     // SetPartSetCmtl applies to the set the CMTL names.
-                    if let Some(slot) = usize::try_from(cm.part_set)
-                        .ok()
-                        .and_then(|s| self.costume.get_mut(s))
+                    let body = self.body.clone();
+                    if let Some(b) = self.state.as_mut()
+                        && let Err(e) = b.set_part_set_cmtl(&body.template, cmid)
                     {
-                        slot.model_cmid = Some(cmid as u32);
-                        slot.material = SetMaterial::Custom(cmid as u32);
+                        sink.warn(format!("actor {}: costume {cmid}: {e}", self.arid));
                     }
                 } else {
                     let Some(m) = sink.material(&tag) else {
@@ -553,11 +569,11 @@ impl ActorPlay {
                         ));
                         return;
                     };
-                    if let Some(slot) = usize::try_from(set)
-                        .ok()
-                        .and_then(|s| self.costume.get_mut(s))
+                    if let Some(b) = self.state.as_mut()
+                        && let Ok(set) = usize::try_from(set)
+                        && let Err(e) = b.set_part_set_mtrl(set, SetMaterial::Generic(m))
                     {
-                        slot.material = SetMaterial::Generic(m);
+                        sink.warn(format!("actor {}: costume: {e}", self.arid));
                     }
                 }
             }
@@ -733,6 +749,9 @@ impl ActorPlay {
         let m = self.matrix_rot_update(xyz);
         let p = self.dxyz_rte.plus(xyz);
         self.root = m.then(&Mat34::translation(p.to_f32()));
+        if let Some(b) = self.state.as_mut() {
+            b.locate(self.root);
+        }
     }
 
     /// `_MatrixRotUpdate`: the body's orientation (rest orientation, stretch and size,

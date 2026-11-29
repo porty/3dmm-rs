@@ -577,97 +577,59 @@ impl Player {
     }
 }
 
-/// Pose an actor for the current frame, with materials resolved.
-fn pose_actor(a: &ActorPlay, warnings: &mut Vec<String>) -> Vec<FramePart> {
-    let t = &a.body.template;
-    let costume = mm_model::Costume {
-        cmids: a.costume.iter().map(|c| c.model_cmid).collect(),
+/// The posed parts of an actor's body, with BRender's model and material inheritance.
+fn pose_actor(a: &mut ActorPlay, warnings: &mut Vec<String>) -> Vec<FramePart> {
+    let mut warn = |msg: String| {
+        if !warnings.contains(&msg) && warnings.len() < 1000 {
+            warnings.push(msg);
+        }
     };
-    let parts = match t.pose_with(
-        a.anid_cur.max(0) as usize,
-        i64::from(a.celn_cur),
-        &costume,
-        &a.root,
-    ) {
+    let body = a.body.clone();
+    let t = &body.template;
+    if let Some(e) = &a.cel_error {
+        warn(format!("actor {} ({}): {e}", a.arid, t.name));
+        return Vec::new();
+    }
+    let Some(b) = a.state.as_mut() else {
+        warn(format!(
+            "actor {} ({}): unusable body part tree",
+            a.arid, t.name
+        ));
+        return Vec::new();
+    };
+    b.locate(a.root);
+    let parts = match b.parts(t) {
         Ok(p) => p,
         Err(e) => {
-            let msg = format!("actor {} ({}): {e}", a.arid, t.name);
-            if !warnings.contains(&msg) && warnings.len() < 1000 {
-                warnings.push(msg);
-            }
+            warn(format!("actor {} ({}): {e}", a.arid, t.name));
             return Vec::new();
         }
     };
-    // Materials per part, then BRender's inheritance down the part tree.
-    let n = t.part_count();
-    let mut own: Vec<PartMaterial> = Vec::with_capacity(n);
-    let mut k_in_set = vec![0usize; t.set_count.max(1)];
-    for i in 0..n {
-        let set = t.part_sets.get(i).copied().unwrap_or(0).max(0) as usize;
-        let k = k_in_set.get(set).copied().unwrap_or(0);
-        if let Some(c) = k_in_set.get_mut(set) {
-            *c += 1;
-        }
-        let m = match a.costume.get(set).map(|c| &c.material) {
-            Some(SetMaterial::Custom(cmid)) => {
-                let has = t
-                    .custom_materials
-                    .get(cmid)
-                    .and_then(|cm| cm.parts.get(k))
-                    .is_some_and(|p| p.material.is_some());
-                if has {
-                    PartMaterial::Custom {
-                        cmid: *cmid,
-                        index: k,
-                    }
-                } else {
-                    PartMaterial::None
-                }
-            }
-            Some(SetMaterial::Generic(g)) => PartMaterial::Generic(g.clone()),
-            Some(SetMaterial::Solid { base, range }) => PartMaterial::Solid {
-                base: *base,
-                range: *range,
-            },
-            _ => PartMaterial::None,
-        };
-        own.push(m);
-    }
-    let mut resolved = own.clone();
-    for (i, slot) in resolved.iter_mut().enumerate() {
-        if !matches!(slot, PartMaterial::None) {
-            continue;
-        }
-        let mut cur = i;
-        for _ in 0..n {
-            let p = t.parents.get(cur).copied().unwrap_or(-1);
-            if p < 0 {
-                break;
-            }
-            cur = p as usize;
-            if let Some(m) = own.get(cur)
-                && !matches!(m, PartMaterial::None)
-            {
-                *slot = m.clone();
-                break;
-            }
-        }
-    }
     parts
-        .into_iter()
         .map(|p| FramePart {
             part: p.part,
             set: p.part_set,
             model: p.model_chunk,
             world: p.world,
-            material: resolved.get(p.part).cloned().unwrap_or(PartMaterial::None),
+            material: match p.material {
+                mm_model::body::PartMaterial::None => PartMaterial::None,
+                mm_model::body::PartMaterial::Custom { cmid, index, .. } => {
+                    PartMaterial::Custom { cmid, index }
+                }
+                mm_model::body::PartMaterial::Generic(SetMaterial::Generic(g)) => {
+                    PartMaterial::Generic(g.clone())
+                }
+                mm_model::body::PartMaterial::Generic(&SetMaterial::Solid { base, range }) => {
+                    PartMaterial::Solid { base, range }
+                }
+            },
         })
         .collect()
 }
 
-fn actor_frames(s: &ScenePlay, pose: bool, warnings: &mut Vec<String>) -> Vec<ActorFrame> {
+fn actor_frames(s: &mut ScenePlay, pose: bool, warnings: &mut Vec<String>) -> Vec<ActorFrame> {
     s.actors
-        .iter()
+        .iter_mut()
         .filter(|a| a.on_stage)
         .map(|a| ActorFrame {
             arid: a.arid,
@@ -695,12 +657,18 @@ impl Player {
     ) -> FrameState {
         let movie = self.movie.clone();
         let mut posed = false;
-        let (scene, frame, camera, actors, text_boxes, background) = match self.scene.as_ref() {
+        let (opts_pose, pose_from, pose_from_index, index) = (
+            self.opts.pose,
+            self.pose_from,
+            self.pose_from_index,
+            self.index,
+        );
+        let (scene, frame, camera, actors, text_boxes, background) = match self.scene.as_mut() {
             Some(s) => {
                 let sf = &movie.data.scenes[s.index];
-                let pose = self.opts.pose
-                    || self.pose_from.is_some_and(|p| (s.index, s.nfrm_cur) >= p)
-                    || self.pose_from_index.is_some_and(|k| self.index >= k);
+                let pose = opts_pose
+                    || pose_from.is_some_and(|p| (s.index, s.nfrm_cur) >= p)
+                    || pose_from_index.is_some_and(|k| index >= k);
                 posed = pose;
                 let actors = actor_frames(s, pose, &mut self.warnings);
                 let text_boxes = s
