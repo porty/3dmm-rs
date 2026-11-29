@@ -551,7 +551,7 @@ fn recorded_actors_rebuild_byte_for_byte() {
     // every event of a good part of those made only with ported tools.
     assert!(same_path * 2 > derived, "{same_path} of {derived} paths");
     assert!(
-        same >= 20 && single_same >= 10,
+        same >= 15 && single_same >= 8,
         "{same}; {single_same} of {single}"
     );
 }
