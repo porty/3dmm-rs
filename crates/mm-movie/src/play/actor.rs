@@ -318,7 +318,7 @@ impl ActorPlay {
             self.nfrm_cur += 1;
             self.iaev_frm_min = self.iaev_cur;
             guard += 1;
-            if guard > 10_000_000 {
+            if guard > 1_000_000 {
                 sink.warn(format!("actor {}: frame walk aborted", self.arid));
                 break;
             }
@@ -679,7 +679,7 @@ impl ActorPlay {
                 moved_partial = true;
                 break;
             }
-            if rtel.irpt + 1 >= self.route.len() as i32 {
+            if rtel.irpt.saturating_add(1) >= self.route.len() as i32 {
                 // Malformed route (the original asserts); stop at the end.
                 break;
             }
@@ -712,11 +712,11 @@ impl ActorPlay {
 
     /// `_GetXyzFromRtel`.
     fn xyz_from_rtel(&self, rtel: &Rtel) -> Xyz {
-        if rtel.offset == 0 || rtel.irpt + 1 >= self.route.len() as i32 {
+        if rtel.offset == 0 || rtel.irpt.saturating_add(1) >= self.route.len() as i32 {
             return self.rpt(rtel.irpt).xyz;
         }
         let a = self.rpt(rtel.irpt);
-        let b = self.rpt(rtel.irpt + 1);
+        let b = self.rpt(rtel.irpt.saturating_add(1));
         let f = fixed::div(rtel.offset, a.dwr);
         let lerp = |p: Brs, q: Brs| fixed::mul(f, q.wrapping_sub(p)).wrapping_add(p);
         Xyz::new(
@@ -777,10 +777,10 @@ impl ActorPlay {
         let mut irpt_prev = if 0 < self.rtel_cur.offset || self.rtel_cur.irpt == irpt_add {
             self.rtel_cur.irpt
         } else {
-            self.rtel_cur.irpt - 1
+            self.rtel_cur.irpt.saturating_sub(1)
         };
         if self.rpt(irpt_prev).dwr == 0 {
-            irpt_prev -= 1;
+            irpt_prev = irpt_prev.saturating_sub(1);
         }
         if irpt_prev < irpt_add {
             return m;
@@ -788,9 +788,9 @@ impl ActorPlay {
         let mut v = Xyz::default();
         self.update_xyz_tan(&mut v, irpt_prev, 4 * ONE);
         if irpt_prev > irpt_add {
-            self.update_xyz_tan(&mut v, irpt_prev - 1, 2 * ONE);
-            if irpt_prev - 1 > irpt_add {
-                self.update_xyz_tan(&mut v, irpt_prev - 2, ONE);
+            self.update_xyz_tan(&mut v, irpt_prev.saturating_sub(1), 2 * ONE);
+            if irpt_prev.saturating_sub(1) > irpt_add {
+                self.update_xyz_tan(&mut v, irpt_prev.saturating_sub(2), ONE);
             }
         }
         self.apply_rot_from_vec(v, m)
@@ -798,11 +798,11 @@ impl ActorPlay {
 
     /// `_UpdateXyzTan`.
     fn update_xyz_tan(&self, v: &mut Xyz, irpt: i32, rw: Brs) {
-        if irpt < 0 || irpt + 1 >= self.route.len() as i32 {
+        if irpt < 0 || irpt.saturating_add(1) >= self.route.len() as i32 {
             return;
         }
         let a = self.rpt(irpt).xyz;
-        let b = self.rpt(irpt + 1).xyz;
+        let b = self.rpt(irpt.saturating_add(1)).xyz;
         let (mut dx, mut dy, mut dz) = (
             b.x.wrapping_sub(a.x),
             b.y.wrapping_sub(a.y),
@@ -964,12 +964,12 @@ impl ActorPlay {
                         rtel = self.events[i].rtel;
                         anid = 0;
                         celn = 0;
-                        rtel.dnfrm -= 1;
+                        rtel.dnfrm = rtel.dnfrm.wrapping_sub(1);
                     }
                 }
             }
             iaev_new = iaev;
-            nfrm_last += 1;
+            nfrm_last = nfrm_last.saturating_add(1);
         }
         self.nfrm_last = nfrm_last;
         self.life_dirty = false;

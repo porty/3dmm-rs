@@ -66,7 +66,7 @@ impl TextMeasure for EstimateMeasure {
 /// Text area of a text box: the border is 5 px (`kdzpBorderTbox`) and the text is
 /// indented 9 px (`kdxpIndentTxtg`) on both sides.
 pub fn text_area(rect: [i32; 4]) -> [i32; 4] {
-    let [l, t, r, b] = rect;
+    let [l, t, r, b] = rect.map(|v| v.clamp(-(1 << 20), 1 << 20));
     [l + 5 + 9, t + 5, r - 5 - 9, b - 5]
 }
 

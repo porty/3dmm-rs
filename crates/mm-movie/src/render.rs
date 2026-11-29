@@ -344,7 +344,9 @@ impl FrameRenderer {
         let Some(font) = &self.font else { return };
         let s = self.settings.scale as i32;
         let colors: Vec<[u8; 3]> = pal.colors.to_vec();
-        let [bl, bt, br, bb] = rect;
+        // Stay in a sane range whatever the file says.
+        let [bl, bt, br, bb] = rect.map(|v| v.clamp(-4096, 4096));
+        let rect = [bl, bt, br, bb];
         // Document background.
         if let Some(c) = text.background.rgb(&colors) {
             fill(img, [bl * s, bt * s, br * s, bb * s], c);
@@ -357,8 +359,8 @@ impl FrameRenderer {
         let chars: Vec<char> = text.text.chars().collect();
         let run_at = |cp: usize| text.runs.iter().find(|x| cp >= x.start && cp < x.end);
         for line in &lines {
-            let y_top = t + line.top - scroll;
-            if y_top > b || y_top + line.height < t - 5 {
+            let y_top = t.saturating_add(line.top).saturating_sub(scroll);
+            if y_top > b || y_top.saturating_add(line.height) < t - 5 {
                 continue;
             }
             let x0 = match line.justify {
@@ -401,6 +403,10 @@ impl FrameRenderer {
                     x += a;
                     continue;
                 };
+                if p.size <= 0 || p.size * s > 2048 {
+                    x += a;
+                    continue;
+                }
                 let px = em_scale(font, p.size as f32 * s as f32);
                 let gid = font.glyph_id(ch);
                 let g = gid.with_scale_and_position(

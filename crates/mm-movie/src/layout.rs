@@ -143,7 +143,9 @@ pub fn layout(text: &RichText, width: i32, adv: &dyn Advances) -> Vec<Line> {
                 ext = ext.max(e);
             }
             let natural = asc + desc + ext;
-            let h = (natural * p.props.line_num) / 256 + p.props.line_extra;
+            let h = (i64::from(natural) * i64::from(p.props.line_num) / 256
+                + i64::from(p.props.line_extra))
+            .clamp(1, 1 << 16) as i32;
             let w: f32 = (start..cut)
                 .map(|i| {
                     let (f, s) = props_at(i);
@@ -159,7 +161,7 @@ pub fn layout(text: &RichText, width: i32, adv: &dyn Advances) -> Vec<Line> {
                 width: w,
                 justify: p.props.justify,
             });
-            y += h.max(1);
+            y = y.saturating_add(h);
             if cut >= end {
                 break;
             }
