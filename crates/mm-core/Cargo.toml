@@ -1,0 +1,13 @@
+[package]
+name = "mm-core"
+description = "Shared basics for 3dmm-rs: errors, byte-order aware reading, chunk tags, Kauai strings"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+thiserror = "2"
+
+[lints]
+workspace = true
