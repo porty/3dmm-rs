@@ -1936,6 +1936,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-scene-render"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mm-bkgd",
+ "mm-chunky",
+ "mm-content",
+ "mm-image",
+ "mm-math",
+ "mm-model",
+ "mm-render",
+]
+
+[[package]]
 name = "moxcms"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,25 @@
+[package]
+name = "mm-scene-render"
+description = "mmscene: render 3D Movie Maker actors over a background camera view to PNG frame sequences"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "mmscene"
+path = "src/main.rs"
+
+[dependencies]
+mm-chunky = { path = "../../crates/mm-chunky" }
+mm-math = { path = "../../crates/mm-math" }
+mm-image = { path = "../../crates/mm-image", features = ["png"] }
+mm-bkgd = { path = "../../crates/mm-bkgd" }
+mm-model = { path = "../../crates/mm-model" }
+mm-content = { path = "../../crates/mm-content" }
+mm-render = { path = "../../crates/mm-render" }
+clap = { version = "4", features = ["derive"] }
+
+[lints]
+workspace = true
