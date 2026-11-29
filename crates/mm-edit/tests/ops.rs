@@ -194,10 +194,10 @@ fn pauses_extend_and_chop() {
     s.extend_to(30);
     assert_eq!(s.last_frame, 30);
     s.change_camera(1, 2).unwrap();
-    assert_eq!(s.set_pause(10, Wait::UntilClick).unwrap(), Wait::None);
-    assert_eq!(s.set_pause(10, Wait::UntilSound).unwrap(), Wait::UntilClick);
-    assert_eq!(s.set_pause(20, Wait::UntilClick).unwrap(), Wait::None);
-    assert_eq!(s.set_pause(20, Wait::None).unwrap(), Wait::UntilClick);
+    assert_eq!(s.set_pause(10, Wait::CLICK).unwrap(), Wait::None);
+    assert_eq!(s.set_pause(10, Wait::SOUND).unwrap(), Wait::CLICK);
+    assert_eq!(s.set_pause(20, Wait::CLICK).unwrap(), Wait::None);
+    assert_eq!(s.set_pause(20, Wait::None).unwrap(), Wait::CLICK);
     assert_eq!(s.set_pause(20, Wait::None).unwrap(), Wait::None); // nothing stored
     let kinds = |s: &SceneDoc| -> Vec<(i32, String)> {
         s.frame
@@ -223,7 +223,7 @@ fn pauses_extend_and_chop() {
     assert_eq!(s.frame.len(), 2);
     assert_eq!(s.frame[0].frame, 5);
     assert_eq!(s.frame[0].kind, SceneEventKind::Camera(2));
-    assert_eq!(s.frame[1].kind, SceneEventKind::Pause(Wait::UntilSound));
+    assert_eq!(s.frame[1].kind, SceneEventKind::Pause(Wait::SOUND));
     // chop at 8: the pause at 10 goes
     s.chop(8).unwrap();
     assert_eq!(s.last_frame, 8);
@@ -282,7 +282,7 @@ fn every_scene_command_undoes_exactly() {
         SceneCommand::Pause {
             scene: 0,
             frame: 6,
-            wait: Wait::UntilClick,
+            wait: Wait::CLICK,
         },
         SceneCommand::Extend {
             scene: 1,
@@ -499,7 +499,7 @@ fn command(doc: &MovieDoc, k: u8, a: u8, b: u8, f: i8) -> SceneCommand {
         6 => SceneCommand::Pause {
             scene: sa,
             frame,
-            wait: [Wait::None, Wait::UntilClick, Wait::UntilSound][b as usize % 3],
+            wait: [Wait::None, Wait::CLICK, Wait::SOUND][b as usize % 3],
         },
         7 => SceneCommand::Extend { scene: sa, frame },
         8 => SceneCommand::Chop { scene: sa, frame },

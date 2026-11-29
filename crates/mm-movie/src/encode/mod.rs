@@ -147,15 +147,15 @@ impl Transition {
 }
 
 impl Wait {
-    /// The stored `SEVP {wit, dts}`. Only [`Wait::ForTime`] carries a duration; the
-    /// others store `dts = 0`, as `SCEN::FPauseCore` does.
+    /// The stored `SEVP {wit, dts}`. Only [`Wait::ForTime`] means its duration; the
+    /// others keep the `dts` they were read with (0 from the Studio, `SCEN::FPauseCore`).
     pub fn raw(self) -> (i32, i32) {
         match self {
             Wait::None => (0, 0),
-            Wait::UntilClick => (1, 0),
-            Wait::UntilSound => (2, 0),
+            Wait::UntilClick { dts } => (1, dts),
+            Wait::UntilSound { dts } => (2, dts),
             Wait::ForTime(dts) => (3, dts),
-            Wait::Other(w) => (w, 0),
+            Wait::Other { wit, dts } => (wit, dts),
         }
     }
 }

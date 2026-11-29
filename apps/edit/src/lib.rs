@@ -140,8 +140,8 @@ pub enum WaitArg {
 impl From<WaitArg> for Wait {
     fn from(w: WaitArg) -> Self {
         match w {
-            WaitArg::Click => Wait::UntilClick,
-            WaitArg::Sound => Wait::UntilSound,
+            WaitArg::Click => Wait::CLICK,
+            WaitArg::Sound => Wait::SOUND,
             WaitArg::None => Wait::None,
         }
     }

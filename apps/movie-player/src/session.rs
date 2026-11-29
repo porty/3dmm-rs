@@ -482,8 +482,8 @@ impl Session {
             return None;
         }
         Some(match p.wait {
-            Wait::UntilClick => Pausing::Click,
-            Wait::UntilSound => Pausing::Sound,
+            Wait::UntilClick { .. } => Pausing::Click,
+            Wait::UntilSound { .. } => Pausing::Sound,
             _ => Pausing::Time,
         })
     }

@@ -132,7 +132,7 @@ fn scripted_movie_saves_reopens_and_plays() {
     assert!(
         s0.frame_events
             .iter()
-            .any(|e| e.frame == 18 && e.kind == SceneEventKind::Pause(Wait::UntilClick))
+            .any(|e| e.frame == 18 && e.kind == SceneEventKind::Pause(Wait::CLICK))
     );
     // the copy (scene 1) was made before the transition of the original HH scene
     assert_eq!(m.scenes[1].last_frame, 24, "the undone extend");

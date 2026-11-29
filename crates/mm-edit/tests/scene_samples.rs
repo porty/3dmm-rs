@@ -63,7 +63,7 @@ fn edit_sample(name: &str, orig: &[u8]) -> Vec<u8> {
         SceneCommand::Pause {
             scene: last,
             frame: mid,
-            wait: Wait::UntilClick,
+            wait: Wait::CLICK,
         },
         SceneCommand::Extend {
             scene: last,

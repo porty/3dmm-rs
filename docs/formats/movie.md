@@ -282,7 +282,7 @@ payload; `Format::RETAIL` (little endian, `osk 0x0303`) is what retail writes.
 |---|---|---|
 | `movie_header` | `MVIE` (`MFP`) | `MovieHeader::RETAIL` is `dver 2/2`. |
 | `roll_call`, `sources` | `GST` chid 0 / 1 of `MVIE` | Extra data `MACTR` (28 bytes) / `sid` (4 bytes). |
-| `scene_header`, `scene_events`, `scene` | `SCEN`, `GGFR`, `GGST` | `Wait::raw` stores `dts = 0` except for `witForTime`. |
+| `scene_header`, `scene_events`, `scene` | `SCEN`, `GGFR`, `GGST` | `Wait::raw` writes the `dts` each pause was read with (the Studio stores 0 except for `witForTime`). |
 | `actor_header`, `route`, `actor_events`, `actor` | `ACTR`, `PATH`, `GGAE` | Always the 44-byte `ACTF`; a missing `nfrmLast` is `knfrmInvalid`. `AEVADD` is 20 bytes with 2 zero padding bytes. |
 | `template_header`, `tdt_header` | `TMPL` (3-D text), `TDT ` | `TMPLF.swPad` is written as decoded. |
 | `text_box_header`, `text_box`, `RichTextRecord` | `TBOX`, `RTXT`, `TEXT`, `GLMP`, `AGPA` | `TBOXH.chid` is 0. See below for the rich text. |

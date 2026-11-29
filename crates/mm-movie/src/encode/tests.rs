@@ -44,12 +44,12 @@ fn sty_s() -> impl Strategy<Value = crate::file::SoundType> {
 fn wait_s() -> impl Strategy<Value = Wait> {
     prop_oneof![
         Just(Wait::None),
-        Just(Wait::UntilClick),
-        Just(Wait::UntilSound),
+        any::<i32>().prop_map(|dts| Wait::UntilClick { dts }),
+        any::<i32>().prop_map(|dts| Wait::UntilSound { dts }),
         any::<i32>().prop_map(Wait::ForTime),
-        any::<i32>()
-            .prop_filter("known", |w| !(0..=3).contains(w))
-            .prop_map(Wait::Other),
+        (any::<i32>(), any::<i32>())
+            .prop_filter("known", |(w, _)| !(0..=3).contains(w))
+            .prop_map(|(wit, dts)| Wait::Other { wit, dts }),
     ]
 }
 
@@ -705,5 +705,28 @@ fn fixed_point_matches_the_playback_arithmetic() {
                 assert_eq!(crate::fixed::div(a, b), brfixed::brs_div(a, b), "{a} {b}");
             }
         }
+    }
+}
+
+#[test]
+fn pause_durations_are_kept_for_every_wait() {
+    // Retail stores dts = 0 except for witForTime; other writers may not, and their
+    // bytes must survive a rewrite.
+    for (wait, raw) in [
+        (Wait::UntilClick { dts: 7 }, (1, 7)),
+        (Wait::UntilSound { dts: -3 }, (2, -3)),
+        (Wait::ForTime(120), (3, 120)),
+        (Wait::Other { wit: 9, dts: 5 }, (9, 5)),
+        (Wait::CLICK, (1, 0)),
+    ] {
+        assert_eq!(wait.raw(), raw);
+        let ev = SceneEvent {
+            frame: 4,
+            kind: crate::file::SceneEventKind::Pause(wait),
+        };
+        let (fixed, var) = scene_event(&ev, ByteOrder::Little).unwrap();
+        assert_eq!(var[4..8], raw.1.to_le_bytes());
+        let back = crate::file::parse_scene_event(&fixed, &var, ByteOrder::Little).unwrap();
+        assert_eq!(back, ev);
     }
 }

@@ -456,14 +456,23 @@ impl Transition {
 pub enum Wait {
     /// `witNil`: no pause (removes one).
     None,
-    /// `witUntilClick`.
-    UntilClick,
-    /// `witUntilSnd`: until no non-looping sound is playing.
-    UntilSound,
+    /// `witUntilClick`. `dts` is the stored duration, meaningless here: retail writes 0,
+    /// and it is kept so that other files round-trip exactly.
+    UntilClick { dts: i32 },
+    /// `witUntilSnd`: until no non-looping sound is playing (`dts` as for
+    /// [`Wait::UntilClick`]).
+    UntilSound { dts: i32 },
     /// `witForTime`: a number of 1/60 s clock ticks.
     ForTime(i32),
-    /// Unknown value.
-    Other(i32),
+    /// Unknown `wit`, with its stored `dts`.
+    Other { wit: i32, dts: i32 },
+}
+
+impl Wait {
+    /// "Until click" as the Studio stores it (`dts` 0).
+    pub const CLICK: Wait = Wait::UntilClick { dts: 0 };
+    /// "Until the sounds end" as the Studio stores it (`dts` 0).
+    pub const SOUND: Wait = Wait::UntilSound { dts: 0 };
 }
 
 /// A scene sound event (`SSE` + `TAGC[]`).
@@ -1071,10 +1080,10 @@ pub fn parse_scene_event(fixed: &[u8], var: &[u8], order: ByteOrder) -> Result<S
             let dts = v.i32()?;
             SceneEventKind::Pause(match wit {
                 0 => Wait::None,
-                1 => Wait::UntilClick,
-                2 => Wait::UntilSound,
+                1 => Wait::UntilClick { dts },
+                2 => Wait::UntilSound { dts },
                 3 => Wait::ForTime(dts),
-                w => Wait::Other(w),
+                wit => Wait::Other { wit, dts },
             })
         }
         s => SceneEventKind::Unknown {

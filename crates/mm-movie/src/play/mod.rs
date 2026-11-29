@@ -841,8 +841,8 @@ impl Player {
         let pause_start = t;
         let wait = self.wit;
         match self.wit {
-            Wait::UntilClick => t += self.opts.click_pause_ms,
-            Wait::UntilSound => {
+            Wait::UntilClick { .. } => t += self.opts.click_pause_ms,
+            Wait::UntilSound { .. } => {
                 // MSQ::FPlaying is polled by a 1-tick alarm (FSetAlarm(0) waits at least
                 // one tick): the pause ends at the first tick the sounds are over.
                 if let Some(end) = self.sim.non_loop_end(t)
@@ -853,7 +853,7 @@ impl Player {
             }
             // CLOK::FSetAlarm waits at least one tick.
             Wait::ForTime(ticks) => t += f64::from(ticks.max(1)) * TICK_MS,
-            Wait::None | Wait::Other(_) => {}
+            Wait::None | Wait::Other { .. } => {}
         }
         self.wit = Wait::None;
         if !matches!(wait, Wait::None)

@@ -53,22 +53,22 @@ fn acr(a: &Acr) -> Value {
 pub fn wait(w: &Wait) -> Value {
     match w {
         Wait::None => json!({"wait": "none"}),
-        Wait::UntilClick => json!({"wait": "until-click"}),
-        Wait::UntilSound => json!({"wait": "until-sound"}),
+        Wait::UntilClick { .. } => json!({"wait": "until-click"}),
+        Wait::UntilSound { .. } => json!({"wait": "until-sound"}),
         Wait::ForTime(t) => {
             json!({"wait": "for-time", "ticks": t, "seconds": f64::from(*t) / 60.0})
         }
-        Wait::Other(v) => json!({"wait": "other", "raw": v}),
+        Wait::Other { wit, dts } => json!({"wait": "other", "raw": wit, "dts": dts}),
     }
 }
 
 pub fn wait_text(w: &Wait) -> String {
     match w {
         Wait::None => "none (clears a pause)".into(),
-        Wait::UntilClick => "until click".into(),
-        Wait::UntilSound => "until sounds end".into(),
+        Wait::UntilClick { .. } => "until click".into(),
+        Wait::UntilSound { .. } => "until sounds end".into(),
         Wait::ForTime(t) => format!("for {:.2} s", f64::from(*t) / 60.0),
-        Wait::Other(v) => format!("unknown wait {v}"),
+        Wait::Other { wit, .. } => format!("unknown wait {wit}"),
     }
 }
 
