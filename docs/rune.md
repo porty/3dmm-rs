@@ -1,0 +1,202 @@
+# GUI: Rune
+
+Our GUI apps use [Rune](https://github.com/anomalyco/rune), a GPU-rendered Rust UI
+framework (MIT, pre-release). It draws through wgpu (Vulkan, Metal, D3D12, GLES, or WebGPU on
+the web). It does its own text and layout, with an Elm-like `view(&State, &mut Cx) -> El`
+model. Apps don't use Rune directly. They go through `crates/mm-gui`, a thin layer that keeps
+the Rune-specific surface small.
+
+![gui-demo](img/gui-demo.png)
+
+*`apps/gui-demo`: a virtualized 50-item list, playback controls, and a 320×200 CPU-rasterized
+cube scaled 2× (integer, nearest-neighbour). Rendered headless with
+`gui-demo --snap docs/img/gui-demo.png --at 1.5 --size 1100x700 --scale 1`.*
+
+## How we depend on it
+
+- `crates/mm-gui/Cargo.toml` uses
+  `rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04" }`.
+  That is the head of Rune's `dev` branch on 2026-11-28. Rune says `dev` is never rewritten, so
+  a pinned rev stays fetchable. On non-wasm targets the `native-file-dialog` feature is also
+  enabled.
+- The workspace root `Cargo.toml` has a `[patch.crates-io]` block that points these crates at
+  the same URL and rev: `winit`, `sctk-adwaita`, `parley_engine`, `wgpu-hal`, `naga`,
+  `accesskit_windows`, `accesskit_macos`, `accesskit_atspi_common`. This list matches Rune's own
+  root `Cargo.toml` at that rev.
+  - **Why the patches:** Rune vendors patched forks of these crates. Examples are winit fixes,
+    a Wayland CSD frame that winit calls into (`AdwaitaFrame::content_corner_radius`; without
+    the `sctk-adwaita` patch the build fails), wgpu-hal additions (DX12 adapter picking,
+    partial presents), naga fixes and accessibility fixes. Cargo never applies a
+    dependency's `[patch]`, so the workspace that builds the app has to repeat them.
+  - **Every Rune line must use the same URL and the same rev.** If they differ, you get two
+    copies of Rune whose types don't match, or a "Patch `x` was not used" warning.
+- **Bumping:** pick a new `dev` rev and read `git show <rev>:Cargo.toml` in a Rune clone. Update
+  the rev in `crates/mm-gui/Cargo.toml` (two lines) and in every patch line, and add or remove
+  patch entries to match Rune's list. Then run `cargo check` and look for "Patch … was not used"
+  warnings. Rune ships `scripts/check_rune_pins.py` to check this automatically.
+- Rune pins Rust 1.99.1 in its own repo. It builds without problems on our 1.100.1.
+- Build-time requirements on Linux: `libxkbcommon` and `wayland` development files. These are
+  present on Arch/Omarchy.
+- Cost: the first build of Rune and its dependencies takes about 1.5 minutes in debug on this
+  machine. Rune pulls in wgpu, zbus, accesskit, parley, resvg and others.
+
+## Mechanisms chosen
+
+| Need | Mechanism | Where in Rune (rev above) |
+| --- | --- | --- |
+| CPU framebuffer that changes every frame | `rune::Pixels` handle + `El::pixels`; frames are handed over with `Pixels::replace(w, h, Vec<u8>)`, which returns the previous frame's `Vec` | `crates/rune-image/src/pixels.rs` (`replace` ~L237, `with_rgba` ~L311); `crates/rune/src/el/visuals.rs` (`pixels` ~L233) |
+| Nearest-neighbour scaling | `El::image_filter(ImageFilter::Nearest)` (samples mip 0 with point filtering) | `visuals.rs` ~L340; demo in `examples/shapes` |
+| Integer scaling | mm-gui works out the size itself. `Cx::layout_size(key)` returns the size the view had last frame and `Cx::env().scale` the device scale; mm-gui picks the largest whole device-pixel factor and sizes the image element to it (`mm_gui::image_size`) | `crates/rune/src/runtime/layout_read.rs` ~L324 |
+| Mouse drag (any button) | `El::on_drag` + `El::pointer_buttons([Primary, Secondary, Middle])`; `tx.button()` tells which button | `crates/rune/src/el/handlers.rs` (`on_drag` ~L89, `Drag` ~L247); `crates/rune/src/input/canvas_input.rs` (`pointer_buttons` ~L383) |
+| Wheel / trackpad | `El::on_wheel` (`WheelEvent { dx, dy, x, y, mods, notch, precise }`) | `canvas_input.rs` (`on_wheel` ~L238, `WheelEvent` ~L23) |
+| Keyboard | `AppSpec::on_key` for keys no focused control took (wrapped as `App::key`); `El::on_key` on focused elements (used by the list for Up/Down) | `crates/rune/src/tooling.rs` (`AppSpec` ~L17); `crates/rune/src/el/focus.rs` ~L132 |
+| Animation tick / timer | `AppSpec::poll(state, clock, tx)` runs at the start of each frame. `tx.wake_after(Duration::ZERO)` asks for the next vsync-paced frame; `wake_at(t)` / `wake_after(d)` set coarser timers. No timer thread is created. Wrapped as `App::tick` + `Ticker` | `crates/rune/src/el/tx.rs` (`wake_after` ~L446, `wake_at` ~L528) |
+| Long lists with selection | `El::virtual_rows(count, row_h, key_fn, build_fn)` inside a `.scroll(ScrollSpec)` viewport, which builds only the rows in view; `tx.scroll_into_view(row_key)` for keyboard navigation | `crates/rune/src/el/virtual_rows.rs` ~L99 |
+| Opening files | `Tx::open_file` / `save_file` / `open_files` / `open_folder` (feature `native-file-dialog`). Uses rfd on macOS/Windows and Rune's own XDG portal client (zbus) on Linux, so there is no GTK dependency and **no need for a separate `rfd` dependency** | `crates/rune/src/file_dialog.rs` ~L491 |
+| Headless proof | Debug builds accept `--snap`, `--tree`, `--script`, `--video`, `--size`, `--scale`, `--scene`, `--at`. Release builds need the `tooling` feature | `crates/rune/README.md`, "Agent tooling" |
+
+### Options we didn't use
+
+- **`NativeSurface` + `ByteFrame`** (`crates/rune-media/src/native_surface/`). This is a
+  latest-wins video frame slot built for decoders. It accepts BGRA or NV12 planes, and on macOS
+  it can import CoreVideo buffers with no copy. It only offers `SurfaceFit::{Fit, Fill}` and has
+  no nearest-neighbour or integer-scale option. Off macOS it uploads byte planes, just as
+  `Pixels` does. If profiling ever shows the `Pixels` atlas path is a bottleneck, it is worth
+  another look, for example for 4K video export previews.
+- **`App::compositor` / `Compositor`** (`crates/rune/src/compose.rs`). This hooks custom GPU
+  passes (wgpu) over the frame. It would be the right tool if we ever move rendering to the GPU
+  (wgpu shaders drawing the scene directly). It is unnecessary for a CPU renderer.
+- **`canvas` / `Shape` / `Path`** vector drawing. Good for timeline UIs and gizmos, not
+  for pixel buffers.
+- **`Live` values** (`live_offset`, `live_opacity`, …). These drive per-frame UI motion
+  without re-running the view. They could animate a timeline playhead cheaply.
+
+## The framebuffer view (`mm_gui::FramebufferView`)
+
+```rust
+// state
+fb: Framebuffer,          // { width, height, rgba: Vec<u8> }, straight-alpha sRGB
+view: FramebufferView,    // owns the rune::Pixels handle
+
+// App::tick (Rune poll), when something changed:
+renderer.draw(&mut self.fb);
+self.view.present(&mut self.fb);  // zero-copy hand-off, gets an older buffer back
+ticker.next_frame();              // keep ticking while playing
+
+// App::view
+self.view.element(cx, "stage", ViewOptions { scaling: Scaling::Integer, filter: Filter::Nearest },
+                  theme.stage, |s: &mut MyApp, e: ViewEvent| s.on_view(e))
+```
+
+- `present` moves `fb.rgba` into the `Pixels` handle and puts the previously shown `Vec` back in
+  `fb.rgba` (or a new zeroed one on the first two frames). In steady state, two buffers
+  alternate with no allocation. **After `present`, `fb.rgba` holds an older frame.** A renderer
+  that redraws only dirty regions should call `present_copy`, which costs one extra memcpy.
+- `ViewEvent::{DragStart, DragMove { dx, dy, .. }, DragEnd, Wheel { dy, .. }}`. Positions are in
+  framebuffer pixels (usable for picking). Deltas are in UI points and incremental. The
+  "already reported" drag travel lives in the `FramebufferView` and not in the handler closure,
+  because the view, and with it the closure, is rebuilt after every drag event. An early
+  version got this wrong and reported cumulative deltas.
+- **Per-frame cost:** our side is a `Vec` swap, with no copy. Rune's side: setting `Pixels`
+  wakes only the windows showing it, without re-running the view. At draw time a same-size
+  stream reuses its slot in a 1024² RGBA atlas page and does one row copy into the page plus a
+  texture upload (no mips, no reallocation). For 640×480 that is about 1.2 MB memcpy plus about
+  1.2 MB upload per frame, which is negligible. Images over 1024 px on a side get their own
+  standalone texture (up to 8192). Headless at 1100×700 @2×, the whole demo frame (UI build +
+  encode, excluding our rasterizer) measured p50 1.7 ms CPU.
+- Integer scaling needs the view's size from the *previous* layout. On the very first frame
+  (nothing has been laid out yet) the image falls back to `aspect_fit`. It snaps one frame later.
+  `pixel_snap` (on by default) keeps the image on whole device pixels.
+- Palettized 8-bit frames (3DMM's native format): `Framebuffer::blit_indexed(w, h, indices,
+  palette)` expands to RGBA on the CPU. Rune has no indexed texture format.
+
+## Platform status
+
+| Platform | Status |
+| --- | --- |
+| Linux, Wayland (Hyprland) | **Works.** Native Wayland window (not XWayland); headless snapshots and scripts work; Vulkan on an NVIDIA RTX 3090. Rune falls back to a CPU painter if there is no Vulkan driver. `mm_gui::App::APP_ID` sets the Wayland app-id / X11 class through `rune::set_app_id` (without it the class is empty, so window rules can't match). |
+| Linux, X11 | Supported by Rune (needs `libxkbcommon-x11` at runtime). Not tested here. |
+| Windows | Supported by Rune (D3D12, with a CPU first-frame path); MSVC toolchain recommended (GNU needs MinGW binutils). Not tested here. |
+| macOS | Supported by Rune (Metal). Not tested here. |
+| wasm32 web | **Builds and renders.** See below. |
+| amd64 / arm64 | Pure Rust plus system libraries; nothing architecture-specific in our code. arm64 is untested here. i386 is untested and not a Rune target the docs mention. |
+
+### Web build (tested)
+
+`gui-demo` builds for `wasm32-unknown-unknown` unchanged (Rune's web build accepts a plain
+binary target and runs `main`):
+
+```sh
+cargo install wasm-bindgen-cli --version 0.2.130 --locked   # must equal wasm-bindgen in Cargo.lock
+CARGO=$(command -v cargo) path/to/rune/scripts/web-build.sh gui-demo --out target/web
+python3 -m http.server 8000 -d target/web                  # http://localhost:8000
+```
+
+- `web-build.sh` normally calls `rustup which cargo`. We use mise, so set `CARGO`. It checks
+  that the wasm-bindgen CLI version matches our `Cargo.lock` (0.2.130 at this rev; Rune's
+  `WEB.md` mentions 0.2.129).
+- Output: `app_bg.wasm` is 9.0 MB raw / 3.3 MB gzip (release, no `wasm-opt`), plus about 0.9
+  MB of Inter fonts.
+- It renders and animates in headless Chromium with WebGPU
+  (`docs/img/gui-demo-web.png`). The page needs WebGPU; WebGL2 fallback is Rune's opt-in
+  `webgl` feature, which we haven't enabled. Real-browser input and frame rate are not yet
+  verified.
+- On the web, file dialogs return `Err` (the `native-file-dialog` feature is disabled for
+  wasm32 in `mm-gui/Cargo.toml`). For web we will need an `<input type=file>` via `web-sys`, or
+  Rune's file-drop support. That is not yet investigated.
+- `std::time::Instant` and threads aren't available on wasm32. Use `rune::time::Instant` for
+  deadlines. Keep the renderer single-threaded, or feature-gate threads.
+
+## Gotchas
+
+- **Handlers are rebuilt every view.** Per-gesture scratch state must live in app state (or in
+  a persistent `Rc<Cell<_>>` stored in state), never in a fresh `Rc` created inside `view`.
+- Rune hooks (`poll`, `on_key`, `view`) are plain `fn` pointers. `mm_gui::App` gets around this
+  with generic trampolines (`poll_tramp::<A>`), so there are no globals or closures.
+- `El::on_press` sets `focusable(false)`; call `.focusable(true)` *after* it for keyboard
+  access (mm-gui's buttons do).
+- `on_drag` hears only the buttons listed in `pointer_buttons`. Adding `Secondary` suppresses
+  the context menu on that element.
+- The headless flags are debug-only unless Rune's `tooling` feature is on. Enable it in release
+  if CI needs snapshots from release builds.
+- Pre-release API: expect renames between revs. Bump deliberately, one rev at a time.
+- Rune doesn't accept pull requests; bugs go to its issue tracker.
+
+## Keeping the backend swappable
+
+`mm-gui` keeps these Rune-free or Rune-hidden:
+
+- `Framebuffer` (no Rune types)
+- `ViewEvent` / `ViewOptions` / `Scaling` / `Filter` / `MouseButton` / `Modifiers`
+- the `App` trait's `tick` / `key` (Rune's `Tx` is wrapped in `Ticker`)
+- `widgets::*` and `files::*`, which take plain closures over app state
+
+Views still return Rune `El` trees, built with re-exported `col`/`row`/`text`/`el`. Swapping
+backends would mean reimplementing mm-gui and rewriting each app's `view` function. App
+logic, rendering and input handling would carry over.
+
+## Fallbacks if Rune can't do something
+
+- **egui/eframe**: mature, immediate mode, runs on Linux/Windows/macOS/web; shows a CPU
+  buffer via `TextureHandle::set` with `TextureOptions::NEAREST`; has a docking ecosystem
+  (`egui_dock`) and lots of tooling widgets. A good fallback for a dense editor-style tool
+  (actor/room editor with property grids), if building our own widgets on Rune's primitives
+  becomes a cost. I found no table or property grid in Rune core. `rune-kit` (tree, markdown,
+  scroll bars, zoom/pan, controls) lives in the same repo and could be added as a second git
+  dependency at the same rev.
+- **winit + softbuffer/pixels**: the minimal path for a bare player window (blit our
+  framebuffer, no widgets). It is a good fit for a "just play the movie" binary or for
+  platforms Rune doesn't cover.
+- **Video export** shouldn't depend on any GUI. Render frames with our renderer and pipe them
+  to ffmpeg. Rune's `--video` records the *UI*, not the movie.
+
+## Files
+
+- `crates/mm-gui/src/view.rs`: `FramebufferView`, scaling maths and tests.
+- `crates/mm-gui/src/shell.rs`: `App` trait, `Ticker`, `run`.
+- `crates/mm-gui/src/widgets.rs`: button, toggle, slider, virtual list, sidebar/toolbar layout.
+- `crates/mm-gui/src/files.rs`: Open/Save buttons.
+- `apps/gui-demo/`: the demo. `scripts/interact.json` taps Pause, selects row 10, drags
+  with the left and right buttons and zooms. Run it with
+  `gui-demo --script apps/gui-demo/scripts/interact.json --snap out.png --at mark:end --size 1100x700`.
+  After the script, the status bar should read `yaw 1.30 pitch 0.95 dist 12.6`.
