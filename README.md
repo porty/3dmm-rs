@@ -6,17 +6,59 @@ rendering and playback, with small cross-platform tools built on top.
 Reference material lives in sibling directories (the original MIT source dump and forks);
 none of the original content is checked in here.
 
-## Layout
+## Crates (`crates/`)
 
-- `crates/` — libraries (file formats, codecs, renderer, content library, movie model)
-- `apps/` — small applications (CLI tools and GUI viewers)
-- `docs/` — design notes and format documentation
+- `mm-core` — shared basics: errors, byte-order aware reading, chunk tags, Kauai strings.
+- `mm-chunky` — Kauai chunky files (`.chk`/`.3cn`/`.3th`/`.3mm`): reader, writer, editable
+  `ChunkyDoc`, KCDC/KCD2 codecs.
+- `mm-math` — BRender fixed-point scalars, angles, vectors and matrices.
+- `mm-image` — GLCR palettes, MBMP masked bitmaps, TMAP textures, ZBMP depth buffers (+ PNG).
+- `mm-bkgd` — backgrounds: BKGD, CAM, GLLT lights, palettes and pre-rendered views.
+- `mm-model` — models, materials, actor/prop templates, actions, bodies and 3-D fonts.
+- `mm-content` — the content library: lazily opened products, indexes, TAG resolution.
+- `mm-render` — deterministic CPU renderer reproducing BRender: 8-bit faithful or truecolor.
+- `mm-movie` — `.3mm` movies: decoding, frame-exact playback engine, frame renderer.
+- `mm-gui` — thin GUI helpers over the Rune framework for the viewer apps.
 
-## Content
+All but `mm-gui` build for `wasm32-unknown-unknown`.
 
-Tools look for the original content (`*.3cn`, `*.3th`, `*.chk`) in the directory named by
-`MM_CONTENT_DIR`, or passed explicitly on the command line. A copy is available in
-`../3DMM-McZees-Cut/content-files`.
+## Apps (`apps/`)
+
+- `mmchunk` (`apps/chunky`) — inspect, extract and rebuild chunky files.
+- `mmbkgd` (`apps/bkgd`) — list, render and export backgrounds and image chunks.
+- `mmactor` (`apps/actors`) — list, inspect, pose, render and export actors/props (OBJ, glTF).
+- `mmscene` (`apps/scene-render`) — render actors over a background view to PNG frames.
+- `mmmovie` (`apps/movie`) — inspect and dump movies, render them to PNG frames or video
+  (ffmpeg; MIDI music through FluidSynth).
+- `actor-viewer` — GUI viewer for actors and props, optionally in a background.
+- `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
+- `movie-player` — GUI movie player: real-time playback, scenes, scrubbing.
+- `gui-demo` — demo of `mm-gui`.
+
+## Try it
+
+The tools read the original content (`*.3cn`, `*.3th`, `*.chk`) from `MM_CONTENT_DIR` (or
+`--content DIR`); a copy is in `../3DMM-McZees-Cut/content-files`, sample movies in
+`../3DMM-McZees-Cut/test-movies`.
+
+```sh
+export MM_CONTENT_DIR=../3DMM-McZees-Cut/content-files
+export MM_MOVIES_DIR=../3DMM-McZees-Cut/test-movies
+
+cargo run --release --bin mmbkgd -- list
+cargo run --release --bin mmactor -- list
+cargo run --release --bin mmmovie -- info "$MM_MOVIES_DIR/Venus31.3mm"
+cargo run --release --bin mmmovie -- video "$MM_MOVIES_DIR/Venus31.3mm" -o venus.mp4
+cargo run --release --bin movie-player        # lists the movies under MM_MOVIES_DIR
+cargo run --release --bin actor-viewer
+```
+
+`cargo test --workspace` runs everywhere; with `MM_CONTENT_DIR` and `MM_MOVIES_DIR` set,
+the tests also check every content file and sample movie (see `docs/playback.md`).
+
+## Documentation
+
+See [`docs/README.md`](docs/README.md).
 
 ## License
 

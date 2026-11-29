@@ -1,0 +1,18 @@
+# Documentation
+
+Engine:
+
+- [Rendering](rendering.md) — how 3DMM draws actors (BRender) and how `mm-render`
+  reproduces it: projection, depth, clipping, draw order, lighting, output modes.
+- [Movie playback](playback.md) — the frame-exact playback engine (`mm-movie`), its timing
+  checks against the real engine, sound cues, seeking.
+- [GUI: Rune](rune.md) — the GUI framework the viewer apps use, and platform status.
+
+File formats (`formats/`):
+
+- [Chunky files](formats/chunky.md) — Kauai chunky files and the KCDC/KCD2 codecs.
+- [Content library](formats/content-library.md) — products, sids, tags and thumbnails.
+- [Images](formats/images.md) — palettes, MBMP, TMAP and ZBMP.
+- [Backgrounds](formats/backgrounds.md) — BKGD, CAM, GLLT, BDS.
+- [Models](formats/models.md) — models, materials, templates and actions.
+- [Movies](formats/movie.md) — the `.3mm` movie file.
