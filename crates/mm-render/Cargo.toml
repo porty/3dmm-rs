@@ -1,0 +1,26 @@
+[package]
+name = "mm-render"
+description = "Deterministic CPU renderer reproducing BRender as used by 3D Movie Maker: 8-bit indexed and truecolor, z-buffered over pre-rendered backgrounds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+mm-math = { path = "../mm-math" }
+mm-image = { path = "../mm-image" }
+mm-bkgd = { path = "../mm-bkgd" }
+mm-model = { path = "../mm-model" }
+
+[dev-dependencies]
+mm-content = { path = "../mm-content" }
+mm-image = { path = "../mm-image", features = ["png"] }
+
+[[bench]]
+name = "render"
+harness = false
+
+[lints]
+workspace = true
