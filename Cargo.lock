@@ -1937,6 +1937,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-movie"
+version = "0.1.0"
+dependencies = [
+ "ab_glyph",
+ "mm-bkgd",
+ "mm-chunky",
+ "mm-content",
+ "mm-core",
+ "mm-image",
+ "mm-math",
+ "mm-model",
+ "mm-render",
+ "proptest",
+]
+
+[[package]]
 name = "mm-render"
 version = "0.1.0"
 dependencies = [

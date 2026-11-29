@@ -1,0 +1,30 @@
+[package]
+name = "mm-movie"
+description = "3D Movie Maker movies (.3mm): decoding of the whole movie and a deterministic, frame-exact playback engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["render"]
+# Software rendering of FrameStates (backgrounds, actors, approximate text boxes) via mm-render.
+render = ["dep:mm-render", "dep:ab_glyph"]
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+mm-math = { path = "../mm-math" }
+mm-image = { path = "../mm-image" }
+mm-bkgd = { path = "../mm-bkgd" }
+mm-model = { path = "../mm-model" }
+mm-content = { path = "../mm-content" }
+mm-render = { path = "../mm-render", optional = true }
+ab_glyph = { version = "0.2", optional = true }
+
+[dev-dependencies]
+mm-image = { path = "../mm-image", features = ["png"] }
+proptest = "1"
+
+[lints]
+workspace = true

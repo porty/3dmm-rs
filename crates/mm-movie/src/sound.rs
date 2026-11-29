@@ -1,0 +1,270 @@
+//! Movie sounds (`MSND`, `SRC/ENGINE/MSND.CPP`) and the length of their data.
+//!
+//! ```text
+//! MSND   MSNDF {bo, osk, sty, vlmDefault, fInvalid}; the chunk name is the sound's name
+//!  +--WAVE chid 0   a RIFF WAVE file (PCM or MS ADPCM)
+//!  +--MIDS chid 0   a Kauai midi stream (see below)
+//! ```
+//!
+//! An MSND without a child is a "no sound" (silence); one with `fInvalid` set was deleted.
+//! Lengths are needed to play "wait for sound" pauses the way 3DMM does.
+//!
+//! A Kauai midi stream (`kauai/SRC/MIDI.CPP`, `MSTP::FGetEvent`) is a sequence of
+//! `(delta time in milliseconds as a MIDI variable-length number, event)` with running
+//! status; tempo was already applied when it was compiled from a standard MIDI file.
+
+use mm_chunky::{Chunk, ChunkId, ChunkyFile};
+use mm_core::{ByteOrder, ByteReader, ChildId, Error, Result};
+
+use crate::file::{SoundType, tags};
+
+/// The sound data an MSND plays.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SoundKind {
+    /// A RIFF WAVE.
+    Wave {
+        /// `wFormatTag` (1 = PCM, 2 = MS ADPCM).
+        format: u16,
+        channels: u16,
+        rate: u32,
+    },
+    /// A Kauai midi stream.
+    Midi,
+    /// Another chunk type.
+    Other,
+}
+
+/// What an MSND chunk says about a sound.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SoundInfo {
+    /// The MSND's name.
+    pub name: String,
+    pub sty: SoundType,
+    /// `vlmDefault`.
+    pub default_volume: i32,
+    /// `fInvalid`: deleted sound.
+    pub invalid: bool,
+    /// The data chunk (`None` = "no sound").
+    pub data: Option<ChunkId>,
+    pub kind: Option<SoundKind>,
+    /// Length of one play in milliseconds, if it could be determined.
+    pub duration_ms: Option<f64>,
+}
+
+impl SoundInfo {
+    /// Decode the MSND chunk `c` of `file` (and measure its data).
+    pub fn from_chunk(file: &ChunkyFile, c: &Chunk) -> Result<SoundInfo> {
+        let data = file.data(c)?;
+        if data.len() > 16 || data.len() < 12 {
+            return Err(Error::invalid(format!("MSNDF is {} bytes", data.len())));
+        }
+        let (mut r, _) = ByteReader::with_bo_osk(&data, "MSNDF")?;
+        let sty = SoundType::from_raw(r.i32()?);
+        let default_volume = r.i32()?;
+        let invalid = r.i32().map(|v| v != 0).unwrap_or(false);
+        let mut info = SoundInfo {
+            name: c.name.clone().unwrap_or_default(),
+            sty,
+            default_volume,
+            invalid,
+            data: None,
+            kind: None,
+            duration_ms: None,
+        };
+        if invalid {
+            return Ok(info);
+        }
+        // MSND::_FInit: the child with chid kchidSnd (0), whatever its tag.
+        if let Some(k) = c.kids.iter().find(|k| k.chid == ChildId(0)) {
+            info.data = Some(k.id);
+            if let Ok(d) = file.data_of(k.id.tag, k.id.number) {
+                if k.id.tag == tags::WAVE {
+                    if let Ok((kind, dur)) = wave_info(&d) {
+                        info.kind = Some(kind);
+                        info.duration_ms = Some(dur);
+                    } else {
+                        info.kind = Some(SoundKind::Other);
+                    }
+                } else if k.id.tag == tags::MIDS {
+                    info.kind = Some(SoundKind::Midi);
+                    info.duration_ms = midi_stream_duration(&d).ok();
+                } else {
+                    info.kind = Some(SoundKind::Other);
+                }
+            }
+        }
+        Ok(info)
+    }
+
+    /// Whether playing it makes no sound.
+    pub fn is_silent(&self) -> bool {
+        self.invalid || self.data.is_none()
+    }
+}
+
+/// Format and length (ms) of a RIFF WAVE file.
+pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return Err(Error::invalid("not a RIFF WAVE"));
+    }
+    let mut pos = 12usize;
+    let mut fmt: Option<(u16, u16, u32, u32, u16)> = None;
+    let mut fact: Option<u32> = None;
+    let mut data_len: Option<usize> = None;
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let len = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
+        let body_start = pos + 8;
+        let body_end = body_start.saturating_add(len).min(data.len());
+        let body = &data[body_start..body_end];
+        let mut r = ByteReader::new(body, ByteOrder::Little);
+        match id {
+            b"fmt " => {
+                let format = r.u16()?;
+                let channels = r.u16()?;
+                let rate = r.u32()?;
+                let avg = r.u32()?;
+                let align = r.u16()?;
+                fmt = Some((format, channels, rate, avg, align));
+            }
+            b"fact" => fact = r.u32().ok(),
+            b"data" => data_len = Some(body.len()),
+            _ => {}
+        }
+        pos = body_start.saturating_add(len).saturating_add(len & 1);
+    }
+    let (format, channels, rate, avg, _align) =
+        fmt.ok_or_else(|| Error::invalid("WAVE without fmt"))?;
+    let bytes = data_len.ok_or_else(|| Error::invalid("WAVE without data"))?;
+    let ms = match (format, fact) {
+        (1, _) | (_, None) => {
+            if avg == 0 {
+                return Err(Error::invalid("WAVE: zero byte rate"));
+            }
+            bytes as f64 * 1000.0 / avg as f64
+        }
+        (_, Some(samples)) => {
+            if rate == 0 {
+                return Err(Error::invalid("WAVE: zero sample rate"));
+            }
+            samples as f64 * 1000.0 / rate as f64
+        }
+    };
+    Ok((
+        SoundKind::Wave {
+            format,
+            channels,
+            rate,
+        },
+        ms,
+    ))
+}
+
+fn read_var(d: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut v: u64 = 0;
+    for _ in 0..5 {
+        let b = *d.get(*pos)?;
+        *pos += 1;
+        v = (v << 7) | u64::from(b & 0x7F);
+        if b & 0x80 == 0 {
+            return Some(v);
+        }
+    }
+    None
+}
+
+/// Length (ms) of a Kauai midi stream: the time stamp of its last event.
+pub fn midi_stream_duration(d: &[u8]) -> Result<f64> {
+    let mut pos = 0usize;
+    let mut ts: u64 = 0;
+    let mut last_event_ts: u64 = 0;
+    let mut status: u8 = 0;
+    let bad = || Error::invalid("MIDS: malformed stream");
+    while pos < d.len() {
+        let dt = read_var(d, &mut pos).ok_or_else(bad)?;
+        ts = ts.saturating_add(dt);
+        if pos >= d.len() {
+            break;
+        }
+        if d[pos] & 0x80 != 0 {
+            status = d[pos];
+            pos += 1;
+        }
+        let params = match status & 0xF0 {
+            0x80 | 0x90 | 0xA0 | 0xB0 | 0xE0 => 2,
+            0xC0 | 0xD0 => 1,
+            0xF0 => match status & 0x0F {
+                0x02 => 2,
+                0x01 | 0x03 => 1,
+                0x06 | 0x08 | 0x0A | 0x0B | 0x0C | 0x0E => {
+                    status = 0;
+                    0
+                }
+                0x00 | 0x07 => {
+                    let n = read_var(d, &mut pos).ok_or_else(bad)? as usize;
+                    pos = pos.checked_add(n).ok_or_else(bad)?;
+                    continue;
+                }
+                0x0F => {
+                    pos += 1; // meta type
+                    let n = read_var(d, &mut pos).ok_or_else(bad)? as usize;
+                    pos = pos.checked_add(n).ok_or_else(bad)?;
+                    continue;
+                }
+                _ => return Err(bad()),
+            },
+            _ => return Err(bad()),
+        };
+        if pos + params > d.len() {
+            break;
+        }
+        pos += params;
+        last_event_ts = ts;
+    }
+    Ok(last_event_ts as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[test]
+    fn midi_basic() {
+        // dt 0 program change; dt 1000 note on; dt 500 note off (running status).
+        let s = [
+            0x00, 0xC0, 0x05, 0x87, 0x68, 0x90, 60, 100, 0x83, 0x74, 60, 0,
+        ];
+        assert_eq!(midi_stream_duration(&s).unwrap(), 1500.0);
+    }
+
+    #[test]
+    fn wave_pcm() {
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF\0\0\0\0WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&11025u32.to_le_bytes());
+        w.extend_from_slice(&11025u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&8u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&11025u32.to_le_bytes());
+        w.extend(std::iter::repeat_n(0x80u8, 11025));
+        let (_, ms) = wave_info(&w).unwrap();
+        assert!((ms - 1000.0).abs() < 1e-9);
+    }
+
+    proptest! {
+        #[test]
+        fn never_panics(d in proptest::collection::vec(any::<u8>(), 0..200)) {
+            let _ = midi_stream_duration(&d);
+            let _ = wave_info(&d);
+            let mut w = b"RIFF\0\0\0\0WAVE".to_vec();
+            w.extend_from_slice(&d);
+            let _ = wave_info(&w);
+        }
+    }
+}
