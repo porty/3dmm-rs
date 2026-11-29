@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use mm_audio::output::{AudioOut, CaptureOut};
+use mm_audio::output::{AudioOut, Backoff, CaptureOut};
 use mm_audio::soundfont::SoundFont;
 use mm_audio::{Controller, Mixer, Timeline};
 
@@ -19,8 +19,9 @@ use crate::session::AudioSpec;
 type FontSlot = Arc<Mutex<Option<Result<(Arc<SoundFont>, String), String>>>>;
 
 enum Output {
-    #[allow(dead_code)] // kept alive: dropping it stops the stream
     Device(mm_audio::output::CpalOut),
+    /// The device went away (or the default output changed): reopening the default one.
+    Lost(Backoff),
     Capture {
         out: CaptureOut,
         file: Option<mm_audio::wav::WavWriter>,
@@ -39,6 +40,10 @@ pub struct Audio {
     font_path: Option<PathBuf>,
     /// Why MIDI is silent for the current movie, or an output problem.
     pub notice: String,
+    /// The playing movie's timeline (to remake its mixer on a new device).
+    timeline: Option<Arc<Timeline>>,
+    /// UI clock of the last check for a new default device.
+    last_check: f64,
     #[cfg(not(target_arch = "wasm32"))]
     font_rx: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
 }
@@ -77,6 +82,8 @@ impl Audio {
             font: Arc::new(Mutex::new(None)),
             font_path,
             notice: String::new(),
+            timeline: None,
+            last_check: 0.0,
             #[cfg(not(target_arch = "wasm32"))]
             font_rx: None,
         })
@@ -85,6 +92,7 @@ impl Audio {
     pub fn description(&self) -> String {
         match &self.out {
             Output::Device(d) => d.description(),
+            Output::Lost(_) => "no sound device (reconnecting)".into(),
             Output::Capture { out, .. } => out.description(),
         }
     }
@@ -125,7 +133,14 @@ impl Audio {
     /// Play `mixer` (a movie was opened).
     pub fn load(&mut self, mixer: Mixer) {
         self.notice = mixer.midi_notice.clone().unwrap_or_default();
+        self.timeline = Some(mixer.timeline().clone());
         self.ctl.load(mixer);
+    }
+
+    /// The next position is a jump (seek, step, scene jump, rewind): the audio follows
+    /// it however small it is.
+    pub fn seek(&mut self) {
+        self.ctl.seek();
     }
 
     /// Use the SoundFont in `bytes` (chosen in the UI) from now on: parsed off the UI
@@ -190,21 +205,57 @@ impl Audio {
     }
 
     pub fn unload(&mut self) {
+        self.timeline = None;
         self.ctl.unload();
     }
 
+    /// How often to ask whether the default output device changed (s).
+    const DEVICE_CHECK_S: f64 = 2.0;
+
     /// Follow the picture at UI clock `clock` (seconds).
     pub fn update(&mut self, pos_ms: f64, playing: bool, speed: f64, clock: f64) {
-        self.ctl.set_volume(self.volume);
-        self.ctl.set_muted(self.muted);
-        self.ctl.update(pos_ms, playing, speed);
+        let mut lost = None;
         match &mut self.out {
             Output::Device(d) => {
-                if let Some(e) = d.error() {
-                    self.notice = format!("sound: {e}");
+                if d.lost() {
+                    lost = Some(format!(
+                        "sound: {}; reconnecting",
+                        d.error().unwrap_or_else(|| "the device went away".into())
+                    ));
+                } else if clock - self.last_check >= Self::DEVICE_CHECK_S {
+                    self.last_check = clock;
+                    if d.default_changed() {
+                        lost = Some("sound: the default output changed; switching".into());
+                    }
+                }
+            }
+            Output::Lost(b) => {
+                if b.due(clock) {
+                    match mm_audio::output::CpalOut::open() {
+                        Ok((out, ctl)) => {
+                            self.ctl = ctl;
+                            self.last_check = clock;
+                            let desc = out.description();
+                            self.out = Output::Device(out);
+                            // A mixer at the new device's rate; the update below sends
+                            // the current position.
+                            if let Some(tl) = self.timeline.clone() {
+                                self.reload(&tl);
+                            }
+                            if self.notice.is_empty() || self.notice.starts_with("sound:") {
+                                self.notice = format!("sound: now on {desc}");
+                            }
+                        }
+                        Err(e) => {
+                            b.failed(clock);
+                            self.notice =
+                                format!("sound: no device ({e}); retrying in {:.0} s", b.delay());
+                        }
+                    }
                 }
             }
             Output::Capture { out, file, t0 } => {
+                // What the device played up to now, before this tick's commands.
                 let start = *t0.get_or_insert(clock);
                 out.pump(clock - start);
                 let s = out.take();
@@ -216,5 +267,13 @@ impl Audio {
                 }
             }
         }
+        if let Some(why) = lost {
+            // Dropping the stream closes it; try again right away, then back off.
+            self.out = Output::Lost(Backoff::default());
+            self.notice = why;
+        }
+        self.ctl.set_volume(self.volume);
+        self.ctl.set_muted(self.muted);
+        self.ctl.update(pos_ms, playing, speed);
     }
 }

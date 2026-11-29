@@ -499,11 +499,20 @@ impl Player {
         }
     }
 
+    /// The movie position jumps (any navigation): the sound follows however small the
+    /// jump is, instead of taking it for clock drift.
+    fn jumped(&mut self) {
+        if let Some(a) = self.audio.as_mut() {
+            a.seek();
+        }
+    }
+
     /// Show timeline picture `k` complete (paused seeks, steps, scene jumps).
     fn goto_pic(&mut self, k: usize) {
         if let Some(s) = self.session.as_mut() {
             s.goto(k);
             self.pos_ms = s.cur.shown_ms();
+            self.jumped();
         }
     }
 
@@ -518,6 +527,7 @@ impl Player {
             s.goto(k);
         }
         self.pos_ms = ms.max(s.cur.time_ms);
+        self.jumped();
     }
 
     fn goto_scene(&mut self, scene: usize) {
@@ -554,6 +564,7 @@ impl Player {
             None if !forward => {
                 if let Some(s) = self.session.as_ref() {
                     self.pos_ms = self.pos_ms.max(s.cur.shown_ms());
+                    self.jumped();
                 }
             }
             None => {}
@@ -578,6 +589,7 @@ impl Player {
         if let Some(s) = self.session.as_mut() {
             s.goto(0);
             self.pos_ms = 0.0;
+            self.jumped();
         }
     }
 
@@ -596,6 +608,7 @@ impl Player {
             && s.pausing(self.pos_ms) == Some(Pausing::Click)
         {
             self.pos_ms = s.cur_end();
+            self.jumped();
         }
     }
 
