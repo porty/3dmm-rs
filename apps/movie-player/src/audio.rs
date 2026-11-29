@@ -51,6 +51,9 @@ pub struct Audio {
     font_done: Option<Result<String, String>>,
 }
 
+/// The notice when the synthesizer failed while playing (a SoundFont it cannot play).
+const MIDI_FAILED: &str = "MIDI music stopped: the synthesizer failed on this SoundFont";
+
 /// Rate of the capture output.
 const CAPTURE_RATE: u32 = 44_100;
 
@@ -285,5 +288,8 @@ impl Audio {
         self.ctl.set_volume(self.volume);
         self.ctl.set_muted(self.muted);
         self.ctl.update(pos_ms, playing, speed);
+        if self.ctl.midi_failed() && !self.notice.starts_with(MIDI_FAILED) {
+            self.notice = format!("{MIDI_FAILED} (try another SoundFont)");
+        }
     }
 }

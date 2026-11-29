@@ -129,6 +129,8 @@ struct Shared {
     muted: AtomicBool,
     /// Callbacks so far (to see that the output runs).
     callbacks: AtomicU64,
+    /// The generation of the last mixer whose MIDI synthesizer failed (0: none).
+    midi_failed: AtomicU64,
 }
 
 /// What the last callback that played reports ([`Shared::last_callback`]).
@@ -269,6 +271,7 @@ fn channel_pair_with(rate: u32, clock: Clock) -> (Controller, Renderer) {
         volume: AtomicU32::new(1f32.to_bits()),
         muted: AtomicBool::new(false),
         callbacks: AtomicU64::new(0),
+        midi_failed: AtomicU64::new(0),
     });
     (
         Controller {
@@ -394,6 +397,13 @@ impl Controller {
     /// Audio callbacks so far.
     pub fn callbacks(&self) -> u64 {
         self.shared.callbacks.load(Ordering::Relaxed)
+    }
+
+    /// Whether the loaded mixer's MIDI synthesizer failed while playing and was
+    /// silenced ([`Mixer::midi_failed`]; fonts are checked before playing, so this is a
+    /// last resort where panics unwind).
+    pub fn midi_failed(&self) -> bool {
+        self.loaded && self.shared.midi_failed.load(Ordering::Relaxed) == self.generation
     }
 
     /// The current rate correction for drift (0 when in sync).
@@ -697,6 +707,11 @@ impl Renderer {
         }
         out[frames * channels..].fill(0.0);
         self.gain = target;
+        if self.mixer.as_ref().is_some_and(|m| m.midi_failed()) {
+            self.shared
+                .midi_failed
+                .store(self.generation, Ordering::Relaxed);
+        }
         let ms = |p: f64| p * 1000.0 / rate;
         self.shared
             .pos_ms
@@ -869,6 +884,23 @@ mod tests {
             }
         }
         assert_eq!(at_target, 20);
+    }
+
+    #[test]
+    fn a_failed_synthesizer_is_reported_until_the_next_mixer() {
+        let (mut c, mut r) = channel_pair_manual(8000);
+        let mut m = mixer();
+        m.fail_midi();
+        c.load(m);
+        c.update(0.0, true, 1.0);
+        assert!(!c.midi_failed());
+        fill_at(&mut r, 0.0, 80);
+        assert!(c.midi_failed());
+        c.load(mixer());
+        assert!(!c.midi_failed());
+        c.update(0.0, true, 1.0);
+        fill_at(&mut r, 0.01, 80);
+        assert!(!c.midi_failed());
     }
 
     fn midi_mixer(font: &Arc<SoundFont>) -> Mixer {
