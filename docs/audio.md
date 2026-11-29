@@ -160,7 +160,8 @@ that would add to it wait for a later callback.
 - "Wait for sound" pauses come from the timing model, which uses the sounds' true lengths
   (header lengths, which agree with the decoded ones).
 - `AudioOut` backends: `CpalOut` (feature `cpal`: WASAPI, CoreAudio, ALSA/PulseAudio,
-  WebAudio on wasm) and `CaptureOut`, a virtual device pumped by the caller's clock.
+  WebAudio on wasm; the web player opens it after the first user gesture, see
+  [web.md](web.md#sound)) and `CaptureOut`, a virtual device pumped by the caller's clock.
   `CpalOut` renders straight into `f32` device buffers and converts other formats
   through a buffer allocated when the stream is built. When the device goes away
   (`CpalOut::lost`) or the default output changes (`default_changed`, checked every 2 s),
@@ -204,7 +205,5 @@ that would add to it wait for a later callback.
   SoundFont is an approximation.
 - AudioMan's resampler and voice limit (12) are not reproduced; its 22 kHz output is
   replaced by the device rate.
-- WebAudio needs a user gesture before an `AudioContext` plays: the web player opens the
-  output at start-up, which browsers may keep suspended (not yet handled).
 - At non-1× speeds MIDI is resampled with the rest (pitch shifts); a tempo-only mode would
   need the synthesizer driven at speed.

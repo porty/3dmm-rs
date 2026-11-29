@@ -17,7 +17,7 @@ development machine (Arch Linux x86_64, Rust 1.100.1). CI is `.github/workflows/
 | `i686-pc-windows-msvc` | non-GUI | – | – | **does not compile**: Rune's win32 code passes `isize` to `SetWindowLongPtrW`, which is `SetWindowLongW(i32)` on 32-bit Windows (10 errors). Upstream issue |
 | `aarch64-apple-darwin` | non-GUI | – | CI (`macos-latest`) | CI builds them; needs the macOS SDK |
 | `x86_64-apple-darwin` | non-GUI | – | – | release workflow cross-builds on `macos-latest` |
-| `wasm32-unknown-unknown` | libraries, `mm-gui`, `gui-demo`, `movie-player` (clippy clean) | same | – (no runner) | `gui-demo`, `movie-player` (see [rune.md](rune.md#web-build-tested)); `actor-viewer`, `bkgd-viewer` are native-only |
+| `wasm32-unknown-unknown` | libraries, `mm-gui`, `mm-web`, all GUI apps (clippy clean) | same | – (no runner); headless Chromium by hand | `movie-player`, `actor-viewer`, `bkgd-viewer` on GitHub Pages (see [web.md](web.md)); `gui-demo` |
 | `wasm32-wasip1` | libraries, all targets | same | all library test suites **including the golden render and mix hashes** and the content tests, under wasmtime 51 | n/a |
 | `s390x-unknown-linux-gnu` (big-endian) | libraries | same, via `cross` | all library test suites, golden hashes and content tests, under qemu | n/a |
 
@@ -110,6 +110,7 @@ XWIN_ACCEPT_LICENSE=1 cargo xwin check --workspace --all-targets --target x86_64
 | test (linux-x64, linux-arm64, windows-x64, macos-arm64) | ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest | build everything (GUI apps too), `cargo test --workspace` with content; linux-x64 also has ffmpeg for the video tests and makes a `cargo xtask dist` zip |
 | test (linux-i686) | ubuntu-latest + gcc-multilib | non-GUI tests with content; GUI crates type-checked |
 | wasm32 | ubuntu-latest | libraries and web apps for `wasm32-unknown-unknown`; library tests on `wasm32-wasip1` under wasmtime, with content |
+| Pages (`pages.yml`) | ubuntu-latest | builds the web apps and the site with the content, samples and SoundFont, deploys to GitHub Pages ([web.md](web.md)) |
 | cargo deny | ubuntu-latest | advisories, bans, licenses (allow-list in `deny.toml`), sources (only Rune's git repo) |
 | fuzz | ubuntu-latest, nightly | every fuzz target for 60 s; weekly, or by hand with the `fuzz` input |
 

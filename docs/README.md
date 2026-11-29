@@ -9,6 +9,8 @@ Engine:
 - [Audio](audio.md) — sound formats, the mixer and MIDI device semantics (`mm-audio`),
   SoundFonts and their licensing, real-time playback.
 - [GUI: Rune](rune.md) — the GUI framework the viewer apps use, and platform status.
+- [Web apps](web.md) — the browser build on GitHub Pages: content loading, sound, file
+  dialogs without JSPI, performance, deployment.
 
 Project:
 

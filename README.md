@@ -21,6 +21,8 @@ none of the original content is checked in here.
 - `mm-audio` — sound: WAVE decoding, a deterministic mixer with the engine's rules,
   SoundFont MIDI (pure Rust), real-time output (`cpal`).
 - `mm-gui` — thin GUI helpers over the Rune framework for the viewer apps.
+- `mm-web` — the apps' browser front: content and sample movies into memory (download,
+  zip, folder), cached.
 
 All but `mm-gui` build for `wasm32-unknown-unknown`.
 
@@ -36,6 +38,13 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
 - `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
 - `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing.
 - `gui-demo` — demo of `mm-gui`.
+
+## Try it in your browser
+
+**<https://porty.github.io/3dmm-rs/>**: the movie player (with the CD's 16 sample movies,
+sound and music), the actor viewer and the background viewer, as WebAssembly. The original
+content loads from the site (or from your own zip or folder) and is cached for next time.
+See [`docs/web.md`](docs/web.md).
 
 ## Try it
 

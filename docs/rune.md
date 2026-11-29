@@ -148,9 +148,10 @@ python3 -m http.server 8000 -d target/web                  # http://localhost:80
   (`docs/img/gui-demo-web.png`). The page needs WebGPU; WebGL2 fallback is Rune's opt-in
   `webgl` feature, which we haven't enabled. Real-browser input and frame rate are not yet
   verified.
-- On the web, file dialogs return `Err` (the `native-file-dialog` feature is disabled for
-  wasm32 in `mm-gui/Cargo.toml`). For web we will need an `<input type=file>` via `web-sys`, or
-  Rune's file-drop support. That is not yet investigated.
+- On the web, path dialogs (`open_button`, `save_button`) return `Err`; `open_file_button`
+  (Rune's `pick_file`, an `<input type=file>`) and `open_folder_button` work in every browser,
+  reading asynchronously without JSPI. The player, actor viewer and background viewer are
+  deployed to GitHub Pages; see [web.md](web.md).
 - `std::time::Instant` and threads aren't available on wasm32. Use `rune::time::Instant` for
   deadlines. Keep the renderer single-threaded, or feature-gate threads.
 
