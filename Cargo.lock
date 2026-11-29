@@ -2050,6 +2050,7 @@ dependencies = [
  "mm-chunky",
  "mm-content",
  "mm-core",
+ "mm-image",
  "mm-movie",
  "proptest",
 ]

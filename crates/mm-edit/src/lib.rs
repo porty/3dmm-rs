@@ -17,6 +17,7 @@
 //!   `SCEN::FSetBkgdCore`, `FChangeCamCore`, `FPauseCore`, `FChopCore`, ...), and
 //!   [`history`] runs them as [`Command`]s in an [`Editor`] with multi-level undo made of
 //!   retail-style snapshots, exact down to the saved bytes.
+//! * `thumb` (feature `render`) draws scene thumbnails as `SCEN::_UpdateThumbnail` does.
 //! * [`diff`] compares two movies semantically: decoded structures with chunk numbers
 //!   and child ids factored out, and the bytes of every chunk the decoder does not
 //!   interpret, found by `(ctg, chid)` paths from `MVIE`.
@@ -31,6 +32,8 @@ pub mod doc;
 pub mod history;
 pub mod ops;
 mod save;
+#[cfg(feature = "render")]
+pub mod thumb;
 
 pub use diff::{Difference, playback_diff, semantic_diff};
 pub use doc::{
