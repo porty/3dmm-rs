@@ -168,6 +168,8 @@ pub struct Body<M = Tag> {
     index_in_set: Vec<usize>,
     /// Parts in an order where every parent precedes its children.
     order: Vec<usize>,
+    /// Parts in BRender's drawing order (see [`Body::draw_order`]).
+    draw_order: Vec<usize>,
     set_count: usize,
     models: Vec<Option<PartModel>>,
     local: Vec<Mat34>,
@@ -231,6 +233,7 @@ impl<M> Body<M> {
             .collect();
         let mut order: Vec<usize> = (0..n).collect();
         order.sort_by_key(|&i| depth[i]);
+        let draw_order = brender_order(&t.parents);
         let mut sets = Vec::with_capacity(t.set_count);
         sets.resize_with(t.set_count, || PartSetMaterial::None);
         Ok(Body {
@@ -238,6 +241,7 @@ impl<M> Body<M> {
             part_sets,
             index_in_set,
             order,
+            draw_order,
             set_count: t.set_count,
             models: vec![None; n],
             local: vec![Mat34::IDENTITY; n],
@@ -543,6 +547,28 @@ impl<M> Body<M> {
         })
     }
 
+    /// The parts in the order BRender draws them. `BODY::_FInit` adds each part to its
+    /// parent (the root for top-level parts) in part order with `BrActorAdd`, which links
+    /// it at the *head* of the parent's children (`BR_SIMPLEADDHEAD`, `fw/actsupt.c`), and
+    /// `ZbActorRender` draws an actor's model before recursing into its children in list
+    /// order: a pre-order walk with siblings in reverse part order. On depth ties (`z <=
+    /// zbuffer`, later writes win) this order decides which part shows.
+    pub fn draw_order(&self) -> &[usize] {
+        &self.draw_order
+    }
+
+    /// Update and iterate over every drawn part, in BRender's drawing order
+    /// ([`draw_order`](Self::draw_order)).
+    pub fn parts_in_draw_order<'a>(
+        &'a mut self,
+        t: &'a ActorTemplate,
+    ) -> Result<impl Iterator<Item = BodyPart<'a, M>> + 'a> {
+        self.check(t)?;
+        self.update();
+        let this: &'a Self = self;
+        Ok(this.draw_order.iter().filter_map(move |&i| this.part(t, i)))
+    }
+
     /// Update and iterate over every drawn part, in part order.
     pub fn parts<'a>(
         &'a mut self,
@@ -555,6 +581,28 @@ impl<M> Body<M> {
     }
 }
 
+/// Pre-order over the part tree with each node's children in reverse index order (the
+/// order `BrActorAdd` leaves them in). `parents` must be a valid tree (`check_tree`).
+fn brender_order(parents: &[i16]) -> Vec<usize> {
+    let n = parents.len();
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut roots = Vec::new();
+    for (i, &p) in parents.iter().enumerate() {
+        match usize::try_from(p) {
+            Ok(p) if p < n => children[p].push(i),
+            _ => roots.push(i),
+        }
+    }
+    let mut out = Vec::with_capacity(n);
+    // Stack of nodes to visit; pushing children in index order pops them in reverse.
+    let mut stack: Vec<usize> = roots;
+    while let Some(i) = stack.pop() {
+        out.push(i);
+        stack.extend(children[i].iter().copied());
+    }
+    out
+}
+
 /// `_PmodlFetch(cps.chidModl)` sign-extends the short to a CHID.
 fn model_chid(m: i16) -> u32 {
     i32::from(m) as u32
@@ -563,6 +611,16 @@ fn model_chid(m: i16) -> u32 {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+
+    #[test]
+    fn brender_draw_order_is_preorder_with_siblings_reversed() {
+        // 0 and 3 are top-level; 1, 2 are children of 0; 4 is a child of 2.
+        let parents = [-1, 0, 0, -1, 2];
+        // Root's children list (head first): 3, 0. Node 0's: 2, 1. Node 2's: 4.
+        assert_eq!(super::brender_order(&parents), vec![3, 0, 2, 4, 1]);
+        assert_eq!(super::brender_order(&[-1]), vec![0]);
+        assert!(super::brender_order(&[]).is_empty());
+    }
 
     use mm_core::{ChunkNumber, ChunkTag};
 

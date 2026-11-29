@@ -111,6 +111,11 @@ pub struct ActorPlay {
     dxyz_rte: Xyz,
     dxyz_sub_rte: Xyz,
     pub on_stage: bool,
+    /// How many times the body was shown (`BODY::Show`, put into the BRender world).
+    pub shows: u64,
+    /// When it was last shown, on the scene's clock (`ScenePlay`): BRender draws the most
+    /// recently shown actor first.
+    pub shown_seq: u64,
     pub frozen: bool,
     use_bmat34_cur: bool,
     dwr_step: Brs,
@@ -171,6 +176,8 @@ impl ActorPlay {
             dxyz_rte: Xyz::default(),
             dxyz_sub_rte: Xyz::default(),
             on_stage: false,
+            shows: 0,
+            shown_seq: 0,
             frozen: false,
             use_bmat34_cur: false,
             dwr_step: 0,
@@ -537,6 +544,10 @@ impl ActorPlay {
                 self.iaev_add_cur = Some(iaev);
                 self.rtel_cur = ertel;
                 self.xyz_cur = self.xyz_from_rtel(&ertel);
+                // `if (!_fOnStage) _pbody->Show();`
+                if !self.on_stage {
+                    self.shows += 1;
+                }
                 self.on_stage = true;
                 // Put the actor on stage: set up the models.
                 self.install_cel();

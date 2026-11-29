@@ -137,8 +137,14 @@ pub struct ActorFrame {
     pub frozen: bool,
     /// The body's root matrix (orientation, scale and position).
     pub root: Mat34,
-    /// Posed parts with models (empty when posing is off or failed).
+    /// Posed parts with models, in BRender's drawing order
+    /// ([`mm_model::Body::draw_order`]; empty when posing is off or failed).
     pub parts: Vec<FramePart>,
+    /// When the actor was last shown in this scene (a scene-wide counter). `BODY::Show`
+    /// adds the body at the head of the world's children (`BrActorAdd`), so BRender draws
+    /// actors from the most recently shown to the earliest; on depth ties the later one
+    /// drawn wins.
+    pub shown: u64,
 }
 
 /// A visible text box.
@@ -237,6 +243,8 @@ struct ScenePlay {
     isev_frm_lim: usize,
     camera: i32,
     actors: Vec<ActorPlay>,
+    /// Counts actors being shown (`BODY::Show`), for [`ActorFrame::shown`].
+    show_clock: u64,
     /// Text box indices in add order, their GOB state (visible, scroll).
     tboxes: Vec<(usize, bool, i32)>,
     bkgd_sound: Option<(SceneSound, i32)>,
@@ -344,6 +352,7 @@ impl ScenePlay {
             isev_frm_lim: 0,
             camera: 0,
             actors: Vec::new(),
+            show_clock: 0,
             tboxes: Vec::new(),
             bkgd_sound: None,
         };
@@ -355,6 +364,10 @@ impl ScenePlay {
                     };
                     let mut ap = ActorPlay::new(body.clone(), *a, &sf.actors[*a]);
                     ap.goto_frame(s.nfrm_cur, ctx);
+                    if ap.shows > 0 {
+                        s.show_clock += 1;
+                        ap.shown_seq = s.show_clock;
+                    }
                     s.actors.push(ap);
                 }
                 SceneEventKind::AddTextBox {
@@ -412,7 +425,12 @@ impl ScenePlay {
             }
         }
         for a in &mut self.actors {
+            let shows = a.shows;
             a.goto_frame(nfrm, ctx);
+            if a.shows != shows {
+                self.show_clock += 1;
+                a.shown_seq = self.show_clock;
+            }
         }
     }
 
@@ -598,7 +616,7 @@ fn pose_actor(a: &mut ActorPlay, warnings: &mut Vec<String>) -> Vec<FramePart> {
         return Vec::new();
     };
     b.locate(a.root);
-    let parts = match b.parts(t) {
+    let parts = match b.parts_in_draw_order(t) {
         Ok(p) => p,
         Err(e) => {
             warn(format!("actor {} ({}): {e}", a.arid, t.name));
@@ -644,6 +662,7 @@ fn actor_frames(s: &mut ScenePlay, pose: bool, warnings: &mut Vec<String>) -> Ve
             } else {
                 Vec::new()
             },
+            shown: a.shown_seq,
         })
         .collect()
 }
