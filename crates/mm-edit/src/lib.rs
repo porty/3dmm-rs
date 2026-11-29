@@ -44,4 +44,4 @@ pub use doc::{
 };
 pub use history::{Command, Cursor, Edit, Editor, Effect, SceneCommand, check_camera};
 pub use ops::{BackgroundInfo, DefaultSound};
-pub use save::SaveOptions;
+pub use save::{SaveOptions, blank_thumbnail};

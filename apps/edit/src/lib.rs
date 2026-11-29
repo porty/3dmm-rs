@@ -384,6 +384,8 @@ pub struct Session {
     pub lib: Option<Arc<Library>>,
     /// Messages for the user (warnings, info output).
     pub out: String,
+    /// Warnings (also printed to standard error), such as thumbnails not redrawn.
+    pub warnings: Vec<String>,
 }
 
 impl Session {
@@ -392,6 +394,7 @@ impl Session {
             editor: None,
             lib,
             out: String::new(),
+            warnings: Vec::new(),
         }
     }
 
@@ -788,11 +791,18 @@ impl Session {
     pub fn save_bytes(&mut self, opts: &SaveOptions) -> Result<Vec<u8>> {
         let lib = self.lib.clone();
         let ed = self.editor()?;
-        let bytes = match lib {
-            Some(lib) => mm_edit::thumb::redraw_thumbnails(ed.doc(), &lib)?.to_bytes(opts)?,
-            None => ed.doc().to_bytes(opts)?,
+        let (bytes, warnings) = match lib {
+            Some(lib) => {
+                let (doc, warnings) = mm_edit::thumb::redraw_thumbnails(ed.doc(), &lib)?;
+                (doc.to_bytes(opts)?, warnings)
+            }
+            None => (ed.doc().to_bytes(opts)?, Vec::new()),
         };
         verify_saved(ed.doc(), &bytes)?;
+        for w in warnings {
+            eprintln!("mmedit: warning: {w}");
+            self.warnings.push(w);
+        }
         Ok(bytes)
     }
 

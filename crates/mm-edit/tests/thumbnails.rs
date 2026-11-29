@@ -11,7 +11,7 @@ use mm_core::Tag;
 use mm_edit::thumb::{
     THUM_SIZE, THUMB_TRANSPARENT, ThumbnailRenderer, encode_thumbnail, redraw_thumbnails, reduce,
 };
-use mm_edit::{BackgroundInfo, MovieDoc, SaveOptions};
+use mm_edit::{BackgroundInfo, MovieDoc, SaveOptions, Thumb};
 use mm_image::Mbmp;
 use mm_movie::file::tags;
 use mm_movie::{Movie, MovieFile};
@@ -88,7 +88,8 @@ fn saving_draws_thumbnails_of_changed_scenes() {
     doc.add_scene(0, &a).unwrap();
     doc.add_scene(1, &b).unwrap();
     doc.change_camera(1, 1, 1).unwrap();
-    let drawn = redraw_thumbnails(&doc, &lib).unwrap();
+    let (drawn, warnings) = redraw_thumbnails(&doc, &lib).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
     let saved = drawn.to_bytes(&SaveOptions::default()).unwrap();
     let f = ChunkyFile::from_bytes(saved.clone()).unwrap();
     let m = MovieFile::parse(&f).unwrap();
@@ -112,7 +113,30 @@ fn saving_draws_thumbnails_of_changed_scenes() {
     // a saved scene that is not changed again keeps its thumbnail
     let mut again = MovieDoc::open(saved.clone()).unwrap();
     again.set_title("Renamed");
-    let same = redraw_thumbnails(&again, &lib).unwrap();
+    let (same, _) = redraw_thumbnails(&again, &lib).unwrap();
     let opts = SaveOptions::default();
     assert!(same.to_bytes(&opts).unwrap() == again.to_bytes(&opts).unwrap());
+}
+
+/// A scene whose content can't be fully resolved keeps its thumbnail, with a warning.
+#[test]
+fn unresolved_content_keeps_the_thumbnail() {
+    let Some(lib) = library() else { return };
+    let gone = BackgroundInfo {
+        tag: Tag::new(2, tags::BKGD, 0x7fff_0000),
+        name: "Gone".into(),
+        cameras: 1,
+        sound: None,
+    };
+    let mut doc = MovieDoc::new("Missing").unwrap();
+    doc.add_scene(0, &gone).unwrap();
+    let old = Thumb::Fresh(mm_edit::blank_thumbnail().unwrap());
+    doc.set_thumbnail(0, old.clone()).unwrap();
+    let (drawn, warnings) = redraw_thumbnails(&doc, &lib).unwrap();
+    assert_eq!(drawn.scene(0).unwrap().thumbnail, old);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].starts_with("scene 0: thumbnail not redrawn: content missing"),
+        "{warnings:?}"
+    );
 }

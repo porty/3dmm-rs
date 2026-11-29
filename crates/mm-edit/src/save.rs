@@ -141,14 +141,14 @@ impl Session {
         self.add_child(scen, 0, tags::GGFR, ggfr)?;
         let ggst = encode::scene_events(&start, self.fmt, &Layout::Index)?;
         self.add_child(scen, 1, tags::GGST, ggst)?;
+        // MVIE::FAddToCmvi (the scene sorter, the scene browser) needs every scene's
+        // THUM: a scene without one gets a blank thumbnail.
         let thumb = match &s.thumbnail {
-            Thumb::Kept(id) => Some(self.doc.data(*id)?.into_owned()),
-            Thumb::Fresh(b) => Some(b.clone()),
-            Thumb::None => None,
+            Thumb::Kept(id) => self.doc.data(*id)?.into_owned(),
+            Thumb::Fresh(b) => b.clone(),
+            Thumb::None => blank_thumbnail()?,
         };
-        if let Some(mbmp) = thumb {
-            self.add_child(scen, 0, tags::THUM, mbmp)?;
-        }
+        self.add_child(scen, 0, tags::THUM, thumb)?;
         self.adopt_extras(scen, &s.extra_kids)?;
         self.doc.set_name(scen, &s.name)?;
         let scenh = encode::scene_header(s.first_frame, s.last_frame, s.transition, self.fmt);
@@ -214,6 +214,14 @@ impl Session {
             .replace_data(tbox, ChunkData::Raw(tboxh.to_vec()))?;
         self.adopt_extras(tbox, &t.extra_kids)
     }
+}
+
+/// A blank 144 × 81 thumbnail in retail's form (`MBMP::PmbmpNew` of the thumbnail
+/// offscreen, index 250 transparent): black, studio index 0.
+pub fn blank_thumbnail() -> Result<Vec<u8>> {
+    let img = mm_image::IndexedImage::from_pixels(144, 81, vec![0; 144 * 81])?
+        .with_color_key(250);
+    Ok(mm_image::Mbmp::from_image(&img, mm_image::mbmp::EncodeOptions::default())?.to_bytes())
 }
 
 impl MovieDoc {

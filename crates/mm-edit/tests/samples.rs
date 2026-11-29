@@ -84,7 +84,13 @@ fn forced_rewrite_is_the_same_movie() {
     };
     for (name, bytes) in &samples {
         let doc = MovieDoc::open(bytes.clone()).unwrap();
-        assert!(doc.validate().is_empty(), "{name}: {:?}", doc.validate());
+        // 3DMMForever's textbox-acid.3mm has scenes without a THUM, which retail's
+        // scene sorter needs: the rewrite gives them a blank one.
+        let problems = doc.validate();
+        assert!(
+            problems.iter().all(|p| p.message == "no thumbnail (THUM)"),
+            "{name}: {problems:?}"
+        );
         let out = rewrite_all(bytes);
         let (a, b) = (file(bytes), file(&out));
         assert!(common::canonical_layout(&b), "{name}: layout");
@@ -97,7 +103,9 @@ fn forced_rewrite_is_the_same_movie() {
         let unpacked_size =
             |f: &ChunkyFile| -> usize { f.chunks().iter().map(|c| f.data(c).unwrap().len()).sum() };
         assert_eq!(packed(&b), 0, "{name}");
-        let diffs = semantic_diff(&a, &b).unwrap();
+        let mut diffs = semantic_diff(&a, &b).unwrap();
+        let blank = problems.len();
+        diffs.retain(|d| !(blank > 0 && d.to_string().contains("THUM")));
         assert!(
             diffs.is_empty(),
             "{name}: {:#?}",
@@ -117,7 +125,7 @@ fn forced_rewrite_is_the_same_movie() {
             semantic_diff(&b, &file(&twice)).unwrap().is_empty(),
             "{name}"
         );
-        assert_eq!(a.chunks().len(), b.chunks().len(), "{name}");
+        assert_eq!(a.chunks().len() + blank, b.chunks().len(), "{name}");
         eprintln!(
             "{name}: {} scenes rewritten, {} chunks, {} -> {} bytes, {} packed thumbnails, \
              data {} -> {} bytes unpacked",

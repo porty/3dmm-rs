@@ -220,7 +220,11 @@ fn run(cli: Cli) -> Result<()> {
                 for i in 0..doc.scene_count() {
                     doc.mark_scene_dirty(i)?;
                 }
-                doc = mm_edit::thumb::redraw_thumbnails(&doc, &lib)?;
+                let (drawn, warnings) = mm_edit::thumb::redraw_thumbnails(&doc, &lib)?;
+                for w in warnings {
+                    eprintln!("mmedit: warning: {w}");
+                }
+                doc = drawn;
             }
             std::fs::create_dir_all(&dir).map_err(|e| Fail(format!("{}: {e}", dir.display())))?;
             let pal = mm_image::Palette::studio();

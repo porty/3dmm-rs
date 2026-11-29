@@ -438,6 +438,18 @@ impl MovieDoc {
             }
         }
         for (i, s) in self.scenes.iter().enumerate() {
+            // MVIE::FAddToCmvi needs every scene's THUM (saving gives a rewritten scene
+            // a blank one if it has none).
+            let thum = match s {
+                SceneSlot::Open(d) => match d.thumbnail {
+                    Thumb::Kept(id) => self.chunks.contains(id),
+                    Thumb::Fresh(_) | Thumb::None => true,
+                },
+                SceneSlot::Stored(id) => kid_of(&self.chunks, *id, 0, tags::THUM).is_some(),
+            };
+            if !thum {
+                out.push(problem(format!("scene {i}"), "no thumbnail (THUM)"));
+            }
             if let SceneSlot::Open(d) = s {
                 d.validate(&format!("scene {i}"), &arids, &self.chunks, &mut out);
             }

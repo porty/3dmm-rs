@@ -277,7 +277,17 @@ to its first index). The `MBMP` has 250 as its transparent index (`kbTransparent
 
 The frame is drawn by `mm_movie::render::FrameRenderer` (faithful) from the saved form of
 the document. `redraw_thumbnails(doc, lib)` returns a copy whose dirty scenes have fresh
-thumbnails; clean scenes keep theirs. Comparing with the 132 thumbnails stored in the 24
+thumbnails; clean scenes keep theirs. A dirty scene also keeps its thumbnail when its
+content can't be fully resolved (the background, an actor's template or a material is
+missing, or playing its first frame warns about anything but sounds) or the frame can't
+be drawn; the reasons are returned, and `mmedit` prints them as warnings.
+
+**Every scene has a `THUM`.** `MVIE::FAddToCmvi`, which builds the scene sorter and the
+scene list of the browser, reads every scene's thumbnail and fails without one. A
+rewritten scene that has no thumbnail (a new scene saved without the content, or one
+that had none) is written with a blank one: 144 × 81, black (studio index 0), in
+retail's `MBMP` form (`blank_thumbnail`). `validate()` reports a scene without one.
+3DMMForever's `textbox-acid.3mm` has four such scenes. Comparing with the 132 thumbnails stored in the 24
 samples: the centre sampling scores best of all phases, and squared RGB distance best of
 the metrics tried; 13 thumbnails are identical, `MBMP` byte for byte, and 71.5% of all
 pixels are. The others differ where our frame differs from BRender's or GDI's text, or
@@ -386,7 +396,7 @@ M3 adds these tests (they need `MM_CONTENT_DIR`; the sample ones also `MM_MOVIES
   caller chooses the point. Library sounds' `AEVSND.chid` (uninitialised stack in retail)
   is written as 0.
 - Thumbnails are redrawn only by `thumb::redraw_thumbnails` (with the content); without
-  it a dirty scene keeps its stored thumbnail, and a new scene has none.
+  it a dirty scene keeps its stored thumbnail, and a new scene gets a blank one.
 - Retail writes a new scene at once (`FInsScenCore` calls `SCEN::FWrite`) and again when
   the user leaves it, so its chunk numbers depend on the session; here it is written once,
   in its save cycle.

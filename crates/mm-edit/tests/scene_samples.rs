@@ -86,7 +86,9 @@ fn edit_sample(name: &str, orig: &[u8]) -> Vec<u8> {
     // M2 doesn't change actors; some samples' actors break the event-order rule already
     let problems = ed.doc().validate();
     assert!(
-        problems.iter().all(|p| p.context.contains("actor")),
+        problems
+            .iter()
+            .all(|p| p.context.contains("actor") || p.message == "no thumbnail (THUM)"),
         "{name}: {problems:?}"
     );
     let saved = bytes(ed.doc());
@@ -102,7 +104,14 @@ fn edit_sample(name: &str, orig: &[u8]) -> Vec<u8> {
     assert_eq!(m.scenes[0].name, "Copied", "{name}");
     assert_eq!(m.scenes[0].transition, Transition::FadeToWhite, "{name}");
     let mut again = MovieDoc::open(saved.clone()).unwrap();
-    assert!(again.validate().is_empty(), "{name}"); // nothing open
+    // nothing open: only scenes stored without a THUM (textbox-acid.3mm)
+    assert!(
+        again
+            .validate()
+            .iter()
+            .all(|p| p.message == "no thumbnail (THUM)"),
+        "{name}"
+    );
     assert!(
         again.save(&SaveOptions::default()).unwrap() == saved,
         "{name}"
@@ -215,9 +224,13 @@ fn new_scenes_match_retail_scenes() {
             };
             let oscen = of.chunks_with_tag(tags::SCEN).next().unwrap().id;
             let sscen = mm_chunky::ChunkId::new(tags::SCEN, s.cno);
-            // (the thumbnail is drawn when saving with the content: tests/thumbnails.rs)
+            // (a blank thumbnail here; it is drawn when saving with the content:
+            // tests/thumbnails.rs. textbox-acid.3mm's scenes have none.)
             let mut want = shape(&f, sscen);
-            want.retain(|(t, _)| *t != tags::THUM);
+            if !want.contains(&(tags::THUM, 0)) {
+                want.push((tags::THUM, 0));
+                want.sort();
+            }
             assert_eq!(shape(&of, oscen), want, "{ctx}");
             assert_eq!(of.data_of(tags::SCEN, oscen.number).unwrap().len(), 16);
             // the default sound, as FSetBkgdCore adds it

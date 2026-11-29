@@ -152,28 +152,74 @@ impl ThumbnailRenderer {
 }
 
 /// A copy of `doc` whose changed scenes have new thumbnails, as retail draws one each
-/// time it writes a scene of a changed movie (`SCEN::FWrite` → `_UpdateThumbnail`).
+/// time it writes a scene of a changed movie (`SCEN::FWrite` → `_UpdateThumbnail`),
+/// and the reasons any changed scene was not redrawn.
+///
 /// The document is played from its saved form ([`MovieDoc::to_bytes`] →
-/// [`Movie::load_bytes`]). A scene without a background, or one whose first frame
-/// can't be drawn, keeps the thumbnail it has.
-pub fn redraw_thumbnails(doc: &MovieDoc, lib: &mm_content::Library) -> Result<MovieDoc> {
+/// [`Movie::load_bytes`]). A scene keeps the thumbnail it has (and the reason is
+/// returned) when it has no background, when the content it shows can't be fully
+/// resolved (its background, an actor's template or a material is missing, or playing
+/// it warns about anything but sounds), or when its first frame can't be drawn. A scene
+/// without any thumbnail is saved with a blank one ([`crate::blank_thumbnail`]).
+pub fn redraw_thumbnails(
+    doc: &MovieDoc,
+    lib: &mm_content::Library,
+) -> Result<(MovieDoc, Vec<String>)> {
     let mut out = doc.clone();
+    let mut warnings = Vec::new();
     let dirty: Vec<usize> = (0..doc.scene_count())
-        .filter(|&i| {
-            doc.scene(i)
-                .is_some_and(|s| s.is_dirty() && s.background().is_some())
-        })
+        .filter(|&i| doc.scene(i).is_some_and(|s| s.is_dirty()))
         .collect();
     if dirty.is_empty() {
-        return Ok(out);
+        return Ok((out, warnings));
     }
     let bytes = doc.to_bytes(&SaveOptions::default())?;
     let movie = Arc::new(Movie::load_bytes(lib, bytes)?);
-    let mut r = ThumbnailRenderer::new(movie)?;
+    let mut r = ThumbnailRenderer::new(movie.clone())?;
+    let keep = |i: usize, why: &str| format!("scene {i}: thumbnail not redrawn: {why}");
     for i in dirty {
-        if let Ok(mbmp) = r.thumbnail(i) {
-            out.set_thumbnail(i, Thumb::Fresh(mbmp))?;
+        if doc.scene(i).is_some_and(|s| s.background().is_none()) {
+            warnings.push(keep(i, "no background"));
+            continue;
+        }
+        let prefix = format!("scene {i}: ");
+        let mut missing: Vec<String> = movie
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with(&prefix) && !w[prefix.len()..].starts_with("sound "))
+            .map(|w| w[prefix.len()..].to_string())
+            .collect();
+        if let Some(ls) = movie.scenes.get(i) {
+            if ls.background.is_none() && missing.is_empty() {
+                missing.push("the background is missing".into());
+            }
+            if ls.bodies.iter().any(Option::is_none) && missing.is_empty() {
+                missing.push("an actor's template is missing".into());
+            }
+        }
+        if !missing.is_empty() {
+            warnings.push(keep(i, &format!("content missing ({})", missing.join("; "))));
+            continue;
+        }
+        // a fresh player, so that its warnings are this scene's
+        r.player = Player::new(movie.clone(), PlayerOptions::default());
+        match r.thumbnail(i) {
+            Ok(mbmp) => {
+                let played: Vec<&str> = r
+                    .player
+                    .warnings()
+                    .iter()
+                    .filter(|w| !w.contains(" sound "))
+                    .map(String::as_str)
+                    .collect();
+                if played.is_empty() {
+                    out.set_thumbnail(i, Thumb::Fresh(mbmp))?;
+                } else {
+                    warnings.push(keep(i, &format!("content missing ({})", played.join("; "))));
+                }
+            }
+            Err(e) => warnings.push(keep(i, &e.to_string())),
         }
     }
-    Ok(out)
+    Ok((out, warnings))
 }

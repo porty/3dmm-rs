@@ -489,6 +489,42 @@ fn new_scene_saved_like_fwrite() {
     assert_eq!(m.scenes[0].frame_events.len(), 2);
 }
 
+/// MVIE::FAddToCmvi needs every scene's THUM: a scene saved without a thumbnail gets a
+/// blank one in retail's form, and validate() reports a stored scene that has none.
+#[test]
+fn scenes_are_never_saved_without_thum() {
+    let mut doc = MovieDoc::new("Blank").unwrap();
+    doc.add_scene(0, &bkgd(6, "B", false)).unwrap();
+    assert_eq!(doc.scene(0).unwrap().thumbnail, Thumb::None);
+    let b = bytes(&doc);
+    check_saved(&b);
+    let f = ChunkyFile::from_bytes(b.clone()).unwrap();
+    let m = MovieFile::parse(&f).unwrap();
+    let th = m.scenes[0].thumbnail.expect("a THUM");
+    let data = f.data_of(th.tag, th.number).unwrap();
+    assert_eq!(&*data, &mm_edit::blank_thumbnail().unwrap()[..]);
+    let mbmp = mm_image::Mbmp::parse(&data).unwrap();
+    assert_eq!((mbmp.width(), mbmp.height()), (144, 81));
+    assert!(!mbmp.is_mask());
+    let img = mbmp.to_image();
+    assert!((0..img.pixels.len()).all(|i| img.is_opaque(i) && img.pixels[i] == 0));
+    // the same file with the THUM taken away
+    let mut cd = mm_chunky::ChunkyDoc::from_bytes(b).unwrap();
+    let scen = cd.ids().find(|id| id.tag == tags::SCEN).unwrap();
+    let thum = cd.ids().find(|id| id.tag == tags::THUM).unwrap();
+    cd.delete_child(scen, thum, 0u32).unwrap();
+    let doc = MovieDoc::open(cd.to_bytes().unwrap()).unwrap();
+    let problems = doc.validate();
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert_eq!(problems[0].to_string(), "scene 0: no thumbnail (THUM)");
+    // rewriting the scene gives it a blank one again
+    let mut doc = doc;
+    doc.mark_scene_dirty(0).unwrap();
+    let again = MovieDoc::open(bytes(&doc)).unwrap();
+    assert!(again.validate().is_empty(), "{:?}", again.validate());
+    assert!(again.scene_info(0).unwrap().thumbnail.is_some());
+}
+
 #[derive(Debug, Clone)]
 enum Step {
     Cmd(u8, u8, u8, i8),
