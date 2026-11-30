@@ -5,9 +5,10 @@ milestones M1 to M3 of the [editor design](editor-design.md): the working docume
 retail-order rewrite and the semantic diff (M1); commands with multi-level undo, the scene
 operations, thumbnails drawn as retail draws them, and the `mmedit` command line (M2);
 actors and props: placing, actions, costumes, rotation, size, squash and stretch,
-freezing, leaving the stage, deleting, and the roll call (M3). The GUI editor,
-`mmeditor`, is [below](#the-editor-app-mmeditor) (M7a, part of M7b). Path recording,
-sound and text-box editing come with M4 and later. The crate does no I/O and builds
+freezing, leaving the stage, deleting, and the roll call (M3); path recording,
+moving and tweaking (M4); scene and actor sounds and WAVE import (M5). The GUI
+editor, `mmeditor`, is [below](#the-editor-app-mmeditor) (M7a, part of M7b).
+Text-box editing comes with M6. The crate does no I/O and builds
 for wasm32 (the thumbnails need its `render` feature). Source references are to
 `Microsoft-3D-Movie-Maker/` (`SRC/ENGINE`, `SRC/STUDIO`, `kauai/SRC`).
 
@@ -321,6 +322,50 @@ actor moved at this route location only. `PathCommand { env, scene, frame, op }`
 them as undoable commands, and `MovieDoc::actor_position` tells where an actor is and
 its recording step at a frame.
 
+## Sounds
+
+`sound.rs` (milestone M5) adds, changes and deletes sounds as the Studio's sound tools
+and listener do, and imports WAVE files. A sound is its `MSND` tag: a library sound by
+its product's sid, a user sound (stored in the movie) by `sid` 0 and the `MSND`'s chunk
+number.
+
+| `SoundOp` | Original | What it does |
+|---|---|---|
+| `Add { target: Scene, .. }` | `MVIE::FAddBkgdSnd`, `SCEN::FAddSnd`, `FAddSndCore` | The Sounder (`looping` false) and Looper tools on the background. Volume and type default to the `MSND`'s (`vlmNil`, `styNil`). Unless `queue`d (Ctrl) after the sound of its type at the frame (which keeps its volume and looping), a new `SSE` goes after the frame's events (`_FAddSev` at `_isevFrmLim`) and the old one of that type goes. Loop and queue together are refused (retail asserts). |
+| `Add { target: Actor { arid, motion_match }, .. }` | `MVIE::FAddActrSnd`, `ACTR::FSetSnd`, `FSetSndCore` | An `AEVSND` at the actor's current place (`_FAddDoAev`: a non-queued sound replaces this frame's sounds of its type), motion matched to the current cel with the Matcher tool (`celn = _celnCur % ccel`), then the "no sound" events of its queue that follow, up to the next real one, go. MIDI is refused (`ercSocNoActrMidi`), and so is an actor not on stage. |
+| `Remove { target, sty }` | `SCEN::RemSndCore`, `ACTR::FDeleteSndCore` | The listener's delete: this frame's sound of the type (for a motion-matched one, those of the current cel back to the action's start). |
+| `Volume { target, sty, volume }` | `SCEN::SetSndVlmCore`, `ACTR::FSetVlmSnd` | The listener's volume (0..=0x10000). |
+| `Import { name, sty, file }` | `MVIE::FCopySndFileToMvie`, `MSND::FCopyWave`, `FWriteWave` | A new user sound (effect or speech). |
+
+`MovieDoc::sounds_at(env, scene, frame)` lists what the listener shows (`SCEN::FQuerySnd`,
+`ACTR::FQuerySnd`). `SoundCommand { env, scene, frame, op }` runs an operation as an
+undoable command; the content (`env`) is needed for library and actor sounds. "Wait
+for the sounds to end" pauses are `SceneCommand::Pause` with `Wait::SOUND` (M2).
+
+**User sounds.** A user sound's events store the chid of the `MSND` under the scene
+(`MVIE::FChidFromUserSndCno`): the chid the scene's events already use for it, or the
+lowest one none of them uses (`_ChidScenNewSnd`); saving adopts it there
+(`SCEN::FWrite`). Retail picks the lowest chid free in the working file's scene, which
+can still hold sounds no event uses any more, so its choice can depend on the session.
+Library sounds store chid 0 (garbage in retail for queued scene sounds and actor
+sounds).
+
+**Import.** Retail converts the file to 11 025 Hz 8-bit mono through the ACM,
+compresses that to MS ADPCM, and keeps the original file instead when that is smaller.
+There is no MS ADPCM encoder yet (design §7), so `convert_wave` converts to 11 025 Hz
+8-bit mono PCM (the `mm-audio` decoder and its band-limited resampler, stereo mixed
+down, rounded), which retail plays as well, and keeps the original file when it is
+smaller and in a format retail plays (PCM 8 or 16-bit or MS ADPCM, mono or stereo).
+Anything the decoder reads can be imported (PCM 8 to 32-bit, IEEE float, MS and IMA
+ADPCM, any rate); other formats (GSM, MP3, ...) and MIDI files are refused with a
+message (`MSND::FCopyMidi` is milestone M10). The `MSND` (16-byte `MSNDF`, full default
+volume, named after the file as `FNI::GetLeaf` names it, or the name given) gets the
+lowest free chunk number, its `WAVE` child (chid 0) too, and it becomes a child of
+`MVIE` at the lowest free `MSND` chid (`_ChidMvieNewSnd`). The chunks are written
+when the movie is saved, first, as retail wrote them at import time; until then they
+are part of the movie-level state, so undo removes them. A plain Save keeps unused
+imports, as retail does until the movie is closed (`SaveOptions::purge_unused_sounds`).
+
 ## Thumbnails
 
 `thumb.rs` (feature `render`) draws a scene's thumbnail as `SCEN::_UpdateThumbnail` does
@@ -377,12 +422,23 @@ mmedit actor street.3mm path record 0 0 --to 0,20 --to 15,20@3 [--relative] [--f
 mmedit actor street.3mm path mouse 0 0 --at 0:0,0,0 --at 200:4,0,0 ...   # MS:X,Y,Z
 mmedit actor street.3mm path move 0 0 1,0,2 [--subroute | --all] [--ground]
 mmedit actor street.3mm path tweak 0 0 0,2,0 --frame 5
+mmedit sound street.3mm add 0 "funny moment 1" --loop  # library sound, by name or cno
+mmedit sound street.3mm add 0 "baby laugh" --frame 5 [--queue] [--volume 40]
+mmedit sound street.3mm add 0 --wav hello.wav [--name "Hi"] --frame 8   # import + add
+mmedit sound street.3mm add 0 "balloon creak" --actor 0 [--match] --frame 3
+mmedit sound street.3mm import hello.wav [--name N] [--type effect]  # prints user:CNO
+mmedit sound street.3mm volume 0 effect 40 --frame 5 [--actor 0 [--match]]
+mmedit sound street.3mm del 0 effect --frame 5 [--actor 0 [--match]]
+mmedit sound street.3mm list 0 --frame 5            # what the listener shows
 ```
 
 Actor commands need the content. `--frame` defaults to the actor's first frame (the
 scene's for `add`); `info` lists each scene's actors. Path positions are world units
 (`X,Z` on the floor or `X,Y,Z`; `@N` stands N frames at a point); with `--relative`
-they are offsets from where the actor is at the frame. `--freeze` keeps the cel and
+they are offsets from where the actor is at the frame. Sounds are library sounds (by
+`MSND` name or chunk number) or sounds of the movie (`user:CNO`, or their name; `info`
+lists them); volumes are percent; `--frame` defaults to the scene's first frame, or the
+actor's with `--actor`. `--freeze` keeps the cel and
 `--ground` keeps the path above the floor. With the content, `scene chop` also
 cuts the actors' paths.
 
@@ -510,6 +566,14 @@ M4 adds these tests:
 | `tests/paths.rs` | A new movie: recording through clicked points (a node a frame, each `dwr` the step, the stand, the end events, the scene and cursor at the end), deterministically; re-recording from a frame at a node and between two nodes (a node inserted where the actor is); moving in the three scopes with the ground; tweaking; a recording in place from mouse samples (`Freeze 0`, `Step 0`, and the end after as many frames as it rested); failures change nothing. Every edit undoes and redoes by bytes, and the movie plays without warnings. |
 | `apps/edit/tests/cli.rs` | A script recording, moving, tweaking, re-recording and recording from mouse samples plays without warnings and equals the same one-shot `mmedit actor path` commands; bad path edits leave the file alone. |
 
+M5 adds these tests (the sample ones need `MM_MOVIES_DIR` and `MM_CONTENT_DIR`):
+
+| Test | Checks |
+|---|---|
+| `tests/sounds.rs` | The conversion (22 kHz 16-bit stereo to 11 kHz 8-bit mono, 11 kHz 8-bit mono unchanged, smaller playable files kept, refusals with reasons); imports saved as `MSND`/`WAVE` with retail's numbers, chids and names, reopened unchanged, purged when unused, undone. With the content: scene music, effects, queueing, replacing, volume and delete; actor sounds plain, queued and motion-matched, volume and delete; imported sounds on the scene and the actor. Every step undoes and redoes by bytes; the movie plays without warnings, and the imported sound's cues decode in `mm-audio` to exactly the converted samples. |
+| `tests/sound_samples.rs` | Every scene sound event of the samples (281 in 118 scenes, with queued sounds and user sounds) rebuilt by `SoundOp::Add` among the scene's other frame events: all 118 files byte for byte the same as the original's with the scene rewritten (library chids as the encoder writes them). Every actor sound event (376 on 143 actors) rebuilt on the actor without its sounds: 117 actors come out the same, 23 more up to the order of events at one route location and user sounds' chids (history: the sound was added before the frame's other events, or the chid was taken in the working file), and 3 were added to paths changed afterwards. Sound edits on a scene of every sample (183) undo and redo by bytes, add no invariant problems, and the movies decode, reopen unchanged, play with no new warnings and undo back to the original files. |
+| `apps/edit/tests/cli.rs` | A script with library and imported scene and actor sounds, queueing, volume, a motion-matched sound deleted and a wait-for-sound pause plays 30 pictures without warnings and equals the same one-shot `mmedit sound` commands; bad sound edits (MIDI on an actor, unknown sound, nothing to delete, volume over 100%, loop and queue, a MIDI file) leave the file alone. |
+
 ## Limits
 
 - Retail's real numbering depends on the order in which the user visited the scenes.
@@ -522,9 +586,12 @@ M4 adds these tests:
   events after the last frame the user visited can be stale. An operation here plays the
   actor only to its frame, so the same holds.
 - Not ported yet: re-recording that rejoins the old path and motion fill (`FEndRecord`
-  with `_fRejoin`), moving with `fmafOrient` (the place tool), actor sounds (`FSetSnd`;
-  M5), chopping back across actors (`DeleteBackCore`), copy and paste, sooner/later, and
-  new 3-D text actors.
+  with `_fRejoin`), moving with `fmafOrient` (the place tool), chopping back across
+  actors (`DeleteBackCore`), copy and paste, sooner/later, and new 3-D text actors.
+- Sounds: imports are 8-bit PCM where retail stores MS ADPCM, and MIDI files are not
+  imported (both M10). `_FAddAevDefMm` passes `FSetSndCore` its arguments shifted
+  (`fQueue = vlm`, `vlm = sty`, `sty = 1`); the port passes them as meant. No shipped
+  action has motion-match sounds (`GLMS`), so neither ever adds an event.
 - A recording's input is world motion; turning mouse pixels into it
   (`MVU::MouseToWorld`) is the UI's business.
 - The placement point cycle (`GetActorPlacePoint`) is session state in retail; here the
