@@ -1,0 +1,700 @@
+//! The M7b/M7c tools without the GUI: each session through the editor's mouse and panel
+//! handlers saves the same file, byte for byte, as the equivalent `mm-edit` commands run
+//! directly. They need `MM_CONTENT_DIR` and are skipped without it.
+
+use super::*;
+use mm_edit::{
+    CharChange, Editor, MouseSample, MovieDoc, PathCommand, PathInput, PathOp, PathPoint,
+    SoundCommand, SoundOp, SoundTarget, TextCommand, TextOp,
+};
+use mm_gui::{Modifiers, MouseButton, ViewEvent, ViewInput};
+use mm_movie::file::SoundType;
+use mm_movie::text::{Acr, Justify};
+use mm_movie::{Movie, Player, PlayerOptions};
+
+/// A new movie with one scene (background 0, camera 1) and one actor placed by a click
+/// on the floor, and the same through mm-edit.
+fn setup() -> Option<(Studio, Editor, &'static Library, Tag, i32)> {
+    let lib = Library::from_env().ok()?;
+    let mut s = Studio::new(Some(lib), String::new());
+    let lib = s.lib.unwrap();
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 1);
+    s.present();
+    let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
+    s.choose_template(actor);
+    s.click_stage(272.0, 250.0);
+    let arid = s.selected.unwrap();
+    s.present();
+
+    let env = Box::leak(Box::new(ActorEnv::new(lib).unwrap()));
+    let mut ed = Editor::new(MovieDoc::new("").unwrap());
+    ed.run(&mut SceneCommand::Add {
+        at: 0,
+        background: BackgroundInfo::from_library(lib, bg).unwrap(),
+        camera: 1,
+    })
+    .unwrap();
+    ed.run(&mut ActorCommand::new(
+        env,
+        0,
+        1,
+        ActorOp::Add {
+            template: actor,
+            place: s.last_place.unwrap(),
+        },
+    ))
+    .unwrap();
+    Some((s, ed, lib, bg, arid))
+}
+
+fn env_of(s: &Studio) -> &ActorEnv<'static> {
+    s.env.as_ref().unwrap()
+}
+
+/// The studio's movie saves as the editor's, byte for byte, and plays cleanly.
+fn same_file(s: &Studio, ed: Editor, lib: &Library) -> Vec<u8> {
+    let (mine, _) = s.project.save_bytes(Some(lib)).unwrap();
+    let mut q = Project::new_movie().unwrap();
+    q.editor = ed;
+    let (theirs, _) = q.save_bytes(Some(lib)).unwrap();
+    assert!(mine == theirs, "the session's file differs from mm-edit's");
+    let doc = MovieDoc::open(mine.clone()).unwrap();
+    assert!(doc.validate().is_empty(), "{:?}", doc.validate());
+    let movie = std::sync::Arc::new(Movie::load_bytes(lib, mine.clone()).unwrap());
+    let mut p = Player::new(movie, PlayerOptions::default());
+    assert!(p.by_ref().count() > 0);
+    assert!(p.warnings().is_empty(), "{:?}", p.warnings());
+    mine
+}
+
+fn at(time: f64) -> ViewInput {
+    ViewInput {
+        time,
+        mods: Modifiers::default(),
+    }
+}
+
+fn down(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
+    s.on_stage(
+        ViewEvent::DragStart {
+            button: MouseButton::Left,
+            x,
+            y,
+        },
+        inp,
+    );
+}
+
+fn drag(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
+    s.on_stage(
+        ViewEvent::DragMove {
+            button: MouseButton::Left,
+            x,
+            y,
+            dx: 1.0,
+            dy: 1.0,
+        },
+        inp,
+    );
+}
+
+fn up(s: &mut Studio, inp: ViewInput) {
+    s.on_stage(
+        ViewEvent::DragEnd {
+            button: MouseButton::Left,
+            cancelled: false,
+        },
+        inp,
+    );
+}
+
+/// The selected actor's height and the camera of the shown picture.
+fn plane(s: &mut Studio) -> (mm_render::Camera, f32) {
+    s.present();
+    let y = s.selected_frame().unwrap().root.translation_part().y;
+    (s.shown_camera().unwrap().0, y)
+}
+
+/// Record a walk by dragging: mouse positions on the floor at their times, a sample a
+/// frame while the mouse rests; the live picture shows the actor walking.
+#[test]
+fn record_by_dragging() {
+    let Some((mut s, mut ed, lib, _, arid)) = setup() else {
+        return;
+    };
+    let (cam, y) = plane(&mut s);
+    s.set_tool(Tool::Record);
+    let t0 = 10.0;
+    let mut expect = Vec::new();
+    let point = |x: f32, py: f32, t: f64| MouseSample {
+        time: ((t - t0) * 1000.0).round() as u32,
+        point: tools::xyz(stage::plane_point(&cam, y, x, py).unwrap()),
+        freeze: false,
+    };
+    down(&mut s, 272.0, 250.0, at(t0));
+    expect.push(point(272.0, 250.0, t0));
+    // Across the stage at 60 events a second, for 2 s.
+    for k in 1..=120 {
+        let t = t0 + f64::from(k) / 60.0;
+        let x = 272.0 + k as f32 * 1.5;
+        drag(&mut s, x, 250.0 - k as f32 * 0.3, at(t));
+        expect.push(point(x, 250.0 - k as f32 * 0.3, t));
+        if k % 10 == 0 {
+            let started = std::time::Instant::now();
+            s.gesture_tick(t);
+            if k == 60 {
+                eprintln!("live picture made in {:?}", started.elapsed());
+            }
+        }
+    }
+    assert!(s.scratch.is_some(), "the live picture of the recording");
+    // The mouse rests a second: a sample a frame.
+    let last = *expect.last().unwrap();
+    for k in 1..=6 {
+        let t = t0 + 2.0 + f64::from(k) * tools::FRAME_S;
+        s.gesture_tick(t);
+        expect.push(MouseSample {
+            time: ((t - t0) * 1000.0).round() as u32,
+            ..last
+        });
+    }
+    up(&mut s, at(t0 + 3.1));
+    assert_eq!(s.project.editor.undo_label(), Some("Record Path"));
+    let (first, last_frame) = s.frames().unwrap();
+    assert!(last_frame > first + 5, "{first}–{last_frame}");
+    assert_eq!(s.cursor().frame, last_frame);
+
+    let mut cmd = PathCommand::new(
+        env_of(&s),
+        0,
+        1,
+        PathOp::Record {
+            arid,
+            input: PathInput::Mouse(expect),
+            freeze: false,
+            ground: false,
+        },
+    );
+    ed.run(&mut cmd).unwrap();
+    assert_eq!(cmd.end, Some(last_frame));
+    same_file(&s, ed, lib);
+
+    // Re-record from a frame in the middle: the rest of the path goes.
+    let mid = (first + last_frame) / 2;
+    s.set_frame(mid);
+    let (cam, y) = plane(&mut s);
+    down(&mut s, 300.0, 240.0, at(50.0));
+    drag(&mut s, 200.0, 240.0, at(51.0));
+    s.gesture_tick(51.2);
+    up(&mut s, at(51.3));
+    assert_eq!(s.project.editor.undo_label(), Some("Record Path"));
+    let _ = (cam, y);
+}
+
+/// Clicked points, finished with Finish (Enter); the stand button holds at a point.
+#[test]
+fn record_by_points() {
+    let Some((mut s, mut ed, lib, _, arid)) = setup() else {
+        return;
+    };
+    let (cam, y) = plane(&mut s);
+    s.set_tool(Tool::Points);
+    let pts = [(150.0, 240.0), (120.0, 200.0)];
+    let mut expect = Vec::new();
+    for (x, py) in pts {
+        s.click_stage(x, py);
+        let mut at = tools::xyz(stage::plane_point(&cam, y, x, py).unwrap());
+        at.y = fixed(f64::from(y));
+        expect.push(PathPoint { at, hold: 0 });
+    }
+    s.hold_point();
+    expect[1].hold = 6;
+    assert_eq!(s.points.as_ref().unwrap().points.len(), 2);
+    assert!(s.finish_points());
+    assert!(s.points.is_none());
+    ed.run(&mut PathCommand::new(
+        env_of(&s),
+        0,
+        1,
+        PathOp::Record {
+            arid,
+            input: PathInput::Points(expect),
+            freeze: false,
+            ground: false,
+        },
+    ))
+    .unwrap();
+    same_file(&s, ed, lib);
+}
+
+/// Dragging the actor with the select tool moves its path (and the whole subroute with
+/// Shift); Ctrl tweaks this frame; Alt moves it up.
+#[test]
+fn move_and_tweak_by_dragging() {
+    let Some((mut s, mut ed, lib, _, arid)) = setup() else {
+        return;
+    };
+    s.extend_scene();
+    ed.run(&mut SceneCommand::Extend { scene: 0, frame: 2 })
+        .unwrap();
+    s.set_frame(1);
+    let (cam, y) = plane(&mut s);
+    s.set_tool(Tool::Select);
+    let (cam2, depth) = s.shown_camera().unwrap();
+    let r = stage::bounds(&s.shown.as_ref().unwrap().state, arid, &cam2).unwrap();
+    let (px, py) = ((r[0] + r[2]) / 2.0, r[1] * 0.67 + r[3] * 0.33);
+    assert_eq!(
+        stage::pick(
+            &s.shown.as_ref().unwrap().state,
+            &cam2,
+            depth.as_deref(),
+            px,
+            py
+        ),
+        Some(arid)
+    );
+    let p0 = stage::plane_point(&cam, y, px, py).unwrap();
+    let p1 = stage::plane_point(&cam, y, px + 40.0, py + 10.0).unwrap();
+    down(&mut s, px, py, at(1.0));
+    drag(&mut s, px + 20.0, py + 5.0, at(1.1));
+    s.gesture_tick(1.3);
+    assert!(s.scratch.is_some(), "the live picture of the move");
+    drag(&mut s, px + 40.0, py + 10.0, at(1.4));
+    up(&mut s, at(1.5));
+    assert_eq!(s.project.editor.undo_label(), Some("Move Path"));
+    let delta = tools::xyz(mm_math::Vec3::new(p1.x - p0.x, 0.0, p1.z - p0.z));
+    ed.run(&mut PathCommand::new(
+        env_of(&s),
+        0,
+        1,
+        PathOp::Move {
+            arid,
+            delta,
+            scope: MoveScope::FromHere,
+            ground: false,
+        },
+    ))
+    .unwrap();
+
+    // A click without a drag changes nothing.
+    s.present();
+    let (cam2, _) = s.shown_camera().unwrap();
+    let r = stage::bounds(&s.shown.as_ref().unwrap().state, arid, &cam2).unwrap();
+    let (px, py) = ((r[0] + r[2]) / 2.0, r[1] * 0.67 + r[3] * 0.33);
+    let n = s.project.editor.undo_count();
+    s.click_stage(px, py);
+    assert_eq!(s.project.editor.undo_count(), n);
+    assert_eq!(s.selected, Some(arid));
+
+    // Ctrl: a tweak; Alt: up.
+    let (cam, y) = plane(&mut s);
+    let ctrl = ViewInput {
+        time: 2.0,
+        mods: Modifiers {
+            command: true,
+            ..Modifiers::default()
+        },
+    };
+    let q0 = stage::plane_point(&cam, y, px, py).unwrap();
+    let q1 = stage::plane_point(&cam, y, px - 30.0, py).unwrap();
+    down(&mut s, px, py, ctrl);
+    drag(&mut s, px - 30.0, py, ctrl);
+    up(&mut s, ctrl);
+    assert_eq!(s.project.editor.undo_label(), Some("Tweak Path"));
+    ed.run(&mut PathCommand::new(
+        env_of(&s),
+        0,
+        1,
+        PathOp::Tweak {
+            arid,
+            delta: tools::xyz(mm_math::Vec3::new(q1.x - q0.x, 0.0, q1.z - q0.z)),
+            ground: false,
+        },
+    ))
+    .unwrap();
+    same_file(&s, ed, lib);
+}
+
+/// Squash, stretch, a generic material, and an actor of the cast brought into a second
+/// scene.
+#[test]
+fn squash_materials_and_cast() {
+    let Some((mut s, mut ed, lib, bg, arid)) = setup() else {
+        return;
+    };
+    let env = &ActorEnv::new(lib).unwrap();
+    s.squash(1.25);
+    s.squash(0.8);
+    let material = s.catalog.materials[3].tag;
+    s.costume_set = 0;
+    s.set_material(material);
+    assert_eq!(s.project.editor.undo_label(), Some("Costume"));
+    let one = mm_movie::fixed::ONE;
+    for brs in [1.25, 0.8] {
+        let x = fixed(brs);
+        let y = mm_movie::fixed::div(one, x);
+        ed.run(&mut ActorCommand::new(
+            env,
+            0,
+            1,
+            ActorOp::Stretch { arid, x, y, z: x },
+        ))
+        .unwrap();
+    }
+    ed.run(&mut ActorCommand::new(
+        env,
+        0,
+        1,
+        ActorOp::Costume {
+            arid,
+            costume: Costume::Generic { set: 0, material },
+        },
+    ))
+    .unwrap();
+
+    // A second scene; the cast offers the actor; a click on the floor brings it in.
+    s.add_scene(bg, 1);
+    s.present();
+    s.choose_cast(arid);
+    s.click_stage(200.0, 250.0);
+    assert_eq!(s.selected, Some(arid));
+    ed.run(&mut SceneCommand::Add {
+        at: 1,
+        background: BackgroundInfo::from_library(lib, bg).unwrap(),
+        camera: 1,
+    })
+    .unwrap();
+    ed.run(&mut ActorCommand::new(
+        env,
+        1,
+        1,
+        ActorOp::AddFromRollCall {
+            arid,
+            place: s.last_place.unwrap(),
+        },
+    ))
+    .unwrap();
+    same_file(&s, ed, lib);
+}
+
+/// A one-second 22 kHz 16-bit mono WAVE.
+fn wave() -> Vec<u8> {
+    let rate = 22_050u32;
+    let samples: Vec<i16> = (0..rate)
+        .map(|i| ((i as f32 * 0.05).sin() * 8000.0) as i16)
+        .collect();
+    let data_len = (samples.len() * 2) as u32;
+    let mut w = Vec::new();
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data_len).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&1u16.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate * 2).to_le_bytes());
+    w.extend_from_slice(&2u16.to_le_bytes());
+    w.extend_from_slice(&16u16.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&data_len.to_le_bytes());
+    for v in samples {
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    w
+}
+
+/// The sound panel: a looping library effect on the scene, a motion-matched one on the
+/// actor, a WAVE imported and added, the listener's volume and delete.
+#[test]
+fn sounds() {
+    let Some((mut s, mut ed, lib, _, arid)) = setup() else {
+        return;
+    };
+    let effects: Vec<_> = s.catalog.sounds_of(SoundType::Effect).cloned().collect();
+    let fx = effects
+        .iter()
+        .find(|e| !e.name.contains("stopper"))
+        .unwrap()
+        .tag;
+    let fx2 = effects[effects.len() / 2].tag;
+    s.panel = Panel::Sounds;
+    // The filter narrows the list.
+    s.sound.filter = mm_gui::rune::TextEdit::new("zzzz-no-such-sound");
+    assert!(s.sound_list().is_empty());
+    s.sound.filter = mm_gui::rune::TextEdit::default();
+    assert_eq!(s.sound_list().len(), effects.len());
+
+    s.sound.pick = Some(fx);
+    s.sound.looping = true;
+    s.selected = None;
+    s.add_sound();
+    assert_eq!(s.project.editor.undo_label(), Some("Add Sound"));
+    s.selected = Some(arid);
+    s.sound.on_actor = true;
+    s.sound.motion_match = true;
+    s.sound.pick = Some(fx2);
+    s.add_sound();
+    let env = &ActorEnv::new(lib).unwrap();
+    ed.run(&mut SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Add {
+            target: SoundTarget::Scene,
+            sound: fx,
+            looping: true,
+            queue: false,
+            volume: None,
+            sty: None,
+        },
+    ))
+    .unwrap();
+    ed.run(&mut SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Add {
+            target: SoundTarget::Actor {
+                arid,
+                motion_match: true,
+            },
+            sound: fx2,
+            looping: false,
+            queue: false,
+            volume: None,
+            sty: None,
+        },
+    ))
+    .unwrap();
+
+    // Import, then add it to the scene's speech... as an effect it replaces the scene's
+    // effect.
+    s.sound.tab = sound_panel::SoundTab::Class(SoundType::Speech);
+    let tag = s.import_sound("hello there.wav", wave()).unwrap();
+    assert_eq!(s.sound.tab, sound_panel::SoundTab::Movie);
+    assert_eq!(s.sound_list().len(), 1);
+    assert_eq!(s.sound_name(&tag), "hello there");
+    s.sound.on_actor = false;
+    s.add_sound();
+    let mut imp = SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Import {
+            name: "hello there".into(),
+            sty: SoundType::Speech,
+            file: std::sync::Arc::from(wave()),
+        },
+    );
+    ed.run(&mut imp).unwrap();
+    assert_eq!(imp.tag, Some(tag));
+    ed.run(&mut SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Add {
+            target: SoundTarget::Scene,
+            sound: tag,
+            // The Looper is still on.
+            looping: true,
+            queue: false,
+            volume: None,
+            sty: None,
+        },
+    ))
+    .unwrap();
+
+    // The listener: the scene's speech, effect and (the background's) music, the
+    // actor's effect.
+    assert!(s.refresh_sounds_here());
+    let here = s.sound.here.as_ref().unwrap().1.clone();
+    assert_eq!(here.len(), 4, "{here:?}");
+    let speech = here.iter().find(|h| h.sty == SoundType::Speech).unwrap();
+    s.here_volume(speech, -mm_edit::sound::VOLUME_FULL / 8);
+    let actor = here
+        .iter()
+        .find(|h| matches!(h.target, SoundTarget::Actor { .. }))
+        .unwrap();
+    s.here_delete(actor);
+    ed.run(&mut SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Volume {
+            target: SoundTarget::Scene,
+            sty: SoundType::Speech,
+            volume: mm_edit::sound::VOLUME_FULL * 7 / 8,
+        },
+    ))
+    .unwrap();
+    ed.run(&mut SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Remove {
+            target: actor.target,
+            sty: actor.sty,
+        },
+    ))
+    .unwrap();
+    assert!(s.refresh_sounds_here());
+    assert_eq!(s.sound.here.as_ref().unwrap().1.len(), 3);
+    same_file(&s, ed, lib);
+
+    // Play makes the sound timeline (no output in tests).
+    let movie = s.preview.as_ref().unwrap().movie.clone();
+    let tl = audio::timeline(&movie);
+    assert!(!tl.cues.is_empty());
+}
+
+/// The text tool: a box dragged on the stage, typed in place, styled, moved and resized
+/// by its handles, made a credits box, hidden.
+#[test]
+fn text_boxes() {
+    let Some((mut s, mut ed, lib, _, _)) = setup() else {
+        return;
+    };
+    s.extend_scene();
+    ed.run(&mut SceneCommand::Extend { scene: 0, frame: 2 })
+        .unwrap();
+    s.set_frame(1);
+    s.present();
+    s.set_tool(Tool::Text { story: true });
+    down(&mut s, 40.0, 30.0, at(1.0));
+    drag(&mut s, 120.0, 60.0, at(1.1));
+    drag(&mut s, 240.0, 130.0, at(1.2));
+    up(&mut s, at(1.3));
+    assert_eq!(s.selected_text, Some(0));
+    assert_eq!(s.editing, Some(0));
+    assert_eq!(s.tool, Tool::Select);
+    let mut cmds = vec![TextOp::Add {
+        rect: [40, 30, 240, 130],
+        story: true,
+    }];
+
+    // Typing goes into the field; a pause commits it.
+    s.text_edit.insert("Hello world");
+    s.text_tick(2.0);
+    s.text_tick(4.0);
+    assert_eq!(s.project.editor.undo_label(), Some("Typing"));
+    cmds.push(TextOp::Text {
+        tbox: 0,
+        range: Some(0..0),
+        text: "Hello world".into(),
+    });
+    // More typing: a new line, and a word changed in the middle.
+    s.text_edit.insert("\nBye");
+    s.commit_text();
+    cmds.push(TextOp::Text {
+        tbox: 0,
+        range: Some(11..11),
+        text: "\nBye".into(),
+    });
+    s.text_edit.replace_text("Hello there\nBye");
+    s.end_text_edit();
+    assert_eq!(s.editing, None);
+    cmds.push(TextOp::Text {
+        tbox: 0,
+        range: Some(6..11),
+        text: "there".into(),
+    });
+    s.refresh_preview();
+    assert_eq!(s.text_file(0).unwrap().text.text, "Hello there\r\nBye");
+
+    // Styles on the whole box, then on a selection while typing.
+    s.toggle_style(mm_movie::text::style::BOLD);
+    cmds.push(TextOp::Format {
+        tbox: 0,
+        range: None,
+        change: CharChange::Style(mm_movie::text::style::BOLD),
+    });
+    s.format_text(CharChange::Font("Arial".into()));
+    cmds.push(TextOp::Format {
+        tbox: 0,
+        range: None,
+        change: CharChange::Font("Arial".into()),
+    });
+    s.step_size(1);
+    cmds.push(TextOp::Format {
+        tbox: 0,
+        range: None,
+        change: CharChange::Size(16),
+    });
+    s.begin_text_edit(0);
+    s.text_edit.set_selection(0, 5);
+    s.format_text(CharChange::Color(Acr::Index(35)));
+    cmds.push(TextOp::Format {
+        tbox: 0,
+        range: Some(0..5),
+        change: CharChange::Color(Acr::Index(35)),
+    });
+    s.end_text_edit();
+    s.align_text(Justify::Center);
+    cmds.push(TextOp::Align {
+        tbox: 0,
+        range: None,
+        justify: Justify::Center,
+    });
+    s.text_background(Acr::Index(40));
+    cmds.push(TextOp::Background {
+        tbox: 0,
+        color: Acr::Index(40),
+    });
+    s.text_story(false);
+    cmds.push(TextOp::Story {
+        tbox: 0,
+        story: false,
+    });
+
+    // Move by dragging the box, resize by its bottom-right corner.
+    s.present();
+    down(&mut s, 100.0, 80.0, at(5.0));
+    drag(&mut s, 130.0, 100.0, at(5.1));
+    up(&mut s, at(5.2));
+    cmds.push(TextOp::SetRect {
+        tbox: 0,
+        rect: [70, 50, 270, 150],
+    });
+    s.present();
+    down(&mut s, 270.0, 150.0, at(6.0));
+    drag(&mut s, 300.0, 170.0, at(6.1));
+    up(&mut s, at(6.2));
+    cmds.push(TextOp::SetRect {
+        tbox: 0,
+        rect: [70, 50, 300, 170],
+    });
+
+    // Hidden from frame 2.
+    s.set_frame(2);
+    s.selected_text = Some(0);
+    s.show_text(false);
+    let mut frames = vec![1; cmds.len()];
+    frames.push(2);
+    cmds.push(TextOp::Hide { tbox: 0 });
+    for (op, frame) in cmds.into_iter().zip(frames) {
+        ed.run(&mut TextCommand::new(0, frame, op)).unwrap();
+    }
+    same_file(&s, ed, lib);
+}
+
+/// Recording mouse input in world coordinates: a resting press makes no samples until a
+/// frame passes.
+#[test]
+fn resting_samples() {
+    let Some((mut s, _, _, _, _)) = setup() else {
+        return;
+    };
+    s.set_tool(Tool::Record);
+    down(&mut s, 272.0, 250.0, at(0.0));
+    s.gesture_tick(0.05);
+    s.gesture_tick(0.2);
+    s.gesture_tick(0.25);
+    let tools::Gesture::Record { samples, .. } = &s.gesture else {
+        panic!("recording");
+    };
+    assert_eq!(
+        samples.iter().map(|m| m.time).collect::<Vec<_>>(),
+        vec![0, 200]
+    );
+}

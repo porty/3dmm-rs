@@ -1,0 +1,21 @@
+{"events": [
+  {"t": 0.3, "type": "tap", "key": "scene-add"},
+  {"t": 1.2, "type": "tap", "key": "bg-0"},
+  {"t": 2.1, "type": "tap", "key": "cam-0"},
+  {"t": 2.6, "type": "tap", "key": "tool-text"},
+  {"t": 2.9, "type": "drag", "x": 330, "y": 200, "dx": 420, "dy": 150, "dur": 0.5},
+  {"t": 3.8, "type": "type", "text": "Once upon a time"},
+  {"t": 4.6, "type": "key", "name": "Enter", "mods": "shift"},
+  {"t": 4.8, "type": "type", "text": "in a city far away..."},
+  {"t": 5.9, "type": "mark", "name": "typing"},
+  {"t": 6.0, "type": "tap", "key": "text-done"},
+  {"t": 6.3, "type": "tap", "x": 500, "y": 250},
+  {"t": 6.6, "type": "tap", "key": "bold"},
+  {"t": 6.9, "type": "tap", "key": "align-center"},
+  {"t": 7.2, "type": "tap", "key": "color-1"},
+  {"t": 7.5, "type": "tap", "key": "size-up"},
+  {"t": 7.8, "type": "tap", "key": "size-up"},
+  {"t": 8.2, "type": "tap", "key": "save-as"},
+  {"t": 8.4, "type": "file-dialog", "path": "target/mmeditor-text.3mm"},
+  {"t": 9.3, "type": "mark", "name": "end"}
+]}
