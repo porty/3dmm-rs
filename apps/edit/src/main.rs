@@ -5,6 +5,8 @@
 //!   transition, pause, extend, chop, chop-back, rename).
 //! * `actor`: one actor operation on a file (add, roll, enter, action, costume, rotate,
 //!   size, stretch, normalize, freeze, unfreeze, exit, cut, del, rename).
+//! * `text`: one text box operation on a file (add, set, move, format, align,
+//!   background, kind, show, hide, del).
 //! * `sound`: one sound operation on a file (add, import, del, volume, list).
 //! * `title`: set the title.
 //! * `run`: a script of commands, with undo and redo.
@@ -18,7 +20,7 @@ use clap::{Parser, Subcommand};
 use mm_content::Library;
 use mm_edit::{MovieDoc, SaveOptions, SceneCommand};
 use mm_edit_cli::{
-    ActorArg, Fail, Op, Result, Session, SoundArg, info_json, info_text, play_check,
+    ActorArg, Fail, Op, Result, Session, SoundArg, TextArg, info_json, info_text, play_check,
 };
 
 #[derive(Parser)]
@@ -75,6 +77,16 @@ enum Cmd {
         out: Option<PathBuf>,
         #[command(subcommand)]
         op: ActorArg,
+    },
+    /// Add, edit, format, move, hide or delete text boxes
+    Text {
+        /// The movie (.3mm), changed in place unless --out is given
+        movie: PathBuf,
+        /// Write the result here instead
+        #[arg(short, long, global = true)]
+        out: Option<PathBuf>,
+        #[command(subcommand)]
+        op: TextArg,
     },
     /// Add, change or delete scene and actor sounds; import WAVE files (library sounds
     /// and actor sounds need the content)
@@ -188,6 +200,13 @@ fn run(cli: Cli) -> Result<()> {
             s.open(&movie)?;
             let arid = s.actor_op(&op)?;
             println!("actor {arid}");
+            s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
+        }
+        Cmd::Text { movie, out, op } => {
+            s.open(&movie)?;
+            if let Some(t) = s.text_op(&op)? {
+                println!("text box {t}");
+            }
             s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
         }
         Cmd::Sound { movie, out, op } => {

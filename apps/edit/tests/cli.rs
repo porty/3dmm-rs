@@ -688,3 +688,110 @@ fn scripted_sounds_save_reopen_and_play() {
     assert!(err.contains("MIDI"), "{err}");
     assert!(std::fs::read(&one).unwrap() == before);
 }
+
+const TEXT_SCRIPT: &str = r#"
+new "Text"
+scene add --bkgd "MY-Street Background" --cam 1
+scene extend 0 30
+text add 0 "Once upon a time\nin a street" --frame 1
+text format 0 0 --bold --italic --range 0..4
+text format 0 0 --size 24 --color 35 --range 5..9
+text format 0 0 --font Arial --range 18..20
+text align 0 0 center --range 18..18
+text move 0 0 20,20,300,150
+text background 0 0 15
+text add 0 "The End" --credits --frame 10
+text set 0 1 "The End\n\nThanks for watching" --frame 10
+text hide 0 0 20
+text add 0 "gone" --frame 5
+text del 0 2
+save OUT
+"#;
+
+#[test]
+fn scripted_text_boxes_save_reopen_and_play() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("text.3mm");
+    let script = dir.path().join("text.txt");
+    std::fs::write(
+        &script,
+        TEXT_SCRIPT.replace("OUT", &out.display().to_string()),
+    )
+    .unwrap();
+    ok(bin().args(["--content", &c, "run"]).arg(&script));
+    let m = parse(&out);
+    let s = &m.scenes[0];
+    assert_eq!(s.text_boxes.len(), 2);
+    let a = &s.text_boxes[0];
+    assert_eq!(a.text.text, "Once upon a time\r\nin a street");
+    assert_eq!(
+        (a.first_frame, a.end_frame, a.rect, a.story),
+        (1, 20, [20, 20, 300, 150], true)
+    );
+    assert_eq!(a.text.background, mm_movie::text::Acr::Index(15));
+    let b = &s.text_boxes[1];
+    assert_eq!((b.first_frame, b.story), (10, false));
+    assert_eq!(b.text.text, "The End\r\n\r\nThanks for watching");
+    let check = ok(bin().args(["--content", &c, "check"]).arg(&out));
+    assert!(check.contains(" 0 warnings"), "{check}");
+    let info = ok(bin().args(["--content", &c, "info"]).arg(&out));
+    assert!(info.contains("text box 1 credits from frame 10"), "{info}");
+
+    // The same edits as one-shot commands give the same movie.
+    let one = dir.path().join("one.3mm");
+    ok(bin()
+        .args(["--content", &c, "new", "--title", "Text"])
+        .arg(&one));
+    for st in [
+        &["add", "--bkgd", "MY-Street Background", "--cam", "1"][..],
+        &["extend", "0", "30"],
+    ] {
+        ok(bin().args(["--content", &c, "scene"]).arg(&one).args(st));
+    }
+    let texts: &[&[&str]] = &[
+        &["add", "0", "Once upon a time\\nin a street", "--frame", "1"],
+        &["format", "0", "0", "--bold", "--italic", "--range", "0..4"],
+        &[
+            "format", "0", "0", "--size", "24", "--color", "35", "--range", "5..9",
+        ],
+        &["format", "0", "0", "--font", "Arial", "--range", "18..20"],
+        &["align", "0", "0", "center", "--range", "18..18"],
+        &["move", "0", "0", "20,20,300,150"],
+        &["background", "0", "0", "15"],
+        &["add", "0", "The End", "--credits", "--frame", "10"],
+        &[
+            "set",
+            "0",
+            "1",
+            "The End\\n\\nThanks for watching",
+            "--frame",
+            "10",
+        ],
+        &["hide", "0", "0", "20"],
+    ];
+    for st in texts {
+        ok(bin().args(["--content", &c, "text"]).arg(&one).args(*st));
+    }
+    let d = mm_edit::semantic_diff(
+        &ChunkyFile::open(&out).unwrap(),
+        &ChunkyFile::open(&one).unwrap(),
+    )
+    .unwrap();
+    assert!(d.is_empty(), "{d:?}");
+
+    // Bad edits leave the file alone.
+    let before = std::fs::read(&one).unwrap();
+    let bad: &[&[&str]] = &[
+        &["move", "0", "0", "0,0,10,10"],
+        &["set", "0", "0", "snowman \u{2603}"],
+        &["format", "0", "0", "--size", "999"],
+        &["format", "0", "0"],
+        &["set", "0", "5", "x"],
+        &["align", "0", "0", "left", "--range", "0..999"],
+    ];
+    for st in bad {
+        fails(bin().args(["--content", &c, "text"]).arg(&one).args(*st));
+    }
+    assert!(std::fs::read(&one).unwrap() == before);
+}

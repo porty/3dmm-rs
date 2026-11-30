@@ -14,15 +14,16 @@ use mm_content::EntryKind;
 use mm_content::Library;
 use mm_edit::sound::VOLUME_FULL;
 use mm_edit::{
-    ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Costume, Editor, MouseSample, MovieDoc,
-    PathCommand, PathInput, PathOp, PathPoint, Place, SaveOptions, SceneCommand, SoundCommand,
-    SoundOp, SoundTarget, check_camera,
+    ActorCommand, ActorEnv, ActorOp, BackgroundInfo, CharChange, Costume, Editor, MouseSample,
+    MovieDoc, PathCommand, PathInput, PathOp, PathPoint, Place, SaveOptions, SceneCommand,
+    SoundCommand, SoundOp, SoundTarget, TextCommand, TextOp, check_camera,
 };
 use mm_movie::Movie;
 use mm_movie::file::SoundType;
 use mm_movie::file::Xyz;
 use mm_movie::file::{SceneEventKind, Transition, Wait};
 use mm_movie::play::actor::MoveScope;
+use mm_movie::text::Acr;
 
 /// An error for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,6 +506,165 @@ pub enum SoundArg {
     },
 }
 
+/// Which characters (`A..B`, in characters of the stored text, where a paragraph mark
+/// is CR LF; default: all of them).
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct TextRange {
+    #[arg(long, value_name = "A..B")]
+    pub range: Option<String>,
+    /// Frame (default: the box's first frame)
+    #[arg(long, allow_negative_numbers = true)]
+    pub frame: Option<i32>,
+}
+
+/// A text box operation. Boxes are numbered from 0 in each scene (`mmedit info` shows
+/// them); rectangles are `LEFT,TOP,RIGHT,BOTTOM` in stage pixels (544x306).
+#[derive(Subcommand, Debug, Clone)]
+pub enum TextArg {
+    /// Add a text box (`MVIE::FInsTbox`) at a frame, shown to the end of the scene;
+    /// prints its number
+    Add {
+        scene: usize,
+        /// The text (`\n` starts a paragraph)
+        text: Option<String>,
+        /// Where (default: where the Studio puts a new box, 177,78,317,178)
+        #[arg(long, value_name = "L,T,R,B")]
+        rect: Option<String>,
+        /// A credits box, which scrolls (default: a story box)
+        #[arg(long)]
+        credits: bool,
+        /// Frame (default: the scene's first frame)
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+    },
+    /// Replace characters (all by default) with new text, as typing does
+    Set {
+        scene: usize,
+        tbox: usize,
+        text: String,
+        #[command(flatten)]
+        at: TextRange,
+    },
+    /// Move or resize
+    Move {
+        scene: usize,
+        tbox: usize,
+        #[arg(value_name = "L,T,R,B")]
+        rect: String,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+    },
+    /// Character formatting: font, size, style (the style flags replace the old style),
+    /// colour (a studio palette index, or `default`)
+    Format {
+        scene: usize,
+        tbox: usize,
+        #[arg(long)]
+        font: Option<String>,
+        #[arg(long)]
+        size: Option<i32>,
+        #[arg(long)]
+        bold: bool,
+        #[arg(long)]
+        italic: bool,
+        #[arg(long)]
+        underline: bool,
+        /// Set the style (to plain unless --bold, --italic or --underline)
+        #[arg(long)]
+        plain: bool,
+        #[arg(long)]
+        color: Option<String>,
+        #[command(flatten)]
+        at: TextRange,
+    },
+    /// Paragraph alignment of the paragraphs the range touches
+    Align {
+        scene: usize,
+        tbox: usize,
+        justify: JustifyArg,
+        #[command(flatten)]
+        at: TextRange,
+    },
+    /// The box's background colour (a studio palette index, or `none`)
+    Background {
+        scene: usize,
+        tbox: usize,
+        color: String,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+    },
+    /// Make it a story box (still) or a credits box (scrolls)
+    Kind {
+        scene: usize,
+        tbox: usize,
+        kind: TboxKindArg,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+    },
+    /// Show the box again at a frame (`TBOX::FShow`)
+    Show {
+        scene: usize,
+        tbox: usize,
+        #[arg(allow_negative_numbers = true)]
+        frame: i32,
+    },
+    /// Stop showing the box at a frame (at its first frame, it is deleted)
+    Hide {
+        scene: usize,
+        tbox: usize,
+        #[arg(allow_negative_numbers = true)]
+        frame: i32,
+    },
+    /// Delete the box
+    Del { scene: usize, tbox: usize },
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+pub enum JustifyArg {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy)]
+pub enum TboxKindArg {
+    Story,
+    Credits,
+}
+
+fn rect_arg(s: &str) -> Result<[i32; 4]> {
+    let v: Vec<i32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<i32>())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| Fail(format!("{s}: expected LEFT,TOP,RIGHT,BOTTOM")))?;
+    v.try_into()
+        .map_err(|_| Fail(format!("{s}: expected LEFT,TOP,RIGHT,BOTTOM")))
+}
+
+fn range_arg(r: &Option<String>) -> Result<Option<std::ops::Range<usize>>> {
+    let Some(r) = r else { return Ok(None) };
+    let (a, b) = r
+        .split_once("..")
+        .ok_or_else(|| Fail(format!("{r}: expected A..B")))?;
+    let p = |x: &str| {
+        x.trim()
+            .parse::<usize>()
+            .map_err(|_| Fail(format!("{r}: expected A..B")))
+    };
+    Ok(Some(p(a)?..p(b)?))
+}
+
+fn color_arg(s: &str, default: Acr) -> Result<Acr> {
+    match s {
+        "default" | "none" | "black" => Ok(default),
+        _ => s
+            .parse::<u8>()
+            .map(Acr::Index)
+            .map_err(|_| Fail(format!("{s}: expected a palette index 0..255 or default"))),
+    }
+}
+
 /// A volume in percent as `vlm` (0x10000 = 100%).
 fn vlm(pct: f64) -> Result<i32> {
     if !(0.0..=100.0).contains(&pct) {
@@ -590,6 +750,11 @@ pub enum ScriptCmd {
     Actor {
         #[command(subcommand)]
         op: ActorArg,
+    },
+    /// A text box operation
+    Text {
+        #[command(subcommand)]
+        op: TextArg,
     },
     /// A sound operation
     Sound {
@@ -1331,6 +1496,187 @@ impl Session {
         Ok(())
     }
 
+    /// A text box's first frame (the scene's if there is no such box).
+    fn tbox_frame(&mut self, scene: usize, tbox: usize, frame: Option<i32>) -> Result<i32> {
+        if let Some(f) = frame {
+            return Ok(f);
+        }
+        let mut doc = self.editor()?.doc().clone();
+        let s = doc.open_scene(scene)?;
+        Ok(s.tboxes
+            .get(tbox)
+            .map_or(s.first_frame, |t| t.text_box.first_frame.max(s.first_frame)))
+    }
+
+    /// Run a text box operation; returns the box it left (the new one for `add`).
+    pub fn text_op(&mut self, op: &TextArg) -> Result<Option<usize>> {
+        use mm_movie::text::{Justify, style};
+        let mut steps: Vec<TextOp> = Vec::new();
+        let (scene, frame) = match op.clone() {
+            TextArg::Add {
+                scene,
+                text,
+                rect,
+                credits,
+                frame,
+            } => {
+                let frame = match frame {
+                    Some(f) => f,
+                    None => self.first_frame(scene)?,
+                };
+                let rect = rect.as_deref().map(rect_arg).transpose()?;
+                let n = {
+                    let mut doc = self.editor()?.doc().clone();
+                    doc.open_scene(scene)?.tboxes.len()
+                };
+                steps.push(TextOp::Add {
+                    rect: rect.unwrap_or(mm_edit::text::DEFAULT_RECT),
+                    story: !credits,
+                });
+                if let Some(t) = text {
+                    steps.push(TextOp::Text {
+                        tbox: n,
+                        range: None,
+                        text: t.replace("\\n", "\n"),
+                    });
+                }
+                (scene, frame)
+            }
+            TextArg::Set {
+                scene,
+                tbox,
+                text,
+                at,
+            } => {
+                steps.push(TextOp::Text {
+                    tbox,
+                    range: range_arg(&at.range)?,
+                    text: text.replace("\\n", "\n"),
+                });
+                (scene, self.tbox_frame(scene, tbox, at.frame)?)
+            }
+            TextArg::Move {
+                scene,
+                tbox,
+                rect,
+                frame,
+            } => {
+                steps.push(TextOp::SetRect {
+                    tbox,
+                    rect: rect_arg(&rect)?,
+                });
+                (scene, self.tbox_frame(scene, tbox, frame)?)
+            }
+            TextArg::Format {
+                scene,
+                tbox,
+                font,
+                size,
+                bold,
+                italic,
+                underline,
+                plain,
+                color,
+                at,
+            } => {
+                let range = range_arg(&at.range)?;
+                let mut change = |c| {
+                    steps.push(TextOp::Format {
+                        tbox,
+                        range: range.clone(),
+                        change: c,
+                    })
+                };
+                if let Some(f) = font {
+                    change(CharChange::Font(f));
+                }
+                if let Some(z) = size {
+                    change(CharChange::Size(z));
+                }
+                if bold || italic || underline || plain {
+                    let mut st = 0;
+                    if bold {
+                        st |= style::BOLD;
+                    }
+                    if italic {
+                        st |= style::ITALIC;
+                    }
+                    if underline {
+                        st |= style::UNDERLINE;
+                    }
+                    change(CharChange::Style(st));
+                }
+                if let Some(c) = color {
+                    change(CharChange::Color(color_arg(&c, Acr::BLACK)?));
+                }
+                if steps.is_empty() {
+                    return fail("format needs --font, --size, a style or --color");
+                }
+                (scene, self.tbox_frame(scene, tbox, at.frame)?)
+            }
+            TextArg::Align {
+                scene,
+                tbox,
+                justify,
+                at,
+            } => {
+                steps.push(TextOp::Align {
+                    tbox,
+                    range: range_arg(&at.range)?,
+                    justify: match justify {
+                        JustifyArg::Left => Justify::Left,
+                        JustifyArg::Center => Justify::Center,
+                        JustifyArg::Right => Justify::Right,
+                    },
+                });
+                (scene, self.tbox_frame(scene, tbox, at.frame)?)
+            }
+            TextArg::Background {
+                scene,
+                tbox,
+                color,
+                frame,
+            } => {
+                steps.push(TextOp::Background {
+                    tbox,
+                    color: color_arg(&color, Acr::Clear)?,
+                });
+                (scene, self.tbox_frame(scene, tbox, frame)?)
+            }
+            TextArg::Kind {
+                scene,
+                tbox,
+                kind,
+                frame,
+            } => {
+                steps.push(TextOp::Story {
+                    tbox,
+                    story: matches!(kind, TboxKindArg::Story),
+                });
+                (scene, self.tbox_frame(scene, tbox, frame)?)
+            }
+            TextArg::Show { scene, tbox, frame } => {
+                steps.push(TextOp::Show { tbox });
+                (scene, frame)
+            }
+            TextArg::Hide { scene, tbox, frame } => {
+                steps.push(TextOp::Hide { tbox });
+                (scene, frame)
+            }
+            TextArg::Del { scene, tbox } => {
+                steps.push(TextOp::Delete { tbox });
+                (scene, self.tbox_frame(scene, tbox, None)?)
+            }
+        };
+        let mut last = None;
+        for op in steps {
+            let mut cmd = TextCommand::new(scene, frame, op);
+            self.editor()?.run(&mut cmd)?;
+            last = cmd.tbox;
+        }
+        Ok(last)
+    }
+
     /// The template of actor `arid` (its roll-call entry).
     fn actor_template(&mut self, _scene: usize, arid: i32) -> Result<mm_core::Tag> {
         Ok(self
@@ -1388,6 +1734,11 @@ impl Session {
                 let _ = writeln!(self.out, "actor {arid}");
             }
             ScriptCmd::Sound { op } => self.sound_op(op)?,
+            ScriptCmd::Text { op } => {
+                if let Some(t) = self.text_op(op)? {
+                    let _ = writeln!(self.out, "text box {t}");
+                }
+            }
             ScriptCmd::Title { title } => {
                 self.editor()?
                     .run(&mut SceneCommand::Title(title.clone()))?;
@@ -1586,6 +1937,26 @@ pub fn info_text(doc: &MovieDoc, lib: Option<&Library>) -> Result<String> {
                 a["first_frame"], a["last_frame"], a["events"], a["route"]
             );
         }
+        for (k, b) in sc["boxes"].as_array().into_iter().flatten().enumerate() {
+            let text: String = b["text"]
+                .as_str()
+                .unwrap_or_default()
+                .replace('\n', " / ")
+                .chars()
+                .take(40)
+                .collect();
+            let _ = writeln!(
+                s,
+                "      text box {k} {} from frame {}{} rect {} \"{text}\"",
+                b["kind"].as_str().unwrap_or_default(),
+                b["first_frame"],
+                match b["end_frame"].as_i64() {
+                    Some(e) => format!(" to {}", e - 1),
+                    None => String::new(),
+                },
+                b["rect"],
+            );
+        }
     }
     let _ = writeln!(s, "roll call: {}", v["roll_call"]);
     let _ = writeln!(s, "sources: {}", v["sources"]);
@@ -1644,8 +2015,23 @@ pub fn info_json(doc: &MovieDoc, lib: Option<&Library>) -> Result<serde_json::Va
                 })
             })
             .collect();
+        let boxes: Vec<_> = s
+            .tboxes
+            .iter()
+            .map(|t| {
+                let t = &t.text_box;
+                json!({
+                    "first_frame": t.first_frame,
+                    "end_frame": (t.end_frame != mm_movie::file::NFRM_INVALID).then_some(t.end_frame),
+                    "rect": t.rect,
+                    "kind": if t.story { "story" } else { "credits" },
+                    "text": t.text.plain(),
+                })
+            })
+            .collect();
         scenes.push(json!({
             "index": i,
+            "boxes": boxes,
             "name": s.name,
             "first_frame": s.first_frame,
             "last_frame": s.last_frame,
