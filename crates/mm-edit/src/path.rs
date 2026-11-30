@@ -160,6 +160,8 @@ enum Driver<'a> {
     Mouse {
         samples: std::slice::Iter<'a, MouseSample>,
         anchor: Xyz,
+        /// The time of the press: sample times are measured from it.
+        press: u32,
     },
     Points {
         points: &'a [PathPoint],
@@ -177,8 +179,12 @@ impl Driver<'_> {
     fn next(&mut self, ap: &ActorPlay) -> Option<Drag> {
         match self {
             Driver::Drags(it) => it.next().copied(),
-            Driver::Mouse { samples, anchor } => samples.next().map(|m| Drag {
-                time: m.time,
+            Driver::Mouse {
+                samples,
+                anchor,
+                press,
+            } => samples.next().map(|m| Drag {
+                time: m.time.saturating_sub(*press),
                 delta: sub(m.point, *anchor),
                 freeze: m.freeze,
             }),
@@ -275,10 +281,11 @@ pub fn record(
     let mut driver = match input {
         PathInput::Drags(d) => Driver::Drags(d.iter()),
         PathInput::Mouse(m) => {
-            let anchor = m.first().map(|s| s.point).unwrap_or_default();
+            let first = m.first();
             Driver::Mouse {
                 samples: m.get(1..).unwrap_or(&[]).iter(),
-                anchor,
+                anchor: first.map(|s| s.point).unwrap_or_default(),
+                press: first.map(|s| s.time).unwrap_or_default(),
             }
         }
         PathInput::Points(p) => Driver::Points {
@@ -290,11 +297,16 @@ pub fn record(
             freeze,
         },
     };
-    let mut idle = 0u32;
+    // The clicked points always get somewhere; this guards the driver that makes up
+    // the motions (the other inputs end with their samples, however dense): how long,
+    // in its own clock, it went without the actor reaching a new frame.
+    let mut idle_since = 0u32;
+    let mut recorded = false;
     while let Some(drag) = driver.next(ap) {
         if !ap.is_recording() && ap.is_record_valid(drag.delta, drag.time) {
             ap.begin_record(sink)?;
             ap.delete_rest_of_subroute(sink);
+            recorded = true;
         }
         let mut step = RecordStep::default();
         if ap.is_recording() && drag.time.wrapping_sub(ts_last) >= FRAME_MS {
@@ -305,11 +317,25 @@ pub fn record(
         if ap.frame() - start > MAX_RECORD_FRAMES {
             return Err(Error::invalid("the recording is too long"));
         }
-        // The clicked points always get somewhere; this guards the driver.
-        idle = if step.frame { 0 } else { idle + 1 };
-        if idle > 2 * RECORD_HOLD_MS / FRAME_MS + 16 {
-            return Err(Error::invalid("the recording does not advance"));
+        if let Driver::Points { .. } = driver {
+            if step.frame {
+                idle_since = drag.time;
+            } else if drag.time.wrapping_sub(idle_since) > 2 * RECORD_HOLD_MS + 16 * FRAME_MS {
+                return Err(Error::invalid("the recording does not advance"));
+            }
         }
+    }
+    if let (PathInput::Points(p), false) = (input, recorded) {
+        // Every point is within a step of the actor: the press alone would only redo
+        // the action (FSetAction), which nobody asked for.
+        return Err(Error::invalid(if p.is_empty() {
+            "no points to record".to_string()
+        } else {
+            format!(
+                "nothing to record: the points are within one step ({}) of the actor",
+                ap.record_step().unwrap_or(0) as f64 / 65536.0
+            )
+        }));
     }
     ap.end_record(sink);
     Ok(ap.frame())
