@@ -773,10 +773,29 @@ impl ChunkyDoc {
 /// (created exclusively, so an existing file or symlink there is never written through,
 /// and concurrent writers never share one), synced, then renamed over `path`. A failure
 /// leaves `path` as it was and removes the temporary file.
+///
+/// If `path` is a symbolic link, the file it leads to is replaced (the link stays); a
+/// link to nowhere is refused. The replaced file's permissions are kept (on Unix), and
+/// the directory is synced after the rename so the new name survives a crash.
 pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    let resolved;
+    let path = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            resolved = std::fs::canonicalize(path).map_err(|e| {
+                Error::invalid(format!(
+                    "{} is a link to a file that can't be reached ({e})",
+                    path.display()
+                ))
+            })?;
+            resolved.as_path()
+        }
+        _ => path,
+    };
+    // The permissions of the file replaced.
+    let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => std::path::PathBuf::from("."),
@@ -812,6 +831,11 @@ pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     };
     let res = f
         .write_all(bytes)
+        .and_then(|()| match &perms {
+            #[cfg(unix)]
+            Some(p) => f.set_permissions(p.clone()),
+            _ => Ok(()),
+        })
         .and_then(|()| f.sync_all())
         .and_then(|()| {
             // Closed before the rename (Windows refuses to rename open files). On
@@ -823,6 +847,12 @@ pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     if let Err(e) = res {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
+    }
+    // The rename is durable once the directory is (best effort: not every file system
+    // can sync a directory).
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(&dir) {
+        let _ = d.sync_all();
     }
     Ok(())
 }

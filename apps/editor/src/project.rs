@@ -163,6 +163,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// Saving through a link replaces the file it leads to (the link stays), a link to
+    /// nowhere is refused, and the file's permissions are kept.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_through_links_keeps_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = std::env::temp_dir().join(format!("mmeditor-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let real = d.join("real.3mm");
+        std::fs::write(&real, b"old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = d.join("link.3mm");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), b"new");
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        let dangling = d.join("dangling.3mm");
+        std::os::unix::fs::symlink(d.join("nowhere/x.3mm"), &dangling).unwrap();
+        let e = write_atomic(&dangling, b"x").unwrap_err();
+        assert!(e.contains("link"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn new_movies_save_and_reopen() {
         let p = Project::new_movie().unwrap();
