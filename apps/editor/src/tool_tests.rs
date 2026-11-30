@@ -731,12 +731,35 @@ fn typing_sessions() {
     };
     s.text_edit.insert("Hello");
     // A style button took the keyboard: Backspace and letters don't delete the box or
-    // switch tools; letters go into the field, which gets the keyboard back.
+    // switch tools; they edit the field (the first one too), which gets the keyboard
+    // back. AltGr characters (Ctrl+Alt) are typed, not taken for shortcuts.
     s.toggle_style(mm_movie::text::style::BOLD);
     assert_eq!(s.editing, Some(0));
     assert!(s.focus_text, "the field gets the keyboard back");
+    s.focus_text = false;
     assert!(key(&mut s, Key::Backspace, false));
+    assert!(s.focus_text, "the field gets the keyboard back");
+    assert_eq!(s.text_edit.text, "Hell", "the first Backspace deletes too");
+    s.text_edit.set_caret(0);
     assert!(key(&mut s, Key::Delete, false));
+    assert_eq!(s.text_edit.text, "ell");
+    s.text_edit.set_caret(3);
+    assert!(key(&mut s, Key::Enter, false));
+    assert_eq!(s.text_edit.text, "ell\n");
+    assert!(key(&mut s, Key::Backspace, false));
+    let altgr = KeyEvent {
+        key: Key::Text("@".into()),
+        mods: mm_gui::rune::Mods {
+            cmd: true,
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        },
+    };
+    assert!(s.key(&altgr));
+    assert_eq!(s.text_edit.text, "ell@");
+    s.text_edit.replace_text("Hello");
+    s.text_edit.set_caret(5);
     assert!(key(&mut s, Key::Text("r".into()), false));
     assert_eq!(s.tool, Tool::Select);
     s.refresh_preview();
@@ -818,6 +841,67 @@ fn typing_sessions() {
     assert_eq!(s.text_file(0).unwrap().text.text, "Second");
 }
 
+/// The stage shows a text box from its first frame up to the frame it is hidden at, as
+/// at edit time (not one frame late, as the player's frame picture has it), and Play
+/// shows a box that starts on the scene's last frame.
+#[test]
+fn text_boxes_on_their_frames() {
+    let Some((mut s, ..)) = setup() else {
+        return;
+    };
+    s.extend_scene();
+    s.extend_scene();
+    assert_eq!(s.frames(), Some((1, 3)));
+    let boxes = |s: &mut Studio, f: i32| {
+        s.set_frame(f);
+        s.present();
+        let st = &s.shown.as_ref().unwrap().state;
+        assert_eq!(st.frame, f);
+        st.text_boxes.iter().map(|b| b.index).collect::<Vec<_>>()
+    };
+    boxes(&mut s, 2);
+    let t = s.add_text_box([40, 30, 240, 130], true).unwrap();
+    s.text_edit.insert("Hi");
+    s.end_text_edit();
+    assert_eq!(boxes(&mut s, 1), Vec::<usize>::new());
+    assert_eq!(boxes(&mut s, 2), vec![t], "shown at its first frame");
+    assert_eq!(boxes(&mut s, 3), vec![t]);
+    // Hidden from frame 3: gone there at once, still shown before.
+    boxes(&mut s, 3);
+    s.selected_text = Some(t);
+    s.show_text(false);
+    assert_eq!(boxes(&mut s, 3), Vec::<usize>::new(), "gone where hidden");
+    assert_eq!(boxes(&mut s, 2), vec![t]);
+
+    // A box that starts on the last frame shows while playing.
+    boxes(&mut s, 3);
+    let t2 = s.add_text_box([300, 30, 500, 130], true).unwrap();
+    s.text_edit.insert("End");
+    s.end_text_edit();
+    boxes(&mut s, 1);
+    s.toggle_play();
+    assert!(s.playing);
+    let mut seen = Vec::new();
+    let mut now = 0.0;
+    while s.playing && now < 60.0 {
+        now += 0.05;
+        if s.play_tick(now)
+            && let Some(sh) = &s.shown
+        {
+            let b: Vec<usize> = sh.state.text_boxes.iter().map(|b| b.index).collect();
+            seen.push((sh.frame, b));
+        }
+    }
+    assert!(
+        seen.iter().any(|(f, b)| *f == 3 && b.contains(&t2)),
+        "{seen:?}"
+    );
+    assert!(
+        seen.iter().any(|(f, b)| *f == 2 && b.contains(&t)),
+        "{seen:?}"
+    );
+}
+
 /// Dragging towards (and past) the horizon: the floor point under the mouse runs off to
 /// a huge distance, so the motion there is mapped as retail maps it; the recording and
 /// the move are kept, inside the world. A click records nothing.
@@ -840,7 +924,7 @@ fn drags_near_the_horizon() {
     let mut t = 2.0;
     let ys: Vec<f32> = (0..40)
         .map(|k| 250.0 - k as f32 * 8.0)
-        .chain((0..10).map(|k| -70.0 + k as f32 * 10.0))
+        .chain((0..33).map(|k| -70.0 + k as f32 * 10.0))
         .collect();
     for (k, y) in ys.iter().enumerate() {
         t += 1.0 / 30.0;
@@ -852,6 +936,23 @@ fn drags_near_the_horizon() {
     let tools::Gesture::Record { samples, .. } = &s.gesture else {
         panic!("recording");
     };
+    // Coming back down to the press (the last ten moves) stays relative: steps like the ones before,
+    // no jump to the floor under the mouse.
+    let steps: Vec<f32> = samples
+        .windows(2)
+        .map(|w| {
+            let d = |a: i32, b: i32| (a - b) as f32 / 65536.0;
+            let (a, b) = (w[0].point, w[1].point);
+            (d(a.x, b.x).powi(2) + d(a.z, b.z).powi(2)).sqrt()
+        })
+        .collect();
+    let back = &steps[steps.len() - 10..];
+    let before = &steps[steps.len() - 20..steps.len() - 10];
+    let most = before.iter().cloned().fold(0.0f32, f32::max);
+    assert!(
+        back.iter().all(|&d| d <= most * 3.0 + 1.0),
+        "a jump coming back: {back:?} (before: {before:?})"
+    );
     let lim = (mm_edit::path::WORLD_MAX >> 1) as i64;
     assert!(samples.iter().all(|m| {
         [m.point.x, m.point.y, m.point.z]

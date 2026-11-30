@@ -1471,14 +1471,21 @@ impl App for Studio {
 
     fn key(&mut self, e: &KeyEvent) -> bool {
         // Typing in a box whose field lost the keyboard (a style button took it): the
-        // keys that would edit the movie instead give the field the keyboard back.
+        // keys that would edit the movie instead edit the text and give the field the
+        // keyboard back.
         if self.editing.is_some() {
             match &e.key {
-                Key::Delete | Key::Backspace | Key::Enter => {
+                Key::Delete | Key::Backspace => {
+                    self.text_edit.key(e, None);
                     self.focus_text = true;
                     return true;
                 }
-                Key::Text(t) if !e.mods.cmd && !e.mods.alt => {
+                Key::Enter => {
+                    self.text_edit.insert("\n");
+                    self.focus_text = true;
+                    return true;
+                }
+                Key::Text(t) if is_typed_text(e) => {
                     self.text_edit.insert(t);
                     self.focus_text = true;
                     return true;
@@ -2706,6 +2713,13 @@ impl Studio {
                 )),
         )
     }
+}
+
+/// Whether a key's text is typed text rather than a shortcut: no Ctrl/Cmd, or Ctrl+Alt
+/// together (AltGr, which Windows reports as Ctrl+Alt, types characters such as @ or €
+/// on many layouts).
+fn is_typed_text(e: &KeyEvent) -> bool {
+    !e.mods.cmd || e.mods.alt
 }
 
 fn transition_name(t: Transition) -> &'static str {

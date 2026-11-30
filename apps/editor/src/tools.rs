@@ -64,6 +64,9 @@ pub enum Gesture {
         /// mouse may be before motion is mapped relatively (near the horizon).
         last: (f32, f32),
         limit: f32,
+        /// Motion went relative (near the horizon): it stays so for the rest of the
+        /// drag, so coming back down does not snap to the floor under the mouse.
+        relative: bool,
         delta: Xyz,
         scope: MoveScope,
         tweak: bool,
@@ -85,6 +88,8 @@ pub enum Gesture {
         press: (f32, f32),
         last: (f32, f32),
         limit: f32,
+        /// As for `Move`.
+        relative: bool,
         /// Whether the mouse went anywhere (a click or a jitter records nothing).
         moved: bool,
     },
@@ -377,6 +382,7 @@ impl Studio {
                             up: stage::units_per_pixel_up(&cam, root).unwrap_or(0.0),
                             last: (x, y),
                             limit: stage::far_limit(&cam, at),
+                            relative: false,
                             delta: Xyz::default(),
                             scope: if inp.mods.shift {
                                 MoveScope::Subroute
@@ -406,6 +412,7 @@ impl Studio {
                             press: (x, y),
                             last: (x, y),
                             limit: stage::far_limit(&cam, at),
+                            relative: false,
                             moved: false,
                         };
                         self.scratch_due = true;
@@ -431,6 +438,7 @@ impl Studio {
                 up,
                 last,
                 limit,
+                relative,
                 delta,
                 vertical,
                 ..
@@ -438,9 +446,15 @@ impl Studio {
                 let d = if *vertical {
                     Vec3::new(0.0, (from.1 - y) * *up, 0.0)
                 } else {
-                    match stage::near_plane_point(cam, *plane_y, x, y, *limit) {
+                    let near = match *relative {
+                        false => stage::near_plane_point(cam, *plane_y, x, y, *limit),
+                        true => None,
+                    };
+                    *relative = near.is_none();
+                    match near {
                         Some(p) => Vec3::new(p.x - at.x, 0.0, p.z - at.z),
-                        // Near the horizon: on from where it got to, as retail moves.
+                        // Near the horizon (and for the rest of the drag): on from where
+                        // it got to, as retail moves.
                         None => {
                             let cur = vec3(*delta);
                             let m = stage::relative_motion(
@@ -466,11 +480,19 @@ impl Studio {
                 press,
                 last,
                 limit,
+                relative,
                 moved,
                 ..
             } => {
                 let prev = samples.last().map(|s| vec3(s.point));
-                let p = match (stage::near_plane_point(cam, *plane_y, x, y, *limit), prev) {
+                let near = match *relative {
+                    false => stage::near_plane_point(cam, *plane_y, x, y, *limit),
+                    true => None,
+                };
+                // Once relative, the rest of the recording is too (no jump back to the
+                // floor under the mouse).
+                *relative = near.is_none() && prev.is_some();
+                let p = match (near, prev) {
                     (Some(p), _) => p,
                     // Near the horizon a pixel is a huge distance: on from the last
                     // sample by the mouse's motion, as retail records all of it.

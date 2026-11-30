@@ -10,6 +10,8 @@ use mm_content::Library;
 use mm_edit::{MovieDoc, SaveOptions};
 use mm_image::{RgbaImage, Zbmp};
 use mm_math::Vec3;
+use mm_movie::file::SceneEventKind;
+use mm_movie::play::TextBoxFrame;
 use mm_movie::render::{FrameRenderer, RenderSettings, STAGE};
 use mm_movie::{ActorFrame, FrameState, Movie, Player, PlayerOptions, ShotKind};
 use mm_render::Camera;
@@ -43,17 +45,25 @@ impl Preview {
         })
     }
 
-    /// The picture of frame `frame` of scene `scene` (posed), leaving the player after it.
+    /// The picture of frame `frame` of scene `scene` (posed), leaving the player after it,
+    /// with the text boxes of that frame ([`edit_time_boxes`]).
     pub fn frame(&mut self, scene: usize, frame: i32) -> Option<FrameState> {
-        let f = self.player.seek(scene, frame)?;
-        (f.scene == scene).then_some(f)
+        let mut f = self.player.seek(scene, frame)?;
+        if f.scene != scene {
+            return None;
+        }
+        edit_time_boxes(&self.movie, &mut f);
+        Some(f)
     }
 
-    /// The next movie frame the player makes (text and scroll pictures are skipped).
+    /// The next movie frame the player makes (text and scroll pictures are skipped), with
+    /// the text boxes of its frame ([`edit_time_boxes`]), so a box shows from its first
+    /// frame, even the last of a scene, whose text picture playback skips.
     pub fn next_frame(&mut self) -> Option<FrameState> {
         loop {
-            let f = self.player.next_frame()?;
+            let mut f = self.player.next_frame()?;
             if f.kind == ShotKind::Frame {
+                edit_time_boxes(&self.movie, &mut f);
                 return Some(f);
             }
         }
@@ -117,6 +127,37 @@ impl Preview {
             })
             .clone()
     }
+}
+
+/// Give `f` the text boxes visible at its frame, as the editor shows them
+/// (`SCEN::FGotoFrm` forces every box to the frame it goes to). The player's frame picture
+/// still has the boxes of the frame before: playback changes them one frame command later
+/// (a text picture), which the stage does not show. Boxes keep their scroll where the
+/// picture has one.
+pub fn edit_time_boxes(movie: &Movie, f: &mut FrameState) {
+    let Some(sf) = movie.data.scenes.get(f.scene) else {
+        return;
+    };
+    let old = std::mem::take(&mut f.text_boxes);
+    f.text_boxes = sf
+        .start_events
+        .iter()
+        .filter_map(|ev| match ev.kind {
+            SceneEventKind::AddTextBox {
+                text_box: Some(t), ..
+            } => Some(t),
+            _ => None,
+        })
+        .filter_map(|t| {
+            let b = sf.text_boxes.get(t)?;
+            b.visible_at(f.frame).then(|| TextBoxFrame {
+                index: t,
+                rect: b.rect,
+                story: b.story,
+                scroll: old.iter().find(|o| o.index == t).map_or(0, |o| o.scroll),
+            })
+        })
+        .collect();
 }
 
 /// The stage size in pixels.
