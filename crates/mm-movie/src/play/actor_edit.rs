@@ -837,6 +837,179 @@ impl ActorPlay {
         }
     }
 
+    // ---- sounds (ACTRSND.CPP) ---------------------------------------------------------
+
+    /// `ACTR::FSetSndCore` as the Studio's sound tools call it (`MVIE::FAddActrSnd`):
+    /// a sound event here, motion matched to the current cel if `motion_match` (the
+    /// Matcher tool), then the "no sound" events of its queue that follow, up to the
+    /// next real sound of that queue, are removed. `volume` and `sty` default to the
+    /// `MSND`'s (`vlmNil`, `styNil`); `chid` is the `MSND`'s chid under the scene for a
+    /// user sound (`MVIE::FChidFromUserSndCno`). Fails, changing nothing, for a sound
+    /// that can't be read or is MIDI (`ercSocNoActrMidi`), or an actor not on stage.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_sound(
+        &mut self,
+        tag: Tag,
+        looping: bool,
+        queue: bool,
+        motion_match: bool,
+        volume: Option<i32>,
+        sty: Option<SoundType>,
+        chid: u32,
+        sounds: &dyn EditLookup,
+        sink: &mut dyn ActorSink,
+    ) -> Result<()> {
+        self.check_on_stage()?;
+        let mut facts = sounds
+            .sound(&tag)
+            .ok_or_else(|| Error::not_found(format!("can't read sound {tag:?}")))?;
+        if facts.sty == SoundType::Music {
+            return Err(Error::invalid("actors can't have MIDI (music) sounds"));
+        }
+        if motion_match && self.ccel(self.anid_cur).is_none_or(|c| c <= 0) {
+            return Err(Error::invalid(format!(
+                "{} has no action {}",
+                self.body.name(),
+                self.anid_cur
+            )));
+        }
+        let volume = volume.unwrap_or(facts.volume);
+        if let Some(s) = sty {
+            facts.sty = s;
+        }
+        self.set_snd_core(tag, looping, volume, queue, facts, motion_match, chid, sink);
+        Ok(())
+    }
+
+    /// `ACTR::FDeleteSndCore`: delete this frame's sounds of type `sty` (the
+    /// motion-matched ones of the current cel, back to the action's start, with
+    /// `motion_match`). Returns whether any went.
+    pub fn delete_sound(&mut self, sty: SoundType, motion_match: bool) -> Result<bool> {
+        let ccel = self
+            .ccel(self.anid_cur)
+            .filter(|&c| c > 0)
+            .ok_or_else(|| Error::invalid(format!("no action {}", self.anid_cur)))?;
+        let celn = self.celn_cur % ccel;
+        let first = if motion_match {
+            self.iaev_actn_cur.unwrap_or(0)
+        } else {
+            self.iaev_frm_min
+        };
+        let mut nfrm_mm: Option<i32> = None;
+        let mut deleted = false;
+        let mut iaev = self.iaev_cur;
+        while iaev > first {
+            iaev -= 1;
+            let nfrm = self.events[iaev].nfrm;
+            if motion_match && nfrm_mm.is_some_and(|n| n > nfrm) {
+                break;
+            }
+            let ActorEventKind::Sound(s) = &self.events[iaev].kind else {
+                continue;
+            };
+            if s.sty != sty || s.is_motion_match() != motion_match {
+                continue;
+            }
+            if motion_match && s.cel != celn {
+                continue;
+            }
+            self.remove_aev(iaev);
+            deleted = true;
+            nfrm_mm = Some(nfrm);
+        }
+        if motion_match {
+            self.smm.retain(|m| !(m.sty == sty && m.cel == celn));
+        }
+        Ok(deleted)
+    }
+
+    /// `ACTR::FSetVlmSnd`: the volume of this frame's sounds of type `sty` (with
+    /// `motion_match`, the motion-matched ones, and the latest earlier one of the current
+    /// cel when no action starts in this frame). Returns whether any changed.
+    pub fn set_sound_volume(
+        &mut self,
+        sty: SoundType,
+        motion_match: bool,
+        volume: i32,
+    ) -> Result<bool> {
+        let ccel = self
+            .ccel(self.anid_cur)
+            .filter(|&c| c > 0)
+            .ok_or_else(|| Error::invalid(format!("no action {}", self.anid_cur)))?;
+        let celn = self.celn_cur % ccel;
+        let mut changed = false;
+        let mut actn_this_frame = false;
+        for iaev in self.iaev_frm_min..self.iaev_cur {
+            if self.events[iaev].aet == AET_ACTN {
+                actn_this_frame = true;
+            }
+            if let ActorEventKind::Sound(s) = &mut self.events[iaev].kind
+                && s.is_motion_match() == motion_match
+                && s.sty == sty
+            {
+                changed |= s.volume != volume;
+                s.volume = volume;
+            }
+        }
+        if motion_match && !actn_this_frame {
+            // `for (iaev = _iaevFrmMin - 1; iaev > 0; iaev--)`: event 0 (the Add) is
+            // never looked at.
+            let mut iaev = self.iaev_frm_min;
+            while iaev > 1 {
+                iaev -= 1;
+                if self.events[iaev].aet == AET_ACTN {
+                    break;
+                }
+                if let ActorEventKind::Sound(s) = &mut self.events[iaev].kind
+                    && s.sty == sty
+                    && s.cel == celn
+                {
+                    changed |= s.volume != volume;
+                    s.volume = volume;
+                    // "There are no queued motion match sounds by spec"
+                    break;
+                }
+            }
+        }
+        if motion_match {
+            for m in &mut self.smm {
+                if m.cel == celn && m.sty == sty {
+                    m.volume = volume;
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// `ACTR::FQuerySnd`: this frame's sounds of type `sty` (with `motion_match`, the
+    /// motion-matched sound of the current cel) as the listener shows them: the tags,
+    /// and the volume and looping of the last one. `None` if there are none.
+    pub fn sounds_here(
+        &self,
+        sty: SoundType,
+        motion_match: bool,
+    ) -> Option<(Vec<ActorSound>, i32, bool)> {
+        let mut out = Vec::new();
+        if !motion_match {
+            for e in &self.events[self.iaev_frm_min.min(self.iaev_cur)..self.iaev_cur] {
+                if let ActorEventKind::Sound(s) = &e.kind
+                    && s.sty == sty
+                    && !s.is_motion_match()
+                {
+                    out.push(*s);
+                }
+            }
+        } else {
+            let ccel = self.ccel(self.anid_cur).filter(|&c| c > 0)?;
+            let celn = self.celn_cur % ccel;
+            if let Some(m) = self.smm.iter().find(|m| m.sty == sty && m.cel == celn) {
+                out.push(*m);
+            }
+        }
+        let last = *out.last()?;
+        Some((out, last.volume, last.looping))
+    }
+
     // ---- costumes ---------------------------------------------------------------------
 
     /// `ACTR::FSetCostumeCore`: from here on, body part set `set` wears the generic
