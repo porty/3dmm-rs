@@ -60,6 +60,10 @@ pub enum Gesture {
         at: Vec3,
         /// World units per pixel upwards at the actor (Alt).
         up: f32,
+        /// The last mouse position, and how far from the camera the floor under the
+        /// mouse may be before motion is mapped relatively (near the horizon).
+        last: (f32, f32),
+        limit: f32,
         delta: Xyz,
         scope: MoveScope,
         tweak: bool,
@@ -76,6 +80,13 @@ pub enum Gesture {
         t0: f64,
         samples: Vec<MouseSample>,
         freeze: bool,
+        /// Where the press was, the last mouse position, and the far limit (as for
+        /// `Move`).
+        press: (f32, f32),
+        last: (f32, f32),
+        limit: f32,
+        /// Whether the mouse went anywhere (a click or a jitter records nothing).
+        moved: bool,
     },
     /// A new text box's rectangle.
     TextRect {
@@ -131,11 +142,30 @@ fn clamp_stage(x: f32, y: f32) -> (f32, f32) {
     (x.clamp(0.0, w as f32), y.clamp(0.0, h as f32))
 }
 
+/// A text box rectangle as one that fits: the right way round, at least the smallest
+/// size, no larger than the stage, and on it (a box from another program may be none of
+/// these).
+pub fn fit_rect(r: [i32; 4]) -> [i32; 4] {
+    let (sw, sh) = mm_edit::text::STAGE;
+    let (mw, mh) = mm_edit::text::MIN_SIZE;
+    let r = r.map(i64::from);
+    let fit = |a: i64, b: i64, min: i32, max: i32| {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let len = (hi - lo).clamp(i64::from(min), i64::from(max));
+        let lo = lo.clamp(0, i64::from(max) - len);
+        (lo as i32, (lo + len) as i32)
+    };
+    let (l, rt) = fit(r[0], r[2], mw, sw);
+    let (t, b) = fit(r[1], r[3], mh, sh);
+    [l, t, rt, b]
+}
+
 /// A text box rectangle moved or resized by `(dx, dy)`, kept on the stage and at least
 /// the smallest size (`TBXB::FCmdTrackMouse`).
 pub fn drag_rect(r: [i32; 4], grip: Grip, dx: i32, dy: i32) -> [i32; 4] {
     let (sw, sh) = mm_edit::text::STAGE;
     let (mw, mh) = mm_edit::text::MIN_SIZE;
+    let r = fit_rect(r);
     match grip {
         Grip::Move => {
             let dx = dx.clamp(-r[0], sw - r[2]);
@@ -284,6 +314,13 @@ impl Studio {
                 {
                     self.select_text(tbox);
                     if let Some(rect) = self.text_rect(tbox) {
+                        let fitted = fit_rect(rect);
+                        if fitted != rect {
+                            self.status =
+                                "This box is not on the stage as 3D Movie Maker keeps it: \
+                                 dragging it puts it there"
+                                    .into();
+                        }
                         self.gesture = Gesture::TextMove {
                             tbox,
                             from: (x, y),
@@ -338,6 +375,8 @@ impl Studio {
                             from: (x, y),
                             at,
                             up: stage::units_per_pixel_up(&cam, root).unwrap_or(0.0),
+                            last: (x, y),
+                            limit: stage::far_limit(&cam, at),
                             delta: Xyz::default(),
                             scope: if inp.mods.shift {
                                 MoveScope::Subroute
@@ -349,6 +388,8 @@ impl Studio {
                         };
                     }
                     Tool::Record => {
+                        // Shift keeps the pose (retail: Shift without Ctrl).
+                        let freeze = inp.mods.shift && !inp.mods.command;
                         self.gesture = Gesture::Record {
                             arid,
                             scene,
@@ -358,10 +399,14 @@ impl Studio {
                             t0: inp.time,
                             samples: vec![MouseSample {
                                 time: 0,
-                                point: xyz(at),
-                                freeze: inp.mods.shift,
+                                point: xyz(stage::in_world(at)),
+                                freeze,
                             }],
-                            freeze: inp.mods.shift,
+                            freeze,
+                            press: (x, y),
+                            last: (x, y),
+                            limit: stage::far_limit(&cam, at),
+                            moved: false,
                         };
                         self.scratch_due = true;
                         self.status = format!(
@@ -384,6 +429,8 @@ impl Studio {
                 from,
                 at,
                 up,
+                last,
+                limit,
                 delta,
                 vertical,
                 ..
@@ -391,12 +438,24 @@ impl Studio {
                 let d = if *vertical {
                     Vec3::new(0.0, (from.1 - y) * *up, 0.0)
                 } else {
-                    match stage::plane_point(cam, *plane_y, x, y) {
+                    match stage::near_plane_point(cam, *plane_y, x, y, *limit) {
                         Some(p) => Vec3::new(p.x - at.x, 0.0, p.z - at.z),
-                        None => return,
+                        // Near the horizon: on from where it got to, as retail moves.
+                        None => {
+                            let cur = vec3(*delta);
+                            let m = stage::relative_motion(
+                                cam,
+                                *at + cur,
+                                x - last.0,
+                                y - last.1,
+                                false,
+                            );
+                            cur + m
+                        }
                     }
                 };
-                *delta = xyz(d);
+                *last = (x, y);
+                *delta = xyz(stage::in_world(*at + d) - *at);
                 self.scratch_due = true;
             }
             Gesture::Record {
@@ -404,15 +463,31 @@ impl Studio {
                 plane_y,
                 t0,
                 samples,
+                press,
+                last,
+                limit,
+                moved,
                 ..
             } => {
-                let Some(p) = stage::plane_point(cam, *plane_y, x, y) else {
-                    return;
+                let prev = samples.last().map(|s| vec3(s.point));
+                let p = match (stage::near_plane_point(cam, *plane_y, x, y, *limit), prev) {
+                    (Some(p), _) => p,
+                    // Near the horizon a pixel is a huge distance: on from the last
+                    // sample by the mouse's motion, as retail records all of it.
+                    (None, Some(prev)) => {
+                        prev + stage::relative_motion(cam, prev, x - last.0, y - last.1, true)
+                    }
+                    (None, None) => return,
                 };
+                *last = (x, y);
+                if (x - press.0).abs() > 2.0 || (y - press.1).abs() > 2.0 {
+                    *moved = true;
+                }
+                let p = stage::in_world(p);
                 let s = MouseSample {
                     time: ms(inp.time - *t0),
                     point: xyz(p),
-                    freeze: inp.mods.shift,
+                    freeze: inp.mods.shift && !inp.mods.command,
                 };
                 let n = samples.len();
                 match samples.last_mut() {
@@ -561,6 +636,10 @@ impl Studio {
         }
         match g {
             Gesture::None => {}
+            Gesture::Record { moved: false, .. } => {
+                // A click (or a jitter) is no walk: nothing changes.
+                self.status = "Nothing recorded: drag to walk the actor".into();
+            }
             Gesture::Move { .. } | Gesture::Record { .. } => {
                 self.gesture = g;
                 let op = self.gesture_op();
@@ -822,5 +901,32 @@ mod tests {
             drag_rect(r, Grip::Corner(false, false), 300, 0),
             [156, 100, 200, 150]
         );
+        // Boxes from elsewhere: oversize, off the stage, inside out.
+        for bad in [
+            [-50, -20, 900, 400],
+            [600, 400, 700, 450],
+            [200, 100, 100, 50],
+            [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
+            [10, 10, 12, 12],
+        ] {
+            for grip in [
+                Grip::Move,
+                Grip::Corner(true, true),
+                Grip::Corner(false, false),
+            ] {
+                for (dx, dy) in [(0, 0), (30, -40), (-1000, 1000)] {
+                    let n = drag_rect(bad, grip, dx, dy);
+                    let (sw, sh) = mm_edit::text::STAGE;
+                    let (mw, mh) = mm_edit::text::MIN_SIZE;
+                    assert!(
+                        n[0] >= 0 && n[1] >= 0 && n[2] <= sw && n[3] <= sh,
+                        "{bad:?} {n:?}"
+                    );
+                    assert!(n[2] - n[0] >= mw && n[3] - n[1] >= mh, "{bad:?} {n:?}");
+                }
+            }
+        }
+        assert_eq!(fit_rect([-50, -20, 900, 400]), [0, 0, 544, 306]);
+        assert_eq!(fit_rect([200, 100, 100, 50]), [100, 50, 200, 100]);
     }
 }

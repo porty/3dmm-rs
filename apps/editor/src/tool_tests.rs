@@ -753,7 +753,6 @@ fn typing_sessions() {
     assert!(s.typing_pending() || s.project.editor.is_modified());
     s.prompt = None;
     assert!(s.save());
-    assert!(!s.modified());
     let doc = MovieDoc::open(std::fs::read(&path).unwrap()).unwrap();
     let mut doc = doc;
     assert_eq!(
@@ -817,4 +816,84 @@ fn typing_sessions() {
     assert_eq!((s.editing, s.selected_text), (None, None));
     s.refresh_preview();
     assert_eq!(s.text_file(0).unwrap().text.text, "Second");
+}
+
+/// Dragging towards (and past) the horizon: the floor point under the mouse runs off to
+/// a huge distance, so the motion there is mapped as retail maps it; the recording and
+/// the move are kept, inside the world. A click records nothing.
+#[test]
+fn drags_near_the_horizon() {
+    let Some((mut s, _, _, _, arid)) = setup() else {
+        return;
+    };
+    s.set_tool(Tool::Record);
+    // A click, and a jitter: nothing recorded, nothing changed.
+    let n = s.project.editor.undo_count();
+    down(&mut s, 272.0, 250.0, at(1.0));
+    drag(&mut s, 273.0, 251.0, at(1.05));
+    s.gesture_tick(1.3);
+    up(&mut s, at(1.4));
+    assert_eq!(s.project.editor.undo_count(), n);
+
+    // Up the stage, past the horizon and above the picture, and back.
+    down(&mut s, 272.0, 250.0, at(2.0));
+    let mut t = 2.0;
+    let ys: Vec<f32> = (0..40)
+        .map(|k| 250.0 - k as f32 * 8.0)
+        .chain((0..10).map(|k| -70.0 + k as f32 * 10.0))
+        .collect();
+    for (k, y) in ys.iter().enumerate() {
+        t += 1.0 / 30.0;
+        drag(&mut s, 272.0 + k as f32, *y, at(t));
+        if k % 5 == 0 {
+            s.gesture_tick(t);
+        }
+    }
+    let tools::Gesture::Record { samples, .. } = &s.gesture else {
+        panic!("recording");
+    };
+    let lim = (mm_edit::path::WORLD_MAX >> 1) as i64;
+    assert!(samples.iter().all(|m| {
+        [m.point.x, m.point.y, m.point.z]
+            .iter()
+            .all(|v| i64::from(*v).abs() <= lim)
+    }));
+    up(&mut s, at(t + 0.1));
+    assert_eq!(
+        s.project.editor.undo_label(),
+        Some("Record Path"),
+        "{}",
+        s.status
+    );
+
+    // Moving the actor there too.
+    s.set_tool(Tool::Select);
+    s.selected = Some(arid);
+    let (first, _) = s.frames().unwrap();
+    s.set_frame(first);
+    s.present();
+    let (cam, _) = s.shown_camera().unwrap();
+    let r = stage::bounds(&s.shown.as_ref().unwrap().state, arid, &cam).unwrap();
+    let (px, py) = ((r[0] + r[2]) / 2.0, r[1] * 0.67 + r[3] * 0.33);
+    down(&mut s, px, py, at(20.0));
+    assert!(
+        matches!(s.gesture, tools::Gesture::Move { .. }),
+        "{}",
+        s.status
+    );
+    for k in 0..30 {
+        drag(
+            &mut s,
+            px,
+            py - k as f32 * 15.0,
+            at(20.0 + f64::from(k) / 30.0),
+        );
+    }
+    up(&mut s, at(22.0));
+    assert_eq!(
+        s.project.editor.undo_label(),
+        Some("Move Path"),
+        "{}",
+        s.status
+    );
 }

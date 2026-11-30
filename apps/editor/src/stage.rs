@@ -157,6 +157,63 @@ pub fn plane_point(cam: &Camera, plane_y: f32, x: f32, y: f32) -> Option<Vec3> {
         .filter(|p| p.x.is_finite() && p.z.is_finite())
 }
 
+/// How far (horizontally, from the camera) a floor point under the mouse may be, as a
+/// multiple of the distance of the point pressed: beyond it the mouse is near the horizon,
+/// where a pixel is a huge distance, and motion is mapped as retail maps all of it
+/// ([`relative_motion`]).
+pub const FAR_FACTOR: f32 = 6.0;
+
+/// Positions are kept within this many world units of the origin (half of
+/// `mm_edit::path::WORLD_MAX`, so a path made of them stays in the world).
+pub const WORLD_LIMIT: f32 = (mm_edit::path::WORLD_MAX >> 17) as f32;
+
+/// Horizontal distance from the camera to `p`.
+pub fn ground_distance(cam: &Camera, p: Vec3) -> f32 {
+    let c = cam.position();
+    ((p.x - c.x).powi(2) + (p.z - c.z).powi(2)).sqrt()
+}
+
+/// The point at height `plane_y` under stage pixel `(x, y)`, if it is a usable distance
+/// away: no further from the camera than `limit` (horizontally) and inside the world.
+pub fn near_plane_point(cam: &Camera, plane_y: f32, x: f32, y: f32, limit: f32) -> Option<Vec3> {
+    plane_point(cam, plane_y, x, y).filter(|&p| {
+        ground_distance(cam, p) <= limit && p.x.abs() <= WORLD_LIMIT && p.z.abs() <= WORLD_LIMIT
+    })
+}
+
+/// The farthest a dragged point may go from the camera, for a drag pressed at `at`.
+pub fn far_limit(cam: &Camera, at: Vec3) -> f32 {
+    (ground_distance(cam, at) * FAR_FACTOR).max(50.0)
+}
+
+/// `p` kept inside the world ([`WORLD_LIMIT`]).
+pub fn in_world(p: Vec3) -> Vec3 {
+    let c = |v: f32| v.clamp(-WORLD_LIMIT, WORLD_LIMIT);
+    Vec3::new(c(p.x), c(p.y), c(p.z))
+}
+
+/// Retail's mouse motion on the floor (`MVU::MouseToWorld` and `_MouseDrag`): a mouse
+/// motion of `(dx, dy)` stage pixels (down positive) is `dx` along the camera's right
+/// and `dy` towards the camera (both flattened onto the floor: `BKGD::_bmat34Mouse` is
+/// the camera's turn about Y), scaled by 0.2 world units a pixel while recording
+/// (`krScaleMouseRecord`; else 0.02, `krScaleMouseNonRecord`) times 1.1 × the actor's
+/// depth from the camera / 100 (at least 1; `kzrMouseScalingFactor`).
+pub fn relative_motion(cam: &Camera, at: Vec3, dx: f32, dy: f32, record: bool) -> Vec3 {
+    let flat = |v: Vec3| {
+        let l = (v.x * v.x + v.z * v.z).sqrt();
+        if l > 1e-6 {
+            Vec3::new(v.x / l, 0.0, v.z / l)
+        } else {
+            Vec3::new(0.0, 0.0, 0.0)
+        }
+    };
+    let (right, back) = (flat(cam.to_world.row(0)), flat(cam.to_world.row(2)));
+    let scale = if record { 0.2 } else { 0.02 };
+    let depth = ((at.z - cam.position().z).abs() / 100.0).max(1.0);
+    let k = scale * depth * 1.1;
+    (right * dx + back * dy) * k
+}
+
 /// World units per stage pixel upwards at world point `p` (for moving up and down).
 pub fn units_per_pixel_up(cam: &Camera, p: Vec3) -> Option<f32> {
     let (w, h) = STAGE;
