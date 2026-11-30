@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 mm-gui = { path = "../../crates/mm-gui" }
 mm-core = { path = "../../crates/mm-core" }
+mm-chunky = { path = "../../crates/mm-chunky" }
 mm-math = { path = "../../crates/mm-math" }
 mm-image = { path = "../../crates/mm-image" }
 mm-content = { path = "../../crates/mm-content" }

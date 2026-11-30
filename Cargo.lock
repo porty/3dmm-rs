@@ -2185,6 +2185,7 @@ name = "movie-editor"
 version = "0.1.0"
 dependencies = [
  "mm-audio",
+ "mm-chunky",
  "mm-content",
  "mm-core",
  "mm-edit",

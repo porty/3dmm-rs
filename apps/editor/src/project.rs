@@ -95,23 +95,12 @@ impl Project {
     }
 }
 
-/// Write a file through a temporary file in the same directory, then rename it over the
-/// target (atomic on the same file system).
+/// Write a file atomically ([`mm_chunky::save_atomic`]): through a uniquely named
+/// temporary file created next to it (never following a link there), synced, then
+/// renamed over the target, so a failed save or another editor saving at the same time
+/// leaves a whole file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let name = path
-        .file_name()
-        .ok_or_else(|| format!("{}: not a file name", path.display()))?;
-    let tmp = dir.join(format!(".{}.mmeditor-tmp", name.to_string_lossy()));
-    let fail = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    std::fs::write(&tmp, bytes).map_err(|e| fail(&tmp, e))?;
-    std::fs::rename(&tmp, path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        fail(path, e)
-    })
+    mm_chunky::save_atomic(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Read a movie file, refusing anything larger than [`MAX_MOVIE_BYTES`].
@@ -146,6 +135,31 @@ mod tests {
         assert_eq!(std::fs::read(&p).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         assert!(write_atomic(&d.join("missing/a.3mm"), b"x").is_err());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A link planted where a temporary file might go is never written through.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_does_not_follow_links() {
+        let d = std::env::temp_dir().join(format!("mmeditor-link-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let victim = d.join("victim");
+        std::fs::write(&victim, b"keep").unwrap();
+        // The old fixed temporary name.
+        std::os::unix::fs::symlink(&victim, d.join(".a.3mm.mmeditor-tmp")).unwrap();
+        let p = d.join("a.3mm");
+        write_atomic(&p, b"movie").unwrap();
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&p).unwrap(), b"movie");
+        // Two saves at once both leave a whole file.
+        let (p1, p2) = (p.clone(), p.clone());
+        let a = std::thread::spawn(move || write_atomic(&p1, &[1u8; 100_000]));
+        let b = std::thread::spawn(move || write_atomic(&p2, &[2u8; 100_000]));
+        a.join().unwrap().unwrap();
+        b.join().unwrap().unwrap();
+        let got = std::fs::read(&p).unwrap();
+        assert!(got == [1u8; 100_000] || got == [2u8; 100_000]);
         let _ = std::fs::remove_dir_all(&d);
     }
 
