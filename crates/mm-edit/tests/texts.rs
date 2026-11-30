@@ -514,6 +514,41 @@ fn typing_in_several_places() {
     assert_eq!(rt(&ed).text, "one two three");
 }
 
+/// A typing step's length limit is on the text it leaves: an insertion at the end with a
+/// deletion before it fits a box that is full, one that grows the text past the limit
+/// doesn't (and changes nothing).
+#[test]
+fn typing_checks_the_resulting_length() {
+    let mut ed = empty_box();
+    let max = mm_edit::text::MAX_TEXT;
+    let full = "x".repeat(max);
+    text(&mut ed, None, &full);
+    let typing = |edits| TypingCommand {
+        scene: 0,
+        frame: 5,
+        tbox: 0,
+        edits,
+    };
+    ed.run(&mut typing(vec![
+        (0..3, "".into()),
+        (max..max, "end".into()),
+    ]))
+    .unwrap();
+    let t = &rt(&ed).text;
+    assert_eq!(t.len(), max);
+    assert!(t.ends_with("xend"));
+    let e = ed
+        .run(&mut typing(vec![
+            (0..1, "".into()),
+            (max..max, "!!".into()),
+        ]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("longer"), "{e}");
+    assert!(rt(&ed).text.ends_with("xend"));
+    assert_eq!(rt(&ed).text.len(), max);
+}
+
 #[test]
 fn text_edits_are_checked() {
     let mut ed = empty_box();
@@ -596,4 +631,40 @@ fn show_at_the_hide_frame_is_reported() {
         .unwrap();
     let b = &ed.doc().scene(0).unwrap().tboxes[0].text_box;
     assert_eq!((b.first_frame, b.end_frame), (5, 22));
+}
+
+/// A save that finishes after more edits marks the state it wrote: undoing back to it is
+/// unmodified, wherever it is in the history (undo or redo side); a state that left the
+/// history (a new step after undoing it) leaves the document modified.
+#[test]
+fn save_points_mark_the_state_written() {
+    let mut ed = empty_box();
+    text(&mut ed, None, "a");
+    let p1 = ed.save_point();
+    text(&mut ed, None, "b");
+    ed.mark_saved_at(p1);
+    assert!(ed.is_modified(), "the edit after the save point");
+    assert!(ed.undo());
+    assert!(!ed.is_modified());
+    assert!(ed.redo());
+    assert!(ed.is_modified());
+    // On the redo side.
+    let p2 = ed.save_point();
+    assert!(ed.undo());
+    ed.mark_saved_at(p2);
+    assert!(ed.is_modified());
+    assert!(ed.redo());
+    assert!(!ed.is_modified());
+    // The current state.
+    text(&mut ed, None, "c");
+    ed.mark_saved_at(ed.save_point());
+    assert!(!ed.is_modified());
+    // A state no longer in the history.
+    let p3 = ed.save_point();
+    assert!(ed.undo());
+    text(&mut ed, None, "d");
+    ed.mark_saved_at(p3);
+    assert!(ed.is_modified());
+    assert!(ed.undo());
+    assert!(ed.is_modified());
 }

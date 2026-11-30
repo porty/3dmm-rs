@@ -381,6 +381,17 @@ fn edit_text(
     ins: Option<&(usize, CharProps)>,
     op: &TextOp,
 ) -> Result<(RichText, InsertProps)> {
+    edit_text_max(rt, ins, op, MAX_TEXT)
+}
+
+/// [`edit_text`], with the text allowed to grow to `max` characters (a step of several
+/// edits checks its own result).
+fn edit_text_max(
+    rt: &RichText,
+    ins: Option<&(usize, CharProps)>,
+    op: &TextOp,
+    max: usize,
+) -> Result<(RichText, InsertProps)> {
     let mut s = Spread::new(rt);
     let mut ins = ins.cloned();
     // The insertion properties of the insertion point `r`, if it has any.
@@ -395,7 +406,7 @@ fn edit_text(
             let new: Vec<char> = text.chars().collect();
             let k = new.len();
             // The length the text will have, checked before splicing.
-            if s.chars.len() - r.len() + k > MAX_TEXT {
+            if s.chars.len() - r.len() + k > max {
                 return Err(too_long());
             }
             let chp = ins_at(&ins, &r, s.chars.len()).unwrap_or_else(|| s.chp_sel(&r));
@@ -518,15 +529,46 @@ impl SceneDoc {
         Ok(())
     }
 
+    /// Several [`TextOp::Text`] edits of box `tbox` at once, each a range of the text as
+    /// it is now and its replacement (sorted, not overlapping). The text may not end up
+    /// longer than [`MAX_TEXT`] characters; on its way there (an insertion applied before
+    /// a deletion elsewhere) it may. On failure nothing changes.
+    pub fn typing(
+        &mut self,
+        frame: i32,
+        tbox: usize,
+        edits: &[(std::ops::Range<usize>, String)],
+    ) -> Result<()> {
+        self.check_frame(frame)?;
+        let i = self.tbox_index(tbox)?;
+        let b = &self.tboxes[i];
+        let (mut text, mut ins) = (b.text_box.text.clone(), b.insert_props.clone());
+        // From the end, so the ranges before stay where they were.
+        for (range, t) in edits.iter().rev() {
+            let op = TextOp::Text {
+                tbox,
+                range: Some(range.clone()),
+                text: t.clone(),
+            };
+            (text, ins) = edit_text_max(&text, ins.as_ref(), &op, usize::MAX)?;
+        }
+        if text.text.chars().count() > MAX_TEXT {
+            return Err(too_long());
+        }
+        let b = &mut self.tboxes[i];
+        b.insert_props = ins;
+        if text != b.text_box.text {
+            b.text_box.text = text;
+            b.record = None;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
     /// Run a text box operation at `frame`. Returns the box's index (for
     /// [`TextOp::Add`], the new one's; `None` once it is deleted).
     pub fn text_op(&mut self, frame: i32, op: &TextOp) -> Result<Option<usize>> {
-        if frame < self.first_frame || frame > self.last_frame {
-            return Err(Error::invalid(format!(
-                "frame {frame} is outside the scene ({}..={})",
-                self.first_frame, self.last_frame
-            )));
-        }
+        self.check_frame(frame)?;
         match op {
             TextOp::Add { rect, story } => {
                 check_rect(*rect)?;
@@ -688,19 +730,11 @@ impl Command for TypingCommand {
         {
             return Err(Error::invalid("typing edits overlap"));
         }
+        let edits: Vec<_> = edits.into_iter().cloned().collect();
         let doc = ed.touch_scene(self.scene)?;
-        // From the end, so the ranges before stay where they were.
-        for (range, text) in edits.into_iter().rev() {
-            doc.text_op(
-                self.scene,
-                self.frame,
-                &TextOp::Text {
-                    tbox: self.tbox,
-                    range: Some(range.clone()),
-                    text: text.clone(),
-                },
-            )?;
-        }
+        // The resulting length is checked once, not after each edit.
+        doc.open_scene(self.scene)?
+            .typing(self.frame, self.tbox, &edits)?;
         *ed.cursor = Cursor {
             scene: Some(self.scene),
             frame: self.frame,

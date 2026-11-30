@@ -125,7 +125,7 @@ impl SceneDoc {
         self.actors.iter().map(|a| a.actor.arid).collect()
     }
 
-    fn check_frame(&self, frame: i32) -> Result<()> {
+    pub(crate) fn check_frame(&self, frame: i32) -> Result<()> {
         if frame < self.first_frame || frame > self.last_frame {
             return Err(Error::invalid(format!(
                 "frame {frame} is outside the scene ({}..={})",
