@@ -88,6 +88,17 @@ pub enum ViewEvent {
     },
 }
 
+/// When and with which modifier keys a [`ViewEvent`] happened
+/// ([`FramebufferView::element_with`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ViewInput {
+    /// The window's clock in seconds (the one [`crate::Ticker::clock`] reads; stepped
+    /// virtually in headless runs).
+    pub time: f64,
+    /// The modifier keys held.
+    pub mods: Modifiers,
+}
+
 /// Display options for [`FramebufferView::element`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewOptions {
@@ -192,6 +203,20 @@ impl FramebufferView {
         background: rune::Color,
         on_event: impl Fn(&mut S, ViewEvent) + 'static,
     ) -> El {
+        self.element_with(cx, key, options, background, move |s: &mut S, e, _| {
+            on_event(s, e)
+        })
+    }
+
+    /// [`Self::element`], with the time and modifier keys of each event.
+    pub fn element_with<S: 'static>(
+        &self,
+        cx: &mut Cx<S>,
+        key: &str,
+        options: ViewOptions,
+        background: rune::Color,
+        on_event: impl Fn(&mut S, ViewEvent, ViewInput) + 'static,
+    ) -> El {
         let (fw, fh) = self.size();
         let outer = el()
             .key(key)
@@ -242,6 +267,16 @@ impl FramebufferView {
             ])
             .cursor(rune::Cursor::Grab)
             .on_drag(move |s: &mut S, d: &mut Drag, tx| {
+                let m = tx.mods();
+                let input = ViewInput {
+                    time: tx.clock(),
+                    mods: Modifiers {
+                        shift: m.shift,
+                        command: m.cmd,
+                        alt: m.alt,
+                    },
+                };
+                let drag_event = |s: &mut S, e: ViewEvent| drag_event(s, e, input);
                 let button = match tx.button() {
                     PointerButton::Secondary => MouseButton::Right,
                     PointerButton::Middle => MouseButton::Middle,
@@ -284,13 +319,17 @@ impl FramebufferView {
                     ),
                 }
             })
-            .on_wheel(move |s: &mut S, e: WheelEvent, _tx| {
-                let (x, y) = to_fb_pixels(e.x, e.y, drawn, wheel_pixels.size());
-                let mods = Modifiers {
-                    shift: e.mods.shift,
-                    command: e.mods.cmd,
-                    alt: e.mods.alt,
+            .on_wheel(move |s: &mut S, e: WheelEvent, tx| {
+                let input = ViewInput {
+                    time: tx.clock(),
+                    mods: Modifiers {
+                        shift: e.mods.shift,
+                        command: e.mods.cmd,
+                        alt: e.mods.alt,
+                    },
                 };
+                let (x, y) = to_fb_pixels(e.x, e.y, drawn, wheel_pixels.size());
+                let mods = input.mods;
                 on_event(
                     s,
                     ViewEvent::Wheel {
@@ -301,6 +340,7 @@ impl FramebufferView {
                         notch: e.notch,
                         mods,
                     },
+                    input,
                 );
                 true
             });

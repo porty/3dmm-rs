@@ -33,7 +33,8 @@ pub use image::Image;
 pub use shell::{App, Scenes, Ticker, run, spec};
 pub use theme::Theme;
 pub use view::{
-    Filter, FramebufferView, Modifiers, MouseButton, Scaling, ViewEvent, ViewOptions, image_size,
+    Filter, FramebufferView, Modifiers, MouseButton, Scaling, ViewEvent, ViewInput, ViewOptions,
+    image_size,
 };
 
 /// The Rune crate itself, for anything the helpers don't cover.
