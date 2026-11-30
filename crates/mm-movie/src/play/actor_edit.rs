@@ -102,6 +102,10 @@ pub struct Placement {
     /// `zrHither`, `zrYon`.
     pub hither: Brs,
     pub yon: Brs,
+    /// `point` is where the user put the actor and is used as it is, even at the
+    /// origin. Otherwise it is a background's placement point, and (as in retail) one at
+    /// the origin means none was authored: the actor goes in front of the camera.
+    pub exact: bool,
 }
 
 impl Placement {
@@ -218,6 +222,25 @@ impl ActorPlay {
     /// Whether the actor has no events (and so no route) left.
     pub fn is_empty(&self) -> bool {
         self.events.is_empty()
+    }
+
+    /// Check that every event is at a node of the route (`0 <= irpt < route length`,
+    /// no negative offset or frame count). The editing functions index the route by
+    /// these locations; a malformed actor is refused rather than edited.
+    pub fn check_route(&self) -> Result<()> {
+        let n = self.route.len();
+        for (i, e) in self.events.iter().enumerate() {
+            let r = e.rtel;
+            if usize::try_from(r.irpt).map_or(true, |irpt| irpt >= n) || r.offset < 0 || r.dnfrm < 0
+            {
+                return Err(Error::invalid(format!(
+                    "actor {}: event {i} is at route location {}+{} ({} frames) of a \
+                     route of {n} nodes",
+                    self.arid, r.irpt, r.offset, r.dnfrm
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// The frame the actor is at (`_nfrmCur`).
@@ -1213,7 +1236,7 @@ impl ActorPlay {
     /// meter (10 units) up.
     fn new_origin(&self, p: &Placement) -> Xyz {
         let mut xyz = p.point;
-        if xyz == Xyz::default() {
+        if !p.exact && xyz == Xyz::default() {
             // No placement point authored: in front of the camera.
             let m = &p.camera;
             let mut zr = ZR_DEFAULT;
@@ -1636,7 +1659,11 @@ impl ActorPlay {
         let irpt = self.rtel_cur.irpt;
         let node1_dwr = self.rtel_cur.offset;
         let xyz2 = self.xyz_from_rtel(&self.rtel_cur);
-        let i = irpt as usize;
+        // check_route keeps the location on the route; never index past it.
+        let Some(i) = usize::try_from(irpt).ok().filter(|&i| i < self.route.len()) else {
+            return;
+        };
+        let irpt_del_lim = irpt_del_lim.min(self.route.len() as i32);
         self.route[i].dwr = node1_dwr;
         if i + 1 < self.route.len() {
             self.route[i + 1] = RoutePoint { xyz: xyz2, dwr: 0 };
@@ -1664,8 +1691,9 @@ impl ActorPlay {
 
     /// `DeleteFwdCore(fTrue)` as `SCEN::FChopCore` runs it on every actor: delete
     /// everything after this frame. Returns whether anything of the actor is left.
-    pub fn chop(&mut self, sink: &mut dyn ActorSink) -> bool {
-        self.delete_fwd_core(true, None, sink)
+    pub fn chop(&mut self, sink: &mut dyn ActorSink) -> Result<bool> {
+        self.check_route()?;
+        Ok(self.delete_fwd_core(true, None, sink))
     }
 
     /// `_InitState`.
@@ -1680,6 +1708,7 @@ impl ActorPlay {
     /// subroute, or everything with `all`). Returns whether anything of the actor is
     /// left. The lifetime is recomputed.
     pub fn delete_forward(&mut self, all: bool, sink: &mut dyn ActorSink) -> Result<bool> {
+        self.check_route()?;
         let alive;
         if let Some(add) = self.iaev_add_cur
             && !all

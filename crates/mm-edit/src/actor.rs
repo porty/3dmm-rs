@@ -14,18 +14,19 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use mm_chunky::ChunkId;
 use mm_chunky::{ChunkyDoc, ChunkyFile};
 use mm_content::{Crf, Library, SourceOverlay};
-use mm_core::{ChunkTag, Error, Result, SID_USE_CRF, Tag};
+use mm_core::{ByteReader, ChildId, ChunkTag, Error, Result, SID_USE_CRF, Tag};
 use mm_movie::encode::Layout;
-use mm_movie::file::{RollCallEntry, Xyz};
+use mm_movie::file::{RollCallEntry, Xyz, tags};
 use mm_movie::fixed::Brs;
 use mm_movie::load::{Body, LoadedMaterial};
 use mm_movie::play::actor::{
     ActorPlay, ActorSink, ActorSoundRequest, EditLookup, Normalize, Placement, SoundFacts,
 };
 
-use crate::doc::{ActorDoc, MovieDoc, SceneDoc, StartEvent, StartKind};
+use crate::doc::{ActorDoc, MovieDoc, SceneDoc, SceneSlot, StartEvent, StartKind};
 use crate::history::{Command, Cursor, Edit, Effect};
 
 /// `grfbrws` flags of a roll-call entry (`INC/MOVIE.H`).
@@ -115,7 +116,7 @@ impl<'l> ActorEnv<'l> {
         for (i, v) in m.iter_mut().enumerate() {
             *v = cam.matrix.m[i / 3][i % 3].0;
         }
-        let point = match place {
+        let (point, exact) = match place {
             Place::Point(i) => {
                 let p = cam.placement_points().nth(i).ok_or_else(|| {
                     Error::invalid(format!(
@@ -123,9 +124,9 @@ impl<'l> ActorEnv<'l> {
                         cam.placement_points().count()
                     ))
                 })?;
-                Xyz::new(p.x.0, p.y.0, p.z.0)
+                (Xyz::new(p.x.0, p.y.0, p.z.0), false)
             }
-            Place::At { x, z } => Xyz::new(x, 0, z),
+            Place::At { x, z } => (Xyz::new(x, 0, z), true),
         };
         Ok(Placement {
             point,
@@ -133,6 +134,7 @@ impl<'l> ActorEnv<'l> {
             camera: m,
             hither: cam.hither.0,
             yon: cam.yon.0,
+            exact,
         })
     }
 }
@@ -316,6 +318,7 @@ pub(crate) fn play_at(
 ) -> Result<ActorPlay> {
     let body = env.body(doc, &a.actor.template)?;
     let mut ap = ActorPlay::new(body, index, &a.actor);
+    ap.check_route()?;
     if let Layout::Order(o) = &a.event_layout {
         ap.set_data_order(o);
     }
@@ -364,21 +367,52 @@ impl MovieDoc {
         let mut sink = EditSink::default();
         match op {
             ActorOp::Add { template, place } => {
+                // _aridLim++: a corrupt roll call can leave no free arid (it saturates at
+                // i32::MAX), and the new actor must not take one that is in use.
                 let arid = self.arid_lim;
-                self.add_actor(env, scene, frame, *template, arid, *place, &mut sink)?;
+                if self.roll_call_entry(arid).is_some()
+                    || self.open_scene(scene)?.actor_index(arid).is_some()
+                {
+                    return Err(Error::invalid(format!(
+                        "no free actor id (actor {arid} exists already)"
+                    )));
+                }
+                let chunk = if template.sid == SID_USE_CRF {
+                    let id = ChunkId::new(template.ctg, template.cno);
+                    if !self.chunks.contains(id) {
+                        return Err(Error::not_found(format!("the movie has no {id}")));
+                    }
+                    Some(id)
+                } else {
+                    None
+                };
+                self.add_actor(env, scene, frame, *template, chunk, arid, *place, &mut sink)?;
                 Ok(arid)
             }
             ActorOp::AddFromRollCall { arid, place } => {
                 let entry = self
                     .roll_call_entry(*arid)
                     .ok_or_else(|| Error::not_found(format!("no actor {arid} in the roll call")))?;
-                let template = entry.template;
+                let mut template = entry.template;
                 if self.open_scene(scene)?.actor_index(*arid).is_some() {
                     return Err(Error::invalid(format!(
                         "actor {arid} is in scene {scene} already"
                     )));
                 }
-                self.add_actor(env, scene, frame, template, *arid, *place, &mut sink)?;
+                // 3-D text: the template is the TMPL embedded in an ACTR of the actor (the
+                // roll call's tag can be stale), as ActorDoc::decode finds it.
+                let chunk = if template.sid == SID_USE_CRF {
+                    let id = self.text_template(*arid).ok_or_else(|| {
+                        Error::not_found(format!(
+                            "3-D text actor {arid}: no embedded template in the movie"
+                        ))
+                    })?;
+                    template = Tag::new(SID_USE_CRF, id.tag, id.number);
+                    Some(id)
+                } else {
+                    None
+                };
+                self.add_actor(env, scene, frame, template, chunk, *arid, *place, &mut sink)?;
                 Ok(*arid)
             }
             ActorOp::Delete { arid } => {
@@ -395,7 +429,7 @@ impl MovieDoc {
                 let mut kept = s.clone();
                 for (i, a) in s.actors.iter().enumerate() {
                     let mut ap = play_at(env, self, a, i, frame, &mut sink)?;
-                    if ap.chop(&mut sink) && !ap.is_empty() {
+                    if ap.chop(&mut sink)? && !ap.is_empty() {
                         store(&mut ap, &mut kept.actors[i], &mut sink);
                     } else {
                         removed.push(i);
@@ -454,7 +488,6 @@ impl MovieDoc {
                             ap.set_costume(0, Tag::default(), cmid, true, &mut sink)?
                         }
                         Costume::Generic { set, material } => {
-                            self.ensure_source(material.sid);
                             ap.set_costume(set, material, 0, false, &mut sink)?
                         }
                     },
@@ -476,6 +509,15 @@ impl MovieDoc {
                         alive = ap.delete_forward(*all, &mut sink)?;
                     }
                     _ => unreachable!("handled above"),
+                }
+                // Nothing is changed before the edit succeeded (the op may be run outside
+                // the history, which would otherwise roll it back).
+                if let ActorOp::Costume {
+                    costume: Costume::Generic { material, .. },
+                    ..
+                } = op
+                {
+                    self.ensure_source(material.sid);
                 }
                 let s = self.open_scene(scene)?;
                 if alive && !ap.is_empty() {
@@ -502,6 +544,7 @@ impl MovieDoc {
         scene: usize,
         frame: i32,
         template: Tag,
+        template_chunk: Option<ChunkId>,
         arid: i32,
         place: Place,
         sink: &mut EditSink,
@@ -530,7 +573,8 @@ impl MovieDoc {
                 events: Vec::new(),
             },
             event_layout: Layout::Index,
-            template_chunk: None,
+            // A 3-D text actor keeps the movie's TMPL (pinned and adopted on save).
+            template_chunk,
             extra_kids: Vec::new(),
         };
         store(&mut ap, &mut doc, sink);
@@ -546,7 +590,7 @@ impl MovieDoc {
         // MVIE::FAddToRollCall
         match self.roll_call.iter_mut().find(|e| e.arid == arid) {
             Some(e) => {
-                e.ref_count += 1;
+                e.ref_count = e.ref_count.saturating_add(1);
                 e.template = template;
             }
             None => {
@@ -564,12 +608,39 @@ impl MovieDoc {
                     browser_flags: flags,
                     template,
                 });
-                self.arid_lim = self.arid_lim.max(arid + 1);
+                self.arid_lim = self.arid_lim.max(arid.saturating_add(1));
             }
         }
         self.ensure_source(template.sid);
         self.dirty = true;
         Ok(())
+    }
+
+    /// The `TMPL` embedded in an `ACTR` of 3-D text actor `arid` (an open scene's, else
+    /// one of the loaded file), if it is still in the movie.
+    fn text_template(&self, arid: i32) -> Option<ChunkId> {
+        for s in &self.scenes {
+            let SceneSlot::Open(d) = s else { continue };
+            for a in &d.actors {
+                if a.actor.arid == arid
+                    && let Some(id) = a.template_chunk
+                    && self.chunks.contains(id)
+                {
+                    return Some(id);
+                }
+            }
+        }
+        self.snapshot.chunks_with_tag(tags::ACTR).find_map(|c| {
+            let data = self.snapshot.data(c).ok()?;
+            // ACTF: bo, osk, XYZ dxyzFullRte, arid, ...
+            let (mut r, _) = ByteReader::with_bo_osk(&data, "ACTF").ok()?;
+            r.skip(12).ok()?;
+            if r.i32().ok()? != arid {
+                return None;
+            }
+            let t = self.snapshot.child_by_chid(c.id, ChildId(0), tags::TMPL)?;
+            self.chunks.contains(t.id).then_some(t.id)
+        })
     }
 }
 

@@ -229,7 +229,7 @@ by `_FComputeLifetime` when the edit made it dirty, which also rewrites every ev
 | `ActorOp` | Original | Events it makes |
 |---|---|---|
 | `Add { template, place }` | `MVIE::FInsActr`, `SCEN::FAddActrCore`, `ACTR::FAddOnStageCore`, `_GetNewOrigin`, `_FAddAevFromLater` | A new `ACTR` (arid `_aridLim++`) whose start event goes first; a route node, `Add` (offset = the placement point, on the floor, or 1 meter up for 3-D text; `ya` = `BKGD::BraRotYCamera`), `Actn 0/0`, `Freeze 1`, `Step 0`. |
-| `AddFromRollCall { arid, place }` | `SCEN::FAddActr` with a roll-call actor | The same with that arid; `cactRef` + 1. |
+| `AddFromRollCall { arid, place }` | `SCEN::FAddActr` with a roll-call actor | The same with that arid; `cactRef` + 1. 3-D text takes the `TMPL` embedded in an `ACTR` of that arid (the roll call's tag can be stale, as in `VENUS31.3MM`), which the new actor then keeps when the old one is deleted. |
 | `AddOnStage { arid, place }` | `ACTR::FAddOnStage` | A new subroute at the frame: the rest of the old one is deleted (`_DeleteFwdCore`), a node is inserted (`_FInsertGgRpt`, `_AdjustAevForRteIns`), and the latest action, costumes, size, squash and forward rotation of the previous subroute are copied (`_FAddAevFromPrev`), pruning same-frame events of it. |
 | `Action { anid, cel, freeze }` | `FSetActionCore`, `_PrepActnFill`, `_FRemoveAevMm`, `_FAddAevDefMm` | `Actn`, then `Freeze 0` or `1`, and `Step kdwrNil` for a moving action in the middle of a static segment; the old action's motion-matched sounds go and the template's go in. |
 | `Costume { Custom(cmid) \| Generic { set, material } }` | `FSetCostumeCore`, `_PrepCostFill` | `Cost`; later costume events of the set that repeat the replaced one, then the new one, are removed. A `CMTL` names its own set. |
@@ -245,13 +245,17 @@ by `_FComputeLifetime` when the edit made it dirty, which also rewrites every ev
 
 New roll-call entries are named after the template (`TMPL::GetName`, the `TMPL` chunk
 name; retail does not number duplicates) with `grfbrws` prop and 3-D text flags, and
-`cactRef` counts the scenes that use the actor. Actors are named by arid.
+`cactRef` counts the scenes that use the actor (saturating, for corrupt counts). Actors
+are named by arid; when a corrupt roll call leaves no free arid (`_aridLim` at
+`i32::MAX`), adding fails rather than reuse one. An actor whose events are off its route
+is refused by every edit. A failing operation changes nothing, also outside the history.
 
 **Placement.** `Place::Point(i)` is the camera's placement point `i` (0 is `apos`, which
 `BKGD::GetActorPlacePoint` hands out first; retail cycles through them as actors are
 added in a session), `Place::At { x, z }` a point on the floor. The camera is the one in
-effect at the frame. A background without placement points puts actors in front of the
-camera (`_GetNewOrigin`'s fallback).
+effect at the frame. A background without placement points (retail: a placement point at
+the origin) puts actors in front of the camera (`_GetNewOrigin`'s fallback);
+`Place::At { x: 0, z: 0 }` is the origin itself.
 
 **Exact arithmetic.** Distances, positions and steps are 16.16 as in playback. Matrices
 are computed as BRender computes them: `mm_math::brmatrix` ports `BrFixedSin`/`Cos` and
@@ -297,6 +301,9 @@ functions in `play/actor_edit.rs`: `FIsRecordValid`, `FBeginRecord`, `FRecordMov
    Shift toggles `Freeze`; `ground` stops the path at the floor (`fmafGround`).
 3. The release: `FEndRecord` ends the subroute there (`Freeze 1`, `Step 0`); a press that
    never became a recording puts back the end-of-path `Freeze`.
+
+Mouse sample times are measured from the first sample (the press). Clicked points that
+never start a recording (all within a step of the actor) are an error, not a press.
 
 The scene grows to the last recorded frame (`SCEN::FGotoFrm`), and the cursor goes there.
 Recording from a frame in the middle of a path re-records the rest of it. Retail's
@@ -564,6 +571,7 @@ M4 adds these tests:
 |---|---|
 | `tests/path_samples.rs` | Recorded sample actors (one subroute; 95 with several nodes and 48 that stood on one point) rebuilt by recording, with the input worked out from their stored nodes: for each node a smoothed motion that `BrsDiv`/`BrsMul` take exactly to the next node, the raw motion that smooths to it, resting motions for the frames stood, and a press wherever an `Actn` shows the user pressed again (going on from the end, or re-recording over a path when the `Actn` comes before the frame's `Freeze`). An input is found for 135 of the 143, and 99 paths come out byte for byte (`PATH`); of the 44 whose other events only use ported operations, 26 have the same `GGAE` too, data order included (14 standing on one point). The others were recorded with another action than the one they have now, re-recorded with rejoining, moved with `fmafOrient`, or cut back (a first node away from the origin). Path edits on two actors of a scene of every sample (112: re-recording from a frame through two points, moving from a frame, moving the subroute, tweaking): each undoes and redoes by bytes and adds no invariant problems; the movies decode, reopen unchanged, play with no new warnings and undo back to the original files. |
 | `tests/paths.rs` | A new movie: recording through clicked points (a node a frame, each `dwr` the step, the stand, the end events, the scene and cursor at the end), deterministically; re-recording from a frame at a node and between two nodes (a node inserted where the actor is); moving in the three scopes with the ground; tweaking; a recording in place from mouse samples (`Freeze 0`, `Step 0`, and the end after as many frames as it rested); failures change nothing. Every edit undoes and redoes by bytes, and the movie plays without warnings. |
+| `tests/edit_robustness.rs` | 3-D text from the roll call (`GRAVEYRD.3MM` saves after the original is deleted; `VENUS31.3MM`'s stale tags), corrupt reference counts and arids, events off the route, placing at the origin, dense and late-timed mouse input, points within a step, a failed costume change outside the history. |
 | `apps/edit/tests/cli.rs` | A script recording, moving, tweaking, re-recording and recording from mouse samples plays without warnings and equals the same one-shot `mmedit actor path` commands; bad path edits leave the file alone. |
 
 M5 adds these tests (the sample ones need `MM_MOVIES_DIR` and `MM_CONTENT_DIR`):

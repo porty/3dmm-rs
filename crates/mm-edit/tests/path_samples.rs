@@ -325,6 +325,7 @@ fn rebuild(
         camera: [0; 12],
         hither: 0,
         yon: 0,
+        exact: true,
     };
     ap.add_on_stage(&place, &NoSounds, &mut sink)
         .map_err(|e| e.to_string())?;

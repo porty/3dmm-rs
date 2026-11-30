@@ -191,6 +191,7 @@ fn replay(
         camera: [0; 12],
         hither: 0,
         yon: 0,
+        exact: true,
     };
     ap.add_on_stage(&place, &NoSounds, &mut sink).unwrap();
     let mut evs: Vec<(usize, &mm_movie::file::ActorEvent)> =
