@@ -174,6 +174,21 @@ impl EditorAudio {
         }
     }
 
+    /// The document changed while playing (generation `generation`, played as `movie`):
+    /// the sound follows it.
+    pub fn follow(&mut self, movie: &Arc<Movie>, generation: u64) {
+        if !self.enabled || self.timeline.as_ref().is_none_or(|t| t.0 == generation) {
+            return;
+        }
+        self.timeline = Some((generation, Arc::new(timeline(movie))));
+        self.load();
+    }
+
+    /// The generation of the timeline heard.
+    pub fn generation(&self) -> Option<u64> {
+        self.timeline.as_ref().map(|t| t.0)
+    }
+
     /// Give the output a mixer of the current timeline, if it has none yet.
     fn load(&mut self) {
         let (Out::Open(_, ctl), Some((g, tl))) = (&mut self.out, &self.timeline) else {

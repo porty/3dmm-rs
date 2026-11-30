@@ -538,7 +538,10 @@ impl Studio {
     }
 
     fn replace_project(&mut self, p: Project) {
+        // Everything made for the old movie goes (its generations are never reused).
         self.project = p;
+        self.sound.here = None;
+        self.sound.here_doc = None;
         self.preview = None;
         self.shown = None;
         self.presented = None;
@@ -1248,6 +1251,20 @@ impl Studio {
         Image::from_rgba(reduced.width, reduced.height, reduced.rgba)
     }
 
+    /// While playing, an edit changes the sound too (from the new preview).
+    fn follow_sound(&mut self) {
+        if !self.playing {
+            return;
+        }
+        let generation = self.project.generation;
+        if let Some(p) = self.preview.as_ref().filter(|p| p.generation == generation)
+            && self.audio.generation().is_some_and(|g| g != generation)
+        {
+            let movie = p.movie.clone();
+            self.audio.follow(&movie, generation);
+        }
+    }
+
     /// Play on: show the next picture when it is due.
     fn play_tick(&mut self, now: f64) -> bool {
         if !self.playing {
@@ -1371,6 +1388,7 @@ impl App for Studio {
         }
         let now = t.clock();
         changed |= self.play_tick(now);
+        self.follow_sound();
         if self.playing {
             let (at, since) = self.play_pos;
             self.audio

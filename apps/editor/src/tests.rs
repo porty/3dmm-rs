@@ -321,3 +321,29 @@ fn prompts_paths_and_history() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Another movie never passes for the one before (caches keyed by generation: the
+/// preview, the sound timeline, the listener's list), and the listener's copy of the
+/// document is made once per change, not once per frame.
+#[test]
+fn projects_have_their_own_generations() {
+    let Some(mut s) = studio() else { return };
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    s.extend_scene();
+    let (bytes, _) = s.project.save_bytes(s.lib).unwrap();
+    let g = s.project.generation;
+    s.panel = Panel::Sounds;
+    let (first, last) = s.frames().unwrap();
+    s.set_frame(first);
+    s.refresh_sounds_here();
+    s.set_frame(last);
+    assert!(first != last && s.refresh_sounds_here());
+    assert_eq!(s.sound.here_doc.as_ref().map(|d| d.0), Some(g));
+    s.open_bytes("b.3mm".into(), None, bytes.clone());
+    assert_ne!(s.project.generation, g);
+    assert!(s.sound.here.is_none() && s.sound.here_doc.is_none());
+    let g2 = s.project.generation;
+    s.new_movie();
+    assert!(s.project.generation != g && s.project.generation != g2);
+}

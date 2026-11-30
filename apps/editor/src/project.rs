@@ -15,8 +15,16 @@ pub struct Project {
     pub path: Option<PathBuf>,
     /// The file name shown (`Untitled.3mm` for a new movie).
     pub name: String,
-    /// Bumped by every change to the document (commands, undo, redo).
+    /// Bumped by every change to the document (commands, undo, redo). Unique across
+    /// projects too, so views made for another movie are never taken for this one's.
     pub generation: u64,
+}
+
+/// A generation no project has had.
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Project {
@@ -27,7 +35,7 @@ impl Project {
             editor: Editor::new(doc),
             path: None,
             name: "Untitled.3mm".into(),
-            generation: 0,
+            generation: next_generation(),
         })
     }
 
@@ -41,7 +49,7 @@ impl Project {
             editor: Editor::new(doc),
             path,
             name,
-            generation: 0,
+            generation: next_generation(),
         })
     }
 
@@ -51,7 +59,7 @@ impl Project {
 
     /// The document changed.
     pub fn touched(&mut self) {
-        self.generation += 1;
+        self.generation = next_generation();
     }
 
     /// The title to show: the movie's, else the file name.

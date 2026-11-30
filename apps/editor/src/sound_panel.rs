@@ -54,6 +54,9 @@ pub struct SoundUi {
     pub on_actor: bool,
     /// The listener's list: `(generation, scene, frame)` it was made for.
     pub here: Option<((u64, usize, i32), Vec<SoundHere>)>,
+    /// The copy of the document the list is made from (listing opens scenes), by
+    /// generation: made once per change, not once per frame while playing.
+    pub here_doc: Option<(u64, mm_edit::MovieDoc)>,
 }
 
 impl Default for SoundUi {
@@ -67,6 +70,7 @@ impl Default for SoundUi {
             motion_match: false,
             on_actor: false,
             here: None,
+            here_doc: None,
         }
     }
 }
@@ -210,7 +214,12 @@ impl Studio {
             return false;
         }
         // Listing opens the scene: do it on a copy.
-        let mut doc = self.project.doc().clone();
+        if self.sound.here_doc.as_ref().is_none_or(|d| d.0 != key.0) {
+            self.sound.here_doc = Some((key.0, self.project.doc().clone()));
+        }
+        let Some((_, doc)) = self.sound.here_doc.as_mut() else {
+            return false;
+        };
         let list = doc
             .sounds_at(self.env.as_ref(), scene, key.2)
             .unwrap_or_default();
