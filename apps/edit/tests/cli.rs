@@ -663,15 +663,7 @@ fn scripted_sounds_save_reopen_and_play() {
         &["add", "0", "no such sound"],
         &["del", "0", "speech", "--frame", "3"],
         &["volume", "0", "effect", "140", "--frame", "5"],
-        &[
-            "add",
-            "0",
-            "baby laugh",
-            "--loop",
-            "--queue",
-            "--frame",
-            "5",
-        ],
+        &["add", "0", "baby laugh", "--type", "music", "--frame", "5"],
     ];
     for st in bad {
         fails(bin().args(["--content", &c, "sound"]).arg(&one).args(*st));

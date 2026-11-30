@@ -365,13 +365,24 @@ impl MovieDoc {
                 let chid = self.scene(scene).expect("opened").user_sound_chid(sound);
                 match *target {
                     SoundTarget::Scene => {
-                        if *looping && *queue {
-                            return Err(Error::invalid("a scene sound can't both loop and queue"));
-                        }
+                        // Loop and queue together: retail asserts against it in debug
+                        // builds; the ship build queues after the sound of the type at
+                        // the frame (which keeps its looping), or, with none, adds a
+                        // looping sound. Done the same here, as for actors.
                         // MVIE::FAddBkgdSnd: vlmNil and styNil come from the MSND.
                         let volume = volume.unwrap_or(facts.volume);
                         let sty = sty.unwrap_or(facts.sty);
                         check_scene_sty(sty)?;
+                        // Retail plays a sound by its MSND's type (MIDI or wave), not
+                        // the event's: the event's type can't cross between them.
+                        if (sty == SoundType::Music) != (facts.sty == SoundType::Music) {
+                            return Err(Error::invalid(format!(
+                                "a {} sound can't be added as {}: music is MIDI and \
+                                 speech and effects are waves",
+                                facts.sty.name(),
+                                sty.name()
+                            )));
+                        }
                         let s = self.open_scene(scene)?;
                         s.add_sound(frame, *sound, chid, *looping, *queue, volume, sty);
                     }

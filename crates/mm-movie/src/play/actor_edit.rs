@@ -868,7 +868,8 @@ impl ActorPlay {
     /// next real sound of that queue, are removed. `volume` and `sty` default to the
     /// `MSND`'s (`vlmNil`, `styNil`); `chid` is the `MSND`'s chid under the scene for a
     /// user sound (`MVIE::FChidFromUserSndCno`). Fails, changing nothing, for a sound
-    /// that can't be read or is MIDI (`ercSocNoActrMidi`), or an actor not on stage.
+    /// that can't be read or is MIDI (`ercSocNoActrMidi`), a `sty` other than speech or
+    /// effect, or an actor not on stage.
     #[allow(clippy::too_many_arguments)]
     pub fn set_sound(
         &mut self,
@@ -888,6 +889,16 @@ impl ActorPlay {
             .ok_or_else(|| Error::not_found(format!("can't read sound {tag:?}")))?;
         if facts.sty == SoundType::Music {
             return Err(Error::invalid("actors can't have MIDI (music) sounds"));
+        }
+        // Retail plays a sound by its MSND (a wave as speech or effect): an actor's
+        // sound can't be made music, or anything but speech or an effect.
+        if let Some(s) = sty
+            && !matches!(s, SoundType::Effect | SoundType::Speech)
+        {
+            return Err(Error::invalid(format!(
+                "an actor's sound is speech or an effect, not {}",
+                s.name()
+            )));
         }
         if motion_match && self.ccel(self.anid_cur).is_none_or(|c| c <= 0) {
             return Err(Error::invalid(format!(

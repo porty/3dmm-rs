@@ -371,29 +371,64 @@ fn sound_operations_undo_save_and_play() {
     let n = ed.undo_count();
     assert!(ed.run(&mut c).is_err());
     assert_eq!(ed.undo_count(), n);
-    // MIDI can't be an actor's; loop and queue together can't be the scene's.
+    // MIDI can't be an actor's, nor can a wave be made music (or MIDI a wave): retail
+    // plays a sound by its MSND's type.
     let actor = SoundTarget::Actor {
         arid,
         motion_match: false,
     };
-    assert!(
-        ed.run(&mut SoundCommand::new(
-            Some(&env),
-            0,
-            3,
-            add_snd(actor, music, false, false)
-        ))
-        .is_err()
-    );
-    assert!(
-        ed.run(&mut SoundCommand::new(
-            Some(&env),
-            0,
-            3,
-            add_snd(scene, sfx, true, true)
-        ))
-        .is_err()
-    );
+    let typed = |target, sound, sty| SoundOp::Add {
+        target,
+        sound,
+        looping: false,
+        queue: false,
+        volume: None,
+        sty: Some(sty),
+    };
+    for op in [
+        add_snd(actor, music, false, false),
+        typed(actor, sfx, SoundType::Music),
+        typed(actor, speech, SoundType::None),
+        typed(scene, sfx, SoundType::Music),
+        typed(scene, music, SoundType::Effect),
+    ] {
+        assert!(
+            ed.run(&mut SoundCommand::new(Some(&env), 0, 3, op.clone()))
+                .is_err(),
+            "{op:?}"
+        );
+    }
+    assert_eq!(ed.undo_count(), n);
+    // Speech and effects can swap.
+    let mut c = SoundCommand::new(Some(&env), 0, 3, typed(scene, sfx, SoundType::Speech));
+    run(&mut ed, &mut c, "scene effect as speech");
+    assert!(ed.undo());
+
+    // Loop and queue together, as the ship build does: queued after an existing sound,
+    // which keeps its looping; with none, a new looping sound.
+    let mut c = SoundCommand::new(Some(&env), 0, 3, add_snd(scene, sfx, true, true));
+    run(&mut ed, &mut c, "scene loop+queue alone");
+    let mut c = SoundCommand::new(Some(&env), 0, 4, add_snd(scene, sfx, false, false));
+    run(&mut ed, &mut c, "scene effect at 4");
+    let mut c = SoundCommand::new(Some(&env), 0, 4, add_snd(scene, speech, true, true));
+    run(&mut ed, &mut c, "scene speech loop+queue alone");
+    let mut c = SoundCommand::new(Some(&env), 0, 4, add_snd(scene, sfx, true, true));
+    run(&mut ed, &mut c, "scene loop+queue after");
+    {
+        let s = ed.doc().scene(0).unwrap();
+        let fx3 = s.sound_at(3, SoundType::Effect).unwrap();
+        assert!(fx3.looping);
+        assert_eq!(fx3.sounds.len(), 1);
+        let fx4 = s.sound_at(4, SoundType::Effect).unwrap();
+        assert!(
+            !fx4.looping,
+            "the queued sound keeps the existing event's looping"
+        );
+        assert_eq!(fx4.sounds.len(), 2);
+    }
+    for _ in 0..4 {
+        assert!(ed.undo());
+    }
     assert_eq!(ed.undo_count(), n);
 
     // Actor sounds: plain, queued, motion-matched; volume; delete.
