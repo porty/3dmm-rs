@@ -287,6 +287,21 @@ struct Entry {
     before: Cursor,
     after: Cursor,
     bytes: usize,
+    /// The document states before and after the step ([`SavePoint`]s).
+    state_before: u64,
+    state_after: u64,
+}
+
+/// A state of an [`Editor`]'s document, to mark saved later ([`Editor::mark_saved_at`]):
+/// a save that finishes after more edits marks the state it wrote, not the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavePoint(u64);
+
+/// A state id no editor has used.
+fn next_state() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Entry {
@@ -311,6 +326,8 @@ pub struct Editor {
     byte_limit: usize,
     /// The history depth at the last save, if that state is still reachable.
     saved_at: Option<usize>,
+    /// The document's state id ([`SavePoint`]).
+    state: u64,
 }
 
 impl Editor {
@@ -332,6 +349,7 @@ impl Editor {
             limit: Self::DEFAULT_LIMIT,
             byte_limit: Self::DEFAULT_BYTE_LIMIT,
             saved_at: Some(0),
+            state: next_state(),
         }
     }
 
@@ -351,6 +369,7 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         self.saved_at = None;
+        self.state = next_state();
         &mut self.doc
     }
 
@@ -385,6 +404,8 @@ impl Editor {
             changes: undo.into_iter().rev().collect(),
             before,
             after: self.cursor,
+            state_before: self.state,
+            state_after: 0,
         };
         match res {
             Ok(effect) => {
@@ -397,6 +418,8 @@ impl Editor {
                         self.saved_at = None; // the saved state was in the redo list
                     }
                     self.redo.clear();
+                    entry.state_after = next_state();
+                    self.state = entry.state_after;
                     self.undo.push(entry);
                     self.trim();
                 }
@@ -453,6 +476,7 @@ impl Editor {
         };
         e.flip(&mut self.doc);
         self.cursor = e.before;
+        self.state = e.state_before;
         self.redo.push(e);
         true
     }
@@ -464,6 +488,7 @@ impl Editor {
         };
         e.flip(&mut self.doc);
         self.cursor = e.after;
+        self.state = e.state_after;
         self.undo.push(e);
         true
     }
@@ -477,6 +502,28 @@ impl Editor {
     /// The document was saved in its current state (the history is kept).
     pub fn mark_saved(&mut self) {
         self.saved_at = Some(self.undo.len());
+    }
+
+    /// The document's current state, for [`Editor::mark_saved_at`].
+    pub fn save_point(&self) -> SavePoint {
+        SavePoint(self.state)
+    }
+
+    /// The document was saved as it was at `point` (a save started then, finished now):
+    /// that state, wherever it is in the history, is the saved one. If it is no longer
+    /// in the history, no state is (the document is modified until the next save).
+    pub fn mark_saved_at(&mut self, point: SavePoint) {
+        let id = point.0;
+        let n = self.undo.len();
+        self.saved_at = if id == self.state {
+            Some(n)
+        } else if let Some(i) = self.undo.iter().position(|e| e.state_before == id) {
+            Some(i)
+        } else if let Some(k) = self.redo.iter().rev().position(|e| e.state_after == id) {
+            Some(n + 1 + k)
+        } else {
+            None
+        };
     }
 }
 

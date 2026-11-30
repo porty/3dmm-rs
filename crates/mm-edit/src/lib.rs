@@ -49,7 +49,7 @@ pub use doc::{
     ActorDoc, MovieDoc, Problem, SceneDoc, SceneInfo, SceneSlot, StartEvent, StartKind, TboxDoc,
     Thumb, UserSound,
 };
-pub use history::{Command, Cursor, Edit, Editor, Effect, SceneCommand, check_camera};
+pub use history::{Command, Cursor, Edit, Editor, Effect, SavePoint, SceneCommand, check_camera};
 pub use ops::{BackgroundInfo, DefaultSound};
 pub use path::{Drag, MouseSample, PathCommand, PathInput, PathOp, PathPoint};
 pub use save::{SaveOptions, blank_thumbnail};
