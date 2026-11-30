@@ -310,15 +310,16 @@ fn main() -> ExitCode {
     // The command-line parser for this many subcommands needs more stack in a debug
     // build than Windows gives the main thread (1 MB), so everything runs on a thread
     // with a larger one.
-    let worker = std::thread::Builder::new()
-        .stack_size(16 << 20)
-        .spawn(|| match run(Cli::parse()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("mmedit: {e}");
-                ExitCode::FAILURE
-            }
-        });
+    let worker =
+        std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(|| match run(Cli::parse()) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mmedit: {e}");
+                    ExitCode::FAILURE
+                }
+            });
     match worker.map(|h| h.join()) {
         Ok(Ok(code)) => code,
         Ok(Err(p)) => std::panic::resume_unwind(p),
