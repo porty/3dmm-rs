@@ -580,9 +580,43 @@ GPU adapter.
 **Not yet** (later milestones): the place tool's drag (`fmafOrient`), rotate and size by
 dragging, picking a body part on the stage for the costume tools, sooner/later, copy and
 paste, previewing a sound in the browser, recording a sound, the scene sorter as drag and
-drop, and the volume as a slider. In a browser (M8) the app builds and loads the content
-like the player, but Save As has no download yet (`Tx::save_file` returns an error
-there), there is no autosave, and Open uses the file picker only.
+drop, and the volume as a slider.
+
+### In a browser (M8)
+
+The same app runs in the browser, built for `wasm32-unknown-unknown` and deployed with the
+player at **<https://porty.github.io/3dmm-rs/editor/>** ([web.md](web.md)). The browser
+side is `apps/editor/src/web.rs` and `mm_gui::web`; no threads (Pages sends no COOP/COEP
+headers), no JSPI.
+
+![mmeditor in headless Chromium](img/web-editor.png)
+
+*The deployed editor in headless Chromium (CPU canvas): a new movie with a story text box
+typed in place, Billy placed by a click and his walk recorded by dragging (scripted pointer
+events), the actor selected at frame 5. The restore offer after a reload:
+[web-editor-restore.png](img/web-editor-restore.png); Samples…:
+[web-editor-samples.png](img/web-editor-samples.png).*
+
+| Part | In a browser |
+|---|---|
+| Content | The *Content* panel of `mm-web` above the scene strip: the site's original content (downloaded once, then from Cache Storage), a zip or a folder. `editor/?movie=NAME` loads the original content and opens that sample. |
+| Open… | Where the browser has the File System Access API (Chromium), its open dialog, keeping the file's handle so Save writes it in place (the browser asks for permission at the first save); elsewhere `<input type="file">`. **Samples…** lists the site's sample movies (and movies found in a loaded zip or folder). Both ask first when there are unsaved changes. |
+| Save, Save As… | Save writes in place when the movie came from (or was last saved to) such a file; otherwise it is Save As. Save As shows the system's save dialog where there is one (`showSaveFilePicker`; the write replaces the file whole when it closes) and otherwise offers the movie as a download (`<a download>`). The bytes are the same as on the desktop: changed scenes' thumbnails redrawn, checked to read back. Ctrl+S saves (and doesn't reach the browser's own "save page"). |
+| Autosave | While there are unsaved changes, the movie (as Save would write it) goes to IndexedDB (database `3dmm-rs`, one record): 2 s after the last change, at least every 30 s while changes keep coming, never mid-gesture or while playing, and at once when the page is hidden (another tab, minimised, closed: `visibilitychange`, `pagehide`). Movies over 64 MB are not autosaved. Saving deletes the record. On the next visit a bar offers **Restore** (the movie opens as unsaved) or **Discard**. Nothing is written before that offer is answered. |
+| Import WAV… | The file input; the import is the same as on the desktop. |
+| Sound | The output opens on the first Play, which is a click or key press, so the browser allows it; `mm-gui`'s `web.js` resumes it on later gestures if the browser suspends it, and the status line says *click anywhere to turn the sound on* while it waits. The site's SoundFont (32 MB, cached) is downloaded only when a movie with MIDI music plays, and parsed on a tick of its own with playback held. |
+| Keys | As on the desktop. Rune leaves browser shortcuts the app doesn't use to the browser, and while a text box is being typed in, letters go into the text, not to the tool shortcuts. |
+| Long jobs | Opening a movie, saving and parsing the SoundFont run one frame after the status line says what is happening; thumbnails are redrawn one scene a frame. Saving THEBOOK (17 scenes, 444 KB) shows no long task over 50 ms in headless Chromium; opening it ~50 ms after start-up's wasm instantiation (~150 ms). |
+
+Verified in headless Chromium (Playwright, system Chromium) against a local site build and
+the deployed site: a new movie, a scene, a story text box typed in place, an actor placed
+and its walk recorded with scripted pointer events, saved as a download; the downloaded
+file plays in the web player (`Open…`) with the text and the walk, and `mmedit check`
+plays it natively without warnings; after one more change the page is hidden and
+reloaded, and Restore brings the change back. With a stand-in for the File System Access
+API: Save As writes through the handle and Ctrl+S writes the same file again. Also: a
+sample from `?movie=`, Play with sound and the SoundFont, a WAV imported through the file
+input, Samples… with unsaved changes (the prompt, then Don't Save). No console errors.
 
 ## Verification
 

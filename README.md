@@ -42,7 +42,8 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
   as 3DMM 1.0 saves; see [`docs/edit.md`](docs/edit.md).
 - `mmeditor` (`apps/editor`) — GUI movie editor: scenes from the background and camera
   browsers, actors placed by clicking the floor, actions, costumes, rotation, size, undo,
-  saved as 3DMM 1.0 saves; see [`docs/edit.md`](docs/edit.md#the-editor-app-mmeditor).
+  saved as 3DMM 1.0 saves; also in the browser; see
+  [`docs/edit.md`](docs/edit.md#the-editor-app-mmeditor).
 - `actor-viewer` — GUI viewer for actors and props, optionally in a background.
 - `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
 - `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing,
@@ -61,9 +62,10 @@ supersampling and edge-aware background upscaling, and keeps every 4th frame exa
 ## Try it in your browser
 
 **<https://porty.github.io/3dmm-rs/>**: the movie player (with the CD's 16 sample movies,
-sound and music), the actor viewer and the background viewer, as WebAssembly. The original
-content loads from the site (or from your own zip or folder) and is cached for next time.
-See [`docs/web.md`](docs/web.md).
+sound and music), the movie editor (saves as a download or in place, autosaves in the
+browser), the actor viewer and the background viewer, as WebAssembly. The original content
+loads from the site (or from your own zip or folder) and is cached for next time. See
+[`docs/web.md`](docs/web.md).
 
 ## Try it
 

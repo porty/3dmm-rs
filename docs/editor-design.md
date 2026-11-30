@@ -2,8 +2,9 @@
 
 Status: design. M0 (encoders and fixed point), M1 (`mm-edit`: `MovieDoc`, retail-order
 saving, semantic diff), M2 (commands and undo, scene operations, thumbnails, `mmedit`),
-M3 (actor editing), M4 (paths), M5 (sounds), M6 (text boxes) and M7a–M7c (the editor app with
-its actor, path, text and sound tools) are done (§11; see [edit.md](edit.md)); the rest is not implemented yet.
+M3 (actor editing), M4 (paths), M5 (sounds), M6 (text boxes), M7a–M7c (the editor app with
+its actor, path, text and sound tools) and M8 (the editor in the browser) are done (§11; see
+[edit.md](edit.md)); the rest is not implemented yet.
 
 Phase 3 is a minimal movie editor whose saved `.3mm` files open, play and keep editing in the
 retail 3D Movie Maker 1.0. The **hard rule**, the same one the 3DMMForever fork keeps
@@ -485,11 +486,13 @@ Against the original engine:
 `mm-edit` has no IO and builds for wasm32. The editor shares the browser shell of
 `movie-player` ([web.md](web.md)): the content comes from the same cached downloads,
 `.3mm` and `.wav` files open through `mm_gui::files` (async reads, no JSPI), and saving offers
-the bytes as a download (`Tx::save_file` → browser download). An autosave of the serialised
-document goes to OPFS/IndexedDB after each commit, debounced, for crash recovery, and is offered
-on the next start. This is a per-browser convenience, not storage. Resampling WAVs is pure Rust,
-with no Web Audio dependency. The memory budget is the movie plus the shared `AssetCache`, about
-tens of MB, within the existing limits.
+the bytes as a download, or writes the file in place through the File System Access API where
+the browser has it (`mm_gui::web::pick_save_file`, `save_to`, `download`). An autosave of the
+serialised document goes to IndexedDB after commits, debounced, and when the page is hidden, for
+crash recovery, and is offered on the next start. This is a per-browser convenience, not
+storage. Resampling WAVs is pure Rust, with no Web Audio dependency. The memory budget is the
+movie plus the shared `AssetCache`, about tens of MB, within the existing limits. As built
+(M8): [edit.md](edit.md#in-a-browser-m8).
 
 ## 11. Milestones
 
@@ -507,7 +510,7 @@ Each one is sized for one agent, testable on its own, and merged with its tests 
 | M7a ✓ | Editor app shell: layout, open/save, scene strip with thumbnails, background/camera browsers, stage, timeline scrub, play-from-frame | Headless `--snap` screenshots; scripted UI run (Rune `--script`) creates and saves a scene. **Done 2026-11-30**: `apps/editor` (`mmeditor`): New/Open/Save/Save As (atomic), named undo/redo, unsaved-changes prompt, scene strip (stored or redrawn thumbnails; add, duplicate, delete, move), background and camera browsers from the `.3th` pictures, the stage drawn from the saved form, play/step/scrub, + Frame, transition. Play has no sound yet. `tests/headless.rs` runs `scripts/new-movie.json` headless and checks the saved movie. See [edit.md](edit.md#the-editor-app-mmeditor). |
 | M7b ✓ | Actor tools in the UI: browsers, placement via ray/ZBMP, pick buffer, record, rotate/size/costume/action, timeline lanes | A scripted UI session produces the same document as the equivalent `mmedit` script. **Done 2026-11-30**: actor and prop browser and the cast (roll call), placement by a click (`Camera::ray` to the floor, the `ZBMP` surface where scenery is in front), picking by the posed triangles (no ID buffer needed), action, custom and generic (`mtrl.3th`) costumes, rotate, size, squash and stretch, normalize, freeze, exit, delete, actor lanes; recording a walk by dragging (timed mouse samples on the floor plane at the actor's height, a sample a frame while resting, the result shown live), clicked points, re-recording from a frame, moving and tweaking a path by dragging; keyboard shortcuts and a status line on the tool. Every tool's session equals the same `mm-edit` commands byte for byte (`apps/editor` tests); headless scripts record a walk. Not done: rotate and size by dragging, the place tool's drag. |
 | M7c ✓ | Text and sound UI: in-place text editing, style panel, sound browser, import, volume/loop/queue | As M7b. **Done 2026-11-30**: text boxes dragged on the stage, typed in place (a Rune text field over the box, committed as `TextOp::Text` of the changed range), the style panel (font, size, bold, italic, underline, colour, alignment, background, story or credits, show and hide, delete), moving and resizing by the handles; the sound panel (library sounds by class with their names, the movie's sounds, WAVE import, scene or actor, loop, queue, motion match, the listener's volume and delete) and sound during Play (`mm-audio`, as the player). Session tests byte for byte against `TextCommand`s and `SoundCommand`s; headless scripts add sounds and type a text box. See [edit.md](edit.md#the-editor-app-mmeditor). |
-| M8 | Web build of the editor: download save, OPFS autosave, WAV pick | A Playwright run creates, saves, reloads and plays a movie in Chromium. |
+| M8 ✓ | Web build of the editor: download save, OPFS autosave, WAV pick | A Playwright run creates, saves, reloads and plays a movie in Chromium. **Done 2026-11-30**: `editor/` on the Pages site (`apps/editor/src/web.rs`, `mm_gui::web`): the content panel and the site's samples, Open… and Save in place with the File System Access API where there is one and a download otherwise, autosave to IndexedDB rather than OPFS (after changes, periodically and when the page is hidden; restore offered on the next visit; 64 MB cap), WAV import through the file input, sound from the first Play with the SoundFont fetched for MIDI, long jobs run a frame after their status. Playwright with headless Chromium on a local build and the deployed site: new movie, scene, actor, a path recorded with pointer events, text typed in place, saved as a download that plays in the web player and passes `mmedit check`; autosave restored after a reload. See [edit.md](edit.md#in-a-browser-m8). |
 | M9 | Retail validation campaign (Wine checklist on every fixture) + `docs/editor-validation.md` | Every fixture passes the checklist; failures become issues and goldens. |
 | M10 | Later: 3-D text authoring, copy/paste, sooner/later, re-record with rejoin, MS ADPCM encoder, MIDI import | Each item gets its own goldens and a retail check. |
 

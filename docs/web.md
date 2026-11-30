@@ -1,10 +1,11 @@
 # The web apps
 
-The movie player, actor viewer and background viewer run in the browser, built for
-`wasm32-unknown-unknown` with Rune's web target. They are deployed to GitHub Pages:
+The movie player, the movie editor, the actor viewer and the background viewer run in the
+browser, built for `wasm32-unknown-unknown` with Rune's web target. They are deployed to
+GitHub Pages:
 
-**<https://porty.github.io/3dmm-rs/>**: landing page, with `player/`, `actors/`,
-`backgrounds/` and the `data/` they load.
+**<https://porty.github.io/3dmm-rs/>**: landing page, with `player/`, `editor/`,
+`actors/`, `backgrounds/` and the `data/` they load.
 
 ![movie player in headless Chromium](img/web-player.png)
 
@@ -13,13 +14,14 @@ its sound (WebAudio) and MIDI music (GeneralUser GS). CPU canvas: the headless b
 usable GPU adapter. Before the first click the player looks like
 [web-start.png](img/web-start.png) (“Turn sound on”); the viewers:
 [web-actors.png](img/web-actors.png), [web-backgrounds.png](img/web-backgrounds.png); the
-landing page: [web-landing.png](img/web-landing.png).*
+landing page: [web-landing.png](img/web-landing.png); the editor:
+[web-editor.png](img/web-editor.png) (see [The editor](#the-editor)).*
 
 ## Layout of the site
 
 ```
 index.html, favicon.svg     landing page (web/index.html): links, how to use, browsers, credits
-player/ actors/ backgrounds/
+player/ editor/ actors/ backgrounds/
   index.html                web/app.html (title filled in)
   app.js, app_bg.wasm       wasm-bindgen output (Rune's web-build.sh), loaded as ?v=<hash>
   snippets/                 JS modules of Rune and mm-gui (web.js), imported as ?v=<hash>
@@ -115,6 +117,29 @@ Browsers keep an `AudioContext` suspended until the page has had a user gesture.
 The mixer and the MIDI synthesizer run on the main thread in cpal's buffer callbacks
 (2048-frame buffers, ~43 ms at 48 kHz).
 
+## The editor
+
+`editor/` is `mmeditor` ([edit.md](edit.md#in-a-browser-m8)): the same content panel, and
+the site's samples under *Samples…* (`editor/?movie=JUNGLE` opens one). What the browser
+adds, all in `mm_gui::web` (`web.js`):
+
+- **Saving.** Where the File System Access API exists (Chromium-based browsers),
+  Save As… shows the system's save dialog (`showSaveFilePicker`) and the page keeps the
+  file's handle, so Save (Ctrl+S) writes the same file in place (`createWritable`: the file
+  is replaced whole when the write closes). Open… uses `showOpenFilePicker` there, so an
+  opened movie saves in place too, after the browser's permission prompt. Elsewhere
+  (Firefox, Safari) Save As… offers the movie as a download and Open… is the file input.
+- **Autosave.** Unsaved changes go to IndexedDB (database `3dmm-rs`, store `store`, key
+  `editor-autosave`: the movie's bytes, its name and the time) 2 s after the last change,
+  every 30 s while changes keep coming, and when the page is hidden (`visibilitychange`,
+  `pagehide`); up to 64 MB. A save deletes the record. The next visit offers to restore
+  it. It is a per-browser safety net, not storage: private windows and cleared site data
+  lose it.
+- **Responsiveness.** No threads (Pages has no COOP/COEP, so no SharedArrayBuffer):
+  opening, saving and parsing the SoundFont run one frame after the status line says so,
+  thumbnails are redrawn one scene a frame, and async work (downloads, file reads and
+  writes, IndexedDB) lands in the app through `mm_gui::web::spawn`.
+
 ## File dialogs: no JSPI
 
 Rune's `Tx::pick_file` shows `<input type="file">` in a browser, but its blocking
@@ -126,7 +151,7 @@ mechanism carries downloads and folder picks.
 
 | Browser | Opens files / folders | Draws with | Notes |
 | --- | --- | --- | --- |
-| Chromium 14x headless (Playwright), **tested** | yes / yes | CPU canvas (no GPU adapter headless) | deployed site and local builds: content all three ways, samples, `?movie`, sound + MIDI, both viewers; no console errors |
+| Chromium 14x headless (Playwright), **tested** | yes / yes | CPU canvas (no GPU adapter headless) | deployed site and local builds: content all three ways, samples, `?movie`, sound + MIDI, both viewers; the editor (download saves, a stand-in File System Access API, autosave and restore); no console errors |
 | Chrome, Edge (desktop) | expected yes / yes | WebGPU | not tested by hand |
 | Firefox | expected yes / yes | WebGPU on Windows (141+); CPU canvas elsewhere | not tested (Playwright's Firefox didn't download here) |
 | Safari | expected yes / yes | WebGPU (26+) | not tested |
@@ -137,8 +162,9 @@ mechanism carries downloads and folder picks.
   every frame), thin LTO, one codegen unit, name section removed. `wasm-opt -Oz` (run by
   `scripts/web-site.sh` when installed) saves only ~1 % gzipped (4.10 → 4.05 MB on
   bkgd-viewer), so CI doesn't install binaryen.
-- **Sizes** (raw / gzip): player 11.7 / 4.6 MB, actor viewer 10.7 / 4.2 MB, background
-  viewer 10.3 / 4.1 MB, plus 0.9 MB of fonts (fetched after the first frame).
+- **Sizes** (raw / gzip): player 11.7 / 4.6 MB, editor 12.5 / 4.9 MB, actor viewer
+  10.7 / 4.2 MB, background viewer 10.3 / 4.1 MB, plus 0.9 MB of fonts (fetched after the
+  first frame).
 - **Frame time** (headless Chromium, CPU canvas, 1280×800, playing Venus31 faithful 1×):
   600 frames in 10 s, p50/p90/p99 16.7 ms, no long tasks while playing. Start-up long
   tasks: wasm instantiation ~150 ms, opening a movie (timeline precompute, sound decoding)
@@ -185,5 +211,7 @@ Actions are SHA-pinned; only the deploy job has `pages: write` and `id-token: wr
 
 - Everything runs on the main thread; a long movie's first open can pause the page briefly.
 - The content stays in memory (~80 MB of files plus what is parsed from them).
-- No saving or exporting (video, WAVE) on the web yet.
+- The player exports nothing (video, WAVE) on the web yet; the editor saves movies.
+- Firefox and Safari have no File System Access API: the editor's Save As… downloads
+  (each save is a new file in the downloads folder).
 - Mobile layouts aren't designed for: the apps assume a desktop window.
