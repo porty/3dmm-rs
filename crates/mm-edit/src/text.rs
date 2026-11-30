@@ -1,0 +1,550 @@
+//! Text boxes (editor milestone M6): `MVIE::FInsTbox`, `TBOX::SetRc`, typing and the
+//! character formatting of `TBOX::FSetOnnText`, `FSetDypFontText`, `FSetStyleText`,
+//! `FSetAcrText` (`TXRD::FApplyChp`), paragraph alignment (`TXRD::FApplyPap`), the
+//! box's background (`FSetAcrBack`), story or credits (`FSetType`), lifetime (`FShow`,
+//! `FHide`) and deleting (`SCEN::FRemTbox`).
+//!
+//! A text box's rich text is edited as its display form ([`RichText`]: characters, runs
+//! of character properties, paragraphs). An edited box is saved in the form Kauai gives
+//! a freshly typed document ([`RichTextRecord::from_rich_text`]); an untouched one keeps
+//! its stored form (`TboxDoc::record`).
+
+use mm_core::{Error, Result};
+use mm_movie::encode::{Format, RichTextRecord};
+use mm_movie::file::{NFRM_INVALID, TextBoxFile};
+use mm_movie::text::{Acr, CharProps, Justify, ParaProps, Paragraph, RichText, TextRun};
+
+use crate::doc::{MovieDoc, SceneDoc, StartEvent, StartKind, TboxDoc};
+use crate::history::{Command, Cursor, Edit, Effect};
+
+/// `kdzpBorderTbox`: the frame around a text box's text.
+pub const BORDER: i32 = 5;
+/// The stage (`MCC::Dxp`, `Dyp`) a box must stay in.
+pub const STAGE: (i32, i32) = (544, 306);
+/// Smallest box: `kdxpMinTbox` (16 + 2 × `kdxpIndentTxtg`) and `kdypMinTbox`, plus the
+/// border on both sides (`TBXB::FCmdTrackMouse`).
+pub const MIN_SIZE: (i32, i32) = (16 + 2 * 9 + 2 * BORDER, 12 + 2 * BORDER);
+/// Where the Studio puts a new box (`kxpDefaultTbox`, `kypDefaultTbox`,
+/// `kdxpDefaultTbox`, `kdypDefaultTbox`; `STDIO::FCmdCreateTbox`).
+pub const DEFAULT_RECT: [i32; 4] = [177, 78, 177 + 140, 78 + 100];
+/// The Studio's text font (`idsDefaultFont`, `APP::OnnDefVariable`).
+pub const DEFAULT_FONT: &str = "Comic Sans MS";
+/// The Studio's text size (`idsTboxDypFont`, `SMCC::DypTboxDef`).
+pub const DEFAULT_SIZE: i32 = 14;
+/// Font sizes the decoder accepts.
+pub const SIZES: std::ops::RangeInclusive<i32> = 4..=256;
+
+/// A change to the characters' formatting (`TXRD::FApplyChp` with one field set).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CharChange {
+    /// `FSetOnnText`: the font, by name.
+    Font(String),
+    /// `FSetDypFontText`: the size in pixels.
+    Size(i32),
+    /// `FSetStyleText`: the style bits ([`mm_movie::text::style`]: bold, italic,
+    /// underline), replacing the old ones.
+    Style(u32),
+    /// `FSetAcrText`: the colour ([`Acr::BLACK`] is the default, shown yellow).
+    Color(Acr),
+}
+
+/// What a text box operation does. Text boxes are named by their index in the scene
+/// ([`SceneDoc::tboxes`], the order of their start events); ranges are in characters of
+/// the stored text (a paragraph mark is CR LF, two characters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextOp {
+    /// `MVIE::FInsTbox`: a new, empty box (`rect` is `(left, top, right, bottom)` in
+    /// stage pixels; the Studio uses [`DEFAULT_RECT`]), shown from the frame to the end
+    /// of the scene. `story` false makes a credits box, which scrolls.
+    Add { rect: [i32; 4], story: bool },
+    /// `TBOX::SetRc`: move or resize. The text keeps the width it was created with
+    /// (`dxpDef`); it is laid out in the box.
+    SetRect { tbox: usize, rect: [i32; 4] },
+    /// Typing: replace the characters in `range` (all of them if `None`) with `text`
+    /// (`\n` becomes CR LF). New characters take the formatting of the character before
+    /// them (the first one's at the start).
+    Text {
+        tbox: usize,
+        range: Option<std::ops::Range<usize>>,
+        text: String,
+    },
+    /// Format the characters in `range` (all of them if `None`).
+    Format {
+        tbox: usize,
+        range: Option<std::ops::Range<usize>>,
+        change: CharChange,
+    },
+    /// `TXRD::FApplyPap`: align the paragraphs that `range` touches (all if `None`).
+    Align {
+        tbox: usize,
+        range: Option<std::ops::Range<usize>>,
+        justify: Justify,
+    },
+    /// `TBOX::FSetAcrBack`: the box's background ([`Acr::Clear`] is none).
+    Background { tbox: usize, color: Acr },
+    /// `TBOX::FSetType`: a story box (`true`), or a credits box that scrolls.
+    Story { tbox: usize, story: bool },
+    /// `TBOX::FShow` at the frame: shown again from there (or from there on).
+    Show { tbox: usize },
+    /// `TBOX::FHide` at the frame: not shown from there on; at or before its first
+    /// frame, the box is deleted.
+    Hide { tbox: usize },
+    /// `SCEN::FRemTbox`.
+    Delete { tbox: usize },
+}
+
+impl TextOp {
+    /// The menu label.
+    pub fn label(&self) -> &'static str {
+        match self {
+            TextOp::Add { .. } => "New Text Box",
+            TextOp::SetRect { .. } => "Move Text Box",
+            TextOp::Text { .. } => "Typing",
+            TextOp::Format { .. } => "Text Format",
+            TextOp::Align { .. } => "Text Alignment",
+            TextOp::Background { .. } => "Text Box Color",
+            TextOp::Story { .. } => "Text Box Type",
+            TextOp::Show { .. } => "Show Text Box",
+            TextOp::Hide { .. } => "Hide Text Box",
+            TextOp::Delete { .. } => "Delete Text Box",
+        }
+    }
+}
+
+/// The rich text of a new box (`TXRD::_FInit` + `TBOX::PtboxNew` +
+/// `SetDypFontDef(DypTboxDef())`): empty, the Studio's font and size, the width of the
+/// box's text area, no background.
+pub fn new_text(width: i32) -> RichText {
+    let rt = RichText {
+        text: String::new(),
+        default_font: DEFAULT_FONT.to_string(),
+        default_size: DEFAULT_SIZE,
+        default_width: width,
+        background: Acr::Clear,
+        runs: Vec::new(),
+        paragraphs: vec![Paragraph {
+            start: 0,
+            end: 0,
+            props: ParaProps::default(),
+        }],
+        unknown_sprms: Vec::new(),
+    };
+    canonical(&rt).unwrap_or(rt)
+}
+
+/// `rt` as it reads back after saving (the runs and paragraphs `RichText::parse`
+/// makes of the stored form).
+fn canonical(rt: &RichText) -> Result<RichText> {
+    RichTextRecord::from_rich_text(rt, Format::RETAIL)?.to_rich_text()
+}
+
+fn check_rect(r: [i32; 4]) -> Result<()> {
+    let [l, t, ri, b] = r;
+    if l < 0 || t < 0 || ri > STAGE.0 || b > STAGE.1 || ri - l < MIN_SIZE.0 || b - t < MIN_SIZE.1 {
+        return Err(Error::invalid(format!(
+            "text box {r:?} must be at least {}x{} pixels and inside the {}x{} stage",
+            MIN_SIZE.0, MIN_SIZE.1, STAGE.0, STAGE.1
+        )));
+    }
+    Ok(())
+}
+
+/// A rich text spread out a character at a time, for editing.
+struct Spread {
+    chars: Vec<char>,
+    chp: Vec<CharProps>,
+    /// The properties of the paragraph each character is in.
+    pap: Vec<ParaProps>,
+    /// For an empty text: the first paragraph's and default character properties.
+    pap0: ParaProps,
+    chp0: CharProps,
+}
+
+fn default_chp(rt: &RichText) -> CharProps {
+    CharProps {
+        style: 0,
+        font: rt.default_font.clone(),
+        size: rt.default_size,
+        offset: 0,
+        fore: Acr::BLACK,
+        back: Acr::Clear,
+    }
+}
+
+impl Spread {
+    fn new(rt: &RichText) -> Spread {
+        let chars: Vec<char> = rt.text.chars().collect();
+        let chp0 = default_chp(rt);
+        let mut chp = vec![chp0.clone(); chars.len()];
+        for r in &rt.runs {
+            for c in chp.iter_mut().take(r.end.min(chars.len())).skip(r.start) {
+                *c = r.props.clone();
+            }
+        }
+        let pap0 = rt
+            .paragraphs
+            .first()
+            .map_or_else(ParaProps::default, |p| p.props);
+        let mut pap = vec![pap0; chars.len()];
+        // A paragraph's mark (CR, CR LF) goes with it.
+        let mut paras: Vec<&Paragraph> = rt.paragraphs.iter().collect();
+        paras.sort_by_key(|p| p.start);
+        for (i, p) in paras.iter().enumerate() {
+            let end = paras.get(i + 1).map_or(chars.len(), |n| n.start);
+            for x in pap.iter_mut().take(end.min(chars.len())).skip(p.start) {
+                *x = p.props;
+            }
+        }
+        Spread {
+            chars,
+            chp,
+            pap,
+            pap0,
+            chp0,
+        }
+    }
+
+    fn range(&self, r: &Option<std::ops::Range<usize>>) -> Result<std::ops::Range<usize>> {
+        let r = r.clone().unwrap_or(0..self.chars.len());
+        if r.start > r.end || r.end > self.chars.len() {
+            return Err(Error::invalid(format!(
+                "characters {}..{} are outside the text (0..{})",
+                r.start,
+                r.end,
+                self.chars.len()
+            )));
+        }
+        Ok(r)
+    }
+
+    fn into_rich_text(self, like: &RichText) -> Result<RichText> {
+        let mut runs: Vec<TextRun> = Vec::new();
+        for (i, p) in self.chp.into_iter().enumerate() {
+            match runs.last_mut() {
+                Some(r) if r.props == p => r.end = i + 1,
+                _ => runs.push(TextRun {
+                    start: i,
+                    end: i + 1,
+                    props: p,
+                }),
+            }
+        }
+        // Paragraphs as RichText::parse splits them.
+        let n = self.chars.len();
+        let pap_at = |i: usize| self.pap.get(i).copied().unwrap_or(self.pap0);
+        let mut paragraphs = Vec::new();
+        let mut start = 0;
+        for (i, &ch) in self.chars.iter().enumerate() {
+            if ch == '\r' || ch == '\n' {
+                if ch == '\n' && i > 0 && self.chars[i - 1] == '\r' {
+                    start = i + 1;
+                    continue;
+                }
+                paragraphs.push(Paragraph {
+                    start,
+                    end: i,
+                    props: pap_at(start.min(n.saturating_sub(1))),
+                });
+                start = i + 1;
+            }
+        }
+        if start < n || paragraphs.is_empty() {
+            paragraphs.push(Paragraph {
+                start,
+                end: n,
+                props: if n == 0 { self.pap0 } else { pap_at(start) },
+            });
+        }
+        let rt = RichText {
+            text: self.chars.iter().collect(),
+            runs,
+            paragraphs,
+            unknown_sprms: Vec::new(),
+            ..like.clone()
+        };
+        canonical(&rt)
+    }
+}
+
+/// `text` with paragraph marks as CR LF (`\n`, `\r\n` and `\r` all become CR LF), and
+/// checked to be Windows-1252 (retail is an ANSI build).
+pub fn normalize_text(text: &str) -> Result<String> {
+    let t = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\n', "\r\n");
+    if mm_core::stn::encode_cp1252(&t).is_none() {
+        return Err(Error::invalid(
+            "the text has characters outside Windows-1252, which 3D Movie Maker can't store",
+        ));
+    }
+    if t.chars().count() >= 0x00FF_FFFF {
+        return Err(Error::too_large("the text is too long"));
+    }
+    Ok(t)
+}
+
+/// Apply a text edit to `rt`; returns the new text.
+fn edit_text(rt: &RichText, op: &TextOp) -> Result<RichText> {
+    let mut s = Spread::new(rt);
+    match op {
+        TextOp::Text { range, text, .. } => {
+            let r = s.range(range)?;
+            let text = normalize_text(text)?;
+            let at = r.start;
+            let (chp, pap) = if at > 0 {
+                (s.chp[at - 1].clone(), s.pap[at - 1])
+            } else if !s.chp.is_empty() {
+                (s.chp[0].clone(), s.pap[0])
+            } else {
+                (s.chp0.clone(), s.pap0)
+            };
+            let new: Vec<char> = text.chars().collect();
+            let k = new.len();
+            s.chars.splice(r.clone(), new);
+            s.chp.splice(r.clone(), std::iter::repeat_n(chp, k));
+            s.pap.splice(r, std::iter::repeat_n(pap, k));
+        }
+        TextOp::Format { range, change, .. } => {
+            let r = s.range(range)?;
+            match change {
+                CharChange::Font(f) => {
+                    if f.is_empty() || f.len() > 31 || mm_core::stn::encode_cp1252(f).is_none() {
+                        return Err(Error::invalid(format!("font name \"{f}\"")));
+                    }
+                }
+                CharChange::Size(z) if !SIZES.contains(z) => {
+                    return Err(Error::invalid(format!(
+                        "font size {z} is outside {}..={}",
+                        SIZES.start(),
+                        SIZES.end()
+                    )));
+                }
+                CharChange::Style(st) if *st > 0xFF => {
+                    return Err(Error::invalid(format!("style bits {st:#x}")));
+                }
+                _ => {}
+            }
+            for c in &mut s.chp[r] {
+                match change {
+                    CharChange::Font(f) => c.font = f.clone(),
+                    CharChange::Size(z) => c.size = *z,
+                    CharChange::Style(st) => c.style = *st,
+                    CharChange::Color(a) => c.fore = *a,
+                }
+            }
+        }
+        TextOp::Align { range, justify, .. } => {
+            let r = s.range(range)?;
+            let n = s.chars.len();
+            // Paragraph starts: 0 and after each mark (CR LF is one mark).
+            let mut starts = vec![0];
+            for i in 0..n {
+                let c = s.chars[i];
+                let mark = c == '\n' || (c == '\r' && s.chars.get(i + 1) != Some(&'\n'));
+                if mark {
+                    starts.push(i + 1);
+                }
+            }
+            let first = starts.iter().rposition(|&st| st <= r.start).unwrap_or(0);
+            let last = starts
+                .iter()
+                .rposition(|&st| st <= r.end.saturating_sub(1).max(r.start))
+                .unwrap_or(0);
+            let from = starts[first];
+            let to = starts.get(last + 1).copied().unwrap_or(n);
+            for p in &mut s.pap[from.min(n)..to] {
+                p.justify = *justify;
+            }
+            if from >= n {
+                s.pap0.justify = *justify;
+            }
+        }
+        TextOp::Background { color, .. } => {
+            let mut out = rt.clone();
+            out.background = *color;
+            return canonical(&out);
+        }
+        _ => unreachable!("not a text edit"),
+    }
+    s.into_rich_text(rt)
+}
+
+impl SceneDoc {
+    fn tbox_index(&self, tbox: usize) -> Result<usize> {
+        if tbox < self.tboxes.len() {
+            Ok(tbox)
+        } else {
+            Err(Error::not_found(format!(
+                "no text box {tbox} ({} in the scene)",
+                self.tboxes.len()
+            )))
+        }
+    }
+
+    /// `SCEN::FRemTboxCore`.
+    pub fn remove_text_box(&mut self, tbox: usize) -> Result<()> {
+        self.tbox_index(tbox)?;
+        self.tboxes.remove(tbox);
+        self.start.retain(|e| e.kind != StartKind::TextBox(tbox));
+        for e in &mut self.start {
+            if let StartKind::TextBox(j) = &mut e.kind
+                && *j > tbox
+            {
+                *j -= 1;
+            }
+        }
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Run a text box operation at `frame`. Returns the box's index (for
+    /// [`TextOp::Add`], the new one's; `None` once it is deleted).
+    pub fn text_op(&mut self, frame: i32, op: &TextOp) -> Result<Option<usize>> {
+        if frame < self.first_frame || frame > self.last_frame {
+            return Err(Error::invalid(format!(
+                "frame {frame} is outside the scene ({}..={})",
+                self.first_frame, self.last_frame
+            )));
+        }
+        match op {
+            TextOp::Add { rect, story } => {
+                check_rect(*rect)?;
+                let text = new_text(rect[2] - rect[0] - 2 * BORDER);
+                let i = self.tboxes.len();
+                self.tboxes.push(TboxDoc {
+                    text_box: TextBoxFile {
+                        chid: 0,
+                        cno: mm_core::ChunkNumber(0),
+                        // TBOX::SetScen
+                        first_frame: frame,
+                        end_frame: NFRM_INVALID,
+                        rect: *rect,
+                        story: *story,
+                        text,
+                    },
+                    record: None,
+                    extra_kids: Vec::new(),
+                    rtxt_extra_kids: Vec::new(),
+                });
+                // FAddTboxCore appends the start event.
+                self.start.push(StartEvent {
+                    frame: 0,
+                    kind: StartKind::TextBox(i),
+                });
+                self.dirty = true;
+                Ok(Some(i))
+            }
+            TextOp::SetRect { tbox, rect } => {
+                let i = self.tbox_index(*tbox)?;
+                check_rect(*rect)?;
+                let t = &mut self.tboxes[i].text_box;
+                if t.rect != *rect {
+                    t.rect = *rect;
+                    self.dirty = true;
+                }
+                Ok(Some(i))
+            }
+            TextOp::Text { tbox, .. }
+            | TextOp::Format { tbox, .. }
+            | TextOp::Align { tbox, .. }
+            | TextOp::Background { tbox, .. } => {
+                let i = self.tbox_index(*tbox)?;
+                let new = edit_text(&self.tboxes[i].text_box.text, op)?;
+                let b = &mut self.tboxes[i];
+                if new != b.text_box.text {
+                    b.text_box.text = new;
+                    b.record = None;
+                    self.dirty = true;
+                }
+                Ok(Some(i))
+            }
+            TextOp::Story { tbox, story } => {
+                let i = self.tbox_index(*tbox)?;
+                let t = &mut self.tboxes[i].text_box;
+                if t.story != *story {
+                    t.story = *story;
+                    self.dirty = true;
+                }
+                Ok(Some(i))
+            }
+            TextOp::Show { tbox } => {
+                // TBOX::FShowCore with _nfrmCur = frame.
+                let i = self.tbox_index(*tbox)?;
+                let t = &mut self.tboxes[i].text_box;
+                if t.end_frame < frame {
+                    t.end_frame = frame + 1;
+                    self.dirty = true;
+                } else if frame < t.first_frame {
+                    t.first_frame = frame;
+                    self.dirty = true;
+                }
+                Ok(Some(i))
+            }
+            TextOp::Hide { tbox } => {
+                let i = self.tbox_index(*tbox)?;
+                let t = &mut self.tboxes[i].text_box;
+                if frame <= t.first_frame {
+                    self.remove_text_box(i)?;
+                    return Ok(None);
+                }
+                // TBOX::HideCore
+                if t.end_frame != frame {
+                    t.end_frame = frame;
+                    self.dirty = true;
+                }
+                Ok(Some(i))
+            }
+            TextOp::Delete { tbox } => {
+                self.remove_text_box(*tbox)?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// A text box operation as an undoable [`Command`] at a scene and frame (`TUND`,
+/// `SUNX` and the other text undo records keep the box; here the scene is
+/// snapshotted).
+#[derive(Debug, Clone)]
+pub struct TextCommand {
+    pub scene: usize,
+    pub frame: i32,
+    pub op: TextOp,
+    /// The box's index after the last run (the new one's for [`TextOp::Add`]).
+    pub tbox: Option<usize>,
+}
+
+impl TextCommand {
+    pub fn new(scene: usize, frame: i32, op: TextOp) -> Self {
+        TextCommand {
+            scene,
+            frame,
+            op,
+            tbox: None,
+        }
+    }
+}
+
+impl MovieDoc {
+    /// Run a text box operation in scene `scene` at `frame`; see [`SceneDoc::text_op`].
+    pub fn text_op(&mut self, scene: usize, frame: i32, op: &TextOp) -> Result<Option<usize>> {
+        self.open_scene(scene)?.text_op(frame, op)
+    }
+}
+
+impl Command for TextCommand {
+    fn label(&self) -> String {
+        self.op.label().to_string()
+    }
+
+    fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect> {
+        let doc = ed.touch_scene(self.scene)?;
+        self.tbox = doc.text_op(self.scene, self.frame, &self.op)?;
+        *ed.cursor = Cursor {
+            scene: Some(self.scene),
+            frame: self.frame,
+        };
+        Ok(Effect::Scene(self.scene))
+    }
+}

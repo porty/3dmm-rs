@@ -19,6 +19,8 @@
 //!   retail-style snapshots, exact down to the saved bytes.
 //! * [`sound`] adds and removes scene and actor sounds and imports WAVE files as user
 //!   sounds.
+//! * [`text`] creates and edits text boxes: text, formatting, alignment, type,
+//!   lifetime.
 //! * `thumb` (feature `render`) draws scene thumbnails as `SCEN::_UpdateThumbnail` does.
 //! * [`diff`] compares two movies semantically: decoded structures with chunk numbers
 //!   and child ids factored out, and the bytes of every chunk the decoder does not
@@ -37,6 +39,7 @@ pub mod ops;
 pub mod path;
 mod save;
 pub mod sound;
+pub mod text;
 #[cfg(feature = "render")]
 pub mod thumb;
 
@@ -51,3 +54,4 @@ pub use ops::{BackgroundInfo, DefaultSound};
 pub use path::{Drag, MouseSample, PathCommand, PathInput, PathOp, PathPoint};
 pub use save::{SaveOptions, blank_thumbnail};
 pub use sound::{SoundCommand, SoundHere, SoundOp, SoundTarget, convert_wave, find_sound};
+pub use text::{CharChange, TextCommand, TextOp};
