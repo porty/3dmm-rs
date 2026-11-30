@@ -1,6 +1,7 @@
 //! The content browsers' items: backgrounds (`BKTH`), their camera views (`CATH`), actors
-//! (`TMTH`) and props (`PRTH`), with the pictures of the `.3th` thumbnail files, as the
-//! Studio's browsers show them (`SRC/STUDIO/BRWD.CPP`: `BRWB`, `BRWC`, `BRWP`).
+//! (`TMTH`) and props (`PRTH`), generic materials (`MTTH`), with the pictures of the `.3th`
+//! thumbnail files, and the library's sounds by class (`SFTH`, `SMTH`, `SVTH`, named), as
+//! the Studio's browsers show them (`SRC/STUDIO/BRWD.CPP`: `BRWB`, `BRWC`, `BRWP`, `BRWM`).
 
 use std::collections::HashMap;
 
@@ -8,10 +9,28 @@ use mm_content::{EntryKind, Library, Tfc, Thumbnail};
 use mm_core::{ChunkTag, Tag};
 use mm_gui::Image;
 use mm_image::{Mbmp, Palette};
+use mm_movie::file::SoundType;
 
 const BKGD: ChunkTag = ChunkTag::new(b"BKGD");
 const TMPL: ChunkTag = ChunkTag::new(b"TMPL");
 const CAM: ChunkTag = ChunkTag::new(b"CAM ");
+const MTRL: ChunkTag = ChunkTag::new(b"MTRL");
+const MSND: ChunkTag = ChunkTag::new(b"MSND");
+
+/// A generic material (`mtrl.3th`), for the costume tool.
+pub struct MaterialItem {
+    pub tag: Tag,
+    pub image: Option<Image>,
+}
+
+/// A library sound (`sound.3th`): its name and class.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SoundItem {
+    pub tag: Tag,
+    pub name: String,
+    /// Effect (`SFTH`), music (`SMTH`) or speech (`SVTH`).
+    pub class: SoundType,
+}
 
 /// A background of the browser.
 pub struct BackgroundItem {
@@ -40,6 +59,9 @@ pub struct TemplateItem {
 pub struct Catalog {
     pub backgrounds: Vec<BackgroundItem>,
     pub templates: Vec<TemplateItem>,
+    pub materials: Vec<MaterialItem>,
+    /// Library sounds by name, within each class.
+    pub sounds: Vec<SoundItem>,
     /// Camera thumbnails by background, made when first asked for.
     cameras: HashMap<Tag, Vec<CameraItem>>,
 }
@@ -99,8 +121,44 @@ impl Catalog {
                     prop: e.kind == EntryKind::Prop,
                     image: thumbnail_image(lib, th),
                 });
+            } else if ctg == MTRL && th.id.tag == ChunkTag::new(b"MTTH") {
+                c.materials.push(MaterialItem {
+                    tag,
+                    image: thumbnail_image(lib, th),
+                });
+            } else if ctg == MSND {
+                let class = match &th.id.tag.to_bytes() {
+                    b"SFTH" => SoundType::Effect,
+                    b"SMTH" => SoundType::Music,
+                    b"SVTH" => SoundType::Speech,
+                    _ => continue,
+                };
+                let name = th.name.trim();
+                let name = if name.is_empty() {
+                    entry_name(lib, &tag).unwrap_or_else(|| format!("sound {cno}"))
+                } else {
+                    name.to_string()
+                };
+                c.sounds.push(SoundItem { tag, name, class });
             }
         }
+        if c.sounds.is_empty() {
+            // No `sound.3th`: the sounds by their chunk names, classed by their type.
+            for e in lib.entries_of(EntryKind::Sound) {
+                let class = lib
+                    .resolve(&e.tag)
+                    .ok()
+                    .flatten()
+                    .and_then(|r| mm_movie::SoundInfo::from_chunk(&r.file, r.chunk()?).ok())
+                    .map_or(SoundType::Effect, |i| i.sty);
+                c.sounds.push(SoundItem {
+                    tag: e.tag,
+                    name: e.name.trim().to_string(),
+                    class,
+                });
+            }
+        }
+        c.sounds.sort_by_key(|s| s.name.to_lowercase());
         // Content without thumbnails (a library without `.3th` files) is listed by name.
         if c.backgrounds.is_empty() {
             for e in lib.entries_of(EntryKind::Background) {
@@ -126,6 +184,19 @@ impl Catalog {
         // Actors first, then props, as the Studio's two browsers.
         c.templates.sort_by_key(|t| t.prop);
         c
+    }
+
+    /// The library sounds of a class, in name order.
+    pub fn sounds_of(&self, class: SoundType) -> impl Iterator<Item = &SoundItem> {
+        self.sounds.iter().filter(move |s| s.class == class)
+    }
+
+    /// The name of a library sound.
+    pub fn sound_name(&self, tag: &Tag) -> Option<&str> {
+        self.sounds
+            .iter()
+            .find(|s| s.tag == *tag)
+            .map(|s| s.name.as_str())
     }
 
     /// The background browser item showing `tag`.
@@ -199,5 +270,10 @@ mod tests {
         assert_eq!(cams.len(), n);
         assert!(cams.iter().enumerate().all(|(i, c)| c.index == i));
         assert!(cams.iter().any(|c| c.image.is_some()));
+        assert!(!c.materials.is_empty() && c.materials.iter().all(|m| m.image.is_some()));
+        for class in [SoundType::Effect, SoundType::Music, SoundType::Speech] {
+            assert!(c.sounds_of(class).count() > 0, "{class:?}");
+        }
+        assert!(c.sounds.iter().all(|s| !s.name.is_empty()));
     }
 }
