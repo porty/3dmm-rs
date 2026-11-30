@@ -37,6 +37,13 @@ pub const FRAME_MS: u32 = 1000 / 6;
 /// The most frames one recording may add (a guard against endless input).
 pub const MAX_RECORD_FRAMES: i32 = 100_000;
 
+/// How far from the origin (in world units, 16.16) a path may go: positions, clicked
+/// points and mouse positions stay within ±4096 units on each axis, motions within
+/// twice that. 3D Movie Maker's sets are a few tens of units across; the bound keeps
+/// the 16.16 arithmetic of recording (differences, `BrVector3Length` of a motion,
+/// positions plus motions) from wrapping, which a full ±32767 range would not.
+pub const WORLD_MAX: i32 = 4096 << 16;
+
 /// One mouse motion as `FRecordMove` receives it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Drag {
@@ -262,8 +269,64 @@ impl Driver<'_> {
     }
 }
 
+fn within(v: Xyz, max: i32) -> bool {
+    [v.x, v.y, v.z].iter().all(|c| (-max..=max).contains(c))
+}
+
+fn off_world(what: &str) -> Error {
+    Error::invalid(format!(
+        "{what} is too far away: paths stay within ±{} world units",
+        WORLD_MAX >> 16
+    ))
+}
+
+/// Check a recording's input: positions within [`WORLD_MAX`], motions within twice
+/// that, and the mouse's times never going back.
+fn check_input(input: &PathInput) -> Result<()> {
+    let times = |t: &mut dyn Iterator<Item = u32>| {
+        let mut last = 0u32;
+        for (i, t) in t.enumerate() {
+            if i > 0 && t < last {
+                return Err(Error::invalid(format!(
+                    "mouse sample {i} goes back in time ({t} ms after {last} ms)"
+                )));
+            }
+            last = t;
+        }
+        Ok(())
+    };
+    match input {
+        PathInput::Drags(d) => {
+            if d.iter().any(|d| !within(d.delta, 2 * WORLD_MAX)) {
+                return Err(off_world("a motion"));
+            }
+            times(&mut d.iter().map(|d| d.time))
+        }
+        PathInput::Mouse(m) => {
+            if m.iter().any(|m| !within(m.point, WORLD_MAX)) {
+                return Err(off_world("a mouse position"));
+            }
+            times(&mut m.iter().map(|m| m.time))
+        }
+        PathInput::Points(p) => {
+            if p.iter().any(|p| !within(p.at, WORLD_MAX)) {
+                return Err(off_world("a point"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// `a + b` within [`WORLD_MAX`] (in i64, so it can't wrap on the way).
+fn moved_within(a: Xyz, b: Xyz) -> bool {
+    [(a.x, b.x), (a.y, b.y), (a.z, b.z)]
+        .iter()
+        .all(|&(p, d)| (i64::from(p) + i64::from(d)).abs() <= i64::from(WORLD_MAX))
+}
+
 /// Record a path on `ap` (at its frame) as the record tool does. Returns the frame the
-/// recording ended at.
+/// recording ended at. The input is checked first ([`WORLD_MAX`]; mouse and drag times
+/// must not go back), and the recording is refused if the path leaves the world.
 pub fn record(
     ap: &mut ActorPlay,
     env: &ActorEnv<'_>,
@@ -272,6 +335,10 @@ pub fn record(
     ground: bool,
     sink: &mut dyn ActorSink,
 ) -> Result<i32> {
+    check_input(input)?;
+    if !within(ap.node_position(), WORLD_MAX) {
+        return Err(off_world("the actor"));
+    }
     let start = ap.frame();
     // MouseDown: FSetAction with the current action and cel; the clock starts.
     let (anid, cel) = (ap.anid_cur, ap.celn_cur);
@@ -314,6 +381,9 @@ pub fn record(
             step = ap.record_move(drag.delta, drag.freeze, ground, drag.time, sink)?;
         }
         driver.feedback(&drag, step);
+        if step.route && !within(ap.node_position(), WORLD_MAX) {
+            return Err(off_world("the path"));
+        }
         if ap.frame() - start > MAX_RECORD_FRAMES {
             return Err(Error::invalid("the recording is too long"));
         }
@@ -398,12 +468,18 @@ impl MovieDoc {
                 ground,
                 ..
             } => {
+                if !within(*delta, 2 * WORLD_MAX) || !moved_within(ap.route_position(), *delta) {
+                    return Err(off_world("the moved path"));
+                }
                 if !ap.move_route(*delta, *scope, *ground, &mut sink)? {
                     return Ok(frame);
                 }
                 frame
             }
             PathOp::Tweak { delta, ground, .. } => {
+                if !within(*delta, 2 * WORLD_MAX) || !moved_within(ap.route_position(), *delta) {
+                    return Err(off_world("the tweaked position"));
+                }
                 ap.tweak_route(*delta, *ground, &mut sink)?;
                 frame
             }

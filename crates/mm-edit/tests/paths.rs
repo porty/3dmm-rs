@@ -513,3 +513,141 @@ fn recording_in_place_leaves_freeze_0() {
     );
     assert!(ed.doc().validate().is_empty());
 }
+
+#[test]
+fn far_away_input_and_unordered_mouse_samples_are_refused() {
+    let Some(lib) = library() else { return };
+    let env = ActorEnv::new(&lib).unwrap();
+    let bkgd = lib.entries_of(EntryKind::Background).next().unwrap().tag;
+    let bkgd = BackgroundInfo::from_library(&lib, bkgd).unwrap();
+    let mut ed = Editor::new(MovieDoc::new("Far").unwrap());
+    ed.run(&mut SceneCommand::Add {
+        at: 0,
+        background: bkgd,
+        camera: 0,
+    })
+    .unwrap();
+    let template = lib
+        .entries_of(EntryKind::Actor)
+        .find(|e| {
+            env.body(ed.doc(), &e.tag)
+                .is_ok_and(|b| b.template.actions[0].cels.iter().all(|c| c.distance > 0))
+        })
+        .expect("an actor whose first action moves")
+        .tag;
+    let mut cmd = ActorCommand::new(
+        &env,
+        0,
+        1,
+        ActorOp::Add {
+            template,
+            place: Place::default(),
+        },
+    );
+    ed.run(&mut cmd).unwrap();
+    let arid = cmd.arid.unwrap();
+    let (at, _) = ed.doc().actor_position(&env, 0, 1, arid).unwrap();
+    let n = ed.undo_count();
+    let before = bytes(ed.doc());
+    let refused = |ed: &mut Editor, op: PathOp| {
+        let e = ed
+            .run(&mut PathCommand::new(&env, 0, 1, op))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(ed.undo_count(), n, "{e}");
+        e
+    };
+    let max = 32767 << 16;
+    // From 32767,32767 to -32767,-32767: the 16.16 differences would wrap.
+    let points = vec![
+        PathPoint {
+            at: Xyz::new(max, 0, max),
+            hold: 0,
+        },
+        PathPoint {
+            at: Xyz::new(-max, 0, -max),
+            hold: 0,
+        },
+    ];
+    let e = refused(
+        &mut ed,
+        PathOp::Record {
+            arid,
+            input: PathInput::Points(points),
+            freeze: false,
+            ground: false,
+        },
+    );
+    assert!(e.contains("too far"), "{e}");
+    let mouse = |pts: &[(u32, Xyz)]| {
+        PathInput::Mouse(
+            pts.iter()
+                .map(|&(time, point)| MouseSample {
+                    time,
+                    point,
+                    freeze: false,
+                })
+                .collect(),
+        )
+    };
+    let e = refused(
+        &mut ed,
+        PathOp::Record {
+            arid,
+            input: mouse(&[(0, at), (500, Xyz::new(-max, 0, -max))]),
+            freeze: false,
+            ground: false,
+        },
+    );
+    assert!(e.contains("too far"), "{e}");
+    // Mouse samples going back in time.
+    let e = refused(
+        &mut ed,
+        PathOp::Record {
+            arid,
+            input: mouse(&[
+                (0, at),
+                (1000, plus(at, xyz(5.0, 0.0, 0.0))),
+                (400, plus(at, xyz(10.0, 0.0, 0.0))),
+            ]),
+            freeze: false,
+            ground: false,
+        },
+    );
+    assert!(e.contains("back in time"), "{e}");
+    // Moving or tweaking off the world.
+    for op in [
+        PathOp::Move {
+            arid,
+            delta: Xyz::new(max, 0, 0),
+            scope: MoveScope::Scene,
+            ground: false,
+        },
+        PathOp::Tweak {
+            arid,
+            delta: Xyz::new(0, 0, -max),
+            ground: false,
+        },
+    ] {
+        let e = refused(&mut ed, op);
+        assert!(e.contains("too far"), "{e}");
+    }
+    assert!(bytes(ed.doc()) == before);
+    // Within the world, ordered: fine.
+    let mut cmd = PathCommand::new(
+        &env,
+        0,
+        1,
+        PathOp::Record {
+            arid,
+            input: mouse(&[
+                (0, at),
+                (200, plus(at, xyz(5.0, 0.0, 0.0))),
+                (400, plus(at, xyz(10.0, 0.0, 0.0))),
+            ]),
+            freeze: false,
+            ground: false,
+        },
+    );
+    run(&mut ed, &mut cmd, "ordered mouse");
+}
