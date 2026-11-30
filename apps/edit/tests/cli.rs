@@ -488,3 +488,203 @@ fn scripted_paths_save_reopen_and_play() {
     }
     assert!(std::fs::read(&one).unwrap() == before);
 }
+
+/// A WAVE file: a quarter second of a ramp, 8-bit mono at 22 050 Hz.
+fn write_wav(path: &Path) {
+    let data: Vec<u8> = (0..5512u32).map(|i| (i % 256) as u8).collect();
+    let mut w = Vec::new();
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    for v in [1u16, 1] {
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [22_050u32, 22_050] {
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    for v in [1u16, 8] {
+        w.extend_from_slice(&v.to_le_bytes());
+    }
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    w.extend_from_slice(&data);
+    std::fs::write(path, w).unwrap();
+}
+
+const SOUND_SCRIPT: &str = r#"
+new "Sounds"
+scene add --bkgd "MY-Street Background" --cam 1
+scene extend 0 30
+actor add 0 Charlie --frame 1
+actor action 0 0 "Walk Slowly"
+sound add 0 "funny moment 1" --loop
+sound add 0 "baby laugh" --frame 5
+sound add 0 "balloon blast 1" --frame 5 --queue
+sound volume 0 effect 40 --frame 5
+sound add 0 --wav WAV --name "Hello there" --frame 8
+sound add 0 "balloon creak" --actor 0 --frame 3
+sound add 0 "balloon blast 2" --actor 0 --match --frame 6
+sound add 0 "Hello there" --actor 0 --frame 12 --volume 75
+sound del 0 effect --actor 0 --match --frame 6
+scene pause 0 8 sound
+save OUT
+"#;
+
+#[test]
+fn scripted_sounds_save_reopen_and_play() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("hello.wav");
+    write_wav(&wav);
+    let out = dir.path().join("sounds.3mm");
+    let script = dir.path().join("sounds.txt");
+    std::fs::write(
+        &script,
+        SOUND_SCRIPT
+            .replace("OUT", &out.display().to_string())
+            .replace("WAV", &wav.display().to_string()),
+    )
+    .unwrap();
+    ok(bin().args(["--content", &c, "run"]).arg(&script));
+    let m = parse(&out);
+    assert_eq!(m.sounds.len(), 1);
+    assert_eq!(m.sounds[0].info.name, "Hello there");
+    let s = &m.scenes[0];
+    let snd: Vec<_> = s
+        .frame_events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            SceneEventKind::Sound(x) => Some((e.frame, x.sty.name(), x.sounds.len(), x.volume)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        snd,
+        [
+            (1, "music", 1, 52430),
+            (5, "effect", 2, 0x6666),
+            (8, "speech", 1, 0x10000)
+        ]
+    );
+    assert_eq!(s.sounds.len(), 1, "the scene adopts the user sound");
+    let a = &s.actors[0];
+    let actor_sounds = a
+        .events
+        .iter()
+        .filter(|e| matches!(e.kind, mm_movie::file::ActorEventKind::Sound(_)))
+        .count();
+    assert_eq!(actor_sounds, 2);
+    let check = ok(bin().args(["--content", &c, "check"]).arg(&out));
+    assert!(check.contains("30 pictures, 0 warnings"), "{check}");
+    let list = ok(bin()
+        .args(["--content", &c, "sound"])
+        .arg(&out)
+        .args(["list", "0", "--frame", "5"]));
+    assert!(
+        list.contains("scene effect: \"baby laugh\" then \"balloon blast 1\" volume 40%"),
+        "{list}"
+    );
+
+    // The same edits as one-shot commands give the same movie.
+    let one = dir.path().join("one.3mm");
+    ok(bin()
+        .args(["--content", &c, "new", "--title", "Sounds"])
+        .arg(&one));
+    for st in [
+        &["add", "--bkgd", "MY-Street Background", "--cam", "1"][..],
+        &["extend", "0", "30"],
+    ] {
+        ok(bin().args(["--content", &c, "scene"]).arg(&one).args(st));
+    }
+    ok(bin()
+        .args(["--content", &c, "actor"])
+        .arg(&one)
+        .args(["add", "0", "Charlie", "--frame", "1"]));
+    ok(bin()
+        .args(["--content", &c, "actor"])
+        .arg(&one)
+        .args(["action", "0", "0", "Walk Slowly"]));
+    let imported = ok(bin()
+        .args(["--content", &c, "sound"])
+        .arg(&one)
+        .arg("import")
+        .arg(&wav)
+        .args(["--name", "Hello there"]));
+    assert_eq!(imported.trim(), "user:0");
+    let sounds: &[&[&str]] = &[
+        &["add", "0", "funny moment 1", "--loop"],
+        &["add", "0", "baby laugh", "--frame", "5"],
+        &["add", "0", "balloon blast 1", "--frame", "5", "--queue"],
+        &["volume", "0", "effect", "40", "--frame", "5"],
+        &["add", "0", "user:0", "--frame", "8"],
+        &["add", "0", "balloon creak", "--actor", "0", "--frame", "3"],
+        &[
+            "add",
+            "0",
+            "balloon blast 2",
+            "--actor",
+            "0",
+            "--match",
+            "--frame",
+            "6",
+        ],
+        &[
+            "add",
+            "0",
+            "Hello there",
+            "--actor",
+            "0",
+            "--frame",
+            "12",
+            "--volume",
+            "75",
+        ],
+        &[
+            "del", "0", "effect", "--actor", "0", "--match", "--frame", "6",
+        ],
+    ];
+    for st in sounds {
+        ok(bin().args(["--content", &c, "sound"]).arg(&one).args(*st));
+    }
+    ok(bin()
+        .args(["--content", &c, "scene"])
+        .arg(&one)
+        .args(["pause", "0", "8", "sound"]));
+    let f1 = ChunkyFile::open(&out).unwrap();
+    let f2 = ChunkyFile::open(&one).unwrap();
+    let d = mm_edit::semantic_diff(&f1, &f2).unwrap();
+    assert!(d.is_empty(), "{d:?}");
+
+    // Bad edits leave the file alone.
+    let before = std::fs::read(&one).unwrap();
+    let bad: &[&[&str]] = &[
+        &["add", "0", "funny moment 2", "--actor", "0"],
+        &["add", "0", "no such sound"],
+        &["del", "0", "speech", "--frame", "3"],
+        &["volume", "0", "effect", "140", "--frame", "5"],
+        &[
+            "add",
+            "0",
+            "baby laugh",
+            "--loop",
+            "--queue",
+            "--frame",
+            "5",
+        ],
+    ];
+    for st in bad {
+        fails(bin().args(["--content", &c, "sound"]).arg(&one).args(*st));
+    }
+    let not_wav = dir.path().join("x.wav");
+    std::fs::write(&not_wav, b"MThd\0\0\0\x06\0\0\0\x01\0\x60").unwrap();
+    let err = fails(
+        bin()
+            .args(["--content", &c, "sound"])
+            .arg(&one)
+            .arg("import")
+            .arg(&not_wav),
+    );
+    assert!(err.contains("MIDI"), "{err}");
+    assert!(std::fs::read(&one).unwrap() == before);
+}

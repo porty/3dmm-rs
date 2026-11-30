@@ -5,6 +5,7 @@
 //!   transition, pause, extend, chop, chop-back, rename).
 //! * `actor`: one actor operation on a file (add, roll, enter, action, costume, rotate,
 //!   size, stretch, normalize, freeze, unfreeze, exit, cut, del, rename).
+//! * `sound`: one sound operation on a file (add, import, del, volume, list).
 //! * `title`: set the title.
 //! * `run`: a script of commands, with undo and redo.
 //! * `info`: a summary; `check`: play to the end; `thumbs`: the scene thumbnails as PNG.
@@ -16,7 +17,9 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use mm_content::Library;
 use mm_edit::{MovieDoc, SaveOptions, SceneCommand};
-use mm_edit_cli::{ActorArg, Fail, Op, Result, Session, info_json, info_text, play_check};
+use mm_edit_cli::{
+    ActorArg, Fail, Op, Result, Session, SoundArg, info_json, info_text, play_check,
+};
 
 #[derive(Parser)]
 #[command(
@@ -72,6 +75,18 @@ enum Cmd {
         out: Option<PathBuf>,
         #[command(subcommand)]
         op: ActorArg,
+    },
+    /// Add, change or delete scene and actor sounds; import WAVE files (library sounds
+    /// and actor sounds need the content)
+    Sound {
+        /// The movie (.3mm), changed in place unless --out is given (`list` only
+        /// prints)
+        movie: PathBuf,
+        /// Write the result here instead
+        #[arg(short, long, global = true)]
+        out: Option<PathBuf>,
+        #[command(subcommand)]
+        op: SoundArg,
     },
     /// Set the title
     Title {
@@ -174,6 +189,14 @@ fn run(cli: Cli) -> Result<()> {
             let arid = s.actor_op(&op)?;
             println!("actor {arid}");
             s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
+        }
+        Cmd::Sound { movie, out, op } => {
+            s.open(&movie)?;
+            s.sound_op(&op)?;
+            print!("{}", s.out);
+            if !matches!(op, SoundArg::List { .. }) {
+                s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
+            }
         }
         Cmd::Title { movie, title, out } => {
             s.open(&movie)?;

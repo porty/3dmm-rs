@@ -12,11 +12,14 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 use mm_content::EntryKind;
 use mm_content::Library;
+use mm_edit::sound::VOLUME_FULL;
 use mm_edit::{
     ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Costume, Editor, MouseSample, MovieDoc,
-    PathCommand, PathInput, PathOp, PathPoint, Place, SaveOptions, SceneCommand, check_camera,
+    PathCommand, PathInput, PathOp, PathPoint, Place, SaveOptions, SceneCommand, SoundCommand,
+    SoundOp, SoundTarget, check_camera,
 };
 use mm_movie::Movie;
+use mm_movie::file::SoundType;
 use mm_movie::file::Xyz;
 use mm_movie::file::{SceneEventKind, Transition, Wait};
 use mm_movie::play::actor::MoveScope;
@@ -406,6 +409,110 @@ pub enum PathArg {
     },
 }
 
+/// A sound type (`sty`): the scene has a channel for each; actors have speech and
+/// effects.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyArg {
+    Effect,
+    Speech,
+    Music,
+}
+
+impl From<StyArg> for SoundType {
+    fn from(s: StyArg) -> Self {
+        match s {
+            StyArg::Effect => SoundType::Effect,
+            StyArg::Speech => SoundType::Speech,
+            StyArg::Music => SoundType::Music,
+        }
+    }
+}
+
+/// Whose sound: the scene's (default) or an actor's.
+#[derive(clap::Args, Debug, Clone, Default)]
+pub struct SoundWho {
+    /// An actor's sound (by arid) instead of the scene's
+    #[arg(long)]
+    pub actor: Option<i32>,
+    /// Motion-matched to the actor's current cel (the Matcher tool)
+    #[arg(long = "match", requires = "actor")]
+    pub motion_match: bool,
+    /// Frame (default: the scene's first frame, or the actor's)
+    #[arg(long, allow_negative_numbers = true)]
+    pub frame: Option<i32>,
+}
+
+/// A sound operation. A sound is a library sound (its MSND name, as in the content,
+/// or chunk number), or a sound of the movie: `user:CNO` or its name (`mmedit info`
+/// lists them).
+#[derive(Subcommand, Debug, Clone)]
+pub enum SoundArg {
+    /// Add a sound at a frame (the Sounder tool; --loop is the Looper): it replaces the
+    /// sound of its type there, unless --queue plays it after that one
+    Add {
+        scene: usize,
+        /// The sound (omit with --wav)
+        #[arg(required_unless_present = "wav")]
+        sound: Option<String>,
+        /// Import this WAVE file and add it
+        #[arg(long, conflicts_with = "sound")]
+        wav: Option<PathBuf>,
+        /// The imported sound's name (default: the file name)
+        #[arg(long, requires = "wav")]
+        name: Option<String>,
+        #[command(flatten)]
+        who: SoundWho,
+        #[arg(long = "loop")]
+        looping: bool,
+        #[arg(long)]
+        queue: bool,
+        /// Volume in percent (default: the sound's own)
+        #[arg(long)]
+        volume: Option<f64>,
+        /// The type it plays as (default: the sound's own; for --wav, speech)
+        #[arg(long = "type")]
+        sty: Option<StyArg>,
+    },
+    /// Import a WAVE file as a sound of the movie (converted to 11 kHz 8-bit mono as
+    /// 3D Movie Maker does); prints its `user:CNO`
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long = "type", default_value = "speech")]
+        sty: StyArg,
+    },
+    /// Delete the sound of a type at a frame (the listener)
+    Del {
+        scene: usize,
+        sty: StyArg,
+        #[command(flatten)]
+        who: SoundWho,
+    },
+    /// Set the volume (percent) of the sound of a type at a frame (the listener)
+    Volume {
+        scene: usize,
+        sty: StyArg,
+        volume: f64,
+        #[command(flatten)]
+        who: SoundWho,
+    },
+    /// List the sounds at a frame, as the listener shows them
+    List {
+        scene: usize,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+    },
+}
+
+/// A volume in percent as `vlm` (0x10000 = 100%).
+fn vlm(pct: f64) -> Result<i32> {
+    if !(0.0..=100.0).contains(&pct) {
+        return fail(format!("volume {pct}% is outside 0..=100"));
+    }
+    Ok((pct * f64::from(VOLUME_FULL) / 100.0).round() as i32)
+}
+
 /// `X,Z` (on the floor) or `X,Y,Z` in world units.
 fn xyz_arg(s: &str) -> Result<Xyz> {
     let v: Vec<f64> = s
@@ -471,6 +578,11 @@ pub enum ScriptCmd {
     Actor {
         #[command(subcommand)]
         op: ActorArg,
+    },
+    /// A sound operation
+    Sound {
+        #[command(subcommand)]
+        op: SoundArg,
     },
     /// Set the title
     Title { title: String },
@@ -1041,6 +1153,172 @@ impl Session {
         Ok(arid)
     }
 
+    /// A sound by name: `user:CNO`, a sound of the movie by name, or a library sound.
+    fn sound_tag(&mut self, name: &str) -> Result<mm_core::Tag> {
+        let user = |cno: mm_core::ChunkNumber| mm_core::Tag {
+            sid: mm_core::SID_USE_CRF,
+            ctg: mm_movie::file::tags::MSND,
+            cno,
+        };
+        if let Some(n) = name.strip_prefix("user:") {
+            let cno: mm_core::ChunkNumber = n
+                .parse()
+                .map_err(|_| Fail(format!("{name}: expected user:CNO")))?;
+            return Ok(user(cno));
+        }
+        if let Some(s) = self
+            .editor()?
+            .doc()
+            .sounds()
+            .iter()
+            .find(|s| s.info.name.eq_ignore_ascii_case(name))
+        {
+            return Ok(user(s.id.number));
+        }
+        let lib = self.lib.clone().ok_or_else(|| {
+            Fail(format!(
+                "no sound \"{name}\" in the movie; library sounds need the content \
+                 (--content DIR or MM_CONTENT_DIR)"
+            ))
+        })?;
+        Ok(mm_edit::find_sound(&lib, name)?)
+    }
+
+    /// Import a WAVE file; returns its tag.
+    fn import(&mut self, file: &Path, name: Option<&str>, sty: SoundType) -> Result<mm_core::Tag> {
+        let data = std::fs::read(file).map_err(|e| io_fail(e, file))?;
+        let name = match name {
+            Some(n) => n.to_string(),
+            // FNI::GetLeaf
+            None => file
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        };
+        let mut cmd = SoundCommand::new(
+            None,
+            0,
+            0,
+            SoundOp::Import {
+                name,
+                sty,
+                file: data.into(),
+            },
+        );
+        self.editor()?
+            .run(&mut cmd)
+            .map_err(|e| Fail(format!("{}: {e}", file.display())))?;
+        Ok(cmd.tag.expect("an import returns its tag"))
+    }
+
+    /// Run a sound operation.
+    pub fn sound_op(&mut self, op: &SoundArg) -> Result<()> {
+        let lib = self.lib.clone();
+        let env = lib.as_deref().map(ActorEnv::new).transpose()?;
+        let frame_of = |s: &mut Session, scene: usize, who: &SoundWho| -> Result<i32> {
+            s.actor_frame(scene, who.actor, who.frame)
+        };
+        let target = |who: &SoundWho| match who.actor {
+            Some(arid) => SoundTarget::Actor {
+                arid,
+                motion_match: who.motion_match,
+            },
+            None => SoundTarget::Scene,
+        };
+        let (scene, frame, op) = match op.clone() {
+            SoundArg::Import { file, name, sty } => {
+                let tag = self.import(&file, name.as_deref(), sty.into())?;
+                let _ = writeln!(self.out, "user:{}", tag.cno.0);
+                return Ok(());
+            }
+            SoundArg::List { scene, frame } => {
+                let frame = match frame {
+                    Some(f) => f,
+                    None => self.first_frame(scene)?,
+                };
+                let mut doc = self.editor()?.doc().clone();
+                let here = doc.sounds_at(env.as_ref(), scene, frame)?;
+                for h in here {
+                    let who = match h.target {
+                        SoundTarget::Scene => "scene".to_string(),
+                        SoundTarget::Actor { arid, motion_match } => {
+                            format!("actor {arid}{}", if motion_match { " match" } else { "" })
+                        }
+                    };
+                    let names: Vec<String> = h
+                        .sounds
+                        .iter()
+                        .map(|t| sound_name(&doc, lib.as_deref(), t))
+                        .collect();
+                    let _ = writeln!(
+                        self.out,
+                        "{who} {}: {} volume {:.0}%{}",
+                        h.sty.name(),
+                        names.join(" then "),
+                        f64::from(h.volume) * 100.0 / f64::from(VOLUME_FULL),
+                        if h.looping { " loop" } else { "" }
+                    );
+                }
+                return Ok(());
+            }
+            SoundArg::Add {
+                scene,
+                sound,
+                wav,
+                name,
+                who,
+                looping,
+                queue,
+                volume,
+                sty,
+            } => {
+                let tag = match (&sound, &wav) {
+                    (_, Some(file)) => {
+                        let s = sty.map_or(SoundType::Speech, SoundType::from);
+                        self.import(file, name.as_deref(), s)?
+                    }
+                    (Some(s), None) => self.sound_tag(s)?,
+                    (None, None) => return fail("add needs a sound or --wav"),
+                };
+                let frame = frame_of(self, scene, &who)?;
+                let op = SoundOp::Add {
+                    target: target(&who),
+                    sound: tag,
+                    looping,
+                    queue,
+                    volume: volume.map(vlm).transpose()?,
+                    sty: sty.map(SoundType::from),
+                };
+                (scene, frame, op)
+            }
+            SoundArg::Del { scene, sty, who } => {
+                let frame = frame_of(self, scene, &who)?;
+                let op = SoundOp::Remove {
+                    target: target(&who),
+                    sty: sty.into(),
+                };
+                (scene, frame, op)
+            }
+            SoundArg::Volume {
+                scene,
+                sty,
+                volume,
+                who,
+            } => {
+                let frame = frame_of(self, scene, &who)?;
+                let op = SoundOp::Volume {
+                    target: target(&who),
+                    sty: sty.into(),
+                    volume: vlm(volume)?,
+                };
+                (scene, frame, op)
+            }
+        };
+        let mut cmd = SoundCommand::new(env.as_ref(), scene, frame, op);
+        self.editor()?.run(&mut cmd)?;
+        Ok(())
+    }
+
     /// The template of actor `arid` (its roll-call entry).
     fn actor_template(&mut self, _scene: usize, arid: i32) -> Result<mm_core::Tag> {
         Ok(self
@@ -1097,6 +1375,7 @@ impl Session {
                 let arid = self.actor_op(op)?;
                 let _ = writeln!(self.out, "actor {arid}");
             }
+            ScriptCmd::Sound { op } => self.sound_op(op)?,
             ScriptCmd::Title { title } => {
                 self.editor()?
                     .run(&mut SceneCommand::Title(title.clone()))?;
@@ -1142,6 +1421,22 @@ impl Session {
         }
         Ok(())
     }
+}
+
+/// A sound's name for listings: the movie's or the library's `MSND` name.
+fn sound_name(doc: &MovieDoc, lib: Option<&Library>, t: &mm_core::Tag) -> String {
+    if t.sid == mm_core::SID_USE_CRF {
+        return match doc.user_sound(t.cno) {
+            Some(s) => format!("\"{}\" (user:{})", s.info.name, t.cno.0),
+            None => format!("user:{} (missing)", t.cno.0),
+        };
+    }
+    lib.and_then(|l| {
+        l.entries_of(EntryKind::Sound)
+            .find(|e| e.tag == *t)
+            .map(|e| format!("\"{}\"", e.name))
+    })
+    .unwrap_or_else(|| format!("{}:{}", t.sid, t.cno.0))
 }
 
 /// Check that `bytes`, saved from `doc`, read back: the movie-level parts, the same
@@ -1282,6 +1577,16 @@ pub fn info_text(doc: &MovieDoc, lib: Option<&Library>) -> Result<String> {
     }
     let _ = writeln!(s, "roll call: {}", v["roll_call"]);
     let _ = writeln!(s, "sources: {}", v["sources"]);
+    for u in v["user_sounds"].as_array().into_iter().flatten() {
+        let _ = writeln!(
+            s,
+            "user sound {} \"{}\" {} {} ms",
+            u["sound"].as_str().unwrap_or_default(),
+            u["name"].as_str().unwrap_or_default(),
+            u["type"].as_str().unwrap_or_default(),
+            u["ms"]
+        );
+    }
     Ok(s)
 }
 
@@ -1353,11 +1658,24 @@ pub fn info_json(doc: &MovieDoc, lib: Option<&Library>) -> Result<serde_json::Va
         .iter()
         .map(|(sid, n)| json!([sid, n]))
         .collect();
+    let user_sounds: Vec<_> = doc
+        .sounds()
+        .iter()
+        .map(|s| {
+            json!({
+                "sound": format!("user:{}", s.id.number.0),
+                "name": s.info.name,
+                "type": s.info.sty.name(),
+                "ms": s.info.duration_ms.map(f64::round),
+            })
+        })
+        .collect();
     Ok(json!({
         "title": doc.title(),
         "scenes": scenes,
         "roll_call": roll,
         "sources": sources,
+        "user_sounds": user_sounds,
     }))
 }
 
