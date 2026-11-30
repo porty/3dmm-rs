@@ -831,11 +831,7 @@ pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     };
     let res = f
         .write_all(bytes)
-        .and_then(|()| match &perms {
-            #[cfg(unix)]
-            Some(p) => f.set_permissions(p.clone()),
-            _ => Ok(()),
-        })
+        .and_then(|()| keep_permissions(&f, perms.as_ref()))
         .and_then(|()| f.sync_all())
         .and_then(|()| {
             // Closed before the rename (Windows refuses to rename open files). On
@@ -854,6 +850,18 @@ pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     if let Ok(d) = std::fs::File::open(&dir) {
         let _ = d.sync_all();
     }
+    Ok(())
+}
+
+/// Give the new file the permissions of the one it replaces (on Unix; elsewhere the
+/// rename keeps what matters).
+fn keep_permissions(f: &std::fs::File, p: Option<&std::fs::Permissions>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(p) = p {
+        return f.set_permissions(p.clone());
+    }
+    #[cfg(not(unix))]
+    let _ = (f, p);
     Ok(())
 }
 
