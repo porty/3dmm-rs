@@ -6,21 +6,25 @@
 //!   can then be saved in place), else `<input type="file">`.
 //! * Save: in place when the movie came from (or was last saved to) a file the page may
 //!   write; else Save As, which shows the save dialog where there is one and otherwise
-//!   offers the movie as a download.
-//! * Autosave: the movie (while it has unsaved changes) goes to IndexedDB a moment after
-//!   the last change, at least every half minute while changes keep coming, and when the
-//!   page is hidden; on the next visit the editor offers to restore it.
+//!   offers the movie as a download. The movie counts as saved once the write is done
+//!   (as of the state it wrote).
+//! * Autosave (`autosave`): the movie (while it has unsaved changes) goes to this tab's
+//!   record in IndexedDB a moment after the last change, at most half a minute after the
+//!   first change the record lacks, and when the page is hidden; a later visit offers the
+//!   records of tabs that are gone.
 //! * Sound: the output opens on the first Play (a user gesture); the site's SoundFont is
 //!   downloaded once a movie with MIDI music plays.
 //! * Long jobs (saving, opening a movie, parsing the SoundFont) run one frame after the
 //!   status line says so, so the page shows what it is doing; there are no threads.
 
+use mm_edit::SavePoint;
 use mm_gui::files::{FileRequest, OpenedFile, OpenedResult, open_file_button};
-use mm_gui::web::{self, FileHandleId, FileKind, SaveTarget, Stored};
+use mm_gui::web::{self, FileHandleId, FileKind, SaveTarget};
 use mm_gui::widgets::{button, caption, heading, label, spacer};
 use mm_gui::{El, Theme, col, row};
 
-use crate::{Panel, Studio, project};
+use crate::autosave::{self, Next, RecordInfo, Timing};
+use crate::{Panel, Pending, Studio, project};
 
 /// Movies, for the open and save dialogs.
 pub const MOVIE: FileKind<'static> = FileKind {
@@ -29,15 +33,9 @@ pub const MOVIE: FileKind<'static> = FileKind {
     mime: "application/octet-stream",
 };
 
-/// The autosave's record in the page's store.
-const AUTOSAVE_KEY: &str = "editor-autosave";
 /// Movies larger than this are not autosaved (the store is the browser's, shared with the
-/// site's other data).
+/// site's other data), and records larger than this are not read.
 pub const MAX_AUTOSAVE_BYTES: usize = 64 << 20;
-/// Seconds without a change before the autosave.
-const AUTOSAVE_IDLE_S: f64 = 2.0;
-/// At most this long between autosaves while changes keep coming.
-const AUTOSAVE_EVERY_S: f64 = 30.0;
 
 /// A job for a later tick, run once the status line saying what it does has been drawn.
 type Job = Box<dyn FnOnce(&mut Studio)>;
@@ -52,15 +50,19 @@ pub struct Web {
     serial: u64,
     /// The file Save writes in place (File System Access API).
     handle: Option<FileHandleId>,
-    /// The handle of the file just chosen in Open…, taken over when it opens.
+    /// The handle of the file just chosen in Open…, taken over once that file opened.
     picked: Option<FileHandleId>,
     /// A save dialog or write is under way.
     saving: bool,
     /// The job waiting for the next tick, and whether its status has been drawn.
     job: Option<(Job, bool)>,
     autosave: Autosave,
-    /// An autosave from an earlier visit, offered for restoring.
-    recovery: Option<Stored>,
+    /// Records of tabs that are gone, offered for restoring (newest first), each locked by
+    /// this tab while offered. The first is shown; `Some(error)` when it can't be read.
+    offers: Vec<(RecordInfo, Option<String>)>,
+    /// The record being restored: its key, and the serial of the movie restored from it
+    /// once open (the record goes once this tab's own record has that movie).
+    restoring: Option<(String, Option<u64>)>,
     /// Leaving the page asks first (`set_leave_warning`).
     leave_warning: bool,
     /// `?movie=NAME`: open that sample once the content is there.
@@ -72,19 +74,21 @@ pub struct Web {
 
 #[derive(Default)]
 struct Autosave {
-    /// The store was read at start (nothing is written before: that would overwrite a
-    /// movie the user has not been offered yet).
+    /// This tab's record key (and the name of the Web Lock it holds).
+    key: String,
+    /// The store was looked at (records of other tabs listed and claimed).
     ready: bool,
-    /// `(serial, generation)` last seen, and when it changed (window clock).
-    seen: Option<(u64, u64)>,
-    changed_at: f64,
-    /// `(serial, generation)` the stored record is of, and when it was written.
-    stored: Option<(u64, u64)>,
-    stored_at: f64,
-    /// The store has a record (of this visit or an earlier one).
+    timing: Timing,
+    /// The store has a record of this tab.
     has_record: bool,
-    /// A write or delete is running.
+    /// The movie was downloaded with no change since: the record stays (the download may
+    /// not have been kept), marked done, so a later visit deletes it instead of offering
+    /// it once this page is gone. A change unmarks it.
+    keep_record: bool,
+    /// A write or delete is running; `again`: the page was hidden meanwhile, so store
+    /// again once it is done.
     busy: bool,
+    again: bool,
     /// The last autosave failed or was skipped (too large): the record is not current.
     failed: bool,
     /// For the status line.
@@ -92,16 +96,21 @@ struct Autosave {
 }
 
 impl Web {
-    /// The document was replaced: it is saved in place to the file just opened, if any.
+    /// The document was replaced: it has no file to save to in place (an opened file's
+    /// handle is taken over by `web_open_bytes` once the file opened).
     pub fn replaced(&mut self) {
         self.serial += 1;
-        let picked = self.picked.take();
-        if let Some(old) = self.handle.take()
-            && Some(old) != picked
-        {
+        if let Some(old) = self.handle.take() {
             old.drop_handle();
         }
-        self.handle = picked;
+        self.drop_picked();
+    }
+
+    /// Forget the handle of a file chosen in Open… that is not going to open.
+    pub fn drop_picked(&mut self) {
+        if let Some(h) = self.picked.take() {
+            h.drop_handle();
+        }
     }
 
     /// Something for the status line's right end: the autosave's state.
@@ -111,8 +120,8 @@ impl Web {
 }
 
 impl Studio {
-    /// Start-up in a browser: the content panel, the autosave check, the page-hidden hook
-    /// and the page's query string.
+    /// Start-up in a browser: the content panel, this tab's autosave record and the
+    /// records of tabs that are gone, the page-hidden hook and the page's query string.
     pub(crate) fn web_init(&mut self) {
         self.web.content.start::<Studio>(|s| &mut s.web.content);
         self.web.want_movie = web::query("movie");
@@ -122,21 +131,60 @@ impl Studio {
                 .content
                 .load_original::<Studio>(|s| &mut s.web.content);
         }
-        web::spawn::<Studio, _, _>(async {
-            let r = web::store_get(AUTOSAVE_KEY).await;
+        let own = autosave::record_key(&web::session_id());
+        self.web.autosave.key = own.clone();
+        web::spawn::<Studio, _, _>(async move {
+            // This tab's lock first: from now on no other tab offers or deletes its record.
+            web::lock_hold(&own).await;
+            let listed = web::store_list(autosave::KEY_PREFIX).await;
+            let live = web::locks_held().await;
+            let mut offers = Vec::new();
+            let mut error = None;
+            match listed {
+                Ok(list) => {
+                    let list = list
+                        .into_iter()
+                        .map(|r| RecordInfo {
+                            key: r.key,
+                            name: r.name,
+                            time_ms: r.time_ms,
+                            size: r.size,
+                            done: r.done,
+                        })
+                        .collect();
+                    let found = autosave::orphans(list, &own, live.as_deref());
+                    // Downloaded and closed unchanged: not needed any more.
+                    for r in found.stale {
+                        if live.is_none() || web::lock_hold(&r.key).await {
+                            let _ = web::store_delete(&r.key).await;
+                            web::lock_release(&r.key);
+                        }
+                    }
+                    for r in found.offer {
+                        // Claimed while offered: a tab starting now doesn't offer it too.
+                        if live.is_none() || web::lock_hold(&r.key).await {
+                            let bad = match r.size {
+                                None => Some("not a movie record".to_string()),
+                                Some(n) if n > MAX_AUTOSAVE_BYTES => {
+                                    Some(format!("larger than {} MB", MAX_AUTOSAVE_BYTES >> 20))
+                                }
+                                Some(_) => None,
+                            };
+                            offers.push((r, bad));
+                        }
+                    }
+                }
+                Err(e) => error = Some(e),
+            }
             move |s: &mut Studio| {
                 s.web.autosave.ready = true;
-                match r {
-                    Ok(Some(rec)) if !rec.bytes.is_empty() => {
-                        s.web.autosave.has_record = true;
-                        s.web.recovery = Some(rec);
-                    }
-                    Ok(_) => {}
-                    Err(e) => s.web.autosave.notice = format!("no autosave ({e})"),
+                s.web.offers = offers;
+                if let Some(e) = error {
+                    s.web.autosave.notice = format!("no autosave ({e})");
                 }
             }
         });
-        web::on_page_hidden(|| web::land::<Studio>(Studio::autosave_hidden));
+        web::on_page_hidden(|_leaving| web::land::<Studio>(Studio::autosave_hidden));
     }
 
     /// The browser's share of a tick. Returns whether the view changed; `wake` is set to
@@ -197,8 +245,14 @@ impl Studio {
         }
         // Leaving the page asks first while there are changes the autosave doesn't have.
         let a = &self.web.autosave;
-        let unkept = self.modified()
-            && (a.stored != Some((self.web.serial, self.project.generation)) || a.busy || a.failed);
+        let unkept = autosave::unkept(
+            self.modified(),
+            self.typing_pending(),
+            a.timing.stored == Some(self.version()),
+            a.busy,
+            a.failed,
+            self.web.saving,
+        );
         if unkept != self.web.leave_warning {
             self.web.leave_warning = unkept;
             web::set_leave_warning(unkept);
@@ -248,7 +302,7 @@ impl Studio {
                 label,
                 FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
                 move |s: &mut Studio, r| {
-                    s.web.picked = None;
+                    s.web.drop_picked();
                     on(s, r)
                 },
             );
@@ -259,9 +313,9 @@ impl Studio {
                 move |s: &mut Studio| {
                     let r = r.map(|o| {
                         o.map(|(f, h)| {
-                            if let Some(old) = s.web.picked.replace(h) {
-                                old.drop_handle();
-                            }
+                            // Kept for the file until it opens (or is given up).
+                            s.web.drop_picked();
+                            s.web.picked = Some(h);
                             f
                         })
                     });
@@ -271,22 +325,30 @@ impl Studio {
         })
     }
 
-    /// Open a movie's bytes one frame after saying so.
+    /// Open a movie's bytes one frame after saying so. A file chosen in Open… is saved in
+    /// place from then on only if it opened.
     pub(crate) fn web_open_bytes(
         &mut self,
         name: String,
         path: Option<std::path::PathBuf>,
         bytes: Vec<u8>,
     ) {
+        if self.web.job.is_some() {
+            self.web.drop_picked();
+            self.status = "Busy: try again in a moment".into();
+            return;
+        }
         let status = format!("Opening {name}…");
         let picked = self.web.picked.take();
-        let queued = self.defer(status, move |s| {
-            s.web.picked = picked;
+        self.defer(status, move |s| {
+            let serial = s.web.serial;
             s.open_bytes_now(name, path, bytes);
+            match picked {
+                Some(h) if s.web.serial != serial => s.web.handle = Some(h),
+                Some(h) => h.drop_handle(),
+                None => {}
+            }
         });
-        if !queued {
-            self.status = "Busy: try again in a moment".into();
-        }
     }
 
     /// Open the site's sample `i` (asking about unsaved changes first, as Open… does).
@@ -307,9 +369,7 @@ impl Studio {
     }
 
     fn sample_ready(&mut self, name: String, r: Result<Vec<u8>, String>) {
-        if let Some(old) = self.web.picked.take() {
-            old.drop_handle();
-        }
+        self.web.drop_picked();
         match r {
             Ok(bytes) => {
                 self.panel = Panel::Inspector;
@@ -361,6 +421,8 @@ impl Studio {
     }
 
     /// Make the movie's file and write it to `target` (one frame after "Saving…" shows).
+    /// The movie stays unsaved (its autosave record kept, leaving the page asking first)
+    /// until the write is done; then the state it wrote counts as saved.
     fn web_write(&mut self, target: SaveTarget) {
         if self.web.saving {
             self.status = "Busy saving: try again in a moment".into();
@@ -380,23 +442,24 @@ impl Studio {
                     return;
                 }
             };
-            // Saved as of now; a write that fails marks the movie unsaved again.
-            s.project.editor.mark_saved();
+            let point = s.project.editor.save_point();
+            let serial = s.web.serial;
             let note = notes
                 .first()
                 .map_or_else(String::new, |n| format!(" (thumbnail kept: {n})"));
             match target {
                 SaveTarget::Download(name) => match web::download(&bytes, &name, MOVIE.mime) {
-                    Ok(()) => s.web_saved(name, None, "Downloaded", &note),
-                    Err(e) => {
-                        s.project.unsaved = true;
-                        s.status = format!("Save: {e}");
+                    Ok(()) => {
+                        s.web_saved(name, None, "Downloaded", &note, point);
+                        // The browser took the file; whether it was kept, the page can't
+                        // tell: the record stays, marked done (deleted by a later visit
+                        // once this page is gone unchanged).
+                        s.autosave_mark_done(true);
                     }
+                    Err(e) => s.status = format!("Save: {e}"),
                 },
                 SaveTarget::File(h, name) => {
-                    s.project.unsaved = false;
                     s.web.saving = true;
-                    let serial = s.web.serial;
                     web::spawn::<Studio, _, _>(async move {
                         let r = web::save_to(h, &bytes).await;
                         move |s: &mut Studio| {
@@ -404,15 +467,10 @@ impl Studio {
                             match r {
                                 Ok(n) if s.web.serial == serial => {
                                     let n = if n.is_empty() { name } else { n };
-                                    s.web_saved(n, Some(h), "Saved", &note);
+                                    s.web_saved(n, Some(h), "Saved", &note, point);
                                 }
                                 Ok(n) => s.status = format!("Saved {n}"),
-                                Err(e) => {
-                                    if s.web.serial == serial {
-                                        s.project.unsaved = true;
-                                    }
-                                    s.status = format!("Save: {e}");
-                                }
+                                Err(e) => s.status = format!("Save: {e}"),
                             }
                         }
                     });
@@ -424,8 +482,17 @@ impl Studio {
         }
     }
 
-    /// The movie was saved as `name` (to the file of `handle`, or downloaded).
-    fn web_saved(&mut self, name: String, handle: Option<FileHandleId>, verb: &str, note: &str) {
+    /// The movie as it was at `point` was saved as `name` (to the file of `handle`, or
+    /// downloaded).
+    fn web_saved(
+        &mut self,
+        name: String,
+        handle: Option<FileHandleId>,
+        verb: &str,
+        note: &str,
+        point: SavePoint,
+    ) {
+        self.project.editor.mark_saved_at(point);
         self.project.unsaved = false;
         if !name.is_empty() {
             self.project.name = name.clone();
@@ -437,9 +504,14 @@ impl Studio {
             self.web.handle = handle;
         }
         self.status = format!("{verb} {name}{note}");
-        // The changes were saved: whatever waited for that (New, Open) goes ahead.
+        // The changes were saved: whatever waited for that (New, Open) goes ahead, unless
+        // there were more changes while the file was being written.
         if self.prompt.is_some() {
-            self.finish_pending();
+            if self.modified() {
+                self.status += " (changed since: save again or choose)";
+            } else {
+                self.finish_pending();
+            }
         }
     }
 
@@ -447,7 +519,7 @@ impl Studio {
     pub(crate) fn web_file_buttons(&self, theme: &Theme) -> [El; 3] {
         let open = if self.modified() {
             button(theme, "open", "Open…", |s: &mut Studio| {
-                s.guard(crate::Pending::Open);
+                s.guard(Pending::Open);
             })
         } else {
             Studio::web_open_button(theme, "open", "Open…", Studio::on_opened)
@@ -511,54 +583,77 @@ impl Studio {
 
     // ---- autosave ----
 
-    /// Autosave when it is due. Returns the seconds until it should be looked at again.
-    fn autosave_tick(&mut self, now: f64) -> Option<f64> {
-        let a = &self.web.autosave;
-        if !a.ready || a.busy || self.web.recovery.is_some() {
-            return None;
-        }
-        if !self.modified() {
-            // Saved (or nothing changed): there is nothing to recover.
-            if self.web.autosave.has_record {
-                self.autosave_delete();
-            }
-            self.web.autosave.seen = None;
-            return None;
-        }
-        let key = (self.web.serial, self.project.generation);
-        let a = &mut self.web.autosave;
-        if a.seen != Some(key) {
-            a.seen = Some(key);
-            a.changed_at = now;
-        }
-        if a.stored == Some(key) {
-            return None;
-        }
-        let idle = now - a.changed_at;
-        let since = now - a.stored_at;
-        let due = idle >= AUTOSAVE_IDLE_S || (a.stored.is_some() && since >= AUTOSAVE_EVERY_S);
-        // Not in the middle of a gesture or playback (the picture would stutter).
-        if due && !self.playing && !self.gesture_live() && self.web.job.is_none() {
-            self.autosave_now(now);
-            return None;
-        }
-        Some((AUTOSAVE_IDLE_S - idle).clamp(0.05, AUTOSAVE_IDLE_S))
+    /// The movie's version for the autosave.
+    fn version(&self) -> autosave::Version {
+        (self.web.serial, self.project.generation)
     }
 
-    /// The page is being hidden (another tab, closing): autosave unsaved changes now.
+    /// Autosave when it is due. Returns the seconds until it should be looked at again.
+    fn autosave_tick(&mut self, now: f64) -> Option<f64> {
+        if !self.web.autosave.ready {
+            return None;
+        }
+        let modified = self.modified();
+        if !modified {
+            // Saved (or nothing changed): nothing of this tab's to recover, unless the
+            // movie was only downloaded.
+            let a = &mut self.web.autosave;
+            a.timing.tick(now, (0, 0), false, false, false);
+            if a.has_record && !a.busy && !a.keep_record {
+                self.autosave_delete();
+            }
+            return None;
+        }
+        if self.web.autosave.keep_record {
+            // Changed after a download: the record is needed again.
+            self.autosave_mark_done(false);
+        }
+        let typing = self.typing_pending();
+        // Not in the middle of a gesture or playback (the picture would stutter).
+        let can = !self.web.autosave.busy
+            && !self.playing
+            && !self.gesture_live()
+            && self.web.job.is_none();
+        let version = self.version();
+        match self
+            .web
+            .autosave
+            .timing
+            .tick(now, version, true, typing, can)
+        {
+            Next::Idle => None,
+            Next::Wait(s) => Some(s),
+            Next::Store { commit_typing } => {
+                if commit_typing {
+                    self.commit_text();
+                }
+                self.autosave_now(now);
+                None
+            }
+        }
+    }
+
+    /// The page is being hidden (another tab, a minimised window): autosave unsaved
+    /// changes now, typing included. This runs in the same task as the browser's event
+    /// (see `mm_gui::web::on_page_hidden`). On a page being closed it may not run (the
+    /// app's event loop ends first): changes the store does not have make leaving ask
+    /// first instead.
     fn autosave_hidden(&mut self) {
-        let a = &self.web.autosave;
-        if !a.ready || a.busy || self.web.recovery.is_some() || !self.modified() {
+        if !self.web.autosave.ready || !self.modified() {
             return;
         }
-        if a.stored != Some((self.web.serial, self.project.generation)) {
-            self.commit_text();
+        self.commit_text();
+        if self.web.autosave.busy {
+            self.web.autosave.again = true;
+            return;
+        }
+        if self.web.autosave.timing.stored != Some(self.version()) {
             self.autosave_now(self.clock);
         }
     }
 
     fn autosave_now(&mut self, now: f64) {
-        let key = (self.web.serial, self.project.generation);
+        let version = self.version();
         // The movie as it would be saved (thumbnails of changed scenes redrawn), so a
         // restored movie saves the same.
         let bytes = match self.project.save_bytes(self.lib) {
@@ -567,8 +662,7 @@ impl Studio {
                 let a = &mut self.web.autosave;
                 a.notice = format!("not autosaved: {e}");
                 a.failed = true;
-                a.stored = Some(key);
-                a.stored_at = now;
+                a.timing.stored(version);
                 return;
             }
         };
@@ -576,40 +670,70 @@ impl Studio {
             let a = &mut self.web.autosave;
             a.notice = format!("not autosaved: larger than {} MB", MAX_AUTOSAVE_BYTES >> 20);
             a.failed = true;
-            a.stored = Some(key);
-            a.stored_at = now;
+            a.timing.stored(version);
             return;
         }
+        let _ = now;
         let name = self.project.name.clone();
+        let key = self.web.autosave.key.clone();
         self.web.autosave.busy = true;
         web::spawn::<Studio, _, _>(async move {
-            let r = web::store_put(AUTOSAVE_KEY, &bytes, &name).await;
+            let r = web::store_put(&key, &bytes, &name).await;
             move |s: &mut Studio| {
                 let a = &mut s.web.autosave;
                 a.busy = false;
-                a.stored = Some(key);
-                a.stored_at = s.clock.max(now);
+                a.timing.stored(version);
                 match r {
                     Ok(_) => {
                         a.has_record = true;
                         a.failed = false;
                         a.notice = "autosaved in this browser".into();
+                        s.restored_kept(version.0);
                     }
                     Err(e) => {
                         a.failed = true;
                         a.notice = format!("autosave failed: {e}");
                     }
                 }
+                // Hidden while writing: the latest changes too.
+                if std::mem::take(&mut s.web.autosave.again)
+                    && s.modified()
+                    && s.web.autosave.timing.stored != Some(s.version())
+                {
+                    s.autosave_now(s.clock);
+                }
             }
         });
     }
 
+    /// Mark this tab's record done (downloaded, unchanged since) or not.
+    fn autosave_mark_done(&mut self, done: bool) {
+        let a = &mut self.web.autosave;
+        a.keep_record = done;
+        // (A store running now writes before the mark: same store, created first.)
+        if !a.has_record && !a.busy {
+            return;
+        }
+        let key = a.key.clone();
+        web::spawn::<Studio, _, _>(async move {
+            let r = web::store_mark_done(&key, done).await;
+            move |s: &mut Studio| {
+                if let Err(e) = r {
+                    s.web.autosave.notice = format!("autosave: {e}");
+                }
+            }
+        });
+    }
+
+    /// Delete this tab's record.
     fn autosave_delete(&mut self) {
         let a = &mut self.web.autosave;
         a.busy = true;
-        a.stored = None;
-        web::spawn::<Studio, _, _>(async {
-            let r = web::store_delete(AUTOSAVE_KEY).await;
+        a.timing.forget();
+        a.keep_record = false;
+        let key = a.key.clone();
+        web::spawn::<Studio, _, _>(async move {
+            let r = web::store_delete(&key).await;
             move |s: &mut Studio| {
                 let a = &mut s.web.autosave;
                 a.busy = false;
@@ -624,9 +748,43 @@ impl Studio {
         });
     }
 
-    /// The offer to restore an autosave from an earlier visit.
+    // ---- restoring ----
+
+    /// The offer to restore the changes kept by a tab that is gone (the newest first).
     pub(crate) fn recovery_bar(&self, theme: &Theme) -> Option<El> {
-        let r = self.web.recovery.as_ref()?;
+        let (r, bad) = self.web.offers.first()?;
+        let more = match self.web.offers.len() - 1 {
+            0 => String::new(),
+            1 => " (1 more after this)".into(),
+            n => format!(" ({n} more after this)"),
+        };
+        let bar = row()
+            .key("recovery")
+            .w_full()
+            .h(44.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .fill(theme.hover);
+        let discard = button(theme, "recover-discard", "Discard", |s: &mut Studio| {
+            s.discard_offer()
+        });
+        if let Some(e) = bad {
+            return Some(
+                bar.child(label(
+                    theme,
+                    format!(
+                        "Changes kept in this browser{} can't be restored ({e}){more}.",
+                        if r.name.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" for {}", r.name)
+                        }
+                    ),
+                ))
+                .child(discard),
+            );
+        }
         let mins = ((web::date_now_ms() - r.time_ms) / 60_000.0).max(0.0);
         let when = if mins < 1.0 {
             "less than a minute ago".to_string()
@@ -637,62 +795,143 @@ impl Studio {
         } else {
             format!("{:.0} days ago", mins / 1440.0)
         };
+        let restoring = self.web.restoring.is_some();
         Some(
-            row()
-                .key("recovery")
-                .w_full()
-                .h(44.0)
-                .px(10.0)
-                .gap(8.0)
-                .center_y()
-                .fill(theme.hover)
-                .child(label(
-                    theme,
-                    format!(
-                        "Unsaved changes to {} were kept in this browser ({when}, {}). Restore them?",
-                        r.name,
-                        size(r.bytes.len())
-                    ),
-                ))
-                .child(button(theme, "recover", "Restore", |s: &mut Studio| {
-                    s.restore_autosave()
-                }))
-                .child(button(
-                    theme,
-                    "recover-discard",
-                    "Discard",
-                    |s: &mut Studio| {
-                        s.web.recovery = None;
-                        s.autosave_delete();
-                        s.status = "Discarded the kept changes".into();
-                    },
-                )),
+            bar.child(label(
+                theme,
+                format!(
+                    "Unsaved changes to {} were kept in this browser ({when}, {}){more}. Restore them?",
+                    r.name,
+                    size(r.size.unwrap_or(0))
+                ),
+            ))
+            .child(button(
+                theme,
+                "recover",
+                if restoring { "Restoring…" } else { "Restore" },
+                |s: &mut Studio| s.restore_autosave(),
+            ))
+            .child(discard),
         )
     }
 
+    /// Restore: it replaces the movie, so unsaved changes are asked about first.
     fn restore_autosave(&mut self) {
-        let Some(r) = self.web.recovery.take() else {
+        if self.web.restoring.is_some() || self.web.offers.is_empty() {
+            return;
+        }
+        if self.guard(Pending::Restore) {
+            self.restore_now();
+        }
+    }
+
+    /// Read the offered record and open it. The record stays until this tab's own record
+    /// has the restored movie ([`Studio::restored_kept`]).
+    pub(crate) fn restore_now(&mut self) {
+        let Some((r, None)) = self.web.offers.first().cloned() else {
             return;
         };
-        if let Some(old) = self.web.picked.take() {
-            old.drop_handle();
-        }
-        match project::Project::open(r.name.clone(), None, r.bytes) {
-            Ok(mut p) => {
-                // Unsaved until saved: the record stays until then.
-                p.unsaved = true;
-                self.replace_project(p);
-                self.status = format!(
-                    "Restored {}: {} scenes (unsaved: Save… to keep it)",
-                    r.name,
-                    self.scene_count()
-                );
+        self.web.restoring = Some((r.key.clone(), None));
+        self.status = format!("Restoring {}…", r.name);
+        web::spawn::<Studio, _, _>(async move {
+            let got = web::store_get(&r.key, MAX_AUTOSAVE_BYTES).await;
+            move |s: &mut Studio| {
+                s.web.restoring = None;
+                let rec = match got {
+                    Ok(Some(rec)) => rec,
+                    Ok(None) => {
+                        s.status = format!("{}: no longer kept", r.name);
+                        s.drop_offer(&r.key);
+                        return;
+                    }
+                    Err(e) => {
+                        s.status = format!("Could not restore {}: {e}", r.name);
+                        s.offer_failed(&r.key, e);
+                        return;
+                    }
+                };
+                match project::Project::open(rec.name.clone(), None, rec.bytes) {
+                    Ok(mut p) => {
+                        // Unsaved until saved.
+                        p.unsaved = true;
+                        s.replace_project(p);
+                        s.status = format!(
+                            "Restored {}: {} scenes (unsaved: Save… to keep it)",
+                            rec.name,
+                            s.scene_count()
+                        );
+                        s.web.restoring = Some((r.key.clone(), Some(s.web.serial)));
+                        s.web.offers.retain(|(o, _)| o.key != r.key);
+                        // Into this tab's record at once; the old record goes after.
+                        if !s.web.autosave.busy {
+                            s.autosave_now(s.clock);
+                        }
+                    }
+                    Err(e) => {
+                        s.status = format!("Could not restore: {e}");
+                        s.offer_failed(&r.key, e);
+                    }
+                }
             }
-            Err(e) => {
-                self.status = format!("Could not restore: {e}");
-                self.autosave_delete();
-            }
+        });
+    }
+
+    /// This tab's record has the movie of `serial`: a record it was restored from goes.
+    fn restored_kept(&mut self, serial: u64) {
+        let Some((key, Some(of))) = self.web.restoring.clone() else {
+            return;
+        };
+        if of != serial {
+            return;
         }
+        self.web.restoring = None;
+        web::spawn::<Studio, _, _>(async move {
+            let r = web::store_delete(&key).await;
+            web::lock_release(&key);
+            move |s: &mut Studio| {
+                if let Err(e) = r {
+                    s.web.autosave.notice = format!("autosave: {e}");
+                }
+            }
+        });
+    }
+
+    fn offer_failed(&mut self, key: &str, e: String) {
+        if let Some(o) = self.web.offers.iter_mut().find(|(o, _)| o.key == key) {
+            o.1 = Some(e);
+        }
+    }
+
+    /// Stop offering the record `key` (and let go of it).
+    fn drop_offer(&mut self, key: &str) {
+        self.web.offers.retain(|(o, _)| o.key != key);
+        web::lock_release(key);
+    }
+
+    /// Discard: delete the offered record; the next one (if any) is offered.
+    fn discard_offer(&mut self) {
+        let Some((r, _)) = self.web.offers.first().cloned() else {
+            return;
+        };
+        if self
+            .web
+            .restoring
+            .as_ref()
+            .is_some_and(|(k, _)| *k == r.key)
+        {
+            return;
+        }
+        self.web.offers.remove(0);
+        self.status = format!("Discarded the changes kept for {}", r.name);
+        web::spawn::<Studio, _, _>(async move {
+            let res = web::store_delete(&r.key).await;
+            web::lock_release(&r.key);
+            move |s: &mut Studio| {
+                if let Err(e) = res {
+                    s.status = format!("Discard: {e}");
+                }
+            }
+        });
     }
 
     // ---- sound ----

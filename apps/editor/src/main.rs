@@ -30,6 +30,7 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod autosave;
 mod browse;
 mod project;
 mod sound_panel;
@@ -125,6 +126,9 @@ enum Pending {
     New,
     Open,
     Quit,
+    /// Restoring changes kept in the browser (they replace the movie).
+    #[cfg(target_arch = "wasm32")]
+    Restore,
 }
 
 /// Our own command line (Rune takes its flags first).
@@ -704,8 +708,19 @@ impl Studio {
                     self.open_bytes(f.name, f.path, f.bytes);
                 }
             }
+            #[cfg(target_arch = "wasm32")]
+            Some(Pending::Restore) => self.restore_now(),
             None => {}
         }
+    }
+
+    /// The unsaved-changes prompt was cancelled: nothing waits any more (a file chosen in
+    /// Open… is dropped, and with it the right to save to it).
+    fn cancel_pending(&mut self) {
+        self.prompt = None;
+        self.waiting_open = None;
+        #[cfg(target_arch = "wasm32")]
+        self.web.drop_picked();
     }
 
     // ---- navigation ----
@@ -1546,8 +1561,7 @@ impl App for Studio {
                 } else {
                     self.set_tool(Tool::Select);
                     self.panel = Panel::Inspector;
-                    self.prompt = None;
-                    self.waiting_open = None;
+                    self.cancel_pending();
                 }
             }
             Key::Text(s) if s == " " => self.toggle_play(),
@@ -1846,6 +1860,8 @@ impl Studio {
             Pending::New => "before starting a new movie",
             Pending::Open => "before opening another movie",
             Pending::Quit => "before quitting",
+            #[cfg(target_arch = "wasm32")]
+            Pending::Restore => "before restoring the changes kept in this browser",
         };
         let mut items = vec![label(
             theme,
@@ -1893,6 +1909,13 @@ impl Studio {
                 FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
                 |s: &mut Studio, r| s.on_opened_confirmed(r),
             ),
+            #[cfg(target_arch = "wasm32")]
+            Pending::Restore => button(
+                theme,
+                "prompt-discard",
+                "Don't Save, Restore",
+                |s: &mut Studio| s.finish_pending(),
+            ),
             _ => button(theme, "prompt-discard", "Don't Save", |s: &mut Studio| {
                 s.finish_pending()
             }),
@@ -1901,10 +1924,7 @@ impl Studio {
             theme,
             "prompt-cancel",
             "Cancel",
-            |s: &mut Studio| {
-                s.prompt = None;
-                s.waiting_open = None;
-            },
+            |s: &mut Studio| s.cancel_pending(),
         ));
         row()
             .key("prompt")

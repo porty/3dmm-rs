@@ -129,13 +129,30 @@ adds, all in `mm_gui::web` (`web.js`):
   is replaced whole when the write closes). Open… uses `showOpenFilePicker` there, so an
   opened movie saves in place too, after the browser's permission prompt. Elsewhere
   (Firefox, Safari) Save As… offers the movie as a download and Open… is the file input.
-- **Autosave.** Unsaved changes go to IndexedDB (database `3dmm-rs`, store `store`, key
-  `editor-autosave`: the movie's bytes, its name and the time) 2 s after the last change,
-  every 30 s while changes keep coming, and when the page is hidden (`visibilitychange`,
-  `pagehide`); up to 64 MB. A save deletes the record. Until a change is in the store,
-  leaving the page asks first (`beforeunload`, `mm_gui::web::set_leave_warning`). The next visit offers to restore
-  it. It is a per-browser safety net, not storage: private windows and cleared site data
-  lose it.
+- **Autosave** (`apps/editor/src/autosave.rs` decides, `web.rs` stores). Unsaved changes
+  go to IndexedDB (database `3dmm-rs`, store `store`, one record per tab, key
+  `editor-autosave:<session id>`: the movie's bytes, its name and the time) 2 s after the
+  last change, at most 30 s after the first change the record lacks, and when the page is
+  hidden; up to 64 MB. Each tab holds a Web Lock named after its record (`navigator.locks`,
+  `mm_gui::web::lock_hold`); at start a tab lists the records (`store_list`, bytes not
+  copied) and offers those whose lock nobody holds, locking each while it offers it, so a
+  live tab's record is never offered to or deleted by another. Restore asks about unsaved
+  changes first and deletes the old record only once the restored movie is in the tab's
+  own record. A save in place deletes the tab's record once the write is done; after a
+  download the record stays marked *done* and a later visit deletes it (unless the movie
+  changed since). Records are size-checked before their bytes are copied out of
+  IndexedDB (`store_get` refuses non-records and records over the limit). Until a change
+  is in the store (typing not committed yet, a save still being written), leaving the
+  page asks first (`beforeunload`, `mm_gui::web::set_leave_warning`). It is a per-browser
+  safety net, not storage: private windows and cleared site data lose it. Without Web
+  Locks (browsers before 2022) every other record is offered.
+- **Page hidden.** `mm_gui::web::on_page_hidden` listens on the window in the capture
+  phase; what it lands in the app runs in the same task (Rune drains updates from a
+  microtask), so switching tabs or minimising stores the changes at once even though the
+  page draws no frames while hidden (checked in headless Chromium: the IndexedDB `put`
+  starts before any timer or frame). Closing the page is different: winit ends the app's
+  event loop in its own `pagehide` handler and browsers abort IndexedDB work of a page
+  being unloaded, so changes not stored by then rely on the leave warning.
 - **Responsiveness.** No threads (Pages has no COOP/COEP, so no SharedArrayBuffer):
   opening, saving and parsing the SoundFont run one frame after the status line says so,
   thumbnails are redrawn one scene a frame, and async work (downloads, file reads and

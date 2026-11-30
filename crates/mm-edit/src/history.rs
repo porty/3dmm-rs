@@ -519,10 +519,12 @@ impl Editor {
             Some(n)
         } else if let Some(i) = self.undo.iter().position(|e| e.state_before == id) {
             Some(i)
-        } else if let Some(k) = self.redo.iter().rev().position(|e| e.state_after == id) {
-            Some(n + 1 + k)
         } else {
-            None
+            self.redo
+                .iter()
+                .rev()
+                .position(|e| e.state_after == id)
+                .map(|k| n + 1 + k)
         };
     }
 }
