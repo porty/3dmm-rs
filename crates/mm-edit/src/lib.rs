@@ -17,6 +17,8 @@
 //!   `SCEN::FSetBkgdCore`, `FChangeCamCore`, `FPauseCore`, `FChopCore`, ...), and
 //!   [`history`] runs them as [`Command`]s in an [`Editor`] with multi-level undo made of
 //!   retail-style snapshots, exact down to the saved bytes.
+//! * [`sound`] adds and removes scene and actor sounds and imports WAVE files as user
+//!   sounds.
 //! * `thumb` (feature `render`) draws scene thumbnails as `SCEN::_UpdateThumbnail` does.
 //! * [`diff`] compares two movies semantically: decoded structures with chunk numbers
 //!   and child ids factored out, and the bytes of every chunk the decoder does not
@@ -34,6 +36,7 @@ pub mod history;
 pub mod ops;
 pub mod path;
 mod save;
+pub mod sound;
 #[cfg(feature = "render")]
 pub mod thumb;
 
@@ -47,3 +50,4 @@ pub use history::{Command, Cursor, Edit, Editor, Effect, SceneCommand, check_cam
 pub use ops::{BackgroundInfo, DefaultSound};
 pub use path::{Drag, MouseSample, PathCommand, PathInput, PathOp, PathPoint};
 pub use save::{SaveOptions, blank_thumbnail};
+pub use sound::{SoundCommand, SoundHere, SoundOp, SoundTarget, convert_wave, find_sound};

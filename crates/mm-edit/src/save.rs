@@ -269,6 +269,12 @@ impl MovieDoc {
             created: Vec::new(),
             fmt: Format::RETAIL,
         };
+        // Sounds imported in this session were written when they were imported
+        // (`MSND::FWriteWave`, then `FAdoptChild` under `MVIE`), before any scene.
+        for s in &self.imports {
+            s.write(&mut w.doc, self.mvie, w.fmt)?;
+            w.created.extend([s.msnd, s.wave]);
+        }
         let dirty: Vec<(usize, &SceneDoc)> = self
             .scenes
             .iter()

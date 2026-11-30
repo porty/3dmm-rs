@@ -18,6 +18,7 @@ mm-bkgd = { path = "../mm-bkgd" }
 mm-content = { path = "../mm-content" }
 mm-image = { path = "../mm-image" }
 mm-movie = { path = "../mm-movie", default-features = false }
+mm-audio = { path = "../mm-audio" }
 
 [dev-dependencies]
 mm-movie = { path = "../mm-movie" }

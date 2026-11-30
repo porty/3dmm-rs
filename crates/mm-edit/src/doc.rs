@@ -41,6 +41,10 @@ pub struct MovieDoc {
     /// were inserted, removed or moved.
     pub(crate) loaded_scenes: Vec<ChunkId>,
     pub(crate) sounds: Vec<UserSound>,
+    /// Sounds imported since the file was loaded (`MVIE::FCopySndFileToMvie`), written
+    /// as `MSND` + `WAVE` at their chunk numbers when the movie is saved. Each is also in
+    /// `sounds`.
+    pub(crate) imports: Vec<crate::sound::ImportedSound>,
     /// Movie-level changes (title, roll call, sources).
     pub(crate) dirty: bool,
 }
@@ -281,6 +285,7 @@ impl MovieDoc {
             scenes,
             loaded_scenes,
             sounds,
+            imports: Vec::new(),
             dirty: false,
         })
     }
@@ -326,7 +331,7 @@ impl MovieDoc {
         self.arid_lim
     }
 
-    /// The user sounds (`MSND` children of `MVIE`).
+    /// The user sounds (`MSND` children of `MVIE`), those imported since loading last.
     pub fn sounds(&self) -> &[UserSound] {
         &self.sounds
     }
@@ -451,7 +456,7 @@ impl MovieDoc {
                 out.push(problem(format!("scene {i}"), "no thumbnail (THUM)"));
             }
             if let SceneSlot::Open(d) = s {
-                d.validate(&format!("scene {i}"), &arids, &self.chunks, &mut out);
+                d.validate(&format!("scene {i}"), &arids, self, &mut out);
             }
         }
         out
@@ -650,13 +655,7 @@ impl SceneDoc {
         out
     }
 
-    fn validate(
-        &self,
-        ctx: &str,
-        arids: &BTreeSet<i32>,
-        chunks: &ChunkyDoc,
-        out: &mut Vec<Problem>,
-    ) {
+    fn validate(&self, ctx: &str, arids: &BTreeSet<i32>, doc: &MovieDoc, out: &mut Vec<Problem>) {
         let bkgds = self
             .start
             .iter()
@@ -743,7 +742,8 @@ impl SceneDoc {
             }
         }
         for (chid, cno) in self.user_sounds() {
-            if !chunks.contains(ChunkId::new(tags::MSND, cno)) {
+            let id = ChunkId::new(tags::MSND, cno);
+            if !doc.chunks.contains(id) && !doc.imports.iter().any(|s| s.msnd == id) {
                 out.push(problem(
                     ctx,
                     format!("user sound chid {chid}: no MSND {cno:?}"),

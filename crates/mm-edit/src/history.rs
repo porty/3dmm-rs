@@ -50,6 +50,8 @@ struct MovieState {
     roll_call: Vec<RollCallEntry>,
     sources: Vec<(i32, String)>,
     arid_lim: i32,
+    sounds: Vec<crate::doc::UserSound>,
+    imports: Vec<crate::sound::ImportedSound>,
     dirty: bool,
 }
 
@@ -75,6 +77,8 @@ impl MovieDoc {
             roll_call: self.roll_call.clone(),
             sources: self.sources.clone(),
             arid_lim: self.arid_lim,
+            sounds: self.sounds.clone(),
+            imports: self.imports.clone(),
             dirty: self.dirty,
         }
     }
@@ -84,6 +88,8 @@ impl MovieDoc {
         std::mem::swap(&mut self.roll_call, &mut s.roll_call);
         std::mem::swap(&mut self.sources, &mut s.sources);
         std::mem::swap(&mut self.arid_lim, &mut s.arid_lim);
+        std::mem::swap(&mut self.sounds, &mut s.sounds);
+        std::mem::swap(&mut self.imports, &mut s.imports);
         std::mem::swap(&mut self.dirty, &mut s.dirty);
     }
 }
@@ -141,8 +147,14 @@ impl Change {
             Change::Insert(..) | Change::Remove(_) => false,
             Change::Movie(m) => {
                 let now = doc.movie_state();
-                (&m.title, &m.roll_call, &m.sources, m.arid_lim)
-                    == (&now.title, &now.roll_call, &now.sources, now.arid_lim)
+                (&m.title, &m.roll_call, &m.sources, m.arid_lim, &m.imports)
+                    == (
+                        &now.title,
+                        &now.roll_call,
+                        &now.sources,
+                        now.arid_lim,
+                        &now.imports,
+                    )
             }
         }
     }
@@ -160,6 +172,8 @@ impl Change {
                 64 + m.title.len()
                     + m.roll_call.iter().map(|e| 64 + e.name.len()).sum::<usize>()
                     + m.sources.iter().map(|s| 16 + s.1.len()).sum::<usize>()
+                    + m.sounds.len() * 128
+                    + m.imports.len() * 128
             }
         }
     }

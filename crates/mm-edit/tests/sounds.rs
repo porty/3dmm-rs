@@ -1,0 +1,489 @@
+//! Sound operations (editor milestone M5) on a movie made from the content: scene and
+//! actor sounds from the library and from imported WAVE files. Every operation undoes
+//! and redoes to the same saved bytes and keeps the invariants; the movie saves,
+//! reopens and plays without warnings, and an imported sound plays through `mm-audio`
+//! exactly as it was converted. The conversion tests need no files; the rest need
+//! `MM_CONTENT_DIR` and are skipped when it is unset.
+
+mod common;
+
+use std::sync::Arc;
+
+use mm_content::{EntryKind, Library};
+use mm_core::{SID_USE_CRF, Tag};
+use mm_edit::sound::{IMPORT_RATE, VOLUME_FULL};
+use mm_edit::{
+    ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Editor, MovieDoc, Place, SaveOptions,
+    SceneCommand, SoundCommand, SoundOp, SoundTarget, convert_wave,
+};
+use mm_movie::file::{ActorEventKind, SceneEventKind, SoundType, tags};
+use mm_movie::play::actor::EditLookup;
+use mm_movie::{Movie, MovieFile, Player, PlayerOptions};
+
+fn library() -> Option<Library> {
+    let Some(dir) = common::env_dir("MM_CONTENT_DIR") else {
+        eprintln!("MM_CONTENT_DIR not set (absolute); skipping");
+        return None;
+    };
+    Some(Library::open_dir(dir).unwrap())
+}
+
+fn bytes(doc: &MovieDoc) -> Vec<u8> {
+    doc.to_bytes(&SaveOptions::default()).unwrap()
+}
+
+/// Run a command; check undo and redo by bytes, and the invariants.
+fn run(ed: &mut Editor, cmd: &mut dyn mm_edit::Command, what: &str) {
+    let before = bytes(ed.doc());
+    ed.run(cmd).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let after = bytes(ed.doc());
+    assert!(after != before, "{what}: nothing changed");
+    let problems = ed.doc().validate();
+    assert!(problems.is_empty(), "{what}: {problems:?}");
+    assert!(ed.undo());
+    assert!(bytes(ed.doc()) == before, "{what}: undo");
+    assert!(ed.redo());
+    assert!(bytes(ed.doc()) == after, "{what}: redo");
+}
+
+/// A RIFF WAVE of interleaved PCM samples.
+fn wave(tag: u16, channels: u16, rate: u32, bits: u16, data: &[u8]) -> Vec<u8> {
+    let block = channels * bits / 8;
+    let mut w = Vec::new();
+    w.extend_from_slice(b"RIFF");
+    w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+    w.extend_from_slice(b"WAVEfmt ");
+    w.extend_from_slice(&16u32.to_le_bytes());
+    w.extend_from_slice(&tag.to_le_bytes());
+    w.extend_from_slice(&channels.to_le_bytes());
+    w.extend_from_slice(&rate.to_le_bytes());
+    w.extend_from_slice(&(rate * u32::from(block)).to_le_bytes());
+    w.extend_from_slice(&block.to_le_bytes());
+    w.extend_from_slice(&bits.to_le_bytes());
+    w.extend_from_slice(b"data");
+    w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    w.extend_from_slice(data);
+    w
+}
+
+/// Half a second of a 440 Hz tone, 16-bit stereo at 22 050 Hz.
+fn tone_22k_stereo() -> Vec<u8> {
+    let mut d = Vec::new();
+    for i in 0..11_025 {
+        let v = (f64::sin(i as f64 * 440.0 * std::f64::consts::TAU / 22_050.0) * 12_000.0) as i16;
+        d.extend_from_slice(&v.to_le_bytes());
+        d.extend_from_slice(&(v / 2).to_le_bytes());
+    }
+    wave(1, 2, 22_050, 16, &d)
+}
+
+#[test]
+fn import_converts_to_11k_8bit_mono() {
+    let out = convert_wave(&tone_22k_stereo()).unwrap();
+    let w = mm_audio::wave::parse(&out).unwrap();
+    assert_eq!(
+        (
+            w.format.tag,
+            w.format.channels,
+            w.format.rate,
+            w.format.bits
+        ),
+        (1, 1, IMPORT_RATE, 8)
+    );
+    assert_eq!(w.data.len(), 5512);
+    // The tone is still there: a 440 Hz cycle is 25 samples at 11 025 Hz.
+    let p = mm_audio::wave::decode(&out).unwrap();
+    let peak = p.samples.iter().fold(0f32, |m, v| m.max(v.abs()));
+    assert!((0.25..0.35).contains(&peak), "peak {peak}");
+
+    // 8-bit mono at 11 025 Hz converts to itself.
+    let mut d: Vec<u8> = (0..1001).map(|i| (i * 7 % 256) as u8).collect();
+    let src = wave(1, 1, IMPORT_RATE, 8, &d);
+    let out = convert_wave(&src).unwrap();
+    d.push(0); // the pad byte of an odd data chunk
+    assert_eq!(&out[44..], &d[..]);
+    assert_eq!(out.len(), src.len() + 1);
+
+    // A smaller file in a format 3DMM plays is kept as it is (MSND::FCopyWave keeps the
+    // original when the conversion would be larger).
+    let small = wave(1, 1, 8000, 8, &[128; 800]);
+    assert_eq!(convert_wave(&small).unwrap(), small);
+    // ...but not in a format it doesn't.
+    let float: Vec<u8> = (0..800).flat_map(|_| 0.25f32.to_le_bytes()).collect();
+    let f = wave(3, 1, 4000, 32, &float);
+    let out = convert_wave(&f).unwrap();
+    assert_eq!(mm_audio::wave::parse(&out).unwrap().format.tag, 1);
+
+    // Refused, with a reason.
+    let gsm = wave(0x31, 1, 8000, 0, &[0; 65]);
+    let e = convert_wave(&gsm).unwrap_err().to_string();
+    assert!(e.contains("0x0031"), "{e}");
+    assert!(convert_wave(b"not a wave").is_err());
+    assert!(convert_wave(&wave(1, 1, 8000, 8, &[])).is_err());
+    let mut doc = MovieDoc::new("t").unwrap();
+    let e = doc
+        .import_wave(
+            "x.mid",
+            SoundType::Effect,
+            b"MThd\0\0\0\x06\0\0\0\x01\0\x60",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("MIDI"), "{e}");
+    assert!(
+        doc.import_wave("m", SoundType::Music, &tone_22k_stereo())
+            .is_err()
+    );
+    assert!(doc.sounds().is_empty());
+}
+
+#[test]
+fn imported_sounds_are_saved_as_retail_writes_them() {
+    let mut ed = Editor::new(MovieDoc::new("Sounds").unwrap());
+    let file = tone_22k_stereo();
+    let mut cmd = SoundCommand::new(
+        None,
+        0,
+        1,
+        SoundOp::Import {
+            name: "tone.wav".into(),
+            sty: SoundType::Speech,
+            file: file.clone().into(),
+        },
+    );
+    let before = bytes(ed.doc());
+    ed.run(&mut cmd).unwrap();
+    let tag = cmd.tag.unwrap();
+    assert_eq!((tag.sid, tag.ctg, tag.cno.0), (SID_USE_CRF, tags::MSND, 0));
+    // A second import takes the next numbers and chid.
+    let mut cmd2 = SoundCommand::new(
+        None,
+        0,
+        1,
+        SoundOp::Import {
+            name: "two".into(),
+            sty: SoundType::Effect,
+            file: file.clone().into(),
+        },
+    );
+    ed.run(&mut cmd2).unwrap();
+    assert_eq!(cmd2.tag.unwrap().cno.0, 1);
+    let saved = bytes(ed.doc());
+    let f = mm_chunky::ChunkyFile::from_bytes(saved.clone()).unwrap();
+    let mvie = f.chunks_with_tag(tags::MVIE).next().unwrap().id;
+    let kids: Vec<_> = f
+        .children(mvie)
+        .filter(|(c, _)| c.id.tag == tags::MSND)
+        .map(|(c, chid)| (c.id.number.0, chid.0, c.name.clone().unwrap_or_default()))
+        .collect();
+    assert_eq!(kids, [(0, 0, "tone.wav".into()), (1, 1, "two".into())]);
+    let m = MovieFile::parse(&f).unwrap();
+    assert_eq!(m.sounds.len(), 2);
+    assert_eq!(m.sounds[0].info.sty, SoundType::Speech);
+    assert_eq!(m.sounds[0].info.default_volume, VOLUME_FULL);
+    let wave = f.data_of(tags::WAVE, mm_core::ChunkNumber(0)).unwrap();
+    assert_eq!(&wave[..], &convert_wave(&file).unwrap()[..]);
+    // Saved, the sounds are ordinary user sounds of the movie.
+    let mut doc = MovieDoc::open(saved.clone()).unwrap();
+    assert_eq!(doc.sounds().len(), 2);
+    assert_eq!(doc.save(&SaveOptions::default()).unwrap(), saved);
+    // Unused, they go with the close-time purge.
+    let purged = doc
+        .to_bytes(&SaveOptions {
+            purge_unused_sounds: true,
+        })
+        .unwrap();
+    assert!(MovieFile::from_bytes(purged).unwrap().1.sounds.is_empty());
+    // Undo takes them out again.
+    assert!(ed.undo() && ed.undo());
+    assert_eq!(bytes(ed.doc()), before);
+    assert!(ed.doc().sounds().is_empty());
+}
+
+fn sound_of(lib: &Library, env: &ActorEnv<'_>, sty: SoundType) -> Tag {
+    lib.entries_of(EntryKind::Sound)
+        .map(|e| e.tag)
+        .find(|t| env.sound(t).is_some_and(|f| f.sty == sty && !f.no_sound))
+        .unwrap_or_else(|| panic!("a library {sty:?} sound"))
+}
+
+#[test]
+fn sound_operations_undo_save_and_play() {
+    let Some(lib) = library() else { return };
+    let env = ActorEnv::new(&lib).unwrap();
+    let bkgd = lib.entries_of(EntryKind::Background).next().unwrap().tag;
+    let bkgd = BackgroundInfo::from_library(&lib, bkgd).unwrap();
+    let mut ed = Editor::new(MovieDoc::new("Sounds").unwrap());
+    ed.run(&mut SceneCommand::Add {
+        at: 0,
+        background: bkgd,
+        camera: 0,
+    })
+    .unwrap();
+    ed.run(&mut SceneCommand::Extend {
+        scene: 0,
+        frame: 40,
+    })
+    .unwrap();
+    let template = lib
+        .entries_of(EntryKind::Actor)
+        .find(|e| {
+            env.body(ed.doc(), &e.tag)
+                .is_ok_and(|b| b.template.actions.len() > 2)
+        })
+        .unwrap()
+        .tag;
+    let mut add = ActorCommand::new(
+        &env,
+        0,
+        1,
+        ActorOp::Add {
+            template,
+            place: Place::default(),
+        },
+    );
+    ed.run(&mut add).unwrap();
+    let arid = add.arid.unwrap();
+    // Walk, so that cels change.
+    ed.run(&mut ActorCommand::new(
+        &env,
+        0,
+        1,
+        ActorOp::Action {
+            arid,
+            anid: 1,
+            cel: 0,
+            freeze: false,
+        },
+    ))
+    .unwrap();
+
+    let sfx = sound_of(&lib, &env, SoundType::Effect);
+    let speech = sound_of(&lib, &env, SoundType::Speech);
+    let music = sound_of(&lib, &env, SoundType::Music);
+    let sfx_facts = env.sound(&sfx).unwrap();
+    let scene = SoundTarget::Scene;
+    let add_snd = |target, sound, looping, queue| SoundOp::Add {
+        target,
+        sound,
+        looping,
+        queue,
+        volume: None,
+        sty: None,
+    };
+
+    // Scene sounds: music replacing the background's, an effect, one queued after it.
+    let mut c = SoundCommand::new(Some(&env), 0, 1, add_snd(scene, music, true, false));
+    run(&mut ed, &mut c, "scene music");
+    let mut c = SoundCommand::new(Some(&env), 0, 5, add_snd(scene, sfx, false, false));
+    run(&mut ed, &mut c, "scene effect");
+    let mut c = SoundCommand::new(Some(&env), 0, 5, add_snd(scene, speech, false, false));
+    run(&mut ed, &mut c, "scene speech");
+    let mut c = SoundCommand::new(Some(&env), 0, 5, add_snd(scene, sfx, false, true));
+    run(&mut ed, &mut c, "scene effect queued");
+    {
+        let s = ed.doc().scene(0).unwrap();
+        let at5: Vec<_> = s
+            .frame
+            .iter()
+            .filter(|e| e.frame == 5)
+            .filter_map(|e| match &e.kind {
+                SceneEventKind::Sound(s) => Some((s.sty, s.sounds.len(), s.volume)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            at5,
+            [
+                (SoundType::Effect, 2, sfx_facts.volume),
+                (SoundType::Speech, 1, env.sound(&speech).unwrap().volume)
+            ]
+        );
+        let musics = s
+            .frame
+            .iter()
+            .filter(|e| matches!(&e.kind, SceneEventKind::Sound(s) if s.sty == SoundType::Music))
+            .count();
+        assert_eq!(musics, 1, "the new music replaced the background's");
+    }
+    // Replacing (not queueing) the effect moves it after the speech (_FAddSev at the
+    // frame's end, then the old event goes).
+    let mut c = SoundCommand::new(Some(&env), 0, 5, add_snd(scene, sfx, false, false));
+    run(&mut ed, &mut c, "scene effect again");
+    let order: Vec<_> = ed
+        .doc()
+        .scene(0)
+        .unwrap()
+        .frame
+        .iter()
+        .filter(|e| e.frame == 5)
+        .filter_map(|e| match &e.kind {
+            SceneEventKind::Sound(s) => Some(s.sty),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order, [SoundType::Speech, SoundType::Effect]);
+    let mut c = SoundCommand::new(
+        Some(&env),
+        0,
+        5,
+        SoundOp::Volume {
+            target: scene,
+            sty: SoundType::Speech,
+            volume: 0x8000,
+        },
+    );
+    run(&mut ed, &mut c, "scene volume");
+    let mut c = SoundCommand::new(
+        Some(&env),
+        0,
+        5,
+        SoundOp::Remove {
+            target: scene,
+            sty: SoundType::Speech,
+        },
+    );
+    run(&mut ed, &mut c, "scene remove");
+    // Nothing to remove: refused, nothing recorded.
+    let n = ed.undo_count();
+    assert!(ed.run(&mut c).is_err());
+    assert_eq!(ed.undo_count(), n);
+    // MIDI can't be an actor's; loop and queue together can't be the scene's.
+    let actor = SoundTarget::Actor {
+        arid,
+        motion_match: false,
+    };
+    assert!(
+        ed.run(&mut SoundCommand::new(
+            Some(&env),
+            0,
+            3,
+            add_snd(actor, music, false, false)
+        ))
+        .is_err()
+    );
+    assert!(
+        ed.run(&mut SoundCommand::new(
+            Some(&env),
+            0,
+            3,
+            add_snd(scene, sfx, true, true)
+        ))
+        .is_err()
+    );
+    assert_eq!(ed.undo_count(), n);
+
+    // Actor sounds: plain, queued, motion-matched; volume; delete.
+    let mut c = SoundCommand::new(Some(&env), 0, 3, add_snd(actor, sfx, false, false));
+    run(&mut ed, &mut c, "actor effect");
+    let mut c = SoundCommand::new(Some(&env), 0, 3, add_snd(actor, sfx, false, true));
+    run(&mut ed, &mut c, "actor effect queued");
+    let mm = SoundTarget::Actor {
+        arid,
+        motion_match: true,
+    };
+    let mut c = SoundCommand::new(Some(&env), 0, 6, add_snd(mm, sfx, false, false));
+    run(&mut ed, &mut c, "actor motion match");
+    let here = ed.doc().clone().sounds_at(Some(&env), 0, 6).unwrap();
+    assert!(here.iter().any(|h| h.target == mm), "{here:?}");
+    let mut c = SoundCommand::new(
+        Some(&env),
+        0,
+        3,
+        SoundOp::Volume {
+            target: actor,
+            sty: SoundType::Effect,
+            volume: 0x4000,
+        },
+    );
+    run(&mut ed, &mut c, "actor volume");
+    let mut c = SoundCommand::new(
+        Some(&env),
+        0,
+        6,
+        SoundOp::Remove {
+            target: mm,
+            sty: SoundType::Effect,
+        },
+    );
+    run(&mut ed, &mut c, "actor remove motion match");
+    let mut c = SoundCommand::new(Some(&env), 0, 6, add_snd(mm, sfx, false, false));
+    run(&mut ed, &mut c, "actor motion match again");
+    {
+        let s = ed.doc().scene(0).unwrap();
+        let a = &s.actors[s.actor_index(arid).unwrap()].actor;
+        let snds: Vec<_> = a
+            .events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                ActorEventKind::Sound(s) => Some((s.queue, s.volume, s.is_motion_match())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            snds,
+            [
+                (false, 0x4000, false),
+                (true, 0x4000, false),
+                (false, sfx_facts.volume, true)
+            ]
+        );
+    }
+
+    // Imported sounds on the scene and on the actor.
+    let file = tone_22k_stereo();
+    let mut c = SoundCommand::new(
+        None,
+        0,
+        1,
+        SoundOp::Import {
+            name: "tone.wav".into(),
+            sty: SoundType::Speech,
+            file: file.clone().into(),
+        },
+    );
+    run(&mut ed, &mut c, "import");
+    let user = c.tag.unwrap();
+    let mut c = SoundCommand::new(None, 0, 10, add_snd(scene, user, false, false));
+    run(&mut ed, &mut c, "scene user sound");
+    let mut c = SoundCommand::new(Some(&env), 0, 12, add_snd(actor, user, false, false));
+    run(&mut ed, &mut c, "actor user sound");
+    {
+        let s = ed.doc().scene(0).unwrap();
+        assert_eq!(s.user_sounds(), [(0, user.cno), (0, user.cno)]);
+    }
+
+    // Saved: decodes, reopens to the same bytes, plays without warnings, and the
+    // imported sound plays as converted.
+    let saved = bytes(ed.doc());
+    let (_, m) = MovieFile::from_bytes(saved.clone()).unwrap();
+    assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+    assert_eq!(m.scenes[0].sounds.get(&0), Some(&user.cno));
+    let mut again = MovieDoc::open(saved.clone()).unwrap();
+    assert_eq!(again.save(&SaveOptions::default()).unwrap(), saved);
+    let movie = Arc::new(Movie::load_bytes(&lib, saved).unwrap());
+    assert!(movie.warnings.is_empty(), "{:?}", movie.warnings);
+    let mut p = Player::new(movie, PlayerOptions::default());
+    let states: Vec<_> = p.by_ref().collect();
+    assert!(p.warnings().is_empty(), "{:?}", p.warnings());
+    let timeline = mm_audio::Timeline::from_states(&states);
+    assert!(timeline.notes.is_empty(), "{:?}", timeline.notes);
+    let want = mm_audio::wave::decode(&convert_wave(&file).unwrap()).unwrap();
+    let tones: Vec<_> = timeline
+        .cues
+        .iter()
+        .filter(|c| c.name == "tone.wav")
+        .collect();
+    assert_eq!(tones.len(), 2, "the scene's and the actor's");
+    for c in tones {
+        match &c.clip {
+            mm_audio::timeline::Clip::Wave(p) => assert!(**p == want),
+            _ => panic!("not a wave"),
+        }
+    }
+    // Every operation undone gives back the empty movie with its scene and actor.
+    while ed.undo_count() > 4 {
+        assert!(ed.undo());
+    }
+    assert!(ed.doc().sounds().is_empty());
+}
