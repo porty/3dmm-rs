@@ -102,7 +102,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - uses: ./.github/actions/content
       # The GUI crates would need 32-bit xkbcommon/wayland (and ALSA for movie-player's
-      # audio) to link; they are type-checked only.
+      # and the editor's audio) to link; they are type-checked only.
       - name: Test (32-bit usize)
         run: >
           cargo test --workspace --locked --target i686-unknown-linux-gnu
@@ -111,7 +111,12 @@ jobs:
       - name: Check GUI crates
         run: >
           cargo check --locked --target i686-unknown-linux-gnu --all-targets
-          -p mm-gui -p gui-demo -p actor-viewer -p bkgd-viewer -p movie-editor
+          -p mm-gui -p gui-demo -p actor-viewer -p bkgd-viewer
+      # The editor without its sound output (no 32-bit ALSA here).
+      - name: Check the editor without sound
+        run: >
+          cargo check --locked --target i686-unknown-linux-gnu --all-targets
+          -p movie-editor --no-default-features
 
   wasm:
     name: wasm32 (build + WASI tests)

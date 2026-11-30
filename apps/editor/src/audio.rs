@@ -1,7 +1,7 @@
 //! Sound while the editor plays (`mm-audio`, as the movie player does): the movie's sound
 //! cues are collected by a pass of the player over the document's saved form
 //! (`TimelineBuilder`), mixed (`Mixer`, MIDI through a SoundFont when one is found) and fed
-//! to the default output (`CpalOut`) through the `Controller`, which follows the picture's
+//! to the default output (`CpalOut`, with the default `sound` feature) through the `Controller`, which follows the picture's
 //! clock.
 //!
 //! The output is opened on the first Play (on a worker thread where there are threads), so
@@ -9,12 +9,29 @@
 
 use std::sync::Arc;
 
-use mm_audio::output::{AudioOut, CpalOut};
+#[cfg(feature = "sound")]
+use mm_audio::output::{AudioOut as _, CpalOut as Device};
 use mm_audio::soundfont::SoundFont;
 use mm_audio::{Controller, Mixer, Timeline, TimelineBuilder};
 use mm_movie::{Movie, Player, PlayerOptions};
 
-type Opened = Result<(CpalOut, Controller), String>;
+/// Without the `sound` feature (no `cpal`, e.g. 32-bit Linux without 32-bit ALSA) there
+/// is no output; everything else is the same.
+#[cfg(not(feature = "sound"))]
+struct Device;
+
+#[cfg(not(feature = "sound"))]
+impl Device {
+    fn open() -> Opened {
+        Err("this build has no sound output".into())
+    }
+
+    fn description(&self) -> String {
+        String::new()
+    }
+}
+
+type Opened = Result<(Device, Controller), String>;
 
 enum Out {
     /// Not asked for yet, or turned off (`--no-audio`).
@@ -22,7 +39,7 @@ enum Out {
     #[cfg(not(target_arch = "wasm32"))]
     Opening(std::sync::mpsc::Receiver<Opened>),
     /// The stream plays while it is kept here.
-    Open(#[allow(dead_code)] Box<CpalOut>, Controller),
+    Open(#[allow(dead_code)] Box<Device>, Controller),
     Failed,
 }
 
@@ -91,7 +108,7 @@ impl EditorAudio {
             let spawned = std::thread::Builder::new()
                 .name("audio-open".into())
                 .spawn(move || {
-                    let _ = tx.send(CpalOut::open());
+                    let _ = tx.send(Device::open());
                 });
             self.out = match spawned {
                 Ok(_) => Out::Opening(rx),
@@ -102,7 +119,7 @@ impl EditorAudio {
             };
         }
         #[cfg(target_arch = "wasm32")]
-        self.opened(CpalOut::open());
+        self.opened(Device::open());
         if !self.font_tried {
             self.font_tried = true;
             let find = || {

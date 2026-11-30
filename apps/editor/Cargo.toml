@@ -11,6 +11,11 @@ publish = false
 name = "mmeditor"
 path = "src/main.rs"
 
+[features]
+default = ["sound"]
+# Sound output while playing (cpal: ALSA, CoreAudio, WASAPI, WebAudio).
+sound = ["mm-audio/cpal"]
+
 [dependencies]
 mm-gui = { path = "../../crates/mm-gui" }
 mm-core = { path = "../../crates/mm-core" }
@@ -21,7 +26,7 @@ mm-content = { path = "../../crates/mm-content" }
 mm-render = { path = "../../crates/mm-render" }
 mm-movie = { path = "../../crates/mm-movie" }
 mm-edit = { path = "../../crates/mm-edit", features = ["render"] }
-mm-audio = { path = "../../crates/mm-audio", features = ["cpal"] }
+mm-audio = { path = "../../crates/mm-audio" }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 mm-web = { path = "../../crates/mm-web" }
