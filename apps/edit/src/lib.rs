@@ -521,19 +521,31 @@ fn xyz_arg(s: &str) -> Result<Xyz> {
         .collect::<std::result::Result<_, _>>()
         .map_err(|_| Fail(format!("{s}: expected X,Z or X,Y,Z")))?;
     match v[..] {
-        [x, z] => Ok(Xyz::new(brs(x), 0, brs(z))),
-        [x, y, z] => Ok(Xyz::new(brs(x), brs(y), brs(z))),
+        [x, z] => Ok(Xyz::new(brs(x)?, 0, brs(z)?)),
+        [x, y, z] => Ok(Xyz::new(brs(x)?, brs(y)?, brs(z)?)),
         _ => fail(format!("{s}: expected X,Z or X,Y,Z")),
     }
 }
 
-fn brs(v: f64) -> i32 {
-    (v * 65536.0).round() as i32
+/// The largest magnitude a 16.16 number holds.
+const BRS_MAX: f64 = 32767.0;
+
+/// A number to 16.16: finite and within ±32767.
+fn brs(v: f64) -> Result<i32> {
+    if !v.is_finite() || v.abs() > BRS_MAX {
+        return fail(format!(
+            "{v}: expected a number between -{BRS_MAX} and {BRS_MAX}"
+        ));
+    }
+    Ok((v * 65536.0).round() as i32)
 }
 
 /// Degrees to a `br_angle`.
-fn angle(deg: f64) -> u16 {
-    (deg.rem_euclid(360.0) * 65536.0 / 360.0).round() as i64 as u16
+fn angle(deg: f64) -> Result<u16> {
+    if !deg.is_finite() {
+        return fail(format!("{deg}: expected an angle in degrees"));
+    }
+    Ok((deg.rem_euclid(360.0) * 65536.0 / 360.0).round() as i64 as u16)
 }
 
 fn place(p: &PlaceArgs) -> Result<Place> {
@@ -543,8 +555,8 @@ fn place(p: &PlaceArgs) -> Result<Place> {
             .and_then(|(x, z)| Some((x.trim().parse::<f64>().ok()?, z.trim().parse::<f64>().ok()?)))
             .ok_or_else(|| Fail(format!("--at {at}: expected X,Z")))?;
         return Ok(Place::At {
-            x: brs(x),
-            z: brs(z),
+            x: brs(x)?,
+            z: brs(z)?,
         });
     }
     Ok(Place::Point(p.point.unwrap_or(0)))
@@ -937,9 +949,9 @@ impl Session {
                 frame,
                 ActorOp::Rotate {
                     arid,
-                    x: angle(x),
-                    y: angle(y),
-                    z: angle(z),
+                    x: angle(x)?,
+                    y: angle(y)?,
+                    z: angle(z)?,
                     forward: !hold,
                 },
             ),
@@ -954,7 +966,7 @@ impl Session {
                 frame,
                 ActorOp::Size {
                     arid,
-                    factor: brs(factor),
+                    factor: brs(factor)?,
                 },
             ),
             ActorArg::Stretch {
@@ -970,9 +982,9 @@ impl Session {
                 frame,
                 ActorOp::Stretch {
                     arid,
-                    x: brs(x),
-                    y: brs(y),
-                    z: brs(z),
+                    x: brs(x)?,
+                    y: brs(y)?,
+                    z: brs(z)?,
                 },
             ),
             ActorArg::Normalize {
@@ -1749,6 +1761,40 @@ mod tests {
             panic!()
         };
         assert_eq!(frame, -5);
+    }
+
+    #[test]
+    fn numbers_are_finite_and_in_range() {
+        for bad in [
+            "NaN,0",
+            "inf,0",
+            "0,-inf",
+            "32768,0",
+            "0,1,-40000",
+            "1e10,0",
+        ] {
+            let e = xyz_arg(bad).unwrap_err().0;
+            assert!(e.contains("expected"), "{bad}: {e}");
+        }
+        assert_eq!(xyz_arg("32767,-32767").unwrap().x, 32767 << 16);
+        assert!(brs(f64::NAN).is_err());
+        assert!(angle(f64::INFINITY).is_err());
+        assert_eq!(angle(-90.0).unwrap(), 0xC000);
+        let p = |at: &str| {
+            place(&PlaceArgs {
+                at: Some(at.into()),
+                point: None,
+            })
+        };
+        assert!(p("nan,0").is_err());
+        assert!(p("0,99999").is_err());
+        assert_eq!(
+            p("1,-2").unwrap(),
+            Place::At {
+                x: 1 << 16,
+                z: -2 << 16
+            }
+        );
     }
 
     #[test]
