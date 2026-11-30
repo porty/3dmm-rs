@@ -4,7 +4,7 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>3dmm-rs in your browser</title>
-<meta name="description" content="Play Microsoft 3D Movie Maker movies and browse its actors and backgrounds in the browser: a from-scratch Rust reimplementation compiled to WebAssembly.">
+<meta name="description" content="Play and make Microsoft 3D Movie Maker movies and browse its actors and backgrounds in the browser: a from-scratch Rust reimplementation compiled to WebAssembly.">
 <link rel="icon" href="favicon.svg">
 <style>
 :root {
@@ -24,7 +24,7 @@ h2 { font-size: 1.2rem; margin: 40px 0 8px; }
 p, li { color: var(--text); }
 .lead { color: var(--dim); margin: 0 0 24px; }
 a { color: var(--accent); }
-.apps { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+.apps { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }
 .app { display: block; padding: 16px; border: 1px solid var(--border); border-radius: 10px;
   background: var(--panel); text-decoration: none; color: var(--text); }
 .app:hover, .app:focus-visible { border-color: var(--accent); }
@@ -32,6 +32,7 @@ a { color: var(--accent); }
 .app span { color: var(--dim); font-size: .93rem; }
 .app.main { grid-column: 1 / -1; }
 code { background: var(--code); padding: 1px 5px; border-radius: 4px; font-size: .9em; }
+kbd { background: var(--code); border: 1px solid var(--border); padding: 0 5px; border-radius: 4px; font: inherit; font-size: .85em; }
 table { border-collapse: collapse; width: 100%; font-size: .95rem; }
 th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
 footer { margin-top: 48px; color: var(--dim); font-size: .9rem; }
@@ -49,10 +50,21 @@ from this site or from your own copy.</p>
     or your own. Opens with the sample “Venus 31”; first visit downloads about 85 MB
     (content), plus 32 MB for the music once sound is on.</span>
   </a>
+  <a class="app main" href="editor/">
+    <strong>✎ Movie editor</strong>
+    <span>Make a movie: scenes, actors and props, walks recorded with the mouse, text and
+    sounds (your own WAVs too). Saves 3D Movie Maker 1.0 movies (.3mm) to your computer and
+    keeps unsaved work in this browser.</span>
+  </a>
   <a class="app" href="player/">
     <strong>Movie player (empty)</strong>
     <span>Start without a movie: load content your way (original, a .zip or a folder), then
     open a movie.</span>
+  </a>
+  <a class="app" href="editor/?movie=JUNGLE">
+    <strong>Edit a sample</strong>
+    <span>The editor with the sample “Jungle” open (and the original content loaded): change
+    it and save your own copy.</span>
   </a>
   <a class="app" href="actors/">
     <strong>Actor viewer</strong>
@@ -80,6 +92,14 @@ from this site or from your own copy.</p>
     player shows <em>Turn sound on</em> until then. The music (MIDI) needs a General MIDI
     SoundFont: the site's GeneralUser GS is downloaded (32 MB, cached) when sound is turned on,
     or choose your own <code>.sf2</code> with <em>SoundFont…</em>.</li>
+  <li><strong>Editing.</strong> In the editor, <em>+ Scene</em> picks a background and camera,
+    <em>Add Actor…</em> then a click on the floor places an actor, <em>● Record</em> and a drag
+    records its walk, <em>Story Text</em> and a drag makes a text box to type in,
+    <em>Sounds…</em> adds sounds (<em>Import WAV…</em> your own). Press <kbd>H</kbd> for the
+    keys. <em>Save As…</em> asks where to save in Chrome and Edge (later saves write the same
+    file) and downloads the movie in other browsers. Until you save, your changes are kept in
+    this browser and offered back next time. Saved movies open in 3D Movie Maker 1.0 and in
+    the player here.</li>
 </ul>
 
 <h2 id="browsers">Browser requirements</h2>
@@ -94,6 +114,8 @@ headers are needed; everything runs on the page's main thread.</p>
   <tr><td>Folder…</td><td><code>&lt;input webkitdirectory&gt;</code> (Chrome, Edge, Firefox, Safari on desktop)</td></tr>
   <tr><td>Caching the downloads</td><td>Cache Storage (HTTPS); private windows may not keep it</td></tr>
   <tr><td>Sound</td><td>Web Audio; starts after the first click or key press</td></tr>
+  <tr><td>Editor: saving in place</td><td>File System Access API (Chrome, Edge); other browsers download the movie</td></tr>
+  <tr><td>Editor: keeping unsaved work</td><td>IndexedDB; private windows may not keep it</td></tr>
 </table>
 <p>Memory: with the content loaded a tab uses a few hundred MB. Phones may struggle.</p>
 
@@ -113,7 +135,9 @@ headers are needed; everything runs on the page's main thread.</p>
     <a href="https://www.schristiancollins.com/generaluser">author's site</a>.</li>
   <li><strong>3dmm-rs</strong> (these apps), MIT: <a href="https://github.com/porty/3dmm-rs">github.com/porty/3dmm-rs</a>.
     The GUI is <a href="https://github.com/anomalyco/rune">Rune</a> (MIT); MIDI is
-    <a href="https://github.com/sinshu/rustysynth">rustysynth</a> (MIT).</li>
+    <a href="https://github.com/sinshu/rustysynth">rustysynth</a> (MIT). The editor ports the
+    editing code of Microsoft's release and learned from
+    <a href="https://github.com/foone/3DMMForever">3DMMForever</a>'s work on it.</li>
 </ul>
 <p>The data files on this site, their sources and commits are listed in
 <a href="data/README.txt">data/README.txt</a>.</p>
