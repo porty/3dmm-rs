@@ -150,7 +150,9 @@ impl Studio {
                 && !self.lib.is_some_and(|l| std::ptr::eq(l, &*lib))
             {
                 self.set_library(lib);
-                self.status = "Content loaded: add a scene (Scenes ▸ + Scene)".into();
+                if self.scene_count() == 0 {
+                    self.status = "Content loaded: add a scene (Scenes ▸ + Scene)".into();
+                }
             }
             changed = true;
         }
