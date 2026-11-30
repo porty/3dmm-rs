@@ -774,13 +774,24 @@ impl ChunkyDoc {
 /// and concurrent writers never share one), synced, then renamed over `path`. A failure
 /// leaves `path` as it was and removes the temporary file.
 ///
-/// If `path` is a symbolic link, the file it leads to is replaced (the link stays); a
-/// link to nowhere is refused. The replaced file's permissions are kept (on Unix), and
-/// the directory is synced after the rename so the new name survives a crash.
+/// * If `path` is a symbolic link, the file it leads to is replaced (the link stays); a
+///   link to nowhere is refused.
+/// * A read-only file is refused (an error of kind `PermissionDenied`), although the
+///   rename could replace it: read-only says "don't change this".
+/// * The replaced file's permission bits are kept (on Unix): the temporary file is
+///   created readable by its owner only (0600) and given them once written, so the
+///   bytes are never readable by more people than the old file was. A new file gets the
+///   usual default (0666 less the umask).
+/// * The result is a new file: its owner and group are the saving user's (the old
+///   file's are not kept, nor are ACLs or extended attributes), and other hard links to
+///   the old file keep the old contents.
+/// * Long names: the temporary name is the target's (shortened to fit the 255-byte name
+///   limit) with a short suffix, or, if the file system refuses it, a short name of its
+///   own.
+///
+/// The directory is synced after the rename so the new name survives a crash.
 pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
     let resolved;
     let path = match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_symlink() => {
@@ -796,6 +807,17 @@ pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     };
     // The permissions of the file replaced.
     let perms = std::fs::metadata(path).ok().map(|m| m.permissions());
+    // (WASI has no permission bits: every file reads as read-only there.)
+    if !cfg!(target_os = "wasi") && perms.as_ref().is_some_and(|p| p.readonly()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is read-only: not replaced (make it writable or save under another name)",
+                path.display()
+            ),
+        )
+        .into());
+    }
     let dir = match path.parent() {
         Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
         _ => std::path::PathBuf::from("."),
@@ -805,30 +827,7 @@ pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         .ok_or_else(|| Error::invalid(format!("{}: not a file name", path.display())))?
         .to_string_lossy()
         .into_owned();
-    let mut attempt = 0;
-    let (tmp, mut f) = loop {
-        let tmp = dir.join(format!(
-            ".{name}.{}-{}.tmp",
-            // No process ids on wasm (and no files either, so it fails at create).
-            if cfg!(target_arch = "wasm32") {
-                0
-            } else {
-                std::process::id()
-            },
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
-            Ok(f) => break (tmp, f),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
-                attempt += 1;
-            }
-            Err(e) => return Err(e.into()),
-        }
-    };
+    let (tmp, mut f) = create_temp(&dir, &name, perms.is_some())?;
     let res = f
         .write_all(bytes)
         .and_then(|()| keep_permissions(&f, perms.as_ref()))
@@ -851,6 +850,77 @@ pub fn save_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
         let _ = d.sync_all();
     }
     Ok(())
+}
+
+/// The longest file name most file systems take, in bytes.
+const NAME_MAX: usize = 255;
+
+/// A temporary name for saving `name`: `.NAME.PID-SEQ.tmp`, with `NAME` shortened (at a
+/// character boundary) so the whole fits [`NAME_MAX`] bytes; with `short`, `.mm-PID-SEQ.tmp`.
+fn temp_name(name: &str, pid: u32, seq: u64, short: bool) -> String {
+    let suffix = format!(".{pid:x}-{seq:x}.tmp");
+    if short {
+        return format!(".mm{suffix}");
+    }
+    let mut end = name.len().min(NAME_MAX - 1 - suffix.len());
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(".{}{suffix}", &name[..end])
+}
+
+/// Create a new temporary file in `dir` for saving `name` (never an existing one); when
+/// it will replace a file (`replacing`), readable by its owner only until its
+/// permissions are set.
+fn create_temp(
+    dir: &std::path::Path,
+    name: &str,
+    replacing: bool,
+) -> std::io::Result<(std::path::PathBuf, std::fs::File)> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // No process ids on wasm (and no files either on wasm32-unknown-unknown).
+    let pid = if cfg!(target_arch = "wasm32") {
+        0
+    } else {
+        std::process::id()
+    };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    if replacing {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = replacing;
+    let (mut attempt, mut short) = (0, false);
+    loop {
+        let tmp = dir.join(temp_name(
+            name,
+            pid,
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            short,
+        ));
+        match opts.open(&tmp) {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 100 => {
+                attempt += 1;
+            }
+            // A name the file system can't take (shorter limits than 255 bytes): the
+            // short name.
+            Err(e)
+                if !short
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::InvalidFilename | std::io::ErrorKind::InvalidInput
+                    ) =>
+            {
+                short = true;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Give the new file the permissions of the one it replaces (on Unix; elsewhere the
@@ -1162,6 +1232,63 @@ mod tests {
         assert_eq!(names, [std::ffi::OsString::from("out.chk")]);
         // A failing save (directory in the way) leaves nothing behind.
         assert!(d.save(dir.join("missing/x.chk")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read-only files are refused, long names save, and the temporary file of a save
+    /// that replaces a file is private until it gets that file's permissions.
+    #[test]
+    fn save_refuses_read_only_and_takes_long_names() {
+        let dir = if cfg!(target_os = "wasi") {
+            std::path::PathBuf::from("/tmp/mm-chunky-save2")
+        } else {
+            std::env::temp_dir().join(format!("mm-chunky-save2-{}", std::process::id()))
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ro = dir.join("ro.chk");
+        std::fs::write(&ro, b"keep").unwrap();
+        // WASI has no permission bits.
+        let wasi = cfg!(target_os = "wasi");
+        if !wasi {
+            let mut p = std::fs::metadata(&ro).unwrap().permissions();
+            p.set_readonly(true);
+            std::fs::set_permissions(&ro, p).unwrap();
+            let e = save_atomic(&ro, b"new").unwrap_err().to_string();
+            assert!(e.contains("read-only"), "{e}");
+            assert_eq!(std::fs::read(&ro).unwrap(), b"keep");
+        }
+
+        // A 250-byte name (and one of multi-byte characters) saves; nothing is left over.
+        for long in ["n".repeat(246) + ".chk", "é".repeat(123) + ".chk"] {
+            assert!(long.len() <= 255);
+            save_atomic(&dir.join(&long), b"long").unwrap();
+            assert_eq!(std::fs::read(dir.join(&long)).unwrap(), b"long");
+            save_atomic(&dir.join(&long), b"again").unwrap();
+            assert_eq!(std::fs::read(dir.join(&long)).unwrap(), b"again");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        for (name, short) in [("é".repeat(200), false), ("x".into(), true)] {
+            let t = temp_name(&name, u32::MAX, u64::MAX, short);
+            assert!(t.len() <= NAME_MAX, "{t}");
+            assert!(t.ends_with(".tmp"));
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let (tmp, f) = create_temp(&dir, "x.chk", true).unwrap();
+            let mode = f.metadata().unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+            drop(f);
+            std::fs::remove_file(tmp).unwrap();
+        }
+        if !wasi {
+            let mut p = std::fs::metadata(&ro).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            std::fs::set_permissions(&ro, p).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
