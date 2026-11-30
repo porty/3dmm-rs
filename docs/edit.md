@@ -301,8 +301,13 @@ functions in `play/actor_edit.rs`: `FIsRecordValid`, `FBeginRecord`, `FRecordMov
 3. The release: `FEndRecord` ends the subroute there (`Freeze 1`, `Step 0`); a press that
    never became a recording puts back the end-of-path `Freeze`.
 
-Mouse sample times are measured from the first sample (the press). Clicked points that
-never start a recording (all within a step of the actor) are an error, not a press.
+Mouse sample times are measured from the first sample (the press) and must not go back
+(nor may drag times). Clicked points that never start a recording (all within a step of
+the actor) are an error, not a press. Positions, points and mouse positions stay within
+±4096 world units (`WORLD_MAX`) and motions within twice that, and a recording, move or
+tweak that would take the path outside is refused: 3DMM's sets are a few tens of units
+across, and the bound keeps the 16.16 differences and distances (`BrVector3Length`) of
+recording from wrapping, which the ±32767 a 16.16 number holds would not.
 
 The scene grows to the last recorded frame (`SCEN::FGotoFrm`), and the cursor goes there.
 Recording from a frame in the middle of a path re-records the rest of it. Retail's
