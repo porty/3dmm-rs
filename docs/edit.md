@@ -363,8 +363,9 @@ There is no MS ADPCM encoder yet (design §7), so `convert_wave` converts to 11 
 down, rounded), which retail plays as well, and keeps the original file when it is
 smaller and in a format retail plays (PCM 8 or 16-bit or MS ADPCM, mono or stereo).
 Anything the decoder reads can be imported (PCM 8 to 32-bit, IEEE float, MS and IMA
-ADPCM, any rate); other formats (GSM, MP3, ...) and MIDI files are refused with a
-message (`MSND::FCopyMidi` is milestone M10). The `MSND` (16-byte `MSNDF`, full default
+ADPCM, 1 000 to 192 000 Hz, up to 10 minutes; the rate and length are checked, and
+whether the original is kept is decided, before anything the size of the sound is
+allocated); other formats (GSM, MP3, ...) and MIDI files are refused with a message (`MSND::FCopyMidi` is milestone M10). The `MSND` (16-byte `MSNDF`, full default
 volume, named after the file as `FNI::GetLeaf` names it, or the name given) gets the
 lowest free chunk number, its `WAVE` child (chid 0) too, and it becomes a child of
 `MVIE` at the lowest free `MSND` chid (`_ChidMvieNewSnd`). The chunks are written

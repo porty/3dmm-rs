@@ -61,6 +61,15 @@ impl ImportedSound {
     }
 }
 
+/// Lowest sample rate an imported sound may have (Hz). Lower rates are not real audio
+/// and would make the 11 025 Hz conversion absurdly long.
+pub const MIN_IMPORT_RATE: u32 = 1_000;
+/// Highest sample rate an imported sound may have (Hz).
+pub const MAX_IMPORT_RATE: u32 = 192_000;
+/// Longest sound that can be imported, in seconds (10 minutes: about 6.6 MB at
+/// 11 025 Hz 8-bit, far more than the Studio's recorder makes).
+pub const MAX_IMPORT_SECONDS: u32 = 600;
+
 /// The `WAVE` chunk the Studio's import would store for a sound file: the sound
 /// converted to 11 025 Hz 8-bit mono PCM, or the file itself when that is smaller and
 /// in a format 3D Movie Maker plays (PCM 8 or 16-bit, MS ADPCM; mono or stereo).
@@ -69,8 +78,10 @@ impl ImportedSound {
 /// compresses that to MS ADPCM, and keeps the original file instead when the
 /// compressed one would be larger. There is no MS ADPCM encoder here yet (design §7), so
 /// the comparison is with the 8-bit PCM, which retail plays as well. Anything the
-/// decoder reads can be imported: PCM 8/16/24/32-bit, IEEE float, MS and IMA ADPCM, any
-/// rate, mono or stereo (mixed down). Fails with a message for anything else.
+/// decoder reads can be imported: PCM 8/16/24/32-bit, IEEE float, MS and IMA ADPCM, at
+/// [`MIN_IMPORT_RATE`]..=[`MAX_IMPORT_RATE`] Hz, mono or stereo (mixed down), up to
+/// [`MAX_IMPORT_SECONDS`] long. Fails with a message for anything else; the limits are
+/// checked before anything the size of the sound is allocated.
 pub fn convert_wave(file: &[u8]) -> Result<Vec<u8>> {
     use mm_audio::wave::{self, WaveError, format};
     let bad = |e: WaveError| match e {
@@ -81,15 +92,52 @@ pub fn convert_wave(file: &[u8]) -> Result<Vec<u8>> {
         e => Error::invalid(format!("not a sound file that can be imported: {e}")),
     };
     let w = wave::parse(file).map_err(bad)?;
+    let f = &w.format;
+    if !(MIN_IMPORT_RATE..=MAX_IMPORT_RATE).contains(&f.rate) {
+        return Err(Error::invalid(format!(
+            "the sound's sample rate ({} Hz) is outside {MIN_IMPORT_RATE}..={MAX_IMPORT_RATE} Hz",
+            f.rate
+        )));
+    }
+    let too_long = || {
+        Error::too_large(format!(
+            "the sound is longer than {} minutes",
+            MAX_IMPORT_SECONDS / 60
+        ))
+    };
+    // Before decoding: the most frames the data can hold (at least 4 bits a sample, as
+    // ADPCM; headers make this a slight overestimate, hence the slack).
+    let ch = u64::from(f.channels.max(1));
+    let bits = u64::from(f.bits.max(4));
+    let est = w.data.len() as u64 * 8 / bits / ch;
+    let max_frames = u64::from(MAX_IMPORT_SECONDS) * u64::from(f.rate);
+    if est > max_frames + max_frames / 8 + 4096 {
+        return Err(too_long());
+    }
     let pcm = wave::decode_parsed(&w).map_err(bad)?;
     if pcm.samples.is_empty() {
         return Err(Error::invalid("the sound file has no samples"));
     }
+    if pcm.samples.len() as u64 > max_frames {
+        return Err(too_long());
+    }
+    // The converted length, in u64 (no overflow: at most 600 s at 192 kHz times 11 025).
+    let n = (pcm.samples.len() as u64 * u64::from(IMPORT_RATE) / u64::from(pcm.rate)).max(1);
+    let plays = match f.tag {
+        format::PCM => matches!(f.bits, 8 | 16),
+        format::MS_ADPCM => true,
+        _ => false,
+    } && matches!(f.channels, 1 | 2);
+    // `if (cbCompressedFile > cbOriginalFile)` use the original; cbCompressedFile is
+    // the RIFF length (the file less 8 bytes): 36 header bytes, the samples, the pad.
+    if plays && 36 + n + (n & 1) > file.len() as u64 {
+        return Ok(file.to_vec());
+    }
+    let n = usize::try_from(n).map_err(|_| too_long())?;
     let samples = if pcm.rate == IMPORT_RATE {
         pcm.samples
     } else {
         let k = mm_audio::resample::Kernel::new(pcm.rate, IMPORT_RATE);
-        let n = (pcm.samples.len() as u64 * u64::from(IMPORT_RATE) / u64::from(pcm.rate)).max(1);
         let step = f64::from(pcm.rate) / f64::from(IMPORT_RATE);
         (0..n)
             .map(|i| k.sample(&pcm.samples, i as f64 * step, false))
@@ -99,19 +147,7 @@ pub fn convert_wave(file: &[u8]) -> Result<Vec<u8>> {
         .iter()
         .map(|&v| ((v * 128.0).round() + 128.0).clamp(0.0, 255.0) as u8)
         .collect();
-    let out = pcm8_wave(&bytes, IMPORT_RATE)?;
-    let f = &w.format;
-    let plays = match f.tag {
-        format::PCM => matches!(f.bits, 8 | 16),
-        format::MS_ADPCM => true,
-        _ => false,
-    } && matches!(f.channels, 1 | 2);
-    // `if (cbCompressedFile > cbOriginalFile)` use the original; cbCompressedFile is
-    // the RIFF length (the file less 8 bytes).
-    if plays && out.len() as u64 - 8 > file.len() as u64 {
-        return Ok(file.to_vec());
-    }
-    Ok(out)
+    pcm8_wave(&bytes, IMPORT_RATE)
 }
 
 /// A RIFF WAVE of 8-bit mono PCM samples.

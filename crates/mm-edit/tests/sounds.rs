@@ -138,6 +138,29 @@ fn import_converts_to_11k_8bit_mono() {
 }
 
 #[test]
+fn import_refuses_implausible_rates_and_lengths_before_allocating() {
+    // 1 Hz: 64 KB of samples would convert to 18 hours at 11 025 Hz (an abort in the
+    // allocator before the fix).
+    let e = convert_wave(&wave(1, 1, 1, 8, &[128; 65_536]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("sample rate"), "{e}");
+    assert!(convert_wave(&wave(1, 1, 999, 8, &[128; 100])).is_err());
+    assert!(convert_wave(&wave(1, 1, 192_001, 8, &[128; 100])).is_err());
+    assert!(convert_wave(&wave(1, 1, 1_000, 8, &[128; 100])).is_ok());
+    assert!(convert_wave(&wave(1, 1, 192_000, 8, &[128; 100])).is_ok());
+    // Longer than 10 minutes: refused (here 601 s at 1 kHz).
+    let e = convert_wave(&wave(1, 1, 1_000, 8, &vec![128; 601_000]))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("longer"), "{e}");
+    // A header claiming more data than the file holds is clamped, not believed.
+    let mut w = wave(1, 1, 1_000, 8, &[128; 100]);
+    w[40..44].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(convert_wave(&w).is_ok());
+}
+
+#[test]
 fn imported_sounds_are_saved_as_retail_writes_them() {
     let mut ed = Editor::new(MovieDoc::new("Sounds").unwrap());
     let file = tone_22k_stereo();
