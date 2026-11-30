@@ -6,7 +6,7 @@ use mm_core::Tag;
 use mm_edit::text::{DEFAULT_FONT, DEFAULT_RECT, DEFAULT_SIZE};
 use mm_edit::{
     BackgroundInfo, CharChange, Editor, MovieDoc, SaveOptions, SceneCommand, StartKind,
-    TextCommand, TextOp,
+    TextCommand, TextOp, TypingCommand,
 };
 use mm_movie::encode::{Format, RichTextRecord};
 use mm_movie::file::{NFRM_INVALID, tags};
@@ -419,6 +419,99 @@ fn formatting_an_empty_box_applies_to_typing() {
     assert!(ed.undo());
     text(&mut ed, None, "Hi");
     assert_eq!(rt(&ed), r);
+}
+
+/// `TXRG::FApplyChp` at an insertion point changes no characters: text typed there takes
+/// the formatting; and a box emptied keeps the formatting of what was deleted.
+#[test]
+fn formatting_an_insertion_point() {
+    let mut ed = empty_box();
+    text(&mut ed, None, "abc");
+    let before = rt(&ed);
+    op(
+        &mut ed,
+        TextOp::Format {
+            tbox: 0,
+            range: Some(1..1),
+            change: CharChange::Size(30),
+        },
+    )
+    .unwrap();
+    assert_eq!(rt(&ed), before, "no character changed");
+    text(&mut ed, Some(1..1), "X");
+    assert_eq!(rt(&ed).text, "aXbc");
+    assert_eq!(size_at(&ed, 1), 30);
+    assert_eq!(size_at(&ed, 0), DEFAULT_SIZE);
+    assert_eq!(size_at(&ed, 2), DEFAULT_SIZE);
+    // Elsewhere the insertion formatting doesn't apply.
+    op(
+        &mut ed,
+        TextOp::Format {
+            tbox: 0,
+            range: Some(0..0),
+            change: CharChange::Size(40),
+        },
+    )
+    .unwrap();
+    text(&mut ed, Some(4..4), "Y");
+    assert_eq!(size_at(&ed, 4), DEFAULT_SIZE);
+    // Everything bold, then all deleted: typing again is bold.
+    op(
+        &mut ed,
+        TextOp::Format {
+            tbox: 0,
+            range: None,
+            change: CharChange::Style(style::BOLD),
+        },
+    )
+    .unwrap();
+    text(&mut ed, None, "");
+    assert_eq!(rt(&ed).text, "");
+    text(&mut ed, None, "Hi");
+    assert!(rt(&ed).runs.iter().all(|r| r.props.style == style::BOLD));
+}
+
+/// Several typing edits are one step, and the characters between them keep their
+/// formatting.
+#[test]
+fn typing_in_several_places() {
+    let mut ed = empty_box();
+    text(&mut ed, None, "one two three");
+    op(
+        &mut ed,
+        TextOp::Format {
+            tbox: 0,
+            range: Some(4..7),
+            change: CharChange::Size(30),
+        },
+    )
+    .unwrap();
+    let n = ed.undo_count();
+    ed.run(&mut TypingCommand {
+        scene: 0,
+        frame: 5,
+        tbox: 0,
+        edits: vec![(0..3, "1".into()), (8..13, "3!".into())],
+    })
+    .unwrap();
+    assert_eq!(ed.undo_count(), n + 1);
+    assert_eq!(ed.undo_label(), Some("Typing"));
+    assert_eq!(rt(&ed).text, "1 two 3!");
+    assert_eq!((size_at(&ed, 2), size_at(&ed, 4)), (30, 30));
+    assert_eq!(size_at(&ed, 6), DEFAULT_SIZE);
+    // Overlapping edits are refused, leaving the text alone.
+    assert!(
+        ed.run(&mut TypingCommand {
+            scene: 0,
+            frame: 5,
+            tbox: 0,
+            edits: vec![(0..3, "a".into()), (2..4, "b".into())],
+        })
+        .is_err()
+    );
+    assert_eq!(rt(&ed).text, "1 two 3!");
+    assert!(ed.undo());
+    assert_eq!(rt(&ed).text, "one two three");
 }
 
 #[test]

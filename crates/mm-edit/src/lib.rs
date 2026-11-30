@@ -54,4 +54,4 @@ pub use ops::{BackgroundInfo, DefaultSound};
 pub use path::{Drag, MouseSample, PathCommand, PathInput, PathOp, PathPoint};
 pub use save::{SaveOptions, blank_thumbnail};
 pub use sound::{SoundCommand, SoundHere, SoundOp, SoundTarget, convert_wave, find_sound};
-pub use text::{CharChange, TextCommand, TextOp};
+pub use text::{CharChange, TextCommand, TextOp, TypingCommand};

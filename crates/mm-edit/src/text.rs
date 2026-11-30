@@ -69,14 +69,17 @@ pub enum TextOp {
     /// (`\n` becomes CR LF). New characters take the formatting `TXRG::_FetchChpSel`
     /// picks: a non-empty range's first character's; at an insertion point, the
     /// following character's at the start of a non-empty paragraph, otherwise the
-    /// preceding one's; in an empty box, what formatting it gave ([`TboxDoc::insert_props`])
-    /// or the defaults. A range never splits a CR LF: its ends move out to whole marks.
+    /// preceding one's; at the insertion point formatting was last given to (and in an
+    /// empty box), that formatting ([`TboxDoc::insert_props`]), else the defaults. A
+    /// range never splits a CR LF: its ends move out to whole marks.
     Text {
         tbox: usize,
         range: Option<std::ops::Range<usize>>,
         text: String,
     },
-    /// Format the characters in `range` (all of them if `None`).
+    /// Format the characters in `range` (all of them if `None`). An empty range (an
+    /// insertion point) changes no characters: as `TXRG::FApplyChp` does, it sets the
+    /// formatting text typed there takes ([`TboxDoc::insert_props`]).
     Format {
         tbox: usize,
         range: Option<std::ops::Range<usize>>,
@@ -261,8 +264,8 @@ impl Spread {
     /// insertion point after the start takes the preceding character's, unless it starts
     /// a non-empty paragraph (and is not at the end), when it takes the following one's;
     /// a range (or the start) takes its first character's. Past the text it is the end
-    /// mark's: `ins` in an empty box, the defaults otherwise.
-    fn chp_sel(&self, r: &std::ops::Range<usize>, ins: Option<&CharProps>) -> CharProps {
+    /// mark's: the defaults (an empty box's insertion formatting is the caller's).
+    fn chp_sel(&self, r: &std::ops::Range<usize>) -> CharProps {
         let n = self.chars.len();
         let mut cp = r.start;
         if r.is_empty() && cp > 0 {
@@ -273,7 +276,6 @@ impl Spread {
         }
         match self.chp.get(cp) {
             Some(c) => c.clone(),
-            None if n == 0 => ins.cloned().unwrap_or_else(|| self.chp0.clone()),
             None => self.chp0.clone(),
         }
     }
@@ -369,15 +371,23 @@ fn apply_change(c: &mut CharProps, change: &CharChange) {
     }
 }
 
-/// Apply a text edit to `rt`, whose empty box's insertion properties are `ins`;
-/// returns the new text and insertion properties.
+/// Insertion properties: where they apply (a stored character index) and what they are.
+type InsertProps = Option<(usize, CharProps)>;
+
+/// Apply a text edit to `rt`, whose insertion properties are `ins`; returns the new text
+/// and insertion properties.
 fn edit_text(
     rt: &RichText,
-    ins: Option<&CharProps>,
+    ins: Option<&(usize, CharProps)>,
     op: &TextOp,
-) -> Result<(RichText, Option<CharProps>)> {
+) -> Result<(RichText, InsertProps)> {
     let mut s = Spread::new(rt);
     let mut ins = ins.cloned();
+    // The insertion properties of the insertion point `r`, if it has any.
+    let ins_at = |ins: &InsertProps, r: &std::ops::Range<usize>, n: usize| match ins {
+        Some((at, c)) if r.is_empty() && (*at == r.start || n == 0) => Some(c.clone()),
+        _ => None,
+    };
     match op {
         TextOp::Text { range, text, .. } => {
             let r = s.range(range)?;
@@ -388,16 +398,22 @@ fn edit_text(
             if s.chars.len() - r.len() + k > MAX_TEXT {
                 return Err(too_long());
             }
-            let chp = s.chp_sel(&r, ins.as_ref());
+            let chp = ins_at(&ins, &r, s.chars.len()).unwrap_or_else(|| s.chp_sel(&r));
             // The paragraph the text goes into keeps its properties.
             let pap = match s.pap.get(r.start) {
                 Some(p) => *p,
                 None => s.pap.last().copied().unwrap_or(s.pap0),
             };
-            ins = None;
             s.chars.splice(r.clone(), new);
-            s.chp.splice(r.clone(), std::iter::repeat_n(chp, k));
+            s.chp.splice(r.clone(), std::iter::repeat_n(chp.clone(), k));
             s.pap.splice(r, std::iter::repeat_n(pap, k));
+            // Typing used the insertion formatting up; a box emptied keeps the formatting
+            // of what was deleted, for what is typed next.
+            ins = if s.chars.is_empty() {
+                Some((0, chp))
+            } else {
+                None
+            };
         }
         TextOp::Format { range, change, .. } => {
             let r = s.range(range)?;
@@ -419,16 +435,20 @@ fn edit_text(
                 }
                 _ => {}
             }
-            if s.chars.is_empty() {
+            if s.chars.is_empty() || r.is_empty() {
                 // TXRG::FApplyChp with an insertion point sets _chpIns: text typed next
-                // takes it. An empty document can't store it, but its font and size are
-                // the document's defaults, which are saved.
-                let mut c = ins.unwrap_or_else(|| s.chp0.clone());
+                // there takes it.
+                let mut c = ins_at(&ins, &r, s.chars.len()).unwrap_or_else(|| s.chp_sel(&r));
                 apply_change(&mut c, change);
+                if !s.chars.is_empty() {
+                    return Ok((rt.clone(), Some((r.start, c))));
+                }
+                // An empty document can't store it, but its font and size are the
+                // document's defaults, which are saved.
                 let mut out = rt.clone();
                 out.default_font = c.font.clone();
                 out.default_size = c.size;
-                return Ok((canonical(&out)?, Some(c)));
+                return Ok((canonical(&out)?, Some((0, c))));
             }
             for c in &mut s.chp[r] {
                 apply_change(c, change);
@@ -641,6 +661,51 @@ impl MovieDoc {
     /// Run a text box operation in scene `scene` at `frame`; see [`SceneDoc::text_op`].
     pub fn text_op(&mut self, scene: usize, frame: i32, op: &TextOp) -> Result<Option<usize>> {
         self.open_scene(scene)?.text_op(frame, op)
+    }
+}
+
+/// Several typing edits of box `tbox` as one "Typing" step: each replaces a range of the
+/// box's stored text as it was before the step (as [`TextOp::Text`]) with its text. The
+/// ranges must not overlap; the characters between them keep their formatting.
+#[derive(Debug, Clone)]
+pub struct TypingCommand {
+    pub scene: usize,
+    pub frame: i32,
+    pub tbox: usize,
+    pub edits: Vec<(std::ops::Range<usize>, String)>,
+}
+
+impl Command for TypingCommand {
+    fn label(&self) -> String {
+        "Typing".to_string()
+    }
+
+    fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect> {
+        let mut edits: Vec<_> = self.edits.iter().collect();
+        edits.sort_by_key(|e| e.0.start);
+        if edits.iter().any(|e| e.0.start > e.0.end)
+            || edits.windows(2).any(|w| w[0].0.end > w[1].0.start)
+        {
+            return Err(Error::invalid("typing edits overlap"));
+        }
+        let doc = ed.touch_scene(self.scene)?;
+        // From the end, so the ranges before stay where they were.
+        for (range, text) in edits.into_iter().rev() {
+            doc.text_op(
+                self.scene,
+                self.frame,
+                &TextOp::Text {
+                    tbox: self.tbox,
+                    range: Some(range.clone()),
+                    text: text.clone(),
+                },
+            )?;
+        }
+        *ed.cursor = Cursor {
+            scene: Some(self.scene),
+            frame: self.frame,
+        };
+        Ok(Effect::Scene(self.scene))
     }
 }
 

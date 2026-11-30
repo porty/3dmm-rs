@@ -159,10 +159,12 @@ pub struct TboxDoc {
     pub extra_kids: Vec<Kid>,
     /// Children of the `RTXT` other than `TEXT`, `GLMP` and `AGPA`.
     pub rtxt_extra_kids: Vec<Kid>,
-    /// The character properties formatting gave an empty box (`TXRG::_chpIns`): text
-    /// typed into it takes them. Not saved: an empty Kauai document has nowhere to keep
-    /// them, so only its font and size (the document defaults) survive saving.
-    pub insert_props: Option<mm_movie::text::CharProps>,
+    /// The character properties formatting gave an insertion point (`TXRG::_chpIns`), and
+    /// that point (a stored character index): text typed there takes them. An emptied box
+    /// keeps the formatting of what was deleted (at 0). Not saved: a Kauai document has
+    /// nowhere to keep them, so only an empty box's font and size (the document defaults)
+    /// survive saving.
+    pub insert_props: Option<(usize, mm_movie::text::CharProps)>,
 }
 
 /// A scene thumbnail.
