@@ -285,8 +285,8 @@ struct Studio {
     audio: audio::EditorAudio,
     /// The picture being played and the clock when it was shown (for the sound).
     play_pos: (f64, f64),
-    /// The body part set the costume tools change.
-    costume_set: usize,
+    /// The body part set the costume tools change, and the actor it was chosen for.
+    costume_set: (Option<i32>, usize),
     #[cfg(target_arch = "wasm32")]
     web: (mm_web::Content, u64),
 }
@@ -349,7 +349,7 @@ impl Studio {
             sound: sound_panel::SoundUi::default(),
             audio: audio::EditorAudio::new(sound),
             play_pos: (0.0, 0.0),
-            costume_set: 0,
+            costume_set: (None, 0),
             #[cfg(target_arch = "wasm32")]
             web: (mm_web::Content::new(), 0),
         }
@@ -384,8 +384,9 @@ impl Studio {
         Some((i.first_frame, i.last_frame))
     }
 
+    /// Whether there are unsaved changes (typing not committed yet counts).
     fn modified(&self) -> bool {
-        self.project.editor.is_modified()
+        self.project.editor.is_modified() || self.typing_pending()
     }
 
     // ---- the document ----
@@ -454,8 +455,19 @@ impl Studio {
         }
     }
 
+    /// Drop a mouse gesture in progress (its document state is going away).
+    fn cancel_gesture(&mut self) {
+        if !matches!(self.gesture, tools::Gesture::None) {
+            self.gesture = tools::Gesture::None;
+            self.scratch = None;
+            self.scratch_due = false;
+            self.overlay += 1;
+        }
+    }
+
     fn undo(&mut self) {
         self.end_text_edit();
+        self.cancel_gesture();
         self.playing = false;
         let label = self.project.editor.undo_label().map(str::to_string);
         let before = (self.cursor().scene, self.scene_count());
@@ -467,6 +479,7 @@ impl Studio {
 
     fn redo(&mut self) {
         self.end_text_edit();
+        self.cancel_gesture();
         self.playing = false;
         let label = self.project.editor.redo_label().map(str::to_string);
         let before = (self.cursor().scene, self.scene_count());
@@ -588,6 +601,9 @@ impl Studio {
 
     /// Save to the movie's file. Returns whether it saved.
     fn save(&mut self) -> bool {
+        if !self.commit_text() {
+            return false;
+        }
         match self.project.path.clone() {
             Some(p) => self.save_to(p),
             None => {
@@ -598,6 +614,9 @@ impl Studio {
     }
 
     fn save_to(&mut self, path: PathBuf) -> bool {
+        if !self.commit_text() {
+            return false;
+        }
         match self.project.save_to(&path, self.lib) {
             Ok(notes) => {
                 self.status = format!("Saved {}", path.display());
@@ -630,6 +649,10 @@ impl Studio {
 
     /// Ask first when there are unsaved changes.
     fn guard(&mut self, what: Pending) -> bool {
+        // Typing becomes an edit first; if it can't be stored, nothing happens yet.
+        if !self.commit_text() {
+            return false;
+        }
         if self.modified() {
             self.prompt = Some(what);
             false
@@ -856,8 +879,20 @@ impl Studio {
 
     // ---- actors ----
 
+    /// Select actor `arid` (not a text box).
+    fn select_actor(&mut self, arid: i32) {
+        self.end_text_edit();
+        if self.selected != Some(arid) {
+            self.points = None;
+        }
+        self.selected = Some(arid);
+        self.selected_text = None;
+        self.panel = Panel::Inspector;
+        self.overlay += 1;
+    }
+
     fn choose_template(&mut self, tag: Tag) {
-        self.tool = Tool::Place(Placing::Template(tag));
+        self.set_tool(Tool::Place(Placing::Template(tag)));
         let name = self
             .catalog
             .templates
@@ -869,7 +904,7 @@ impl Studio {
 
     /// Bring an actor of the cast (roll call) into this scene: click the floor next.
     fn choose_cast(&mut self, arid: i32) {
-        self.tool = Tool::Place(Placing::Cast(arid));
+        self.set_tool(Tool::Place(Placing::Cast(arid)));
         self.status = format!(
             "Click the floor to bring in {} (Esc cancels)",
             self.actor_name(arid)
@@ -970,11 +1005,23 @@ impl Studio {
 
     /// A generic material on the costume tools' body part set.
     fn set_material(&mut self, material: Tag) {
-        let set = self.costume_set as i32;
+        let set = self.costume_set_here() as i32;
         self.selected_op(|arid| ActorOp::Costume {
             arid,
             costume: Costume::Generic { set, material },
         });
+    }
+
+    /// The body part set the costume tools change, for the selected actor: the one
+    /// chosen for it, kept to its template's sets (the first for another actor).
+    fn costume_set_here(&self) -> usize {
+        if self.costume_set.0 != self.selected {
+            return 0;
+        }
+        let sets = self
+            .selected_frame()
+            .map_or(1, |a| a.body.template.costumes.len().max(1));
+        self.costume_set.1.min(sets - 1)
     }
 
     fn delete_actor(&mut self) {
@@ -1225,6 +1272,7 @@ impl Studio {
         if self.cursor().scene != Some(f.scene) {
             self.selected = None;
             self.selected_text = None;
+            self.points = None;
         }
         self.play_pos = (f.time_ms, now);
         self.project.editor.set_cursor(Cursor {
@@ -1384,6 +1432,22 @@ impl App for Studio {
     }
 
     fn key(&mut self, e: &KeyEvent) -> bool {
+        // Typing in a box whose field lost the keyboard (a style button took it): the
+        // keys that would edit the movie instead give the field the keyboard back.
+        if self.editing.is_some() {
+            match &e.key {
+                Key::Delete | Key::Backspace | Key::Enter => {
+                    self.focus_text = true;
+                    return true;
+                }
+                Key::Text(t) if !e.mods.cmd && !e.mods.alt => {
+                    self.text_edit.insert(t);
+                    self.focus_text = true;
+                    return true;
+                }
+                _ => {}
+            }
+        }
         match &e.key {
             Key::Command('z') if e.mods.shift => self.redo(),
             Key::Command('z') => self.undo(),
@@ -1613,8 +1677,8 @@ impl Studio {
                 self.panel == Panel::Actors || matches!(self.tool, Tool::Place(_)),
                 |s: &mut Studio| {
                     if s.panel == Panel::Actors {
+                        s.set_tool(Tool::Select);
                         s.panel = Panel::Inspector;
-                        s.tool = Tool::Select;
                     } else {
                         s.panel = Panel::Actors;
                     }
@@ -1764,9 +1828,9 @@ impl Studio {
                 "+ Scene",
                 self.panel == Panel::Backgrounds(BgFor::NewScene),
                 |s: &mut Studio| {
+                    s.set_tool(Tool::Select);
                     s.panel = Panel::Backgrounds(BgFor::NewScene);
                     s.bg_choice = None;
-                    s.tool = Tool::Select;
                 },
             ))
             .child(button(theme, "scene-dup", "Dup", |s: &mut Studio| {
@@ -1918,8 +1982,7 @@ impl Studio {
                     .center_y()
                     .cursor(mm_gui::rune::Cursor::Pointer)
                     .on_press(move |s: &mut Studio| {
-                        s.selected = Some(arid);
-                        s.panel = Panel::Inspector;
+                        s.select_actor(arid);
                         if let Some(sc) = s.cursor().scene {
                             let f = s.cursor().frame;
                             if f < a || f > b {
@@ -2133,8 +2196,8 @@ impl Studio {
                 .child(heading(theme, "Actors and props"))
                 .child(spacer())
                 .child(button(theme, "browser-close", "Close", |s: &mut Studio| {
+                    s.set_tool(Tool::Select);
                     s.panel = Panel::Inspector;
-                    s.tool = Tool::Select;
                 })),
         );
         if chosen.is_some() || cast_chosen.is_some() {
@@ -2249,7 +2312,7 @@ impl Studio {
                     theme,
                     format!(
                         "Click a material for body part {} of the selected actor.",
-                        self.costume_set + 1
+                        self.costume_set_here() + 1
                     ),
                 )
                 .wrap(),
@@ -2525,17 +2588,17 @@ impl Studio {
         }
         // Generic materials on a body part set (`Costume::Generic`).
         let sets = template.costumes.len().max(1);
-        let set = self.costume_set.min(sets - 1);
+        let set = self.costume_set_here().min(sets - 1);
         c.child(heading(theme, "Material")).child(
             row()
                 .gap(6.0)
                 .center_y()
                 .child(button(theme, "set-prev", "◀", move |s: &mut Studio| {
-                    s.costume_set = (set + sets - 1) % sets
+                    s.costume_set = (Some(arid), (set + sets - 1) % sets)
                 }))
                 .child(caption(theme, format!("Body part {} of {sets}", set + 1)))
                 .child(button(theme, "set-next", "▶", move |s: &mut Studio| {
-                    s.costume_set = (set + 1) % sets
+                    s.costume_set = (Some(arid), (set + 1) % sets)
                 }))
                 .child(button(
                     theme,

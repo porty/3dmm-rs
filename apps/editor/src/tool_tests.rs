@@ -327,7 +327,8 @@ fn squash_materials_and_cast() {
     s.squash(1.25);
     s.squash(0.8);
     let material = s.catalog.materials[3].tag;
-    s.costume_set = 0;
+    // A body part set chosen for another actor is not this one's.
+    s.costume_set = (Some(arid + 1000), 5);
     s.set_material(material);
     assert_eq!(s.project.editor.undo_label(), Some("Costume"));
     let one = mm_movie::fixed::ONE;
@@ -697,4 +698,123 @@ fn resting_samples() {
         samples.iter().map(|m| m.time).collect::<Vec<_>>(),
         vec![0, 200]
     );
+}
+
+fn key(s: &mut Studio, key: Key, cmd: bool) -> bool {
+    s.key(&KeyEvent {
+        key,
+        mods: mm_gui::rune::Mods {
+            cmd,
+            ..Default::default()
+        },
+    })
+}
+
+/// A story box typed in at frame 1 of a 3-frame scene.
+fn typing_box() -> Option<(Studio, &'static Library)> {
+    let (mut s, _, lib, _, _) = setup()?;
+    s.extend_scene();
+    s.extend_scene();
+    s.set_frame(1);
+    s.present();
+    s.add_text_box([40, 30, 240, 130], true)?;
+    Some((s, lib))
+}
+
+/// Typing edge cases: keys while a style button has the keyboard, uncommitted typing
+/// and Save or the unsaved-changes guard, hiding the box being typed in, characters a box
+/// can't store, edits in several places, and styling at the caret.
+#[test]
+fn typing_sessions() {
+    let Some((mut s, _)) = typing_box() else {
+        return;
+    };
+    s.text_edit.insert("Hello");
+    // A style button took the keyboard: Backspace and letters don't delete the box or
+    // switch tools; letters go into the field, which gets the keyboard back.
+    s.toggle_style(mm_movie::text::style::BOLD);
+    assert_eq!(s.editing, Some(0));
+    assert!(s.focus_text, "the field gets the keyboard back");
+    assert!(key(&mut s, Key::Backspace, false));
+    assert!(key(&mut s, Key::Delete, false));
+    assert!(key(&mut s, Key::Text("r".into()), false));
+    assert_eq!(s.tool, Tool::Select);
+    s.refresh_preview();
+    assert!(s.text_file(0).is_some(), "the box is still there");
+    assert_eq!(s.text_edit.text, "Hellor");
+    // Typing not committed yet counts as a change, and Save commits it first.
+    let dir = std::env::temp_dir().join(format!("mmeditor-typing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("t.3mm");
+    assert!(s.save_to(path.clone()));
+    s.text_edit.insert("!");
+    assert!(s.modified(), "uncommitted typing is a change");
+    assert!(!s.guard(Pending::Quit), "asked first");
+    assert!(s.typing_pending() || s.project.editor.is_modified());
+    s.prompt = None;
+    assert!(s.save());
+    assert!(!s.modified());
+    let doc = MovieDoc::open(std::fs::read(&path).unwrap()).unwrap();
+    let mut doc = doc;
+    assert_eq!(
+        doc.open_scene(0).unwrap().tboxes[0].text_box.text.text,
+        "Hellor!"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Characters outside Windows-1252 are left out; the rest is kept.
+    s.text_edit.insert(" \u{3b1}ok\u{1f600}");
+    assert!(s.commit_text());
+    assert_eq!(s.text_edit.text, "Hellor! ok");
+    assert!(s.status.contains("left out"), "{}", s.status);
+    s.refresh_preview();
+    assert_eq!(s.text_file(0).unwrap().text.text, "Hellor! ok");
+
+    // Edits in two places are one Typing step, and the bold between keeps its style.
+    s.end_text_edit();
+    s.begin_text_edit(0);
+    s.text_edit.set_selection(3, 5);
+    s.format_text(CharChange::Size(30));
+    let n = s.project.editor.undo_count();
+    s.text_edit.replace_text("XHellor! okY");
+    assert!(s.commit_text());
+    assert_eq!(s.project.editor.undo_count(), n + 1);
+    let rt = s.box_text(0).unwrap().clone();
+    assert_eq!(rt.text, "XHellor! okY");
+    let size = |i: usize| {
+        rt.runs
+            .iter()
+            .find(|r| (r.start..r.end).contains(&i))
+            .map(|r| r.props.size)
+    };
+    assert_eq!((size(4), size(5)), (Some(30), Some(30)), "{:?}", rt.runs);
+
+    // A style at the caret changes no characters; what is typed there takes it.
+    let before = s.box_text(0).unwrap().clone();
+    s.text_edit.set_caret(1);
+    s.toggle_style(mm_movie::text::style::ITALIC);
+    assert_eq!(s.box_text(0).unwrap(), &before);
+    s.text_edit.insert("i");
+    assert!(s.commit_text());
+    let rt = s.box_text(0).unwrap().clone();
+    let st = rt
+        .runs
+        .iter()
+        .find(|r| (r.start..r.end).contains(&1))
+        .unwrap()
+        .props
+        .style;
+    assert_ne!(st & mm_movie::text::style::ITALIC, 0, "{:?}", rt.runs);
+
+    // Hiding the box at its first frame deletes it: the typing ends with it, not moved
+    // into another box.
+    s.add_text_box([300, 30, 500, 130], true).unwrap();
+    s.text_edit.insert("Second");
+    s.end_text_edit();
+    s.begin_text_edit(0);
+    s.text_edit.insert("zz");
+    s.show_text(false);
+    assert_eq!((s.editing, s.selected_text), (None, None));
+    s.refresh_preview();
+    assert_eq!(s.text_file(0).unwrap().text.text, "Second");
 }
