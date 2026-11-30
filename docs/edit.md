@@ -6,9 +6,8 @@ retail-order rewrite and the semantic diff (M1); commands with multi-level undo,
 operations, thumbnails drawn as retail draws them, and the `mmedit` command line (M2);
 actors and props: placing, actions, costumes, rotation, size, squash and stretch,
 freezing, leaving the stage, deleting, and the roll call (M3); path recording,
-moving and tweaking (M4); scene and actor sounds and WAVE import (M5). The GUI
-editor, `mmeditor`, is [below](#the-editor-app-mmeditor) (M7a, part of M7b).
-Text-box editing comes with M6. The crate does no I/O and builds
+moving and tweaking (M4); scene and actor sounds and WAVE import (M5); text boxes (M6). The GUI
+editor, `mmeditor`, is [below](#the-editor-app-mmeditor) (M7a, part of M7b). The crate does no I/O and builds
 for wasm32 (the thumbnails need its `render` feature). Source references are to
 `Microsoft-3D-Movie-Maker/` (`SRC/ENGINE`, `SRC/STUDIO`, `kauai/SRC`).
 
@@ -373,6 +372,33 @@ when the movie is saved, first, as retail wrote them at import time; until then 
 are part of the movie-level state, so undo removes them. A plain Save keeps unused
 imports, as retail does until the movie is closed (`SaveOptions::purge_unused_sounds`).
 
+## Text boxes
+
+`text.rs` (milestone M6) creates and edits text boxes as the Studio does. A box's rich
+text is edited in its display form (`RichText`: characters, runs of character
+properties, paragraphs; a paragraph mark is CR LF, typed `\n` is turned into it), and an
+edited box is saved in the form Kauai gives freshly typed text
+(`RichTextRecord::from_rich_text`: an MPE wherever a property changes, font arguments
+in order of use); an untouched box keeps its stored form. Text must be
+Windows-1252 (retail is an ANSI build). Boxes are named by their index in the scene,
+character ranges by stored characters.
+
+| `TextOp` | Original | What it does |
+|---|---|---|
+| `Add { rect, story }` | `STDIO::FCmdCreateTbox`, `MVIE::FInsTbox`, `TBOX::PtboxNew`, `SetScen`, `SCEN::FAddTboxCore` | A new empty box (the Studio's rect is 177,78–317,178), shown from the frame to the end of the scene (`nfrmMax = klwMax`), its start event appended; its text area's width is the box's less the border (`dxpDef`, kept when the box is resized); the Studio's font and size (Comic Sans MS 14, `idsDefaultFont`, `SMCC::DypTboxDef`), no background. A credits box (`story` false) scrolls. |
+| `SetRect` | `TBOX::SetRc` (`TBXB::FCmdTrackMouse`) | Move or resize: at least 44 × 22 pixels and inside the 544 × 306 stage, as the mouse tracking allows. |
+| `Text { range, text }` | typing (`TXRD::FReplaceRgch`) | Replace characters (all by default); new characters take the formatting of the character before them, and their paragraph's properties. |
+| `Format { range, change }` | `TBOX::FSetOnnText`, `FSetDypFontText`, `FSetStyleText`, `FSetAcrText` → `TXRD::FApplyChp` | Font (by name), size (4–256 px), style bits (bold, italic, underline; replacing the old), colour (studio palette index; black is the default, drawn yellow). |
+| `Align { range, justify }` | `TXRD::FApplyPap` | Left, centre or right, on the paragraphs the range touches. |
+| `Background { color }` | `TBOX::FSetAcrBack` | The box's background (`lwAcrBack`; clear is none). |
+| `Story { story }` | `TBOX::FSetType` | Story (still) or credits (scrolls). |
+| `Show` / `Hide` | `TBOX::FShowCore`, `FHide`, `HideCore` | At the frame: shown again (the end moves to after the frame, or the start back to it; showing at the first hidden frame changes nothing, as in retail), or not shown from it on; hiding at or before the first frame deletes the box (`SCEN::FRemTbox`). |
+| `Delete` | `SCEN::FRemTbox`, `FRemTboxCore` | |
+
+`TextCommand { scene, frame, op }` runs an operation as an undoable command (the scene
+is snapshotted, where retail keeps `TUND`, `SUNX`, `TUNT`, `TUNH`, `TUNC` records) and
+reports the box it left. Chopping keeps the M2 rules for text boxes.
+
 ## Thumbnails
 
 `thumb.rs` (feature `render`) draws a scene's thumbnail as `SCEN::_UpdateThumbnail` does
@@ -437,6 +463,12 @@ mmedit sound street.3mm import hello.wav [--name N] [--type effect]  # prints us
 mmedit sound street.3mm volume 0 effect 40 --frame 5 [--actor 0 [--match]]
 mmedit sound street.3mm del 0 effect --frame 5 [--actor 0 [--match]]
 mmedit sound street.3mm list 0 --frame 5            # what the listener shows
+mmedit text street.3mm add 0 "Once upon a time\nin a street" [--rect L,T,R,B] [--credits] [--frame N]
+mmedit text street.3mm set 0 0 "new text" [--range A..B]   # typing; prints the box
+mmedit text street.3mm format 0 0 --bold --italic --size 24 --font Arial --color 35 [--range A..B]
+mmedit text street.3mm align 0 0 center [--range A..B]
+mmedit text street.3mm move 0 0 20,20,300,150         # also: background 0 0 15|none,
+mmedit text street.3mm hide 0 0 20                    #   kind 0 0 story|credits, show, del
 ```
 
 Actor commands need the content. `--frame` defaults to the actor's first frame (the
@@ -444,7 +476,9 @@ scene's for `add`); `info` lists each scene's actors. Path positions are world u
 (`X,Z` on the floor or `X,Y,Z`; `@N` stands N frames at a point); with `--relative`
 they are offsets from where the actor is at the frame. Sounds are library sounds (by
 `MSND` name or chunk number) or sounds of the movie (`user:CNO`, or their name; `info`
-lists them); volumes are percent; `--frame` defaults to the scene's first frame, or the
+lists them); volumes are percent; text boxes are numbered from 0 in each scene (`info`
+lists them), `\n` in their text starts a paragraph, and `--frame` defaults to the box's
+first frame; `--frame` defaults to the scene's first frame, or the
 actor's with `--actor`. `--freeze` keeps the cel and
 `--ground` keeps the path above the floor. With the content, `scene chop` also
 cuts the actors' paths.
@@ -574,6 +608,14 @@ M4 adds these tests:
 | `tests/edit_robustness.rs` | 3-D text from the roll call (`GRAVEYRD.3MM` saves after the original is deleted; `VENUS31.3MM`'s stale tags), corrupt reference counts and arids, events off the route, placing at the origin, dense and late-timed mouse input, points within a step, a failed costume change outside the history. |
 | `apps/edit/tests/cli.rs` | A script recording, moving, tweaking, re-recording and recording from mouse samples plays without warnings and equals the same one-shot `mmedit actor path` commands; bad path edits leave the file alone. |
 
+M6 adds these tests:
+
+| Test | Checks |
+|---|---|
+| `tests/texts.rs` (no files) | Every operation on a new movie: a new box as `FInsTbox` makes it, typing, each kind of formatting, alignment, typing at the end taking the last character's formatting, background, move, type, hide and show, delete and hiding at the first frame; each undoes and redoes by bytes; the saved text reads back as edited and in the fresh form; refused edits (too small, off the stage, outside Windows-1252, a range past the end, a size out of range, no such box) and edits that change nothing record nothing. |
+| `tests/text_samples.rs` | 142 of the samples' 175 text boxes are stored in the fresh form (the font arguments' `onn` aside: the saving machine's font number, written as 0). All 45 scenes whose boxes all are (138 boxes) rebuilt by the operations, each box made new with the width it was made with, moved, typed, formatted, aligned, coloured and hidden at its end: every saved file is byte for byte the original's with the scene rewritten (start events' `nfrm`, uninitialised in retail, as 0). Text edits on a scene of every sample with text boxes (176) undo and redo by bytes; the movies decode, reopen unchanged, read back the edited text, lay out, play with no new warnings and undo back to the original files. |
+| `apps/edit/tests/cli.rs` | A script making a story box and a credits box with formatting, alignment, a move, a background, retyping, hiding and a deleted box plays without warnings and equals the same one-shot `mmedit text` commands; bad text edits leave the file alone. |
+
 M5 adds these tests (the sample ones need `MM_MOVIES_DIR` and `MM_CONTENT_DIR`):
 
 | Test | Checks |
@@ -596,6 +638,10 @@ M5 adds these tests (the sample ones need `MM_MOVIES_DIR` and `MM_CONTENT_DIR`):
 - Not ported yet: re-recording that rejoins the old path and motion fill (`FEndRecord`
   with `_fRejoin`), moving with `fmafOrient` (the place tool), chopping back across
   actors (`DeleteBackCore`), copy and paste, sooner/later, and new 3-D text actors.
+- Text: an edited box is saved in the fresh form, while retail keeps the MPEs its edit
+  history left (two retail boxes in the samples have such leftovers); sub- and
+  superscript and character background colours (not in the Studio's UI) are kept but
+  can't be set; copy and paste of boxes is M10.
 - Sounds: imports are 8-bit PCM where retail stores MS ADPCM, and MIDI files are not
   imported (both M10). `_FAddAevDefMm` passes `FSetSndCore` its arguments shifted
   (`fQueue = vlm`, `vlm = sty`, `sty = 1`); the port passes them as meant. No shipped
