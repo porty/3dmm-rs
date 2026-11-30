@@ -1512,6 +1512,8 @@ impl Session {
     pub fn text_op(&mut self, op: &TextArg) -> Result<Option<usize>> {
         use mm_movie::text::{Justify, style};
         let mut steps: Vec<TextOp> = Vec::new();
+        // Style or colour given to an empty box (kept for typing in this session only).
+        let mut unsaved_format = None;
         let (scene, frame) = match op.clone() {
             TextArg::Add {
                 scene,
@@ -1606,8 +1608,11 @@ impl Session {
                     }
                     change(CharChange::Style(st));
                 }
-                if let Some(c) = color {
-                    change(CharChange::Color(color_arg(&c, Acr::BLACK)?));
+                if let Some(c) = &color {
+                    change(CharChange::Color(color_arg(c, Acr::BLACK)?));
+                }
+                if bold || italic || underline || plain || color.is_some() {
+                    unsaved_format = Some(tbox);
                 }
                 if steps.is_empty() {
                     return fail("format needs --font, --size, a style or --color");
@@ -1673,6 +1678,22 @@ impl Session {
             let mut cmd = TextCommand::new(scene, frame, op);
             self.editor()?.run(&mut cmd)?;
             last = cmd.tbox;
+        }
+        if let Some(tbox) = unsaved_format {
+            let empty = self
+                .editor()?
+                .doc()
+                .scene(scene)
+                .and_then(|s| s.tboxes.get(tbox))
+                .is_some_and(|b| b.text_box.text.text.is_empty());
+            if empty {
+                let w = format!(
+                    "text box {tbox} is empty: its style and colour apply to text typed \
+                     next in this session, but an empty box can't save them"
+                );
+                eprintln!("mmedit: warning: {w}");
+                self.warnings.push(w);
+            }
         }
         Ok(last)
     }

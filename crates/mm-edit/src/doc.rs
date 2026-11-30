@@ -159,6 +159,10 @@ pub struct TboxDoc {
     pub extra_kids: Vec<Kid>,
     /// Children of the `RTXT` other than `TEXT`, `GLMP` and `AGPA`.
     pub rtxt_extra_kids: Vec<Kid>,
+    /// The character properties formatting gave an empty box (`TXRG::_chpIns`): text
+    /// typed into it takes them. Not saved: an empty Kauai document has nowhere to keep
+    /// them, so only its font and size (the document defaults) survive saving.
+    pub insert_props: Option<mm_movie::text::CharProps>,
 }
 
 /// A scene thumbnail.
@@ -807,6 +811,7 @@ impl TboxDoc {
             record,
             extra_kids,
             rtxt_extra_kids,
+            insert_props: None,
         })
     }
 }

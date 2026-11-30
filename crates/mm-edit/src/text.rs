@@ -31,8 +31,13 @@ pub const DEFAULT_RECT: [i32; 4] = [177, 78, 177 + 140, 78 + 100];
 pub const DEFAULT_FONT: &str = "Comic Sans MS";
 /// The Studio's text size (`idsTboxDypFont`, `SMCC::DypTboxDef`).
 pub const DEFAULT_SIZE: i32 = 14;
-/// Font sizes the decoder accepts.
-pub const SIZES: std::ops::RangeInclusive<i32> = 4..=256;
+/// Font sizes retail accepts (`FIn(dypFont, 4, 256)` in `TXRD::_FReadChunk`: the upper
+/// bound is exclusive).
+pub const SIZES: std::ops::RangeInclusive<i32> = 4..=255;
+/// Most characters a text box may hold. Kauai's character positions are 24-bit (sprm
+/// arguments), so a text must stay under `0xFFFFFF`; a box on a 544x306 stage never
+/// needs more than a small fraction of this.
+pub const MAX_TEXT: usize = 1 << 20;
 
 /// A change to the characters' formatting (`TXRD::FApplyChp` with one field set).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,8 +66,11 @@ pub enum TextOp {
     /// (`dxpDef`); it is laid out in the box.
     SetRect { tbox: usize, rect: [i32; 4] },
     /// Typing: replace the characters in `range` (all of them if `None`) with `text`
-    /// (`\n` becomes CR LF). New characters take the formatting of the character before
-    /// them (the first one's at the start).
+    /// (`\n` becomes CR LF). New characters take the formatting `TXRG::_FetchChpSel`
+    /// picks: a non-empty range's first character's; at an insertion point, the
+    /// following character's at the start of a non-empty paragraph, otherwise the
+    /// preceding one's; in an empty box, what formatting it gave ([`TboxDoc::insert_props`])
+    /// or the defaults. A range never splits a CR LF: its ends move out to whole marks.
     Text {
         tbox: usize,
         range: Option<std::ops::Range<usize>>,
@@ -140,7 +148,12 @@ fn canonical(rt: &RichText) -> Result<RichText> {
 
 fn check_rect(r: [i32; 4]) -> Result<()> {
     let [l, t, ri, b] = r;
-    if l < 0 || t < 0 || ri > STAGE.0 || b > STAGE.1 || ri - l < MIN_SIZE.0 || b - t < MIN_SIZE.1 {
+    // Every coordinate on the stage first, so the sizes can't overflow.
+    let on = |v: i32, max: i32| (0..=max).contains(&v);
+    if !(on(l, STAGE.0) && on(ri, STAGE.0) && on(t, STAGE.1) && on(b, STAGE.1))
+        || ri - l < MIN_SIZE.0
+        || b - t < MIN_SIZE.1
+    {
         return Err(Error::invalid(format!(
             "text box {r:?} must be at least {}x{} pixels and inside the {}x{} stage",
             MIN_SIZE.0, MIN_SIZE.1, STAGE.0, STAGE.1
@@ -204,8 +217,10 @@ impl Spread {
         }
     }
 
+    /// The characters `r` names (all if `None`), its ends moved out of any CR LF (a
+    /// paragraph mark is edited whole; an insertion point goes before it).
     fn range(&self, r: &Option<std::ops::Range<usize>>) -> Result<std::ops::Range<usize>> {
-        let r = r.clone().unwrap_or(0..self.chars.len());
+        let mut r = r.clone().unwrap_or(0..self.chars.len());
         if r.start > r.end || r.end > self.chars.len() {
             return Err(Error::invalid(format!(
                 "characters {}..{} are outside the text (0..{})",
@@ -214,7 +229,53 @@ impl Spread {
                 self.chars.len()
             )));
         }
+        let inside_mark =
+            |i: usize| i > 0 && self.chars[i - 1] == '\r' && self.chars.get(i) == Some(&'\n');
+        if r.is_empty() {
+            // An insertion point goes before the mark.
+            if inside_mark(r.start) {
+                r = r.start - 1..r.start - 1;
+            }
+        } else {
+            if inside_mark(r.start) {
+                r.start -= 1;
+            }
+            if inside_mark(r.end) {
+                r.end += 1;
+            }
+        }
         Ok(r)
+    }
+
+    /// Whether `cp` starts a paragraph (`TXTB::FMinPara`).
+    fn para_start(&self, cp: usize) -> bool {
+        cp == 0
+            || match self.chars[cp - 1] {
+                '\n' => true,
+                '\r' => self.chars.get(cp) != Some(&'\n'),
+                _ => false,
+            }
+    }
+
+    /// `TXRG::_FetchChpSel`: the character properties text typed over `r` takes. An
+    /// insertion point after the start takes the preceding character's, unless it starts
+    /// a non-empty paragraph (and is not at the end), when it takes the following one's;
+    /// a range (or the start) takes its first character's. Past the text it is the end
+    /// mark's: `ins` in an empty box, the defaults otherwise.
+    fn chp_sel(&self, r: &std::ops::Range<usize>, ins: Option<&CharProps>) -> CharProps {
+        let n = self.chars.len();
+        let mut cp = r.start;
+        if r.is_empty() && cp > 0 {
+            let empty_para = cp >= n || matches!(self.chars[cp], '\r' | '\n');
+            if !self.para_start(cp) || empty_para {
+                cp -= 1;
+            }
+        }
+        match self.chp.get(cp) {
+            Some(c) => c.clone(),
+            None if n == 0 => ins.cloned().unwrap_or_else(|| self.chp0.clone()),
+            None => self.chp0.clone(),
+        }
     }
 
     fn into_rich_text(self, like: &RichText) -> Result<RichText> {
@@ -273,34 +334,67 @@ pub fn normalize_text(text: &str) -> Result<String> {
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\n', "\r\n");
+    if let Some(c) = t
+        .chars()
+        .find(|&c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+    {
+        return Err(Error::invalid(format!(
+            "the text has a control character ({:#04x}); only tabs and line breaks can be typed",
+            u32::from(c)
+        )));
+    }
     if mm_core::stn::encode_cp1252(&t).is_none() {
         return Err(Error::invalid(
             "the text has characters outside Windows-1252, which 3D Movie Maker can't store",
         ));
     }
-    if t.chars().count() >= 0x00FF_FFFF {
-        return Err(Error::too_large("the text is too long"));
+    if t.chars().count() > MAX_TEXT {
+        return Err(too_long());
     }
     Ok(t)
 }
 
-/// Apply a text edit to `rt`; returns the new text.
-fn edit_text(rt: &RichText, op: &TextOp) -> Result<RichText> {
+fn too_long() -> Error {
+    Error::too_large(format!(
+        "the text would be longer than {MAX_TEXT} characters"
+    ))
+}
+
+fn apply_change(c: &mut CharProps, change: &CharChange) {
+    match change {
+        CharChange::Font(f) => c.font = f.clone(),
+        CharChange::Size(z) => c.size = *z,
+        CharChange::Style(st) => c.style = *st,
+        CharChange::Color(a) => c.fore = *a,
+    }
+}
+
+/// Apply a text edit to `rt`, whose empty box's insertion properties are `ins`;
+/// returns the new text and insertion properties.
+fn edit_text(
+    rt: &RichText,
+    ins: Option<&CharProps>,
+    op: &TextOp,
+) -> Result<(RichText, Option<CharProps>)> {
     let mut s = Spread::new(rt);
+    let mut ins = ins.cloned();
     match op {
         TextOp::Text { range, text, .. } => {
             let r = s.range(range)?;
             let text = normalize_text(text)?;
-            let at = r.start;
-            let (chp, pap) = if at > 0 {
-                (s.chp[at - 1].clone(), s.pap[at - 1])
-            } else if !s.chp.is_empty() {
-                (s.chp[0].clone(), s.pap[0])
-            } else {
-                (s.chp0.clone(), s.pap0)
-            };
             let new: Vec<char> = text.chars().collect();
             let k = new.len();
+            // The length the text will have, checked before splicing.
+            if s.chars.len() - r.len() + k > MAX_TEXT {
+                return Err(too_long());
+            }
+            let chp = s.chp_sel(&r, ins.as_ref());
+            // The paragraph the text goes into keeps its properties.
+            let pap = match s.pap.get(r.start) {
+                Some(p) => *p,
+                None => s.pap.last().copied().unwrap_or(s.pap0),
+            };
+            ins = None;
             s.chars.splice(r.clone(), new);
             s.chp.splice(r.clone(), std::iter::repeat_n(chp, k));
             s.pap.splice(r, std::iter::repeat_n(pap, k));
@@ -325,13 +419,19 @@ fn edit_text(rt: &RichText, op: &TextOp) -> Result<RichText> {
                 }
                 _ => {}
             }
+            if s.chars.is_empty() {
+                // TXRG::FApplyChp with an insertion point sets _chpIns: text typed next
+                // takes it. An empty document can't store it, but its font and size are
+                // the document's defaults, which are saved.
+                let mut c = ins.unwrap_or_else(|| s.chp0.clone());
+                apply_change(&mut c, change);
+                let mut out = rt.clone();
+                out.default_font = c.font.clone();
+                out.default_size = c.size;
+                return Ok((canonical(&out)?, Some(c)));
+            }
             for c in &mut s.chp[r] {
-                match change {
-                    CharChange::Font(f) => c.font = f.clone(),
-                    CharChange::Size(z) => c.size = *z,
-                    CharChange::Style(st) => c.style = *st,
-                    CharChange::Color(a) => c.fore = *a,
-                }
+                apply_change(c, change);
             }
         }
         TextOp::Align { range, justify, .. } => {
@@ -363,11 +463,11 @@ fn edit_text(rt: &RichText, op: &TextOp) -> Result<RichText> {
         TextOp::Background { color, .. } => {
             let mut out = rt.clone();
             out.background = *color;
-            return canonical(&out);
+            return Ok((canonical(&out)?, ins));
         }
         _ => unreachable!("not a text edit"),
     }
-    s.into_rich_text(rt)
+    Ok((s.into_rich_text(rt)?, ins))
 }
 
 impl SceneDoc {
@@ -426,6 +526,7 @@ impl SceneDoc {
                     record: None,
                     extra_kids: Vec::new(),
                     rtxt_extra_kids: Vec::new(),
+                    insert_props: None,
                 });
                 // FAddTboxCore appends the start event.
                 self.start.push(StartEvent {
@@ -450,8 +551,10 @@ impl SceneDoc {
             | TextOp::Align { tbox, .. }
             | TextOp::Background { tbox, .. } => {
                 let i = self.tbox_index(*tbox)?;
-                let new = edit_text(&self.tboxes[i].text_box.text, op)?;
+                let b = &self.tboxes[i];
+                let (new, ins) = edit_text(&b.text_box.text, b.insert_props.as_ref(), op)?;
                 let b = &mut self.tboxes[i];
+                b.insert_props = ins;
                 if new != b.text_box.text {
                     b.text_box.text = new;
                     b.record = None;
@@ -472,6 +575,14 @@ impl SceneDoc {
                 // TBOX::FShowCore with _nfrmCur = frame.
                 let i = self.tbox_index(*tbox)?;
                 let t = &mut self.tboxes[i].text_box;
+                if t.end_frame == frame {
+                    // FShowCore changes nothing at the frame the box is hidden from.
+                    return Err(Error::invalid(format!(
+                        "text box {tbox} is already hidden from frame {frame} (its hide \
+                         frame), where showing it does nothing; show it at a later frame \
+                         to show it up to there"
+                    )));
+                }
                 if t.end_frame < frame {
                     t.end_frame = frame + 1;
                     self.dirty = true;

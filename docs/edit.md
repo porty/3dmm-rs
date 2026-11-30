@@ -381,19 +381,22 @@ properties, paragraphs; a paragraph mark is CR LF, typed `\n` is turned into it)
 edited box is saved in the form Kauai gives freshly typed text
 (`RichTextRecord::from_rich_text`: an MPE wherever a property changes, font arguments
 in order of use); an untouched box keeps its stored form. Text must be
-Windows-1252 (retail is an ANSI build). Boxes are named by their index in the scene,
-character ranges by stored characters.
+Windows-1252 (retail is an ANSI build), with no control characters but tabs and paragraph
+marks, and a box holds at most `MAX_TEXT` (2^20) characters, checked on the length the
+edit would leave (Kauai's character positions are 24-bit). Boxes are named by their index
+in the scene, character ranges by stored characters; a range never splits a CR LF (its
+ends move out to the whole mark; an insertion point goes before it).
 
 | `TextOp` | Original | What it does |
 |---|---|---|
 | `Add { rect, story }` | `STDIO::FCmdCreateTbox`, `MVIE::FInsTbox`, `TBOX::PtboxNew`, `SetScen`, `SCEN::FAddTboxCore` | A new empty box (the Studio's rect is 177,78–317,178), shown from the frame to the end of the scene (`nfrmMax = klwMax`), its start event appended; its text area's width is the box's less the border (`dxpDef`, kept when the box is resized); the Studio's font and size (Comic Sans MS 14, `idsDefaultFont`, `SMCC::DypTboxDef`), no background. A credits box (`story` false) scrolls. |
-| `SetRect` | `TBOX::SetRc` (`TBXB::FCmdTrackMouse`) | Move or resize: at least 44 × 22 pixels and inside the 544 × 306 stage, as the mouse tracking allows. |
-| `Text { range, text }` | typing (`TXRD::FReplaceRgch`) | Replace characters (all by default); new characters take the formatting of the character before them, and their paragraph's properties. |
-| `Format { range, change }` | `TBOX::FSetOnnText`, `FSetDypFontText`, `FSetStyleText`, `FSetAcrText` → `TXRD::FApplyChp` | Font (by name), size (4–256 px), style bits (bold, italic, underline; replacing the old), colour (studio palette index; black is the default, drawn yellow). |
+| `SetRect` | `TBOX::SetRc` (`TBXB::FCmdTrackMouse`) | Move or resize: at least 44 × 22 pixels and inside the 544 × 306 stage, as the mouse tracking allows (each coordinate is checked against the stage before sizes are worked out). |
+| `Text { range, text }` | typing (`TXRD::FReplaceRgch`) | Replace characters (all by default); new characters take the formatting `TXRG::_FetchChpSel` picks (a non-empty range's first character's; at an insertion point, the following character's at the start of a non-empty paragraph, otherwise the preceding one's; in an empty box, the insertion formatting below), and their paragraph's properties. |
+| `Format { range, change }` | `TBOX::FSetOnnText`, `FSetDypFontText`, `FSetStyleText`, `FSetAcrText` → `TXRD::FApplyChp` | Font (by name), size (4–255 px: `FIn(dypFont, 4, 256)`), style bits (bold, italic, underline; replacing the old), colour (studio palette index; black is the default, drawn yellow). In an empty box it sets the insertion formatting (`TXRG::_chpIns`, `TboxDoc::insert_props`) that text typed next takes; its font and size also become the document's defaults, so they are saved, while style and colour last for the session (an empty Kauai document has nowhere to store them; retail loses them too). |
 | `Align { range, justify }` | `TXRD::FApplyPap` | Left, centre or right, on the paragraphs the range touches. |
 | `Background { color }` | `TBOX::FSetAcrBack` | The box's background (`lwAcrBack`; clear is none). |
 | `Story { story }` | `TBOX::FSetType` | Story (still) or credits (scrolls). |
-| `Show` / `Hide` | `TBOX::FShowCore`, `FHide`, `HideCore` | At the frame: shown again (the end moves to after the frame, or the start back to it; showing at the first hidden frame changes nothing, as in retail), or not shown from it on; hiding at or before the first frame deletes the box (`SCEN::FRemTbox`). |
+| `Show` / `Hide` | `TBOX::FShowCore`, `FHide`, `HideCore` | At the frame: shown again (the end moves to after the frame, or the start back to it; showing at the first hidden frame changes nothing in retail, so it is refused with "already hidden from frame N"), or not shown from it on; hiding at or before the first frame deletes the box (`SCEN::FRemTbox`). |
 | `Delete` | `SCEN::FRemTbox`, `FRemTboxCore` | |
 
 `TextCommand { scene, frame, op }` runs an operation as an undoable command (the scene
