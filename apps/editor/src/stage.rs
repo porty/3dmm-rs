@@ -59,6 +59,32 @@ impl Preview {
         }
     }
 
+    /// Where actor `arid` is (its root's position) at each frame of scene `scene` it is
+    /// on stage in: a pass of the scene without posing.
+    pub fn track(&self, scene: usize, first: i32, arid: i32) -> Vec<(i32, Vec3)> {
+        let mut p = Player::new(
+            self.movie.clone(),
+            PlayerOptions {
+                pose: false,
+                ..PlayerOptions::default()
+            },
+        );
+        let mut out = Vec::new();
+        let mut f = p.seek(scene, first);
+        while let Some(st) = f {
+            if st.scene != scene || out.len() > 100_000 {
+                break;
+            }
+            if st.kind == ShotKind::Frame
+                && let Some(a) = st.actors.iter().find(|a| a.arid == arid)
+            {
+                out.push((st.frame, a.root.translation_part()));
+            }
+            f = p.next_frame();
+        }
+        out
+    }
+
     /// Draw a picture (544 × 306).
     pub fn render(&mut self, f: &FrameState) -> RgbaImage {
         self.renderer.render(f)
@@ -122,6 +148,79 @@ pub fn floor_point(cam: &Camera, depth: Option<&Zbmp>, x: f32, y: f32) -> Option
         (None, None) => return None,
     };
     (p.x.is_finite() && p.z.is_finite()).then_some((p.x, p.z))
+}
+
+/// The point at height `plane_y` under stage pixel `(x, y)`.
+pub fn plane_point(cam: &Camera, plane_y: f32, x: f32, y: f32) -> Option<Vec3> {
+    let (w, h) = STAGE;
+    cam.ray_plane_y(x, y, w, h, plane_y)
+        .filter(|p| p.x.is_finite() && p.z.is_finite())
+}
+
+/// World units per stage pixel upwards at world point `p` (for moving up and down).
+pub fn units_per_pixel_up(cam: &Camera, p: Vec3) -> Option<f32> {
+    let (w, h) = STAGE;
+    let a = cam.project(p, w, h)?;
+    let b = cam.project(p + Vec3::new(0.0, 1.0, 0.0), w, h)?;
+    let d = (a.1 - b.1).abs();
+    (d > 1e-3).then(|| 1.0 / d)
+}
+
+/// Project a world point onto the stage.
+pub fn to_stage(cam: &Camera, p: Vec3) -> Option<(f32, f32)> {
+    let (w, h) = STAGE;
+    cam.project(p, w, h).map(|(x, y, _)| (x, y))
+}
+
+/// Set one stage pixel.
+fn put(img: &mut RgbaImage, x: i32, y: i32, rgb: [u8; 3]) {
+    let (w, h) = (img.width as i32, img.height as i32);
+    if (0..w).contains(&x) && (0..h).contains(&y) {
+        let i = ((y * w + x) * 4) as usize;
+        img.rgba[i..i + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+    }
+}
+
+/// A 1-pixel line.
+pub fn draw_line(img: &mut RgbaImage, a: (f32, f32), b: (f32, f32), rgb: [u8; 3]) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let n = dx.abs().max(dy.abs()).ceil().min(4096.0) as i32;
+    for i in 0..=n.max(1) {
+        let t = i as f32 / n.max(1) as f32;
+        put(
+            img,
+            (a.0 + dx * t).round() as i32,
+            (a.1 + dy * t).round() as i32,
+            rgb,
+        );
+    }
+}
+
+/// A filled square of side `2r + 1` around `p`.
+pub fn draw_dot(img: &mut RgbaImage, p: (f32, f32), r: i32, rgb: [u8; 3]) {
+    let (cx, cy) = (p.0.round() as i32, p.1.round() as i32);
+    for y in cy - r..=cy + r {
+        for x in cx - r..=cx + r {
+            put(img, x, y, rgb);
+        }
+    }
+}
+
+/// A rectangle's frame (`[left, top, right, bottom]`), solid or dotted.
+pub fn draw_rect(img: &mut RgbaImage, r: [i32; 4], rgb: [u8; 3], dotted: bool) {
+    let [l, t, rr, b] = r;
+    for x in l..=rr {
+        if !dotted || (x / 3) % 2 == 0 {
+            put(img, x, t, rgb);
+            put(img, x, b, rgb);
+        }
+    }
+    for y in t..=b {
+        if !dotted || (y / 3) % 2 == 0 {
+            put(img, l, y, rgb);
+            put(img, rr, y, rgb);
+        }
+    }
 }
 
 /// The posed triangles of an actor projected on the stage: `[(x, y, depth); 3]` each.
@@ -206,26 +305,19 @@ pub fn bounds(f: &FrameState, arid: i32, cam: &Camera) -> Option<[f32; 4]> {
 
 /// Outline `r` (2 px) on a stage picture.
 pub fn draw_outline(img: &mut RgbaImage, r: [f32; 4], rgb: [u8; 3]) {
-    let (w, h) = (img.width as i32, img.height as i32);
     let [l, t, rr, b] = [r[0] - 3.0, r[1] - 3.0, r[2] + 3.0, r[3] + 3.0].map(|v| v.round() as i32);
-    let mut put = |x: i32, y: i32| {
-        if (0..w).contains(&x) && (0..h).contains(&y) {
-            let i = ((y * w + x) * 4) as usize;
-            img.rgba[i..i + 4].copy_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-        }
-    };
     for k in 0..2 {
         for x in l..=rr {
             // Dashed, so the outline reads over any colour.
             if (x / 4) % 2 == 0 {
-                put(x, t + k);
-                put(x, b - k);
+                put(img, x, t + k, rgb);
+                put(img, x, b - k, rgb);
             }
         }
         for y in t..=b {
             if (y / 4) % 2 == 0 {
-                put(l + k, y);
-                put(rr - k, y);
+                put(img, l + k, y, rgb);
+                put(img, rr - k, y, rgb);
             }
         }
     }

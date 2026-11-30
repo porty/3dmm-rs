@@ -29,9 +29,13 @@
 
 #![forbid(unsafe_code)]
 
+mod audio;
 mod browse;
 mod project;
+mod sound_panel;
 mod stage;
+mod text_tool;
+mod tools;
 
 use std::path::PathBuf;
 
@@ -48,9 +52,10 @@ use mm_gui::widgets::{
     button, caption, heading, label, list, slider, spacer, tile, toggle_button, toolbar,
 };
 use mm_gui::{
-    App, Cx, El, Filter, Framebuffer, FramebufferView, Image, Key, KeyEvent, MouseButton, Scaling,
-    Theme, Ticker, ViewEvent, ViewOptions, col, el, row,
+    App, Cx, El, Filter, Framebuffer, FramebufferView, Image, Key, KeyEvent, Scaling, Theme,
+    Ticker, ViewOptions, col, el, row,
 };
+use mm_movie::play::actor::MoveScope;
 use mm_movie::{FrameState, PartMaterial, Transition};
 use project::Project;
 use stage::Preview;
@@ -62,13 +67,28 @@ const TILE: (f32, f32) = (136.0, 77.0);
 /// The inspector column.
 const INSPECTOR_W: f32 = 312.0;
 
-/// What a click on the stage does.
+/// What the mouse does on the stage (`tools`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tool {
-    /// Select the actor under the pointer.
+    /// Select an actor or a text box; drag to move a path or a box.
     Select,
-    /// Put a new actor or prop (this template) on the floor point under the pointer.
-    Place(Tag),
+    /// Put an actor on the floor point under the pointer.
+    Place(Placing),
+    /// Drag to record the selected actor's walk.
+    Record,
+    /// Click the points of a walk.
+    Points,
+    /// Drag a rectangle for a new text box (story or credits).
+    Text { story: bool },
+}
+
+/// What the place tool puts on stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Placing {
+    /// A new actor or prop from the library.
+    Template(Tag),
+    /// An actor of the movie's roll call (the cast), brought into this scene.
+    Cast(i32),
 }
 
 /// What the right-hand column shows.
@@ -78,8 +98,12 @@ enum Panel {
     Inspector,
     /// The background browser, for a new scene or to replace the scene's background.
     Backgrounds(BgFor),
-    /// The actor and prop browser.
+    /// The actor and prop browser, with the cast (roll call).
     Actors,
+    /// The sound browser and the listener.
+    Sounds,
+    /// Generic materials for the selected actor's body part set.
+    Materials,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,6 +126,7 @@ struct Args {
     movie: Option<PathBuf>,
     content: Option<PathBuf>,
     seek: Option<(usize, i32)>,
+    no_audio: bool,
     errors: Vec<String>,
 }
 
@@ -121,6 +146,7 @@ fn parse_args(argv: &[String]) -> Args {
                 Some(sf) => a.seek = Some(sf),
                 None => a.errors.push("--seek SCENE:FRAME".into()),
             },
+            "--no-audio" => a.no_audio = true,
             s if !s.starts_with("--") && a.movie.is_none() => a.movie = Some(PathBuf::from(s)),
             s => a.errors.push(format!("unknown argument {s:?}")),
         }
@@ -152,6 +178,17 @@ fn fixed(v: f64) -> i32 {
     (v * 65536.0).round() as i32
 }
 
+/// An actor's positions by frame, for `(generation, scene, arid)`.
+type Track = ((u64, usize, i32), Vec<(i32, mm_math::Vec3)>);
+
+/// `(generation, scene, frame, overlay, selected actor, selected text box)`.
+type PresentKey = (u64, usize, i32, u64, Option<i32>, Option<usize>);
+
+/// The keyboard shortcuts, for the status line (H or ?).
+const KEYS_HELP: &str = "Keys: V select · R record · P points (Enter finishes) · T story text · \
+C credits text · A actors · N sounds · G respect ground · Space play · ←/→ frame · Home/End · \
++ add frame · PgUp/PgDn scene · Del delete · Ctrl+Z/Y undo/redo · Ctrl+S save · Esc cancel";
+
 /// The picture shown and what it was made for.
 struct Shown {
     generation: u64,
@@ -170,8 +207,8 @@ struct Studio {
     /// Why there is no preview.
     preview_error: String,
     shown: Option<Shown>,
-    /// `(generation, scene, frame, selection)` presented last.
-    presented: Option<(u64, usize, i32, Option<i32>)>,
+    /// What was presented last.
+    presented: Option<PresentKey>,
     fb: Framebuffer,
     view: FramebufferView,
     /// Per scene: its thumbnail, and whether it must be made again.
@@ -195,12 +232,55 @@ struct Studio {
     status: String,
     /// The status line as last built (rebuild the view when it changes).
     last_info: String,
+    /// The window clock as last seen (seconds).
+    clock: f64,
+    /// The mouse gesture in progress on the stage.
+    gesture: tools::Gesture,
+    /// Its live picture, and whether (and when) it must be made again.
+    scratch: Option<tools::Scratch>,
+    scratch_due: bool,
+    scratch_at: f64,
+    /// Clicked points waiting for Finish.
+    points: Option<tools::Points>,
+    /// Paths stay on or above the floor (`fmafGround`, "respect ground").
+    ground: bool,
+    /// What dragging an actor moves (Shift: the whole subroute).
+    move_scope: MoveScope,
+    /// Bumped whenever the marks drawn over the stage change.
+    overlay: u64,
+    /// The picture last drawn, before the marks: `(generation, scene, frame)`.
+    base: Option<((u64, usize, i32), mm_image::RgbaImage)>,
+    /// The selected actor's track: `(generation, scene, arid)`, positions by frame.
+    track: Option<Track>,
+    /// The selected text box of the current scene.
+    selected_text: Option<usize>,
+    /// The box being typed in, its field, and the text last committed.
+    editing: Option<usize>,
+    text_edit: mm_gui::rune::TextEdit,
+    text_committed: String,
+    /// The field's text at the last tick, and when it last changed (for the pause commit).
+    text_seen: String,
+    typed_at: f64,
+    /// Focus the text field on the next tick.
+    focus_text: bool,
+    /// The sound panel.
+    sound: sound_panel::SoundUi,
+    audio: audio::EditorAudio,
+    /// The picture being played and the clock when it was shown (for the sound).
+    play_pos: (f64, f64),
+    /// The body part set the costume tools change.
+    costume_set: usize,
     #[cfg(target_arch = "wasm32")]
     web: (mm_web::Content, u64),
 }
 
 impl Studio {
+    #[cfg(test)]
     fn new(lib: Option<Library>, status: String) -> Studio {
+        Studio::with_audio(lib, status, false)
+    }
+
+    fn with_audio(lib: Option<Library>, status: String, sound: bool) -> Studio {
         let lib: Option<&'static Library> = lib.map(|l| &*Box::leak(Box::new(l)));
         let env = lib.and_then(|l| ActorEnv::new(l).ok());
         let catalog = lib.map(Catalog::new).unwrap_or_default();
@@ -230,6 +310,28 @@ impl Studio {
             quit: false,
             status,
             last_info: String::new(),
+            clock: 0.0,
+            gesture: tools::Gesture::None,
+            scratch: None,
+            scratch_due: false,
+            scratch_at: f64::NEG_INFINITY,
+            points: None,
+            ground: false,
+            move_scope: MoveScope::FromHere,
+            overlay: 0,
+            base: None,
+            track: None,
+            selected_text: None,
+            editing: None,
+            text_edit: mm_gui::rune::TextEdit::default(),
+            text_committed: String::new(),
+            text_seen: String::new(),
+            typed_at: 0.0,
+            focus_text: false,
+            sound: sound_panel::SoundUi::default(),
+            audio: audio::EditorAudio::new(sound),
+            play_pos: (0.0, 0.0),
+            costume_set: 0,
             #[cfg(target_arch = "wasm32")]
             web: (mm_web::Content::new(), 0),
         }
@@ -295,6 +397,7 @@ impl Studio {
 
     /// Run a command; failures go to the status line.
     fn run(&mut self, cmd: &mut dyn Command) -> Option<Effect> {
+        self.commit_text();
         let label = cmd.label();
         match self.project.editor.run(cmd) {
             Ok(e) => {
@@ -311,6 +414,7 @@ impl Studio {
 
     /// Run an actor operation at the cursor; returns the arid it changed.
     fn actor_op(&mut self, op: ActorOp) -> Option<i32> {
+        self.commit_text();
         let (Some(env), Some(scene)) = (self.env.as_ref(), self.cursor().scene) else {
             self.status = "Actors need the content library".into();
             return None;
@@ -333,6 +437,7 @@ impl Studio {
     }
 
     fn undo(&mut self) {
+        self.end_text_edit();
         self.playing = false;
         let label = self.project.editor.undo_label().map(str::to_string);
         if self.project.editor.undo() {
@@ -342,6 +447,7 @@ impl Studio {
     }
 
     fn redo(&mut self) {
+        self.end_text_edit();
         self.playing = false;
         let label = self.project.editor.redo_label().map(str::to_string);
         if self.project.editor.redo() {
@@ -357,6 +463,18 @@ impl Studio {
         {
             self.selected = None;
         }
+        if let Some(t) = self.selected_text {
+            let n = self
+                .cursor()
+                .scene
+                .and_then(|s| self.project.doc().scene(s).map(|d| d.tboxes.len()));
+            // A stored (unopened) scene was not edited: its boxes are as listed.
+            if n.is_some_and(|n| t >= n) || self.cursor().scene.is_none() {
+                self.selected_text = None;
+                self.editing = None;
+            }
+        }
+        self.overlay += 1;
     }
 
     fn scene_arids(&self) -> Vec<i32> {
@@ -372,6 +490,13 @@ impl Studio {
         self.shown = None;
         self.presented = None;
         self.selected = None;
+        self.selected_text = None;
+        self.editing = None;
+        self.points = None;
+        self.gesture = tools::Gesture::None;
+        self.scratch = None;
+        self.base = None;
+        self.track = None;
         self.playing = false;
         self.tool = Tool::Select;
         self.panel = Panel::Inspector;
@@ -480,7 +605,12 @@ impl Studio {
             Err(_) => frame,
         };
         if self.cursor().scene != Some(scene) {
+            self.end_text_edit();
             self.selected = None;
+            self.selected_text = None;
+            self.points = None;
+        } else if self.cursor().frame != frame {
+            self.end_text_edit();
         }
         self.project.editor.set_cursor(Cursor {
             scene: Some(scene),
@@ -522,9 +652,17 @@ impl Studio {
             self.playing = false;
             return;
         }
-        if self.cursor().scene.is_some() && self.preview.is_some() {
+        self.end_text_edit();
+        self.refresh_shown();
+        if self.cursor().scene.is_some()
+            && let Some(p) = self.preview.as_ref()
+        {
             self.playing = true;
             self.next_at = 0.0;
+            let movie = p.movie.clone();
+            self.audio.start(&movie, self.project.generation);
+            let t = self.shown.as_ref().map_or(0.0, |s| s.state.time_ms);
+            self.play_pos = (t, self.clock);
         }
     }
 
@@ -659,7 +797,7 @@ impl Studio {
     // ---- actors ----
 
     fn choose_template(&mut self, tag: Tag) {
-        self.tool = Tool::Place(tag);
+        self.tool = Tool::Place(Placing::Template(tag));
         let name = self
             .catalog
             .templates
@@ -669,11 +807,20 @@ impl Studio {
         self.status = format!("Click the floor to place {name} (Esc cancels)");
     }
 
-    /// Add the chosen template at `place`.
-    fn place(&mut self, tag: Tag, place: Place) -> Option<i32> {
-        let arid = self.actor_op(ActorOp::Add {
-            template: tag,
-            place,
+    /// Bring an actor of the cast (roll call) into this scene: click the floor next.
+    fn choose_cast(&mut self, arid: i32) {
+        self.tool = Tool::Place(Placing::Cast(arid));
+        self.status = format!(
+            "Click the floor to bring in {} (Esc cancels)",
+            self.actor_name(arid)
+        );
+    }
+
+    /// Add the chosen template or cast member at `place`.
+    fn place(&mut self, what: Placing, place: Place) -> Option<i32> {
+        let arid = self.actor_op(match what {
+            Placing::Template(template) => ActorOp::Add { template, place },
+            Placing::Cast(arid) => ActorOp::AddFromRollCall { arid, place },
         })?;
         self.last_place = Some(place);
         self.selected = Some(arid);
@@ -706,51 +853,6 @@ impl Studio {
         let p = self.preview.as_mut()?;
         let cam = p.camera(scene, camera)?;
         Some((cam, p.depth(scene, camera)))
-    }
-
-    /// A click on the stage at stage pixel `(x, y)`.
-    fn click_stage(&mut self, x: f32, y: f32) {
-        self.playing = false;
-        self.refresh_shown();
-        let Some((cam, depth)) = self.shown_camera() else {
-            return;
-        };
-        match self.tool {
-            Tool::Place(tag) => match stage::floor_point(&cam, depth.as_deref(), x, y) {
-                Some((fx, fz)) => {
-                    self.place(
-                        tag,
-                        Place::At {
-                            x: fixed(f64::from(fx)),
-                            z: fixed(f64::from(fz)),
-                        },
-                    );
-                }
-                None => self.status = "No floor there: click lower on the stage".into(),
-            },
-            Tool::Select => {
-                let picked = self
-                    .shown
-                    .as_ref()
-                    .and_then(|s| stage::pick(&s.state, &cam, depth.as_deref(), x, y));
-                self.selected = picked;
-                self.panel = Panel::Inspector;
-                if let Some(a) = picked {
-                    self.status = format!("Selected {}", self.actor_name(a));
-                }
-            }
-        }
-    }
-
-    fn on_view(&mut self, e: ViewEvent) {
-        if let ViewEvent::DragStart {
-            button: MouseButton::Left,
-            x,
-            y,
-        } = e
-        {
-            self.click_stage(x, y);
-        }
     }
 
     fn actor_name(&self, arid: i32) -> String {
@@ -796,6 +898,22 @@ impl Studio {
         self.selected_op(|arid| ActorOp::Size {
             arid,
             factor: fixed(factor),
+        });
+    }
+
+    /// `MVIE::FSquashStretchActr`: `FPull(brs, 1 / brs, brs)` (more than 1 squashes).
+    fn squash(&mut self, brs: f64) {
+        let x = fixed(brs);
+        let y = mm_movie::fixed::div(mm_movie::fixed::ONE, x);
+        self.selected_op(|arid| ActorOp::Stretch { arid, x, y, z: x });
+    }
+
+    /// A generic material on the costume tools' body part set.
+    fn set_material(&mut self, material: Tag) {
+        let set = self.costume_set as i32;
+        self.selected_op(|arid| ActorOp::Costume {
+            arid,
+            costume: Costume::Generic { set, material },
         });
     }
 
@@ -876,30 +994,89 @@ impl Studio {
         true
     }
 
-    /// Present the picture at the cursor if it differs from what is on screen.
+    /// The selected actor's track for the stage, made again when it changed.
+    fn refresh_track(&mut self) {
+        let (Some(arid), Some(scene)) = (self.selected, self.cursor().scene) else {
+            self.track = None;
+            return;
+        };
+        let key = (self.project.generation, scene, arid);
+        if self.track.as_ref().is_some_and(|t| t.0 == key) {
+            return;
+        }
+        let first = self
+            .project
+            .doc()
+            .scene_info(scene)
+            .map_or(1, |i| i.first_frame);
+        let t = self
+            .preview
+            .as_ref()
+            .filter(|p| p.generation == key.0)
+            .map(|p| p.track(scene, first, arid));
+        self.track = t.map(|t| (key, t));
+    }
+
+    /// Present the picture at the cursor if it differs from what is on screen: the frame
+    /// (or a gesture's live picture) with the tools' marks over it.
     fn present(&mut self) -> bool {
         let changed = self.refresh_shown();
         let Some(sh) = self.shown.as_ref() else {
             return changed;
         };
-        let key = (sh.generation, sh.scene, sh.frame, self.selected);
+        let key = (
+            sh.generation,
+            sh.scene,
+            sh.frame,
+            self.overlay,
+            self.selected,
+            self.selected_text,
+        );
         if self.presented == Some(key) {
             return changed;
         }
-        let (scene, camera) = (sh.scene, sh.state.camera);
-        let Some(p) = self.preview.as_mut() else {
-            return changed;
+        let (scene, base_key) = (sh.scene, (sh.generation, sh.scene, sh.frame));
+        self.refresh_track();
+        let mut img = match self.scratch.as_mut() {
+            Some(sc) => sc.preview.render(&sc.state),
+            None => {
+                let (Some(sh), Some(p)) = (self.shown.as_ref(), self.preview.as_mut()) else {
+                    return changed;
+                };
+                if self.base.as_ref().is_none_or(|b| b.0 != base_key) {
+                    let img = p.render(&sh.state);
+                    self.base = Some((base_key, img));
+                }
+                match self.base.as_ref() {
+                    Some(b) => b.1.clone(),
+                    None => return changed,
+                }
+            }
         };
-        let mut img = p.render(&sh.state);
-        if let Some(arid) = self.selected
-            && let Some(cam) = p.camera(scene, camera)
-            && let Some(r) = stage::bounds(&sh.state, arid, &cam)
-        {
-            stage::draw_outline(&mut img, r, [255, 214, 10]);
+        if let Some(e) = self.preview.as_mut().and_then(|p| p.take_errors().pop()) {
+            self.preview_error = e;
         }
-        let errors = p.take_errors();
-        if let Some(e) = errors.last() {
-            self.preview_error = e.clone();
+        let state = match (&self.scratch, &self.shown) {
+            (Some(sc), _) => &sc.state,
+            (None, Some(sh)) => &sh.state,
+            (None, None) => return changed,
+        };
+        if let Some(cam) = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.camera(scene, state.camera))
+        {
+            if let Some(arid) = self.selected
+                && let Some(r) = stage::bounds(state, arid, &cam)
+            {
+                stage::draw_outline(&mut img, r, [255, 214, 10]);
+            }
+            let track = self
+                .track
+                .as_ref()
+                .filter(|t| self.scratch.is_none() && t.0.1 == scene)
+                .map(|t| t.1.as_slice());
+            self.draw_overlays(&mut img, &cam, state, track);
         }
         if self.fb.try_resize(img.width, img.height).is_err() {
             return changed;
@@ -987,7 +1164,9 @@ impl Studio {
         };
         if self.cursor().scene != Some(f.scene) {
             self.selected = None;
+            self.selected_text = None;
         }
+        self.play_pos = (f.time_ms, now);
         self.project.editor.set_cursor(Cursor {
             scene: Some(f.scene),
             frame: f.frame,
@@ -1041,7 +1220,7 @@ impl App for Studio {
         if !args.errors.is_empty() {
             status = args.errors.join("; ");
         }
-        let mut s = Studio::new(lib, status);
+        let mut s = Studio::with_audio(lib, status, !args.no_audio);
         #[cfg(target_arch = "wasm32")]
         s.web.0.start::<Studio>(|s| &mut s.web.0);
         if let Some(path) = &args.movie {
@@ -1082,7 +1261,35 @@ impl App for Studio {
                 t.wake_after(std::time::Duration::from_millis(100));
             }
         }
-        changed |= self.play_tick(t.clock());
+        let now = t.clock();
+        changed |= self.play_tick(now);
+        if self.playing {
+            let (at, since) = self.play_pos;
+            self.audio
+                .update(at + (now - since).max(0.0) * 1000.0, true);
+        } else {
+            self.audio.update(self.play_pos.0, false);
+        }
+        if self.audio.pending() {
+            t.wake_after(std::time::Duration::from_millis(50));
+        }
+        // The tools: the resting mouse while recording, the gesture's live picture, the
+        // pause that commits typing.
+        self.gesture_tick(now);
+        if self.gesture_live() {
+            t.wake_after(std::time::Duration::from_secs_f64(tools::FRAME_S));
+        }
+        self.text_tick(now);
+        if self.editing.is_some() {
+            t.wake_after(std::time::Duration::from_millis(500));
+        }
+        if std::mem::take(&mut self.focus_text) {
+            t.rune().focus("tbox-input", false);
+            changed = true;
+        }
+        if self.panel == Panel::Sounds {
+            changed |= self.refresh_sounds_here();
+        }
         // The camera views of the current scene's background, for the scene panel.
         if let (Some(lib), Some(bg)) = (self.lib, self.scene_background())
             && self.catalog.cameras_of(&bg).is_empty()
@@ -1095,7 +1302,8 @@ impl App for Studio {
             t.wake_at(self.next_at);
         }
         changed |= self.present();
-        if !self.playing && self.refresh_thumbs() {
+        if !self.playing && !self.gesture_live() && self.editing.is_none() && self.refresh_thumbs()
+        {
             changed = true;
             // More may be stale: come back next frame.
             t.next_frame();
@@ -1121,19 +1329,75 @@ impl App for Studio {
             Key::Command('z') => self.undo(),
             Key::Command('y') => self.redo(),
             Key::Command('s') => {
-                self.save();
+                if self.save() {
+                    self.finish_pending();
+                }
             }
             Key::Left => self.step_frame(-1),
             Key::Right => self.step_frame(1),
+            Key::Home => {
+                if let (Some(s), Some((a, _))) = (self.cursor().scene, self.frames()) {
+                    self.playing = false;
+                    self.goto(s, a);
+                }
+            }
+            Key::End => {
+                if let (Some(s), Some((_, b))) = (self.cursor().scene, self.frames()) {
+                    self.playing = false;
+                    self.goto(s, b);
+                }
+            }
             Key::PageUp => self.step_scene(-1),
             Key::PageDown => self.step_scene(1),
-            Key::Delete | Key::Backspace => self.delete_actor(),
+            Key::Delete | Key::Backspace => {
+                if self.selected_text.is_some() {
+                    self.delete_text();
+                } else {
+                    self.delete_actor();
+                }
+            }
+            Key::Enter => {
+                if !self.finish_points()
+                    && let Some(t) = self.selected_text
+                {
+                    self.begin_text_edit(t);
+                }
+            }
             Key::Escape => {
-                self.tool = Tool::Select;
-                self.panel = Panel::Inspector;
-                self.prompt = None;
+                if !matches!(self.gesture, tools::Gesture::None) {
+                    self.gesture = tools::Gesture::None;
+                    self.scratch = None;
+                    self.overlay += 1;
+                    self.status = "Cancelled".into();
+                } else if self.editing.is_some() {
+                    self.end_text_edit();
+                } else if self.points.take().is_some() {
+                    self.overlay += 1;
+                    self.status = "Points cancelled".into();
+                } else {
+                    self.set_tool(Tool::Select);
+                    self.panel = Panel::Inspector;
+                    self.prompt = None;
+                }
             }
             Key::Text(s) if s == " " => self.toggle_play(),
+            Key::Text(s) if !e.mods.cmd && !e.mods.alt => match s.to_lowercase().as_str() {
+                "v" => self.set_tool(Tool::Select),
+                "r" => self.set_tool(Tool::Record),
+                "p" => self.set_tool(Tool::Points),
+                "t" => self.set_tool(Tool::Text { story: true }),
+                "c" => self.set_tool(Tool::Text { story: false }),
+                "a" => self.panel = Panel::Actors,
+                "n" => self.panel = Panel::Sounds,
+                "g" => {
+                    self.ground = !self.ground;
+                    self.status =
+                        format!("Respect ground {}", if self.ground { "on" } else { "off" });
+                }
+                "+" | "=" => self.extend_scene(),
+                "?" | "h" => self.status = KEYS_HELP.into(),
+                _ => return false,
+            },
             _ => return false,
         }
         true
@@ -1153,7 +1417,7 @@ impl App for Studio {
             Some(p) => main.child(self.prompt_bar(theme, p)),
             None => main,
         };
-        let stage = self.view.element(
+        let stage = self.view.element_with(
             cx,
             "stage",
             ViewOptions {
@@ -1161,15 +1425,25 @@ impl App for Studio {
                 filter: Filter::Nearest,
             },
             theme.stage,
-            |s: &mut Studio, e| s.on_view(e),
+            |s: &mut Studio, e, inp| s.on_stage(e, inp),
         );
+        let mut stage_box = el()
+            .key("stage-box")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(stage);
+        if let Some(o) = self.text_overlay(cx, theme) {
+            stage_box = stage_box.child(o);
+        }
         let centre = col()
             .key("centre")
             .w(0.0)
             .min_w(0.0)
             .grow(1.0)
             .h_full()
-            .child(stage)
+            .child(self.tool_bar(theme))
+            .child(stage_box)
             .child(self.timeline(cx, theme));
         let body = row()
             .w_full()
@@ -1185,9 +1459,15 @@ impl App for Studio {
             .gap(16.0)
             .center_y()
             .fill(theme.panel)
-            .child(label(theme, self.info()).truncate().grow(1.0))
+            .child(label(theme, self.info()).truncate().max_w(420.0))
+            .child(
+                caption(theme, self.status.clone())
+                    .key("status")
+                    .truncate()
+                    .grow(1.0),
+            )
             .child(caption(theme, self.preview_error.clone()).truncate())
-            .child(caption(theme, self.status.clone()).truncate_middle());
+            .child(caption(theme, self.audio.notice.clone()).truncate());
         main.child(body).child(status)
     }
 }
@@ -1279,10 +1559,75 @@ impl Studio {
                     }
                 },
             ),
+            toggle_button(
+                theme,
+                "tool-sound",
+                "Sounds…",
+                self.panel == Panel::Sounds,
+                |s: &mut Studio| {
+                    s.panel = if s.panel == Panel::Sounds {
+                        Panel::Inspector
+                    } else {
+                        Panel::Sounds
+                    };
+                },
+            ),
             spacer(),
             heading(theme, self.project.title()),
         ];
         toolbar(theme, items)
+    }
+
+    /// The stage tools, over the stage.
+    fn tool_bar(&self, theme: &Theme) -> El {
+        let tools = [
+            ("tool-select", "Select", Tool::Select),
+            ("tool-record", "● Record", Tool::Record),
+            ("tool-points", "Points", Tool::Points),
+            ("tool-text", "Story Text", Tool::Text { story: true }),
+            ("tool-credits", "Credits", Tool::Text { story: false }),
+        ];
+        let mut r = row()
+            .key("tools")
+            .w_full()
+            .h(40.0)
+            .px(8.0)
+            .gap(6.0)
+            .center_y()
+            .fill(theme.panel);
+        for (key, name, tool) in tools {
+            r = r.child(toggle_button(
+                theme,
+                key,
+                name,
+                self.tool == tool,
+                move |s: &mut Studio| s.set_tool(tool),
+            ));
+        }
+        if let Some(p) = &self.points {
+            r = r
+                .child(button(
+                    theme,
+                    "points-finish",
+                    &format!("Finish ({})", p.points.len()),
+                    |s: &mut Studio| {
+                        s.finish_points();
+                    },
+                ))
+                .child(button(
+                    theme,
+                    "points-hold",
+                    "Stand 1 s",
+                    |s: &mut Studio| s.hold_point(),
+                ));
+        }
+        r.child(spacer()).child(toggle_button(
+            theme,
+            "ground",
+            "Respect ground",
+            self.ground,
+            |s: &mut Studio| s.ground = !s.ground,
+        ))
     }
 
     fn prompt_bar(&self, theme: &Theme, p: Pending) -> El {
@@ -1537,9 +1882,12 @@ impl Studio {
         let content = match self.panel {
             Panel::Backgrounds(why) => self.background_browser(theme, why),
             Panel::Actors => self.actor_browser(theme),
-            Panel::Inspector => match self.selected {
-                Some(arid) => self.actor_panel(theme, arid),
-                None => self.scene_panel(theme),
+            Panel::Sounds => self.sound_panel(theme),
+            Panel::Materials => self.material_browser(theme),
+            Panel::Inspector => match (self.selected_text, self.selected) {
+                (Some(t), _) => self.text_panel(theme, t),
+                (None, Some(arid)) => self.actor_panel(theme, arid),
+                (None, None) => self.scene_panel(theme),
             },
         };
         col()
@@ -1701,8 +2049,12 @@ impl Studio {
 
     fn actor_browser(&self, theme: &Theme) -> El {
         let chosen = match self.tool {
-            Tool::Place(t) => Some(t),
-            Tool::Select => None,
+            Tool::Place(Placing::Template(t)) => Some(t),
+            _ => None,
+        };
+        let cast_chosen = match self.tool {
+            Tool::Place(Placing::Cast(a)) => Some(a),
+            _ => None,
         };
         let mut c = col().w_full().gap(8.0).child(
             row()
@@ -1715,7 +2067,7 @@ impl Studio {
                     s.tool = Tool::Select;
                 })),
         );
-        if chosen.is_some() {
+        if chosen.is_some() || cast_chosen.is_some() {
             c = c
                 .child(caption(theme, "Click the floor on the stage to place it, or:").wrap())
                 .child(button(
@@ -1749,7 +2101,90 @@ impl Studio {
                 c = c.child(heading(theme, title)).child(Self::grid(tiles));
             }
         }
+        // The cast: the movie's actors (roll call, `BRWR`) not in this scene.
+        let here = self.scene_arids();
+        let cast: Vec<El> = self
+            .project
+            .doc()
+            .roll_call()
+            .iter()
+            .filter(|e| !here.contains(&e.arid))
+            .map(|e| {
+                let arid = e.arid;
+                let img = self
+                    .catalog
+                    .templates
+                    .iter()
+                    .find(|t| t.tag == e.template)
+                    .and_then(|t| t.image.as_ref());
+                tile(
+                    theme,
+                    &format!("cast-{arid}"),
+                    img,
+                    &e.name,
+                    cast_chosen == Some(arid),
+                    TILE,
+                    move |s: &mut Studio| s.choose_cast(arid),
+                )
+            })
+            .collect();
+        if !cast.is_empty() {
+            c = c
+                .child(heading(theme, "Cast (other scenes)"))
+                .child(Self::grid(cast));
+        }
         c
+    }
+
+    /// Generic materials (`mtrl.3th`) for the selected actor's body part set.
+    fn material_browser(&self, theme: &Theme) -> El {
+        let tiles = self
+            .catalog
+            .materials
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let tag = m.tag;
+                tile(
+                    theme,
+                    &format!("mtrl-{i}"),
+                    m.image.as_ref(),
+                    "",
+                    false,
+                    (64.0, 64.0),
+                    move |s: &mut Studio| s.set_material(tag),
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut grid = col().w_full().gap(4.0);
+        let mut it = tiles.into_iter().peekable();
+        while it.peek().is_some() {
+            grid = grid.child(row().gap(4.0).children(it.by_ref().take(4)));
+        }
+        col()
+            .w_full()
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .child(heading(theme, "Materials"))
+                    .child(spacer())
+                    .child(button(theme, "browser-close", "Close", |s: &mut Studio| {
+                        s.panel = Panel::Inspector
+                    })),
+            )
+            .child(
+                caption(
+                    theme,
+                    format!(
+                        "Click a material for body part {} of the selected actor.",
+                        self.costume_set + 1
+                    ),
+                )
+                .wrap(),
+            )
+            .child(grid)
     }
 
     fn scene_panel(&self, theme: &Theme) -> El {
@@ -1905,6 +2340,56 @@ impl Studio {
                         s.delete_actor()
                     })),
             );
+        // Squash and stretch (`toolSquashStretch`).
+        c = c.child(
+            row()
+                .gap(6.0)
+                .child(button(theme, "squash", "Squash", |s: &mut Studio| {
+                    s.squash(1.25)
+                }))
+                .child(button(theme, "stretch", "Stretch", |s: &mut Studio| {
+                    s.squash(0.8)
+                })),
+        );
+        // The path: record from this frame (re-recording the rest), points, what a drag
+        // moves.
+        let scope = match self.move_scope {
+            MoveScope::FromHere => "from here",
+            MoveScope::Subroute => "this subroute",
+            MoveScope::Scene => "whole scene",
+        };
+        c = c
+            .child(heading(theme, "Path"))
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(toggle_button(
+                        theme,
+                        "path-record",
+                        "● Record from here",
+                        self.tool == Tool::Record,
+                        |s: &mut Studio| s.set_tool(Tool::Record),
+                    ))
+                    .child(toggle_button(
+                        theme,
+                        "path-points",
+                        "Points",
+                        self.tool == Tool::Points,
+                        |s: &mut Studio| s.set_tool(Tool::Points),
+                    )),
+            )
+            .child(button(
+                theme,
+                "move-scope",
+                &format!("Drag moves: {scope}"),
+                |s: &mut Studio| {
+                    s.move_scope = match s.move_scope {
+                        MoveScope::FromHere => MoveScope::Subroute,
+                        MoveScope::Subroute => MoveScope::Scene,
+                        MoveScope::Scene => MoveScope::FromHere,
+                    }
+                },
+            ));
         // Actions (the template's named ACTNs).
         let names: Vec<String> = template
             .actions
@@ -1968,7 +2453,27 @@ impl Studio {
         if any {
             c = c.child(heading(theme, "Costume")).child(costumes);
         }
-        c
+        // Generic materials on a body part set (`Costume::Generic`).
+        let sets = template.costumes.len().max(1);
+        let set = self.costume_set.min(sets - 1);
+        c.child(heading(theme, "Material")).child(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(button(theme, "set-prev", "◀", move |s: &mut Studio| {
+                    s.costume_set = (set + sets - 1) % sets
+                }))
+                .child(caption(theme, format!("Body part {} of {sets}", set + 1)))
+                .child(button(theme, "set-next", "▶", move |s: &mut Studio| {
+                    s.costume_set = (set + 1) % sets
+                }))
+                .child(button(
+                    theme,
+                    "materials",
+                    "Materials…",
+                    |s: &mut Studio| s.panel = Panel::Materials,
+                )),
+        )
     }
 }
 
@@ -2002,3 +2507,6 @@ fn main() {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod tool_tests;

@@ -1,0 +1,826 @@
+//! The stage's mouse tools (`docs/editor-design.md` §9, "Tools"; retail's `MVU::_MouseDown`,
+//! `_MouseDrag` and `_MouseUp` in `SRC/ENGINE/MOVIE.CPP`):
+//!
+//! * Select (`toolCompose`): a press picks an actor or a text box; dragging an actor moves
+//!   its path (`ACTR::FMoveRoute`: from this frame, Shift the whole subroute; Ctrl tweaks
+//!   this frame only, `FTweakRoute`; Alt moves up and down), dragging a text box moves it,
+//!   and its corners resize it (`TBOX::SetRc`).
+//! * Record (`toolRecordSameAction`): dragging records the selected actor's walk. The
+//!   mouse positions, mapped to the floor plane at the actor's height, go to
+//!   `PathInput::Mouse` with their times on the window clock; while the mouse rests a
+//!   sample is added each frame (`kdtsFrame`), as retail's mouse keeps sending them. The
+//!   stage shows the recording as it goes (the operation run on a copy of the document).
+//! * Points: each click adds a point of a walk (`PathInput::Points`); Enter or Finish
+//!   records it.
+//! * Text: dragging a rectangle makes a text box there (`MVIE::FInsTbox`), then typing
+//!   goes into it.
+//!
+//! Every gesture changes nothing until the mouse is released; then it is one undoable
+//! command, as retail's `AUND` records a whole drag.
+
+use mm_edit::{MouseSample, PathCommand, PathInput, PathOp, PathPoint, TextCommand, TextOp};
+use mm_gui::{MouseButton, ViewEvent, ViewInput};
+use mm_math::Vec3;
+use mm_movie::FrameState;
+use mm_movie::file::Xyz;
+use mm_movie::play::actor::MoveScope;
+use mm_render::Camera;
+
+use crate::stage::{self, Preview};
+use crate::{Panel, Placing, Studio, Tool, fixed};
+
+/// `kdtsFrame` in seconds: how often the record tool hands on the mouse.
+pub const FRAME_S: f64 = mm_edit::path::FRAME_MS as f64 / 1000.0;
+
+/// Corners within this many pixels resize a text box.
+const GRIP: f32 = 6.0;
+
+/// What a text box drag changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Grip {
+    Move,
+    /// Left or right edge moves (`true` = right), top or bottom (`true` = bottom).
+    Corner(bool, bool),
+}
+
+/// A mouse gesture in progress.
+#[derive(Debug, Clone, Default)]
+pub enum Gesture {
+    #[default]
+    None,
+    /// Moving (or tweaking) an actor's path.
+    Move {
+        arid: i32,
+        scene: usize,
+        frame: i32,
+        cam: Camera,
+        plane_y: f32,
+        from: (f32, f32),
+        /// The plane point under the press.
+        at: Vec3,
+        /// World units per pixel upwards at the actor (Alt).
+        up: f32,
+        delta: Xyz,
+        scope: MoveScope,
+        tweak: bool,
+        vertical: bool,
+    },
+    /// Recording a walk.
+    Record {
+        arid: i32,
+        scene: usize,
+        frame: i32,
+        cam: Camera,
+        plane_y: f32,
+        /// Window clock at the press.
+        t0: f64,
+        samples: Vec<MouseSample>,
+        freeze: bool,
+    },
+    /// A new text box's rectangle.
+    TextRect {
+        story: bool,
+        from: (f32, f32),
+        to: (f32, f32),
+    },
+    /// Moving or resizing a text box.
+    TextMove {
+        tbox: usize,
+        from: (f32, f32),
+        rect0: [i32; 4],
+        rect: [i32; 4],
+        grip: Grip,
+    },
+}
+
+/// The live picture of a gesture: the document with the gesture's command run on a copy.
+pub struct Scratch {
+    pub preview: Preview,
+    pub state: FrameState,
+}
+
+/// Clicked points waiting for Finish.
+#[derive(Debug, Clone, Default)]
+pub struct Points {
+    pub arid: i32,
+    pub scene: usize,
+    pub frame: i32,
+    pub plane_y: f32,
+    pub points: Vec<PathPoint>,
+}
+
+pub fn xyz(p: Vec3) -> Xyz {
+    Xyz::new(
+        fixed(f64::from(p.x)),
+        fixed(f64::from(p.y)),
+        fixed(f64::from(p.z)),
+    )
+}
+
+pub fn vec3(p: Xyz) -> Vec3 {
+    let f = |v: i32| (f64::from(v) / 65536.0) as f32;
+    Vec3::new(f(p.x), f(p.y), f(p.z))
+}
+
+fn ms(since: f64) -> u32 {
+    (since.max(0.0) * 1000.0).round().min(f64::from(u32::MAX)) as u32
+}
+
+fn clamp_stage(x: f32, y: f32) -> (f32, f32) {
+    let (w, h) = mm_edit::text::STAGE;
+    (x.clamp(0.0, w as f32), y.clamp(0.0, h as f32))
+}
+
+/// A text box rectangle moved or resized by `(dx, dy)`, kept on the stage and at least
+/// the smallest size (`TBXB::FCmdTrackMouse`).
+pub fn drag_rect(r: [i32; 4], grip: Grip, dx: i32, dy: i32) -> [i32; 4] {
+    let (sw, sh) = mm_edit::text::STAGE;
+    let (mw, mh) = mm_edit::text::MIN_SIZE;
+    match grip {
+        Grip::Move => {
+            let dx = dx.clamp(-r[0], sw - r[2]);
+            let dy = dy.clamp(-r[1], sh - r[3]);
+            [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]
+        }
+        Grip::Corner(right, bottom) => {
+            let mut n = r;
+            if right {
+                n[2] = (r[2] + dx).clamp(r[0] + mw, sw);
+            } else {
+                n[0] = (r[0] + dx).clamp(0, r[2] - mw);
+            }
+            if bottom {
+                n[3] = (r[3] + dy).clamp(r[1] + mh, sh);
+            } else {
+                n[1] = (r[1] + dy).clamp(0, r[3] - mh);
+            }
+            n
+        }
+    }
+}
+
+/// The rectangle a text tool drag from `a` to `b` makes: a click (or a drag too small for
+/// a box) makes one of the Studio's size there (`kdxpDefaultTbox` × `kdypDefaultTbox`).
+pub fn new_box_rect(a: (f32, f32), b: (f32, f32)) -> [i32; 4] {
+    let (sw, sh) = mm_edit::text::STAGE;
+    let (mw, mh) = mm_edit::text::MIN_SIZE;
+    let d = mm_edit::text::DEFAULT_RECT;
+    let (l, r) = (a.0.min(b.0).round() as i32, a.0.max(b.0).round() as i32);
+    let (t, bt) = (a.1.min(b.1).round() as i32, a.1.max(b.1).round() as i32);
+    if r - l >= mw && bt - t >= mh {
+        return [l.max(0), t.max(0), r.min(sw), bt.min(sh)];
+    }
+    let (w, h) = (d[2] - d[0], d[3] - d[1]);
+    let l = (a.0.round() as i32).clamp(0, sw - w);
+    let t = (a.1.round() as i32).clamp(0, sh - h);
+    [l, t, l + w, t + h]
+}
+
+impl Studio {
+    /// Input over the stage.
+    pub(crate) fn on_stage(&mut self, e: ViewEvent, inp: ViewInput) {
+        self.clock = self.clock.max(inp.time);
+        match e {
+            ViewEvent::DragStart {
+                button: MouseButton::Left,
+                x,
+                y,
+            } => self.press(x, y, inp),
+            ViewEvent::DragMove {
+                button: MouseButton::Left,
+                x,
+                y,
+                ..
+            } => self.drag_to(x, y, inp),
+            ViewEvent::DragEnd {
+                button: MouseButton::Left,
+                cancelled,
+            } => self.release(cancelled),
+            _ => {}
+        }
+    }
+
+    /// A click (a press and a release where it was) at stage pixel `(x, y)`.
+    #[cfg(test)]
+    pub(crate) fn click_stage(&mut self, x: f32, y: f32) {
+        let inp = ViewInput {
+            time: self.clock,
+            ..ViewInput::default()
+        };
+        self.press(x, y, inp);
+        self.release(false);
+    }
+
+    /// The text box (index) shown under `(x, y)`, and what dragging it there does.
+    fn text_hit(&self, x: f32, y: f32) -> Option<(usize, Grip)> {
+        let sh = self.shown.as_ref()?;
+        sh.state.text_boxes.iter().rev().find_map(|b| {
+            let [l, t, r, bt] = b.rect.map(|v| v as f32);
+            if x < l - 3.0 || x > r + 3.0 || y < t - 3.0 || y > bt + 3.0 {
+                return None;
+            }
+            let near = |a: f32, b: f32| (a - b).abs() <= GRIP;
+            let grip = if self.selected_text == Some(b.index)
+                && (near(x, l) || near(x, r))
+                && (near(y, t) || near(y, bt))
+            {
+                Grip::Corner(near(x, r), near(y, bt))
+            } else {
+                Grip::Move
+            };
+            Some((b.index, grip))
+        })
+    }
+
+    /// The selected actor's position at the shown frame.
+    fn selected_root(&self) -> Option<Vec3> {
+        Some(self.selected_frame()?.root.translation_part())
+    }
+
+    fn press(&mut self, x: f32, y: f32, inp: ViewInput) {
+        self.playing = false;
+        self.gesture = Gesture::None;
+        self.scratch = None;
+        self.refresh_shown();
+        let Some((cam, depth)) = self.shown_camera() else {
+            return;
+        };
+        let (scene, frame) = match self.cursor().scene {
+            Some(s) => (s, self.cursor().frame),
+            None => return,
+        };
+        // A press outside the box being typed in ends the typing (its border moves it).
+        let hit = self.text_hit(x, y);
+        if self.editing.is_some() && hit.map(|h| h.0) != self.editing {
+            self.end_text_edit();
+        } else {
+            self.commit_text();
+        }
+        self.overlay += 1;
+        match self.tool {
+            Tool::Place(what) => match stage::floor_point(&cam, depth.as_deref(), x, y) {
+                Some((fx, fz)) => {
+                    self.place(
+                        what,
+                        mm_edit::Place::At {
+                            x: fixed(f64::from(fx)),
+                            z: fixed(f64::from(fz)),
+                        },
+                    );
+                }
+                None => self.status = "No floor there: click lower on the stage".into(),
+            },
+            Tool::Text { story } => {
+                let p = clamp_stage(x, y);
+                self.gesture = Gesture::TextRect {
+                    story,
+                    from: p,
+                    to: p,
+                };
+            }
+            Tool::Select | Tool::Record | Tool::Points => {
+                if self.tool == Tool::Select
+                    && let Some((tbox, grip)) = hit
+                {
+                    self.select_text(tbox);
+                    if let Some(rect) = self.text_rect(tbox) {
+                        self.gesture = Gesture::TextMove {
+                            tbox,
+                            from: (x, y),
+                            rect0: rect,
+                            rect,
+                            grip,
+                        };
+                    }
+                    return;
+                }
+                let picked = self
+                    .shown
+                    .as_ref()
+                    .and_then(|s| stage::pick(&s.state, &cam, depth.as_deref(), x, y));
+                if let Some(a) = picked {
+                    if self.selected != Some(a) {
+                        self.points = None;
+                    }
+                    self.selected = Some(a);
+                    self.selected_text = None;
+                    self.panel = Panel::Inspector;
+                } else if self.tool == Tool::Select {
+                    self.selected = None;
+                    self.selected_text = None;
+                    return;
+                }
+                let Some(arid) = self.selected else {
+                    self.status = "Select an actor first (click it with the Select tool)".into();
+                    return;
+                };
+                let Some(root) = self.selected_root() else {
+                    self.status =
+                        format!("{} is not on stage at this frame", self.actor_name(arid));
+                    return;
+                };
+                let plane_y = root.y;
+                let Some(at) = stage::plane_point(&cam, plane_y, x, y) else {
+                    self.status = "Not on the floor: press lower on the stage".into();
+                    return;
+                };
+                match self.tool {
+                    Tool::Select => {
+                        if picked.is_some() {
+                            self.status = format!("Selected {}", self.actor_name(arid));
+                        }
+                        self.gesture = Gesture::Move {
+                            arid,
+                            scene,
+                            frame,
+                            cam,
+                            plane_y,
+                            from: (x, y),
+                            at,
+                            up: stage::units_per_pixel_up(&cam, root).unwrap_or(0.0),
+                            delta: Xyz::default(),
+                            scope: if inp.mods.shift {
+                                MoveScope::Subroute
+                            } else {
+                                self.move_scope
+                            },
+                            tweak: inp.mods.command,
+                            vertical: inp.mods.alt,
+                        };
+                    }
+                    Tool::Record => {
+                        self.gesture = Gesture::Record {
+                            arid,
+                            scene,
+                            frame,
+                            cam,
+                            plane_y,
+                            t0: inp.time,
+                            samples: vec![MouseSample {
+                                time: 0,
+                                point: xyz(at),
+                                freeze: inp.mods.shift,
+                            }],
+                            freeze: inp.mods.shift,
+                        };
+                        self.scratch_due = true;
+                        self.status = format!(
+                            "Recording {}: drag the walk, release to stop",
+                            self.actor_name(arid)
+                        );
+                    }
+                    _ => self.add_point(arid, scene, frame, plane_y, at),
+                }
+            }
+        }
+    }
+
+    fn drag_to(&mut self, x: f32, y: f32, inp: ViewInput) {
+        match &mut self.gesture {
+            Gesture::None => {}
+            Gesture::Move {
+                cam,
+                plane_y,
+                from,
+                at,
+                up,
+                delta,
+                vertical,
+                ..
+            } => {
+                let d = if *vertical {
+                    Vec3::new(0.0, (from.1 - y) * *up, 0.0)
+                } else {
+                    match stage::plane_point(cam, *plane_y, x, y) {
+                        Some(p) => Vec3::new(p.x - at.x, 0.0, p.z - at.z),
+                        None => return,
+                    }
+                };
+                *delta = xyz(d);
+                self.scratch_due = true;
+            }
+            Gesture::Record {
+                cam,
+                plane_y,
+                t0,
+                samples,
+                ..
+            } => {
+                let Some(p) = stage::plane_point(cam, *plane_y, x, y) else {
+                    return;
+                };
+                let s = MouseSample {
+                    time: ms(inp.time - *t0),
+                    point: xyz(p),
+                    freeze: inp.mods.shift,
+                };
+                let n = samples.len();
+                match samples.last_mut() {
+                    Some(l) if l.time >= s.time && n > 1 => *l = s,
+                    _ => samples.push(s),
+                }
+                self.scratch_due = true;
+            }
+            Gesture::TextRect { to, .. } => {
+                *to = clamp_stage(x, y);
+                self.overlay += 1;
+            }
+            Gesture::TextMove {
+                from,
+                rect0,
+                rect,
+                grip,
+                ..
+            } => {
+                let (dx, dy) = ((x - from.0).round() as i32, (y - from.1).round() as i32);
+                *rect = drag_rect(*rect0, *grip, dx, dy);
+                self.overlay += 1;
+            }
+        }
+    }
+
+    /// The window clock moved on: while recording, the resting mouse still reports each
+    /// frame; the live picture of a gesture is remade at most once a frame.
+    pub(crate) fn gesture_tick(&mut self, now: f64) {
+        self.clock = self.clock.max(now);
+        if let Gesture::Record { t0, samples, .. } = &mut self.gesture
+            && let Some(&last) = samples.last()
+        {
+            let t = ms(now - *t0);
+            if f64::from(t.saturating_sub(last.time)) >= mm_edit::path::FRAME_MS as f64 {
+                samples.push(MouseSample { time: t, ..last });
+                self.scratch_due = true;
+            }
+        }
+        if self.scratch_due && now - self.scratch_at >= FRAME_S {
+            self.rebuild_scratch();
+        }
+    }
+
+    /// Whether a gesture wants ticks (the resting mouse, the live picture).
+    pub(crate) fn gesture_live(&self) -> bool {
+        matches!(self.gesture, Gesture::Record { .. } | Gesture::Move { .. })
+    }
+
+    /// The path operation a gesture would commit now, at `(scene, frame)`.
+    fn gesture_op(&self) -> Option<(usize, i32, PathOp)> {
+        match &self.gesture {
+            Gesture::Move {
+                arid,
+                scene,
+                frame,
+                delta,
+                scope,
+                tweak,
+                ..
+            } if *delta != Xyz::default() => Some((
+                *scene,
+                *frame,
+                if *tweak {
+                    PathOp::Tweak {
+                        arid: *arid,
+                        delta: *delta,
+                        ground: self.ground,
+                    }
+                } else {
+                    PathOp::Move {
+                        arid: *arid,
+                        delta: *delta,
+                        scope: *scope,
+                        ground: self.ground,
+                    }
+                },
+            )),
+            Gesture::Record {
+                arid,
+                scene,
+                frame,
+                samples,
+                freeze,
+                ..
+            } => Some((
+                *scene,
+                *frame,
+                PathOp::Record {
+                    arid: *arid,
+                    input: PathInput::Mouse(samples.clone()),
+                    freeze: *freeze,
+                    ground: self.ground,
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    /// Run the gesture's operation on a copy of the document and pose the result.
+    pub(crate) fn rebuild_scratch(&mut self) {
+        self.scratch_due = false;
+        self.scratch_at = self.clock;
+        let Some((scene, frame, op)) = self.gesture_op() else {
+            self.scratch = None;
+            return;
+        };
+        let (Some(env), Some(lib)) = (self.env.as_ref(), self.lib) else {
+            return;
+        };
+        let mut doc = self.project.doc().clone();
+        let end = match doc.path_op(env, scene, frame, &op) {
+            Ok(end) => end,
+            Err(e) => {
+                self.status = format!("{}: {e}", op.label());
+                self.scratch = None;
+                return;
+            }
+        };
+        let shown_at = if let PathOp::Record { arid, .. } = op {
+            self.status = format!(
+                "Recording {}: frames {frame}–{end}; release to stop",
+                self.actor_name(arid)
+            );
+            end
+        } else {
+            frame
+        };
+        self.scratch = Preview::build(lib, &doc, u64::MAX)
+            .ok()
+            .and_then(|mut preview| {
+                let state = preview.frame(scene, shown_at)?;
+                Some(Scratch { preview, state })
+            });
+        self.overlay += 1;
+    }
+
+    fn release(&mut self, cancelled: bool) {
+        let g = std::mem::take(&mut self.gesture);
+        self.scratch = None;
+        self.scratch_due = false;
+        self.overlay += 1;
+        if cancelled {
+            self.status = "Cancelled".into();
+            return;
+        }
+        match g {
+            Gesture::None => {}
+            Gesture::Move { .. } | Gesture::Record { .. } => {
+                self.gesture = g;
+                let op = self.gesture_op();
+                self.gesture = Gesture::None;
+                if let Some((scene, frame, op)) = op {
+                    self.path_command(scene, frame, op);
+                }
+            }
+            Gesture::TextRect { story, from, to } => {
+                let rect = new_box_rect(from, to);
+                self.add_text_box(rect, story);
+            }
+            Gesture::TextMove {
+                tbox, rect0, rect, ..
+            } => {
+                if rect != rect0
+                    && let Some(scene) = self.cursor().scene
+                {
+                    let frame = self.cursor().frame;
+                    self.text_command(TextCommand::new(
+                        scene,
+                        frame,
+                        TextOp::SetRect { tbox, rect },
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Run a path operation as a command.
+    pub(crate) fn path_command(&mut self, scene: usize, frame: i32, op: PathOp) -> bool {
+        self.commit_text();
+        let Some(env) = self.env.as_ref() else {
+            self.status = "Paths need the content library".into();
+            return false;
+        };
+        let label = op.label();
+        let mut cmd = PathCommand::new(env, scene, frame, op);
+        match self.project.editor.run(&mut cmd) {
+            Ok(e) => {
+                let end = cmd.end;
+                self.changed(e);
+                self.status = match end {
+                    Some(f) if f != frame => format!("{label}: frames {frame}–{f}"),
+                    _ => label.to_string(),
+                };
+                true
+            }
+            Err(e) => {
+                self.status = format!("{label}: {e}");
+                false
+            }
+        }
+    }
+
+    // ---- clicked points ----
+
+    fn add_point(&mut self, arid: i32, scene: usize, frame: i32, plane_y: f32, at: Vec3) {
+        let same = self
+            .points
+            .as_ref()
+            .is_some_and(|p| (p.arid, p.scene, p.frame) == (arid, scene, frame));
+        if !same {
+            self.points = Some(Points {
+                arid,
+                scene,
+                frame,
+                plane_y,
+                points: Vec::new(),
+            });
+        }
+        if let Some(p) = self.points.as_mut() {
+            let mut at = xyz(at);
+            at.y = fixed(f64::from(p.plane_y));
+            p.points.push(PathPoint { at, hold: 0 });
+            self.status = format!(
+                "{} points: click more, then Finish (Enter); Esc cancels",
+                p.points.len()
+            );
+        }
+    }
+
+    /// The actor stands a second (6 frames) at the last point.
+    pub(crate) fn hold_point(&mut self) {
+        if let Some(p) = self.points.as_mut().and_then(|p| p.points.last_mut()) {
+            p.hold += 6;
+            self.overlay += 1;
+        }
+    }
+
+    /// Record the clicked points.
+    pub(crate) fn finish_points(&mut self) -> bool {
+        let Some(p) = self.points.take() else {
+            return false;
+        };
+        self.overlay += 1;
+        let op = PathOp::Record {
+            arid: p.arid,
+            input: PathInput::Points(p.points),
+            freeze: false,
+            ground: self.ground,
+        };
+        self.path_command(p.scene, p.frame, op)
+    }
+
+    /// Choose a stage tool.
+    pub(crate) fn set_tool(&mut self, tool: Tool) {
+        self.end_text_edit();
+        if !matches!(tool, Tool::Points) {
+            self.points = None;
+        }
+        self.gesture = Gesture::None;
+        self.scratch = None;
+        self.tool = tool;
+        if matches!(
+            tool,
+            Tool::Select | Tool::Record | Tool::Points | Tool::Text { .. }
+        ) && matches!(self.panel, Panel::Actors)
+        {
+            self.panel = Panel::Inspector;
+        }
+        self.overlay += 1;
+        self.status = self.tool_help().to_string();
+    }
+
+    /// One line on what the current tool does.
+    pub(crate) fn tool_help(&self) -> &'static str {
+        match self.tool {
+            Tool::Select => {
+                "Select: click an actor or text box; drag an actor to move its path (Shift: \
+                 whole subroute, Ctrl: this frame only, Alt: up/down); drag a box or its corners"
+            }
+            Tool::Place(Placing::Template(_)) | Tool::Place(Placing::Cast(_)) => {
+                "Place: click the floor where the actor goes (Esc cancels)"
+            }
+            Tool::Record => {
+                "Record: drag to walk the selected actor from this frame (Shift: keep the pose); \
+                 rest to stand"
+            }
+            Tool::Points => "Points: click the walk's points, then Finish (Enter); Esc cancels",
+            Tool::Text { story: true } => "Text: drag a rectangle for a story text box",
+            Tool::Text { story: false } => "Text: drag a rectangle for a scrolling credits box",
+        }
+    }
+
+    // ---- what the tools draw over the stage ----
+
+    /// Draw the tools' marks: the selected actor's track, clicked points, the recording's
+    /// mouse trail, text box frames and rubber bands.
+    pub(crate) fn draw_overlays(
+        &self,
+        img: &mut mm_image::RgbaImage,
+        cam: &Camera,
+        state: &FrameState,
+        track: Option<&[(i32, Vec3)]>,
+    ) {
+        const PATH: [u8; 3] = [80, 220, 255];
+        const NOW: [u8; 3] = [255, 214, 10];
+        const BOX: [u8; 3] = [255, 255, 255];
+        // The selected actor's walk: where it is each frame.
+        if let Some(t) = track
+            && self.gesture_op().is_none()
+        {
+            let pts: Vec<(i32, Option<(f32, f32)>)> = t
+                .iter()
+                .map(|(f, p)| (*f, stage::to_stage(cam, *p)))
+                .collect();
+            for w in pts.windows(2) {
+                if let (Some(a), Some(b)) = (w[0].1, w[1].1) {
+                    stage::draw_line(img, a, b, PATH);
+                }
+            }
+            for (f, p) in &pts {
+                if let Some(p) = p {
+                    let now = *f == state.frame;
+                    stage::draw_dot(
+                        img,
+                        *p,
+                        if now { 2 } else { 1 },
+                        if now { NOW } else { PATH },
+                    );
+                }
+            }
+        }
+        // The recording's mouse trail.
+        if let Gesture::Record { samples, .. } = &self.gesture {
+            let pts: Vec<_> = samples
+                .iter()
+                .filter_map(|s| stage::to_stage(cam, vec3(s.point)))
+                .collect();
+            for w in pts.windows(2) {
+                stage::draw_line(img, w[0], w[1], NOW);
+            }
+        }
+        // Clicked points.
+        if let Some(p) = &self.points {
+            let start = self.selected_root().and_then(|r| stage::to_stage(cam, r));
+            let mut prev = start;
+            for pt in &p.points {
+                let Some(s) = stage::to_stage(cam, vec3(pt.at)) else {
+                    continue;
+                };
+                if let Some(a) = prev {
+                    stage::draw_line(img, a, s, NOW);
+                }
+                stage::draw_dot(img, s, if pt.hold > 0 { 3 } else { 2 }, NOW);
+                prev = Some(s);
+            }
+        }
+        // Text boxes: every shown one while the text tool is out, the selected one with
+        // its corners.
+        let text_tool = matches!(self.tool, Tool::Text { .. });
+        for b in &state.text_boxes {
+            let sel = self.selected_text == Some(b.index);
+            let rect = match &self.gesture {
+                Gesture::TextMove { tbox, rect, .. } if *tbox == b.index => *rect,
+                _ => b.rect,
+            };
+            if sel {
+                stage::draw_rect(img, rect, NOW, false);
+                for (x, y) in [
+                    (rect[0], rect[1]),
+                    (rect[2], rect[1]),
+                    (rect[0], rect[3]),
+                    (rect[2], rect[3]),
+                ] {
+                    stage::draw_dot(img, (x as f32, y as f32), 3, NOW);
+                }
+            } else if text_tool || self.tool == Tool::Select {
+                stage::draw_rect(img, rect, BOX, true);
+            }
+        }
+        if let Gesture::TextRect { from, to, .. } = &self.gesture {
+            stage::draw_rect(img, new_box_rect(*from, *to), NOW, true);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_rectangles() {
+        assert_eq!(new_box_rect((10.0, 20.0), (110.0, 90.0)), [10, 20, 110, 90]);
+        assert_eq!(new_box_rect((110.0, 90.0), (10.0, 20.0)), [10, 20, 110, 90]);
+        // A click: the Studio's size, kept on the stage.
+        assert_eq!(
+            new_box_rect((500.0, 300.0), (500.0, 300.0)),
+            [404, 206, 544, 306]
+        );
+        let r = [100, 100, 200, 150];
+        assert_eq!(drag_rect(r, Grip::Move, -500, 5), [0, 105, 100, 155]);
+        assert_eq!(
+            drag_rect(r, Grip::Corner(true, true), 20, -100),
+            [100, 100, 220, 122]
+        );
+        assert_eq!(
+            drag_rect(r, Grip::Corner(false, false), 300, 0),
+            [156, 100, 200, 150]
+        );
+    }
+}
