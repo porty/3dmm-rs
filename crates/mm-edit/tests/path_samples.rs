@@ -549,11 +549,13 @@ fn recorded_actors_rebuild_byte_for_byte() {
          (of them standing on one point: {single_same} of {single})"
     );
     // Recording reproduces what retail recorded: the paths of most recorded actors, and
-    // every event of a good part of those made only with ported tools.
+    // every event of a good part of those made only with ported tools. The bounds are
+    // relative so they hold for any MM_MOVIES_DIR (the 16 CD samples give 21 of 39 and
+    // 11 single-point actors; McZee's Cut's test-movies give 5 of 6 and 2).
     assert!(same_path * 2 > derived, "{same_path} of {derived} paths");
     assert!(
-        same >= 15 && single_same >= 8,
-        "{same}; {single_same} of {single}"
+        same * 2 >= expressible && (single == 0 || single_same > 0),
+        "{same} of {expressible}; {single_same} of {single}"
     );
 }
 
