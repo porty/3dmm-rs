@@ -228,3 +228,96 @@ fn scene_operations_and_playback() {
     assert_eq!(seen.first(), Some(&(Some(0), 2)));
     assert_eq!(seen.last().map(|c| c.0), Some(Some(1)));
 }
+
+/// Review fixes: Ctrl+S answers the prompt; a file opened after edits made while the
+/// dialog was up waits for the answer; Save As… never silently replaces `name.3mm`; an
+/// undo into another scene drops the selection and redraws only what it touched.
+#[test]
+fn prompts_paths_and_history() {
+    let Some(mut s) = studio() else { return };
+    let dir = std::env::temp_dir().join(format!("mmeditor-prompts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    let path = dir.join("a.3mm");
+    assert!(s.save_to(path.clone()));
+    let saved = std::fs::read(&path).unwrap();
+
+    // Ctrl+S while asked before quitting: saved, and the quit goes on.
+    s.extend_scene();
+    assert!(!s.close_requested());
+    let ctrl_s = KeyEvent {
+        key: Key::Command('s'),
+        mods: Default::default(),
+    };
+    assert!(s.key(&ctrl_s));
+    assert!(s.prompt.is_none() && s.quit && !s.modified());
+    s.quit = false;
+
+    // Edits made while Open… was up: the chosen file waits.
+    s.extend_scene();
+    let file = mm_gui::files::OpenedFile {
+        name: "a.3mm".into(),
+        path: Some(path.clone()),
+        bytes: saved.clone(),
+    };
+    s.on_opened(Ok(Some(file)));
+    assert_eq!(s.prompt, Some(Pending::Open));
+    assert!(s.modified(), "nothing was lost yet");
+    s.finish_pending();
+    assert!(!s.modified());
+    assert_eq!(s.project.name, "a.3mm");
+    assert!(s.waiting_open.is_none());
+
+    // Save As… with a bare name: `.3mm` is added, but an existing file is not replaced.
+    assert_eq!(save_as_path(dir.join("b")).unwrap(), dir.join("b.3mm"));
+    assert!(save_as_path(dir.join("a")).is_err());
+    assert_eq!(save_as_path(dir.join("a.3mm")).unwrap(), dir.join("a.3mm"));
+    assert_eq!(save_as_path(dir.join("a.mov")).unwrap(), dir.join("a.mov"));
+
+    // Two scenes, an actor in each with the same arid (the roll call's first).
+    let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
+    s.choose_template(actor);
+    s.click_stage(272.0, 250.0);
+    let arid = s.selected.unwrap();
+    s.add_scene(bg, 0);
+    s.present();
+    s.choose_cast(arid);
+    s.click_stage(272.0, 250.0);
+    assert_eq!((s.cursor().scene, s.selected), (Some(1), Some(arid)));
+    while s.refresh_thumbs() {}
+    // Undo the add in scene 1, redo it, then undo into scene 0's step.
+    s.undo();
+    s.redo();
+    s.goto_scene(1);
+    s.selected = Some(arid);
+    s.project.editor.set_cursor(Cursor {
+        scene: Some(1),
+        frame: 1,
+    });
+    s.undo(); // scene 1's add
+    assert_eq!(s.cursor().scene, Some(1));
+    while s.refresh_thumbs() {}
+    s.selected = Some(arid);
+    s.undo(); // New Scene: back in scene 0
+    s.redo();
+    s.goto_scene(1);
+    s.selected = Some(arid);
+    s.undo(); // New Scene again
+    assert_eq!(s.cursor().scene, Some(0));
+    assert_eq!(s.selected, None, "no selection carried into another scene");
+    while s.refresh_thumbs() {}
+    s.redo();
+    // An actor step marks only its scene.
+    while s.refresh_thumbs() {}
+    s.goto_scene(0);
+    s.selected = Some(arid);
+    s.set_action(1);
+    while s.refresh_thumbs() {}
+    s.undo();
+    assert_eq!(
+        s.thumbs.iter().map(|t| t.1).collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

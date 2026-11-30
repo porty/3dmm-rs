@@ -170,6 +170,21 @@ fn load_library(_dir: Option<&std::path::Path>) -> Result<Library, String> {
     Err("Load the content (left) to edit".into())
 }
 
+/// The file a Save As… dialog's answer saves to: a name without an extension gets
+/// `.3mm`, unless that would replace a file the dialog never asked about.
+fn save_as_path(mut path: PathBuf) -> Result<PathBuf, String> {
+    if path.extension().is_none() {
+        path.set_extension("3mm");
+        if path.exists() {
+            return Err(format!(
+                "{} already exists: choose it in Save As… to replace it",
+                path.display()
+            ));
+        }
+    }
+    Ok(path)
+}
+
 fn degrees(d: f64) -> u16 {
     (d.rem_euclid(360.0) * 65536.0 / 360.0).round() as i64 as u16
 }
@@ -227,6 +242,8 @@ struct Studio {
     /// Clock time the next picture is due while playing.
     next_at: f64,
     prompt: Option<Pending>,
+    /// A file chosen in Open… while there were unsaved changes (opened once answered).
+    waiting_open: Option<mm_gui::files::OpenedFile>,
     /// Close the window on the next tick.
     quit: bool,
     status: String,
@@ -307,6 +324,7 @@ impl Studio {
             playing: false,
             next_at: 0.0,
             prompt: None,
+            waiting_open: None,
             quit: false,
             status,
             last_info: String::new(),
@@ -440,8 +458,9 @@ impl Studio {
         self.end_text_edit();
         self.playing = false;
         let label = self.project.editor.undo_label().map(str::to_string);
+        let before = (self.cursor().scene, self.scene_count());
         if self.project.editor.undo() {
-            self.changed(Effect::SceneList);
+            self.history_step(label.as_deref(), before);
             self.status = format!("Undid {}", label.unwrap_or_default());
         }
     }
@@ -450,10 +469,31 @@ impl Studio {
         self.end_text_edit();
         self.playing = false;
         let label = self.project.editor.redo_label().map(str::to_string);
+        let before = (self.cursor().scene, self.scene_count());
         if self.project.editor.redo() {
-            self.changed(Effect::SceneList);
+            self.history_step(label.as_deref(), before);
             self.status = format!("Redid {}", label.unwrap_or_default());
         }
+    }
+
+    /// An undo or redo of step `label` happened, from `(scene, scene count)`: views refresh.
+    /// Only the scene the step changed needs its thumbnail again, unless the step changed
+    /// the scene list; a selection does not carry over into another scene (whose actors
+    /// may have the same arids).
+    fn history_step(&mut self, label: Option<&str>, before: (Option<usize>, usize)) {
+        let list = matches!(
+            label,
+            Some("New Scene" | "Delete Scene" | "Duplicate Scene" | "Move Scene")
+        ) || self.scene_count() != before.1;
+        if self.cursor().scene != before.0 {
+            self.selected = None;
+            self.selected_text = None;
+            self.points = None;
+        }
+        self.changed(match self.cursor().scene {
+            Some(s) if !list => Effect::Scene(s),
+            _ => Effect::SceneList,
+        });
     }
 
     /// Drop a selection that no longer names an actor of the current scene.
@@ -523,8 +563,22 @@ impl Studio {
         }
     }
 
+    /// The toolbar's Open… dialog answered. Edits made while it was open are asked about
+    /// first: the file waits for the answer.
     fn on_opened(&mut self, r: OpenedResult) {
+        match r {
+            Ok(Some(f)) if self.modified() => {
+                self.waiting_open = Some(f);
+                self.prompt = Some(Pending::Open);
+            }
+            r => self.on_opened_confirmed(r),
+        }
+    }
+
+    /// Open a file, the unsaved changes having been saved or dropped.
+    fn on_opened_confirmed(&mut self, r: OpenedResult) {
         self.prompt = None;
+        self.waiting_open = None;
         match r {
             Ok(Some(f)) => self.open_bytes(f.name, f.path, f.bytes),
             Ok(None) => {}
@@ -543,10 +597,7 @@ impl Studio {
         }
     }
 
-    fn save_to(&mut self, mut path: PathBuf) -> bool {
-        if path.extension().is_none() {
-            path.set_extension("3mm");
-        }
+    fn save_to(&mut self, path: PathBuf) -> bool {
         match self.project.save_to(&path, self.lib) {
             Ok(notes) => {
                 self.status = format!("Saved {}", path.display());
@@ -564,11 +615,14 @@ impl Studio {
 
     fn on_save_as(&mut self, r: FileResult) {
         match r {
-            Ok(Some(p)) => {
-                if self.save_to(p) {
-                    self.finish_pending();
+            Ok(Some(p)) => match save_as_path(p) {
+                Ok(p) => {
+                    if self.save_to(p) {
+                        self.finish_pending();
+                    }
                 }
-            }
+                Err(e) => self.status = e,
+            },
             Ok(None) => {}
             Err(e) => self.status = format!("Save As: {e}"),
         }
@@ -589,8 +643,14 @@ impl Studio {
         match self.prompt.take() {
             Some(Pending::New) => self.new_movie(),
             Some(Pending::Quit) => self.quit = true,
-            // Open… shows its dialog from the prompt's own button.
-            Some(Pending::Open) | None => {}
+            // A file chosen while there were changes opens now; otherwise Open… shows its
+            // dialog from the prompt's own button.
+            Some(Pending::Open) => {
+                if let Some(f) = self.waiting_open.take() {
+                    self.open_bytes(f.name, f.path, f.bytes);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1378,6 +1438,7 @@ impl App for Studio {
                     self.set_tool(Tool::Select);
                     self.panel = Panel::Inspector;
                     self.prompt = None;
+                    self.waiting_open = None;
                 }
             }
             Key::Text(s) if s == " " => self.toggle_play(),
@@ -1656,12 +1717,18 @@ impl Studio {
             )
         });
         items.push(match p {
+            Pending::Open if self.waiting_open.is_some() => button(
+                theme,
+                "prompt-discard",
+                "Don't Save, Open",
+                |s: &mut Studio| s.finish_pending(),
+            ),
             Pending::Open => open_file_button(
                 theme,
                 "prompt-discard",
                 "Don't Save, Open…",
                 FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
-                |s: &mut Studio, r| s.on_opened(r),
+                |s: &mut Studio, r| s.on_opened_confirmed(r),
             ),
             _ => button(theme, "prompt-discard", "Don't Save", |s: &mut Studio| {
                 s.finish_pending()
@@ -1671,7 +1738,10 @@ impl Studio {
             theme,
             "prompt-cancel",
             "Cancel",
-            |s: &mut Studio| s.prompt = None,
+            |s: &mut Studio| {
+                s.prompt = None;
+                s.waiting_open = None;
+            },
         ));
         row()
             .key("prompt")
