@@ -61,6 +61,8 @@ pub struct Web {
     autosave: Autosave,
     /// An autosave from an earlier visit, offered for restoring.
     recovery: Option<Stored>,
+    /// Leaving the page asks first (`set_leave_warning`).
+    leave_warning: bool,
     /// `?movie=NAME`: open that sample once the content is there.
     want_movie: Option<String>,
     /// The SoundFont was asked for (once), its download, and its bytes waiting to be parsed.
@@ -83,6 +85,8 @@ struct Autosave {
     has_record: bool,
     /// A write or delete is running.
     busy: bool,
+    /// The last autosave failed or was skipped (too large): the record is not current.
+    failed: bool,
     /// For the status line.
     notice: String,
 }
@@ -188,6 +192,14 @@ impl Studio {
         }
         if let Some(s) = self.autosave_tick(now) {
             want(s);
+        }
+        // Leaving the page asks first while there are changes the autosave doesn't have.
+        let a = &self.web.autosave;
+        let unkept = self.modified()
+            && (a.stored != Some((self.web.serial, self.project.generation)) || a.busy || a.failed);
+        if unkept != self.web.leave_warning {
+            self.web.leave_warning = unkept;
+            web::set_leave_warning(unkept);
         }
         changed
     }
@@ -552,6 +564,7 @@ impl Studio {
             Err(e) => {
                 let a = &mut self.web.autosave;
                 a.notice = format!("not autosaved: {e}");
+                a.failed = true;
                 a.stored = Some(key);
                 a.stored_at = now;
                 return;
@@ -560,6 +573,7 @@ impl Studio {
         if bytes.len() > MAX_AUTOSAVE_BYTES {
             let a = &mut self.web.autosave;
             a.notice = format!("not autosaved: larger than {} MB", MAX_AUTOSAVE_BYTES >> 20);
+            a.failed = true;
             a.stored = Some(key);
             a.stored_at = now;
             return;
@@ -576,9 +590,13 @@ impl Studio {
                 match r {
                     Ok(_) => {
                         a.has_record = true;
+                        a.failed = false;
                         a.notice = "autosaved in this browser".into();
                     }
-                    Err(e) => a.notice = format!("autosave failed: {e}"),
+                    Err(e) => {
+                        a.failed = true;
+                        a.notice = format!("autosave failed: {e}");
+                    }
                 }
             }
         });

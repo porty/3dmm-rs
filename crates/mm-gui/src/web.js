@@ -468,3 +468,15 @@ export function onPageHidden(f) {
     });
     globalThis.addEventListener?.("pagehide", fire);
 }
+
+// Whether leaving the page (closing the tab, reloading, navigating away) should ask first.
+let warnOnLeave = false;
+globalThis.addEventListener?.("beforeunload", event => {
+    if (!warnOnLeave) return;
+    event.preventDefault();
+    event.returnValue = "";
+});
+
+export function setLeaveWarning(on) {
+    warnOnLeave = !!on;
+}

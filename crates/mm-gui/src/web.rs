@@ -76,6 +76,8 @@ extern "C" {
     fn js_store_delete(key: &str) -> Promise;
     #[wasm_bindgen(js_name = onPageHidden)]
     fn js_on_page_hidden(f: &Function);
+    #[wasm_bindgen(js_name = setLeaveWarning)]
+    fn js_set_leave_warning(on: bool);
 }
 
 thread_local! {
@@ -601,6 +603,12 @@ pub fn on_page_hidden(f: impl FnMut() + 'static) {
     let f = Closure::<dyn FnMut()>::new(f);
     js_on_page_hidden(f.as_ref().unchecked_ref());
     f.forget();
+}
+
+/// Whether leaving the page (closing the tab, reloading, following a link away) asks the
+/// user first (the browser's own "leave site?" dialog, `beforeunload`).
+pub fn set_leave_warning(on: bool) {
+    js_set_leave_warning(on);
 }
 
 /// Milliseconds since 1970 (the browser's clock).

@@ -132,7 +132,8 @@ adds, all in `mm_gui::web` (`web.js`):
 - **Autosave.** Unsaved changes go to IndexedDB (database `3dmm-rs`, store `store`, key
   `editor-autosave`: the movie's bytes, its name and the time) 2 s after the last change,
   every 30 s while changes keep coming, and when the page is hidden (`visibilitychange`,
-  `pagehide`); up to 64 MB. A save deletes the record. The next visit offers to restore
+  `pagehide`); up to 64 MB. A save deletes the record. Until a change is in the store,
+  leaving the page asks first (`beforeunload`, `mm_gui::web::set_leave_warning`). The next visit offers to restore
   it. It is a per-browser safety net, not storage: private windows and cleared site data
   lose it.
 - **Responsiveness.** No threads (Pages has no COOP/COEP, so no SharedArrayBuffer):
