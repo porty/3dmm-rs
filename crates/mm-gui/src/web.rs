@@ -74,6 +74,18 @@ extern "C" {
     fn js_store_get(key: &str) -> Promise;
     #[wasm_bindgen(js_name = storeDelete)]
     fn js_store_delete(key: &str) -> Promise;
+    #[wasm_bindgen(js_name = storeMarkDone)]
+    fn js_store_mark_done(key: &str, done: bool) -> Promise;
+    #[wasm_bindgen(js_name = storeList)]
+    fn js_store_list(prefix: &str) -> Promise;
+    #[wasm_bindgen(js_name = sessionId)]
+    fn js_session_id() -> String;
+    #[wasm_bindgen(js_name = lockHold)]
+    fn js_lock_hold(name: &str) -> Promise;
+    #[wasm_bindgen(js_name = lockRelease)]
+    fn js_lock_release(name: &str);
+    #[wasm_bindgen(js_name = locksHeld)]
+    fn js_locks_held() -> Promise;
     #[wasm_bindgen(js_name = onPageHidden)]
     fn js_on_page_hidden(f: &Function);
     #[wasm_bindgen(js_name = setLeaveWarning)]
@@ -568,21 +580,107 @@ pub async fn store_put(key: &str, bytes: &[u8], name: &str) -> Result<f64, Strin
     Ok(r.as_f64().unwrap_or(0.0))
 }
 
-/// The record under `key`, if any.
-pub async fn store_get(key: &str) -> Result<Option<Stored>, String> {
+/// The record under `key`, if any. A record that is not one of [`store_put`]'s, or whose
+/// bytes are longer than `max`, is an error, found before its bytes are copied.
+pub async fn store_get(key: &str, max: usize) -> Result<Option<Stored>, String> {
     let r = JsFuture::from(js_store_get(key)).await.map_err(js_error)?;
     if r.is_null() || r.is_undefined() {
         return Ok(None);
     }
     let get = |k: &str| Reflect::get(&r, &k.into()).ok();
-    let bytes = get("bytes")
-        .map(|b| b.unchecked_into::<Uint8Array>().to_vec())
-        .unwrap_or_default();
+    let bytes: Uint8Array = get("bytes")
+        .and_then(|b| b.dyn_into::<Uint8Array>().ok())
+        .ok_or_else(|| "not a record of this app".to_string())?;
+    let n = bytes.length() as usize;
+    if n > max {
+        return Err(format!(
+            "{} MB, larger than the {} MB allowed",
+            n >> 20,
+            max >> 20
+        ));
+    }
     Ok(Some(Stored {
-        bytes,
+        bytes: bytes.to_vec(),
         name: get("name").and_then(|v| v.as_string()).unwrap_or_default(),
         time_ms: get("time").and_then(|v| v.as_f64()).unwrap_or(0.0),
     }))
+}
+
+/// What the store has under a key, without its bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredInfo {
+    pub key: String,
+    pub name: String,
+    pub time_ms: f64,
+    /// The bytes' length; `None` for a record that isn't one of [`store_put`]'s.
+    pub size: Option<usize>,
+    /// Marked done ([`store_mark_done`]).
+    pub done: bool,
+}
+
+/// Mark the record under `key` done, or not done any more: a mark for the app (the
+/// editor's: the page no longer needs it once the page is gone). [`store_put`] clears it.
+/// Returns whether there was a record.
+pub async fn store_mark_done(key: &str, done: bool) -> Result<bool, String> {
+    JsFuture::from(js_store_mark_done(key, done))
+        .await
+        .map(|v| v.as_bool().unwrap_or(false))
+        .map_err(js_error)
+}
+
+/// The records whose keys start with `prefix` (bytes not copied).
+pub async fn store_list(prefix: &str) -> Result<Vec<StoredInfo>, String> {
+    let r = JsFuture::from(js_store_list(prefix))
+        .await
+        .map_err(js_error)?;
+    let list: Array = r.dyn_into().map_err(|_| "IndexedDB: no list".to_string())?;
+    Ok(list
+        .iter()
+        .map(|v| {
+            let get = |k: &str| Reflect::get(&v, &k.into()).ok();
+            StoredInfo {
+                key: get("key").and_then(|v| v.as_string()).unwrap_or_default(),
+                name: get("name").and_then(|v| v.as_string()).unwrap_or_default(),
+                time_ms: get("time").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                size: get("size")
+                    .and_then(|v| v.as_f64())
+                    .filter(|n| *n >= 0.0)
+                    .map(|n| n as usize),
+                done: get("done").and_then(|v| v.as_bool()).unwrap_or(false),
+            }
+        })
+        .collect())
+}
+
+// ---- Tabs ----
+
+/// A new id for this page's session (random; a UUID where the browser makes them).
+pub fn session_id() -> String {
+    js_session_id()
+}
+
+/// Take the Web Lock `name` for as long as this page lives (or until [`lock_release`]),
+/// if no page of this site holds it. Returns whether this page has it now (also false
+/// without the Web Locks API). Other pages see it in [`locks_held`] until then.
+pub async fn lock_hold(name: &str) -> bool {
+    JsFuture::from(js_lock_hold(name))
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+}
+
+/// Let go of a lock taken with [`lock_hold`].
+pub fn lock_release(name: &str) {
+    js_lock_release(name);
+}
+
+/// The names of the Web Locks held (or waited for) by any page of this site, or `None`
+/// where the browser has no Web Locks API.
+pub async fn locks_held() -> Option<Vec<String>> {
+    let r = JsFuture::from(js_locks_held()).await.ok()?;
+    let list: Array = r.dyn_into().ok()?;
+    Some(list.iter().filter_map(|v| v.as_string()).collect())
 }
 
 /// Delete the record under `key`.
@@ -595,12 +693,17 @@ pub async fn store_delete(key: &str) -> Result<(), String> {
 
 // ---- Page lifecycle ----
 
-/// Call `f` whenever the page is hidden: the user switches tabs, minimises the window, or
-/// closes or leaves the page (`visibilitychange` to hidden, `pagehide`). The page may be
-/// frozen or gone soon after, so `f` should start what it must do at once (it can't wait
-/// for the next frame). Lives as long as the page.
-pub fn on_page_hidden(f: impl FnMut() + 'static) {
-    let f = Closure::<dyn FnMut()>::new(f);
+/// Call `f` whenever the page is hidden: the user switches tabs, minimises the window
+/// (`visibilitychange` to hidden: `f(false)`), or closes or leaves the page (`pagehide`:
+/// `f(true)`). The page may be frozen or gone soon after, so `f` should start what it must
+/// do at once (it can't wait for the next frame). `f` runs inside the event; work it lands
+/// in the app with [`land`] runs in the same task when the page is only hidden (Rune drains
+/// updates from a microtask, and browsers run microtasks before freezing a page). A page
+/// being closed is different: winit ends the app's event loop in its own `pagehide`
+/// handler, so what `f(true)` lands may never run; and an IndexedDB request may not
+/// complete on a page being unloaded. Lives as long as the page.
+pub fn on_page_hidden(f: impl FnMut(bool) + 'static) {
+    let f = Closure::<dyn FnMut(bool)>::new(f);
     js_on_page_hidden(f.as_ref().unchecked_ref());
     f.forget();
 }

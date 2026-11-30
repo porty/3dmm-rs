@@ -407,6 +407,7 @@ const DB_NAME = "3dmm-rs";
 const STORE = "store";
 let dbPromise = null;
 
+
 function openDb() {
     if (!globalThis.indexedDB) return Promise.reject(new Error("this browser has no IndexedDB"));
     dbPromise ??= new Promise((resolve, reject) => {
@@ -440,33 +441,135 @@ export function storePut(key, bytes, name) {
     return request("readwrite", s => s.put(record, key)).then(() => record.time);
 }
 
-// `{ bytes, name, time }` or null.
+// The record (`{ bytes, name, time }` when it is one of `storePut`'s: checked by the
+// caller) or null.
 export async function storeGet(key) {
     const r = await request("readonly", s => s.get(key));
-    return r && r.bytes instanceof Uint8Array ? r : null;
+    return r ?? null;
+}
+
+// `[{ key, name, time, size }]` for the records whose keys start with `prefix` (`size` -1:
+// not a `storePut` record). The bytes stay here.
+export async function storeList(prefix) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readonly");
+        const out = [];
+        const req = tx.objectStore(STORE).openCursor(IDBKeyRange.bound(prefix, prefix + "\uffff"));
+        req.onsuccess = () => {
+            const c = req.result;
+            if (!c) return;
+            const v = c.value;
+            const ok = v && v.bytes instanceof Uint8Array;
+            out.push({
+                key: String(c.key),
+                name: typeof v?.name === "string" ? v.name : "",
+                time: Number(v?.time) || 0,
+                size: ok ? v.bytes.length : -1,
+                done: !!v?.done,
+            });
+            c.continue();
+        };
+        tx.oncomplete = () => resolve(out);
+        tx.onerror = () => reject(tx.error ?? req.error ?? new Error("IndexedDB failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted"));
+    });
+}
+
+// Mark the record under `key` done (or not): resolves to whether there was one.
+export async function storeMarkDone(key, done) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+        const s = tx.objectStore(STORE);
+        let found = false;
+        const get = s.get(key);
+        get.onsuccess = () => {
+            const r = get.result;
+            if (r && typeof r === "object") {
+                found = true;
+                r.done = !!done;
+                s.put(r, key);
+            }
+        };
+        tx.oncomplete = () => resolve(found);
+        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted"));
+    });
 }
 
 export function storeDelete(key) {
     return request("readwrite", s => s.delete(key)).then(() => true);
 }
 
+// --- Tabs -------------------------------------------------------------------------------
+//
+// Web Locks (every current browser) tell this page's records from those of pages that are
+// gone: a page holds a lock named after its record for as long as it lives.
+
+export function sessionId() {
+    try {
+        return crypto.randomUUID();
+    } catch {
+        return Date.now().toString(36) + "-" + Math.random().toString(36).slice(2);
+    }
+}
+
+const releasers = new Map();
+
+// Take the lock `name` if nobody holds it, keeping it until `lockRelease` or the page goes.
+// Resolves to whether this page holds it (false without Web Locks).
+export function lockHold(name) {
+    const locks = globalThis.navigator?.locks;
+    if (typeof locks?.request !== "function") return Promise.resolve(false);
+    if (releasers.has(name)) return Promise.resolve(true);
+    return new Promise(resolve => {
+        locks.request(name, { ifAvailable: true }, lock => {
+            if (!lock) {
+                resolve(false);
+                return undefined;
+            }
+            return new Promise(release => {
+                releasers.set(name, release);
+                resolve(true);
+            });
+        }).catch(() => resolve(false));
+    });
+}
+
+export function lockRelease(name) {
+    const release = releasers.get(name);
+    releasers.delete(name);
+    release?.();
+}
+
+// The names of the locks held or waited for by any page of this site, or null without Web
+// Locks.
+export async function locksHeld() {
+    const locks = globalThis.navigator?.locks;
+    if (typeof locks?.query !== "function") return null;
+    try {
+        const s = await locks.query();
+        return [...(s.held ?? []), ...(s.pending ?? [])].map(l => l.name);
+    } catch {
+        return null;
+    }
+}
+
 // --- Page lifecycle ---------------------------------------------------------------------
 
-// Call `f` whenever the page is hidden: another tab, a minimised window, closing or
-// navigating away (`visibilitychange` to hidden, and `pagehide`).
+// Call `f(leaving)` whenever the page is hidden: another tab or a minimised window
+// (`visibilitychange` to hidden: false), closing or navigating away (`pagehide`: true). The
+// listeners are on the window in the capture phase, so they run before any the app's
+// toolkit put on the document.
 export function onPageHidden(f) {
-    let last = 0;
-    const fire = () => {
-        // Both events come together when the page goes away: run once.
-        const now = performance.now();
-        if (now - last < 200) return;
-        last = now;
-        try { f(); } catch (err) { console.error(err); }
+    const fire = leaving => {
+        try { f(leaving); } catch (err) { console.error(err); }
     };
-    globalThis.document?.addEventListener?.("visibilitychange", () => {
-        if (document.visibilityState === "hidden") fire();
-    });
-    globalThis.addEventListener?.("pagehide", fire);
+    globalThis.addEventListener?.("visibilitychange", () => {
+        if (document.visibilityState === "hidden") fire(false);
+    }, { capture: true });
+    globalThis.addEventListener?.("pagehide", () => fire(true), { capture: true });
 }
 
 // Whether leaving the page (closing the tab, reloading, navigating away) should ask first.
