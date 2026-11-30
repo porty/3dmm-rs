@@ -1,31 +1,31 @@
 //! mmeditor: a movie editor for 3D Movie Maker movies (`.3mm`), on `mm-edit` (editor
-//! milestones M7a and M7b, `docs/editor-design.md` §9).
+//! milestones M7a–M7c, `docs/editor-design.md` §9).
 //!
-//! * The movie: New, Open…, Save, Save As… (saved as 3D Movie Maker 1.0 saves, through a
-//!   temporary file, with the changed scenes' thumbnails redrawn), undo and redo with the
-//!   step's name, and a prompt before unsaved changes are lost.
+//! * The movie: New, Open…, Save, Save As… (saved as 3D Movie Maker 1.0 saves, atomically,
+//!   with the changed scenes' thumbnails redrawn), undo and redo with the step's name, and
+//!   a prompt before unsaved changes are lost.
 //! * Scenes: a strip of the scenes' thumbnails (add from the background browser with its
 //!   camera views, duplicate, delete, move), the camera view of the current frame, the
-//!   transition, and a frame timeline with play, pause, scrubbing, stepping and "+ Frame"
-//!   (extend the scene).
-//! * Actors and props: the actor browser (thumbnails of `actor.3th` and `prop.3th`);
-//!   click the floor to place one (the ray through the camera meets the floor, or the
-//!   background's depth buffer gives the surface below the click); click an actor to
-//!   select it (its posed triangles are tested); then action, costume, rotation, size,
-//!   freezing, leaving the stage and deleting through the actor panel. A lane per actor
-//!   on the timeline shows its lifetime.
+//!   transition, and a frame timeline with play (with sound), pause, scrubbing, stepping
+//!   and "+ Frame" (extend the scene).
+//! * Actors and props: the actor browser (`actor.3th`, `prop.3th`) and the cast; click the
+//!   floor to place one; click an actor to select it; then action, costumes (custom and
+//!   generic), rotation, size, squash and stretch, freezing, leaving the stage and
+//!   deleting through the actor panel.
+//! * Paths (`tools`): drag to move a path (Ctrl tweaks, Alt up/down), the record tool
+//!   (drag a walk, shown live), clicked points.
+//! * Text boxes (`text_tool`): drag a rectangle, type in place, the style panel, move and
+//!   resize by the handles.
+//! * Sounds (`sound_panel`, `audio`): library sounds by class, imports, scene or actor,
+//!   loop, queue, motion match, the listener; sound during Play.
 //!
 //! The stage plays the document from its saved form with the movie player's renderer, so
-//! what is shown is what would be saved.
-//!
-//! Keys: Ctrl+Z undo, Ctrl+Y (Ctrl+Shift+Z) redo, Ctrl+S save, Space play/pause,
-//! Left/Right previous/next frame, PageUp/PageDown previous/next scene, Delete deletes
-//! the selected actor, Escape cancels placing.
+//! what is shown is what would be saved. Keys: see [`KEYS_HELP`] (H in the app).
 //!
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`. Command line (besides Rune's
-//! headless flags): `mmeditor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]`.
-//! Headless: `mmeditor --script apps/editor/scripts/new-movie.json --snap out.png --at
-//! mark:end --size 1400x860 --scale 1`.
+//! headless flags): `mmeditor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]
+//! [--no-audio]`. Headless: `mmeditor --script apps/editor/scripts/new-movie.json --snap
+//! out.png --at mark:end --size 1400x860 --scale 1`.
 
 #![forbid(unsafe_code)]
 

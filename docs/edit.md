@@ -508,8 +508,8 @@ that ends with unsaved changes, or runs `new` or `open` over them, fails unless
 
 ## The editor app (`mmeditor`)
 
-`apps/editor` (binary `mmeditor`) is the GUI on `mm-edit`: milestone M7a (the app shell)
-and the part of M7b that the M3 operations support. It is a Rune app through `mm-gui`
+`apps/editor` (binary `mmeditor`) is the GUI on `mm-edit`: milestones M7a (the app shell),
+M7b (actor and path tools) and M7c (text and sound). It is a Rune app through `mm-gui`
 ([rune.md](rune.md)).
 
 ![mmeditor](img/editor.png)
@@ -524,38 +524,65 @@ docs/img/editor.png --at mark:end --size 1400x860 --scale 1`; the marks `backgro
 
 | Part | What it does |
 |---|---|
-| Toolbar | New, Open…, Save, Save As…, Undo/Redo named after the step (`Editor::undo_label`), Play/Pause, Add Actor…. Saving redraws the changed scenes' thumbnails (`thumb::redraw_thumbnails`), checks that the bytes read back, and writes through a temporary file renamed over the target. New, Open… and closing the window ask first when there are unsaved changes (`Editor::is_modified`): Save (As…), Don't Save, Cancel. |
-| Scene strip | The scenes' thumbnails: the stored `THUM` of an unchanged scene, otherwise the first frame reduced as `_UpdateThumbnail` does (`thumb::reduce`), redrawn one scene a frame after an edit. + Scene opens the background browser (`bkgds.3th` `BKTH` pictures), then that background's camera views (`CATH`); a click adds the scene after the current one (`SceneCommand::Add`). Dup, Del, ▲/▼ Move. |
-| Stage | The frame at the cursor: the document serialised (`MovieDoc::to_bytes`), loaded (`Movie::load_bytes`), played to the frame (`Player::seek`) and drawn by the player's `FrameRenderer`, so the stage shows what would be saved. The movie is rebuilt only when the document changes (a generation counter). Play runs from the cursor to the end of the movie at the pictures' own durations, moving the cursor along (no sound yet). |
+| Toolbar | New, Open…, Save, Save As…, Undo/Redo named after the step (`Editor::undo_label`), Play/Pause, Add Actor…, Sounds…. Saving redraws the changed scenes' thumbnails (`thumb::redraw_thumbnails`), checks that the bytes read back, and writes atomically (`mm_chunky::save_atomic`: a uniquely named temporary file, synced, renamed). Save As… adds `.3mm` to a bare name unless that file exists. New, Open… and closing the window ask first when there are unsaved changes (`Editor::is_modified`): Save (As…), Don't Save, Cancel; Ctrl+S answers the prompt too, and a file chosen in Open… after edits made while the dialog was up waits for the answer. |
+| Scene strip | The scenes' thumbnails: the stored `THUM` of an unchanged scene, otherwise the first frame reduced as `_UpdateThumbnail` does (`thumb::reduce`), redrawn one scene a frame after an edit (an undo redraws only the scene it touched). + Scene opens the background browser (`bkgds.3th` `BKTH` pictures), then that background's camera views (`CATH`); a click adds the scene after the current one (`SceneCommand::Add`). Dup, Del, ▲/▼ Move. |
+| Stage | The frame at the cursor: the document serialised (`MovieDoc::to_bytes`), loaded (`Movie::load_bytes`), played to the frame (`Player::seek`) and drawn by the player's `FrameRenderer`, so the stage shows what would be saved. The movie is rebuilt only when the document changes (a generation counter). Over it: the selected actor's outline and its walk (where it is each frame, a pose-less pass of the scene), clicked points, a recording's mouse trail, text box frames and handles. Play runs from the cursor to the end of the movie at the pictures' own durations, with sound (below). |
+| Stage tools | Above the stage (retail `MVU::SetTool`, `_MouseDown`/`_MouseDrag`/`_MouseUp`). **Select** (`toolCompose`): a press picks an actor (its posed triangles) or a text box; dragging the actor moves its path (`PathOp::Move`: from this frame, or the subroute or the whole scene as the actor panel sets; Shift the subroute), Ctrl tweaks this frame only (`PathOp::Tweak`), Alt moves up and down; the drag point follows the floor plane at the actor's height under the mouse. **Record** (`toolRecordSameAction`): dragging records the selected actor's walk from the cursor's frame (re-recording the rest of a path from the middle): each mouse position on that plane, timed by the window clock, is a `PathInput::Mouse` sample, and while the mouse rests the tick adds a sample a frame (`kdtsFrame`, 166 ms), as retail's mouse keeps reporting, so the actor stands; Shift keeps the pose (`freeze`). While dragging, the operation runs on a copy of the document at most once a frame and the stage shows the result (the actor where the recording has taken it, ~40 ms a picture in a debug build). **Points**: clicks add the points of a walk (`PathInput::Points`), "Stand 1 s" holds at the last one, Finish or Enter records. **Story Text** / **Credits**: dragging a rectangle makes a text box (`TextOp::Add`; a click makes one of the Studio's 140 × 100 size), and typing goes into it. "Respect ground" is `fmafGround`. Each gesture is one command when the mouse is released. |
 | Timeline | ◀ ▶ step, the scrubber over the scene's frames, + Frame (`SceneCommand::Extend`), and one lane per actor with its lifetime and the playhead; a click on a lane selects the actor (and goes to its first frame if it isn't alive at the cursor). |
 | Scene panel | Background… (`SetBackground`), the transition (cycled), and the camera views of the background: a click changes the view at the current frame (`SceneCommand::Camera`). |
-| Actor browser | `actor.3th` (`TMTH`) and `prop.3th` (`PRTH`) pictures. Choose one, then click the floor: the ray through the pixel (`mm_render::Camera::ray`, the inverse of `project`) meets the floor plane y = 0, where every placement point of the shipped backgrounds lies. Where the background's depth buffer (`ZBMP`) shows scenery in front of that floor point, or the ray never reaches the floor, the point below the visible surface is used instead. The result is `ActorOp::Add { place: Place::At { x, z } }`. "Place at the camera's spot" uses the placement points in turn (`Place::Point`). |
-| Picking | A click on the stage selects the nearest actor whose posed, projected triangles contain the pixel (or a pixel 3 px away). Actors behind scenery (the `ZBMP`) are not picked there. This is the equivalent of BRender's pick in `PactrFromPt`, done on the CPU without an ID buffer. The selection is outlined on the stage. |
-| Actor panel | Rotate ±45° about y and tilt (`Rotate`, forward), Smaller/Bigger (`Size` ×0.8, ×1.25), Reset (`Normalize`), Freeze/Unfreeze, Exit stage (`RemoveFromStage`), Delete; the template's actions (`Action`); and each body-part set's costumes (the template's `GGCM`, cycled with ◀ ▶: `Costume::Custom`). Every edit is one `ActorCommand` at the cursor's frame. |
+| Actor browser | `actor.3th` (`TMTH`) and `prop.3th` (`PRTH`) pictures, and the cast: the roll call's actors not in this scene (`BRWR`). Choose one, then click the floor: the ray through the pixel (`mm_render::Camera::ray`, the inverse of `project`) meets the floor plane y = 0, where every placement point of the shipped backgrounds lies. Where the background's depth buffer (`ZBMP`) shows scenery in front of that floor point, or the ray never reaches the floor, the point below the visible surface is used instead. The result is `ActorOp::Add { place: Place::At { x, z } }` (`AddFromRollCall` for the cast). "Place at the camera's spot" uses the placement points in turn (`Place::Point`). |
+| Actor panel | Rotate ±45° about y and tilt (`Rotate`, forward), Smaller/Bigger (`Size` ×0.8, ×1.25), Reset (`Normalize`), Freeze/Unfreeze, Exit stage (`RemoveFromStage`), Delete, Squash/Stretch (`MVIE::FSquashStretchActr`: `Stretch` by `brs`, `1/brs`, `brs` with `brs` 1.25 or 0.8); the path tools and what a drag moves; the template's actions (`Action`); each body-part set's costumes (the template's `GGCM`, cycled with ◀ ▶: `Costume::Custom`); and Materials…: the generic materials of `mtrl.3th` (`MTTH`) on a chosen body part set (`Costume::Generic`). Every edit is one `ActorCommand` at the cursor's frame. |
+| Text panel | For the selected box: Edit text (a Rune text field over the box on the stage; Shift+Enter or Enter makes a new paragraph), the font (the four the text metrics know), size (A− A+ through the Studio's sizes), bold, italic, underline, alignment, colour (the default, drawn yellow, and studio palette colours), background, Story or Credits, Hide/Show from this frame, Delete. While typing, the style tools change the selected characters; otherwise the whole box. Typing is committed as one "Typing" step when it ends (Esc, Done, a click outside the box, another command) or after a 1.5 s pause: the characters that changed are replaced (`TextOp::Text` with that range), so the rest keeps its formatting. Drag a box to move it and its corners to resize it (`SetRect`). |
+| Sound panel | The library's sounds by class (Effects `SFTH`, Music `SMTH`, Speech `SVTH`, named as in `sound.3th`) with a filter, and the movie's own sounds; Import WAV… (`SoundOp::Import`, a speech sound on the Speech tab, else an effect). Add the chosen sound at this frame to the scene (Loop: the Looper) or to the selected actor (Match motion: the Matcher), Queue (Ctrl). The listener lists the sounds at this frame (`MovieDoc::sounds_at`) with Vol −/+ (eighths) and Delete. |
+| Sound | Play makes the movie's sound timeline (a pose-less pass of the player, `mm_audio::TimelineBuilder`), mixes it (`Mixer`; MIDI with a SoundFont found as the player finds one) and feeds the default output through `mm_audio::Controller` following the picture's clock, as `movie-player` does. The output is opened on the first Play, on a worker thread; `--no-audio` turns it off. |
 
-Keys: Ctrl+Z undo, Ctrl+Y or Ctrl+Shift+Z redo, Ctrl+S save, Space play/pause, Left/Right
-frame, PageUp/PageDown scene, Delete deletes the selected actor, Escape cancels placing.
-Command line: `mmeditor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]`; the content
-comes from `--content` or `MM_CONTENT_DIR`.
+Keys: V select, R record, P points (Enter finishes), T story text, C credits text, A actors,
+N sounds, G respect ground, Space play/pause, Left/Right frame, Home/End first/last frame,
++ add a frame, PageUp/PageDown scene, Delete deletes the selected text box or actor, Enter
+types in the selected box, Escape cancels a gesture, typing, points or a tool, Ctrl+Z
+undo, Ctrl+Y or Ctrl+Shift+Z redo, Ctrl+S save, H or ? shows the keys. The status line
+says what the current tool does. Command line: `mmeditor [MOVIE.3mm] [--content DIR]
+[--seek SCENE:FRAME] [--no-audio]`; the content comes from `--content` or
+`MM_CONTENT_DIR`.
+
+![recording](img/editor-record.png)
+
+*Recording by dragging (`scripts/record-path.json`, mark `recording`): the yellow mouse
+trail and Bella running where the recording has taken her so far; after it,
+[editor-path.png](img/editor-path.png) shows her walk, a dot a frame. The sound panel:
+[editor-sound.png](img/editor-sound.png) (`add-sound.json`); a text box being typed in and
+styled: [editor-text.png](img/editor-text.png),
+[editor-text-styled.png](img/editor-text-styled.png) (`type-text.json`).*
 
 **Tests.** `cargo test -p movie-editor` (with `MM_CONTENT_DIR`) runs the editor's actions
-without the GUI: a new movie, a scene with camera 2, two frames added, an actor placed by
-a click on the floor, selected again by a click on it, its action changed, undone and
-redone, saved; the file decodes with no invariant problems, plays its 3 pictures without
-warnings, and is byte for byte the file the same `SceneCommand`s and `ActorCommand`s make
-directly (M7b's "same document as the equivalent `mmedit` script"). Others cover scene
-operations, play to the end, and the unsaved-changes prompt. `tests/headless.rs` runs the
-real binary with `--script apps/editor/scripts/new-movie.json --snap …` and checks the
-movie the script saved (one scene of frames 1–3, one actor with action 1, plays cleanly);
-it is skipped when Rune finds no GPU adapter.
+without the GUI. `src/tests.rs`: a new movie, a scene with camera 2, two frames added, an
+actor placed by a click on the floor, selected again by a click on it, its action changed,
+undone and redone, saved; the file decodes with no invariant problems, plays its 3
+pictures without warnings, and is byte for byte the file the same `SceneCommand`s and
+`ActorCommand`s make directly (M7b's "same document as the equivalent `mmedit` script").
+Others cover scene operations, play to the end, the unsaved-changes prompt, Save As…
+names, and undo moving between scenes. `src/tool_tests.rs` does the same for each new
+tool, through the stage's mouse handler with timed events: recording by dragging (with
+the resting samples and a re-recording from the middle), clicked points with a stand,
+moving and tweaking by dragging (and a click that changes nothing), squash, stretch, a
+generic material and the cast, the sound panel (filter, a looping scene effect, a
+motion-matched actor sound, an import added to the scene, the listener's volume and
+delete), and a text box dragged, typed in three commits, styled on the whole box and on a
+selection, aligned, coloured, made credits, moved and resized by its handles and hidden:
+each saves byte for byte the file of the equivalent `PathCommand`s, `ActorCommand`s,
+`SoundCommand`s and `TextCommand`s, which plays without warnings. `tests/headless.rs`
+runs the real binary with `--script … --snap …` on `scripts/new-movie.json`,
+`record-path.json`, `add-sound.json` and `type-text.json` and checks the movies they save
+(an actor with action 1; a recorded walk of more than 8 nodes; a looping scene effect and
+an actor sound; the typed text, bold, 18 px, centred); it is skipped when Rune finds no
+GPU adapter.
 
-**Not yet** (later milestones): moving and recording paths (M4: `FMoveRoute`,
-`FBeginRecord`), sounds (M5), text boxes (M6, M7c), the roll-call browser, generic
-(`mtrl.3th`) costumes, squash and stretch in the UI, dragging tools (rotate and size
-by drag), sound during play, and the scene sorter as drag and drop. In a browser (M8)
-the app builds and loads the content like the player, but Save As has no download yet
-(`Tx::save_file` returns an error there), there is no autosave, and Open uses the file
-picker only.
+**Not yet** (later milestones): the place tool's drag (`fmafOrient`), rotate and size by
+dragging, picking a body part on the stage for the costume tools, sooner/later, copy and
+paste, previewing a sound in the browser, recording a sound, the scene sorter as drag and
+drop, and the volume as a slider. In a browser (M8) the app builds and loads the content
+like the player, but Save As has no download yet (`Tx::save_file` returns an error
+there), there is no autosave, and Open uses the file picker only.
 
 ## Verification
 
