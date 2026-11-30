@@ -1,6 +1,8 @@
 //! Browser support (wasm32 only): running async work and landing its result in app state,
-//! downloads with progress and Cache Storage, folder picks, the page's query string, and
-//! whether the user has interacted yet (for sound).
+//! downloads with progress and Cache Storage, folder picks, the page's query string,
+//! whether the user has interacted yet (for sound), saving files (in place with the File
+//! System Access API where the browser has it, else as a download), a small IndexedDB
+//! store (for autosaves), and a hook for when the page is hidden.
 //!
 //! The JavaScript side is `web.js`, which wasm-bindgen ships in the build's `snippets/`.
 //! Nothing here needs JSPI, SharedArrayBuffer or cross-origin isolation.
@@ -52,6 +54,28 @@ extern "C" {
     fn js_read_file(file: &JsValue) -> Promise;
     #[wasm_bindgen(js_name = nextTask)]
     fn js_next_task() -> Promise;
+    #[wasm_bindgen(js_name = canSaveInPlace)]
+    fn js_can_save_in_place() -> bool;
+    #[wasm_bindgen(js_name = canOpenInPlace)]
+    fn js_can_open_in_place() -> bool;
+    #[wasm_bindgen(js_name = download, catch)]
+    fn js_download(bytes: &[u8], name: &str, mime: &str) -> Result<(), JsValue>;
+    #[wasm_bindgen(js_name = pickSaveFile)]
+    fn js_pick_save_file(name: &str, description: &str, ext: &str, mime: &str) -> Promise;
+    #[wasm_bindgen(js_name = saveTo)]
+    fn js_save_to(id: u32, bytes: &[u8]) -> Promise;
+    #[wasm_bindgen(js_name = dropHandle)]
+    fn js_drop_handle(id: u32);
+    #[wasm_bindgen(js_name = openWithHandle)]
+    fn js_open_with_handle(description: &str, ext: &str, mime: &str) -> Promise;
+    #[wasm_bindgen(js_name = storePut)]
+    fn js_store_put(key: &str, bytes: &[u8], name: &str) -> Promise;
+    #[wasm_bindgen(js_name = storeGet)]
+    fn js_store_get(key: &str) -> Promise;
+    #[wasm_bindgen(js_name = storeDelete)]
+    fn js_store_delete(key: &str) -> Promise;
+    #[wasm_bindgen(js_name = onPageHidden)]
+    fn js_on_page_hidden(f: &Function);
 }
 
 thread_local! {
@@ -384,4 +408,202 @@ pub async fn read_js_file(file: &JsValue, max: u64) -> Result<Vec<u8>, String> {
 /// Let the browser run (draw a frame, take input) before continuing a long job.
 pub async fn yield_now() {
     let _ = JsFuture::from(js_next_task()).await;
+}
+
+// ---- Saving files ----
+
+/// What a file is, for the save and open dialogs: e.g. `("3DMM movies", "3mm",
+/// "application/octet-stream")`.
+#[derive(Clone, Copy, Debug)]
+pub struct FileKind<'a> {
+    pub description: &'a str,
+    /// The extension, without the dot.
+    pub ext: &'a str,
+    pub mime: &'a str,
+}
+
+/// A file the page may write again: a File System Access API handle, kept on the JS side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileHandleId(u32);
+
+impl FileHandleId {
+    /// Forget the handle (the page can no longer write that file).
+    pub fn drop_handle(self) {
+        js_drop_handle(self.0);
+    }
+}
+
+/// Where Save As put the bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveTarget {
+    /// A file chosen in the save dialog (File System Access API, Chromium): its handle, for
+    /// saving again in place, and its name.
+    File(FileHandleId, String),
+    /// No save dialog in this browser (or it may not show): the caller offers a download
+    /// under this name.
+    Download(String),
+}
+
+/// Whether the browser has the File System Access API's save dialog, so a file can be saved
+/// in place (Chromium-based browsers on the desktop).
+pub fn can_save_in_place() -> bool {
+    js_can_save_in_place()
+}
+
+/// Whether the browser has the File System Access API's open dialog, which hands over a
+/// file that can be saved in place.
+pub fn can_open_in_place() -> bool {
+    js_can_open_in_place()
+}
+
+/// Offer `bytes` to the user as a download named `name` (the browser saves it to its
+/// downloads folder or asks where).
+pub fn download(bytes: &[u8], name: &str, mime: &str) -> Result<(), String> {
+    js_download(bytes, name, mime).map_err(js_error)
+}
+
+/// Ask where to save a file suggested as `name`: the browser's save dialog where there is
+/// one ([`SaveTarget::File`]; nothing is written yet, see [`save_to`]), else
+/// [`SaveTarget::Download`]. `Ok(None)` when the user cancelled. Call it from a press
+/// handler: the dialog shows only shortly after a user gesture (without one the answer is
+/// a download).
+pub async fn pick_save_file(name: &str, kind: FileKind<'_>) -> Result<Option<SaveTarget>, String> {
+    let r = JsFuture::from(js_pick_save_file(
+        name,
+        kind.description,
+        kind.ext,
+        kind.mime,
+    ))
+    .await
+    .map_err(js_error)?;
+    if r.is_null() || r.is_undefined() {
+        return Ok(None);
+    }
+    let id = Reflect::get(&r, &"id".into())
+        .ok()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as u32;
+    let name = Reflect::get(&r, &"name".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_else(|| name.to_string());
+    Ok(Some(if id == 0 {
+        SaveTarget::Download(name)
+    } else {
+        SaveTarget::File(FileHandleId(id), name)
+    }))
+}
+
+/// Write `bytes` over the file of `handle` (asking the user for permission first when the
+/// browser wants it, as for a file opened for reading). The write replaces the file whole
+/// when it is done; a failed one leaves it as it was. Returns the file's name.
+pub async fn save_to(handle: FileHandleId, bytes: &[u8]) -> Result<String, String> {
+    // `saveTo` copies the bytes before it awaits anything.
+    let r = JsFuture::from(js_save_to(handle.0, bytes))
+        .await
+        .map_err(js_error)?;
+    Ok(r.as_string().unwrap_or_default())
+}
+
+/// Open a file with the File System Access API's open dialog (see [`can_open_in_place`]),
+/// keeping its handle so it can be saved in place with [`save_to`]. `Ok(None)` when
+/// cancelled. Files larger than `max` bytes are refused before they are read.
+pub async fn open_with_handle(
+    kind: FileKind<'_>,
+    max: u64,
+) -> Result<Option<(crate::files::OpenedFile, FileHandleId)>, String> {
+    let r = JsFuture::from(js_open_with_handle(kind.description, kind.ext, kind.mime))
+        .await
+        .map_err(js_error)?;
+    if r.is_null() || r.is_undefined() {
+        return Ok(None);
+    }
+    let id = FileHandleId(
+        Reflect::get(&r, &"id".into())
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as u32,
+    );
+    let name = Reflect::get(&r, &"name".into())
+        .ok()
+        .and_then(|v| v.as_string())
+        .unwrap_or_default();
+    let file = Reflect::get(&r, &"file".into()).map_err(js_error)?;
+    match read_js_file(&file, max).await {
+        Ok(bytes) => Ok(Some((
+            crate::files::OpenedFile {
+                name,
+                path: None,
+                bytes,
+            },
+            id,
+        ))),
+        Err(e) => {
+            id.drop_handle();
+            Err(format!("{name}: {e}"))
+        }
+    }
+}
+
+// ---- A small key-value store (IndexedDB) ----
+
+/// A record of the page's store: bytes, a name, and when it was put (ms since 1970).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stored {
+    pub bytes: Vec<u8>,
+    pub name: String,
+    pub time_ms: f64,
+}
+
+/// Keep `bytes` under `key` in the browser's IndexedDB (database `3dmm-rs`), replacing what
+/// was there. A per-browser convenience (an editor's autosave), not storage the user
+/// manages: private windows and cleared site data lose it. Returns the time it was put.
+pub async fn store_put(key: &str, bytes: &[u8], name: &str) -> Result<f64, String> {
+    // `storePut` copies the bytes before it awaits anything.
+    let r = JsFuture::from(js_store_put(key, bytes, name))
+        .await
+        .map_err(js_error)?;
+    Ok(r.as_f64().unwrap_or(0.0))
+}
+
+/// The record under `key`, if any.
+pub async fn store_get(key: &str) -> Result<Option<Stored>, String> {
+    let r = JsFuture::from(js_store_get(key)).await.map_err(js_error)?;
+    if r.is_null() || r.is_undefined() {
+        return Ok(None);
+    }
+    let get = |k: &str| Reflect::get(&r, &k.into()).ok();
+    let bytes = get("bytes")
+        .map(|b| b.unchecked_into::<Uint8Array>().to_vec())
+        .unwrap_or_default();
+    Ok(Some(Stored {
+        bytes,
+        name: get("name").and_then(|v| v.as_string()).unwrap_or_default(),
+        time_ms: get("time").and_then(|v| v.as_f64()).unwrap_or(0.0),
+    }))
+}
+
+/// Delete the record under `key`.
+pub async fn store_delete(key: &str) -> Result<(), String> {
+    JsFuture::from(js_store_delete(key))
+        .await
+        .map(|_| ())
+        .map_err(js_error)
+}
+
+// ---- Page lifecycle ----
+
+/// Call `f` whenever the page is hidden: the user switches tabs, minimises the window, or
+/// closes or leaves the page (`visibilitychange` to hidden, `pagehide`). The page may be
+/// frozen or gone soon after, so `f` should start what it must do at once (it can't wait
+/// for the next frame). Lives as long as the page.
+pub fn on_page_hidden(f: impl FnMut() + 'static) {
+    let f = Closure::<dyn FnMut()>::new(f);
+    js_on_page_hidden(f.as_ref().unchecked_ref());
+    f.forget();
+}
+
+/// Milliseconds since 1970 (the browser's clock).
+pub fn date_now_ms() -> f64 {
+    js_sys::Date::now()
 }

@@ -12,7 +12,8 @@
 //!   the folder dialog (and a walk of the folder) on the desktop.
 //! * [`open_button`] / [`save_button`] hand over a path (`Tx::open_file` / `Tx::save_file`):
 //!   desktop only; on the web, and on Linux desktops without a portal, the callback receives
-//!   `Err`.
+//!   `Err`. A browser saves with `web::pick_save_file` and `web::save_to` (in place, File
+//!   System Access API) or `web::download`.
 //!
 //! In headless runs the dialog stays open until a script answers it
 //! (`{"type": "file-dialog", "path": ...}`).

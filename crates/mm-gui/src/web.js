@@ -286,3 +286,185 @@ export async function readFile(f) {
 export function nextTask() {
     return new Promise(resolve => setTimeout(resolve, 0));
 }
+
+// --- Saving files -----------------------------------------------------------------------
+//
+// Where the browser has the File System Access API (Chromium), Save As shows the system's
+// save dialog and the page keeps the chosen file's handle, so later saves write the same
+// file in place. Elsewhere the bytes are offered as a download. Byte arguments are views
+// of wasm memory: they are copied before anything awaits.
+
+const handles = new Map();
+let nextHandle = 1;
+
+function keepHandle(handle) {
+    const id = nextHandle++;
+    handles.set(id, handle);
+    return id;
+}
+
+export function canSaveInPlace() {
+    return typeof globalThis.showSaveFilePicker === "function";
+}
+
+export function canOpenInPlace() {
+    return typeof globalThis.showOpenFilePicker === "function";
+}
+
+function pickerTypes(description, ext, mime) {
+    return [{ description, accept: { [mime || "application/octet-stream"]: ["." + ext] } }];
+}
+
+// Offer `bytes` as a download named `name`.
+export function download(bytes, name, mime) {
+    const blob = new Blob([new Uint8Array(bytes)], { type: mime || "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.style.display = "none";
+    document.body.append(a);
+    a.click();
+    a.remove();
+    // Long enough for the browser to start the download from it.
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+async function write(handle, bytes) {
+    const w = await handle.createWritable();
+    try {
+        await w.write(bytes);
+        await w.close();
+    } catch (err) {
+        await w.abort?.().catch(() => {});
+        throw err;
+    }
+}
+
+// Ask where to save (the save dialog). Resolves to `{ id, name }` (a handle kept for
+// `saveTo`), `null` when cancelled, or `{ id: 0 }` when there is no dialog or it may not
+// show (no user gesture): the caller downloads instead.
+export async function pickSaveFile(name, description, ext, mime) {
+    if (!canSaveInPlace()) return { id: 0, name };
+    try {
+        const handle = await showSaveFilePicker({
+            suggestedName: name,
+            types: pickerTypes(description, ext, mime),
+            id: "mm-" + ext,
+        });
+        return { id: keepHandle(handle), name: handle.name };
+    } catch (err) {
+        if (err?.name === "AbortError") return null;
+        if (err?.name === "SecurityError" || err?.name === "NotAllowedError") return { id: 0, name };
+        throw err;
+    }
+}
+
+// Write `bytes` to the file of handle `id`, asking for permission first when the browser
+// wants it (a file opened for reading). Resolves to the file's name.
+export async function saveTo(id, bytes) {
+    const copy = new Uint8Array(bytes);
+    const handle = handles.get(id);
+    if (!handle) throw new Error("the file is no longer available: use Save As…");
+    if (handle.queryPermission && (await handle.queryPermission({ mode: "readwrite" })) !== "granted") {
+        if ((await handle.requestPermission({ mode: "readwrite" })) !== "granted") {
+            throw new Error(`no permission to write ${handle.name}`);
+        }
+    }
+    await write(handle, copy);
+    return handle.name;
+}
+
+// Forget a handle.
+export function dropHandle(id) {
+    handles.delete(id);
+}
+
+// Open a file with the File System Access API's open dialog, keeping its handle so the file
+// can be saved in place. Resolves to `{ id, name, file }` (`file` is the `File`, unread), or
+// null when cancelled.
+export async function openWithHandle(description, ext, mime) {
+    try {
+        const [handle] = await showOpenFilePicker({
+            types: pickerTypes(description, ext, mime),
+            id: "mm-" + ext,
+        });
+        if (!handle) return null;
+        const file = await handle.getFile();
+        return { id: keepHandle(handle), name: handle.name, file };
+    } catch (err) {
+        if (err?.name === "AbortError") return null;
+        throw err;
+    }
+}
+
+// --- A small key-value store (IndexedDB) ------------------------------------------------
+//
+// For per-browser conveniences such as an editor's autosave: one database, one object
+// store, records `{ bytes, name, time }` by key.
+
+const DB_NAME = "3dmm-rs";
+const STORE = "store";
+let dbPromise = null;
+
+function openDb() {
+    if (!globalThis.indexedDB) return Promise.reject(new Error("this browser has no IndexedDB"));
+    dbPromise ??= new Promise((resolve, reject) => {
+        const req = indexedDB.open(DB_NAME, 1);
+        req.onupgradeneeded = () => req.result.createObjectStore(STORE);
+        req.onsuccess = () => {
+            const db = req.result;
+            db.onversionchange = () => { db.close(); dbPromise = null; };
+            resolve(db);
+        };
+        req.onerror = () => { dbPromise = null; reject(req.error ?? new Error("IndexedDB failed")); };
+        req.onblocked = () => { dbPromise = null; reject(new Error("IndexedDB is blocked by another tab")); };
+    });
+    return dbPromise;
+}
+
+function request(mode, run) {
+    return openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, mode);
+        const req = run(tx.objectStore(STORE));
+        let result;
+        req.onsuccess = () => { result = req.result; };
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error ?? req.error ?? new Error("IndexedDB failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted (storage full?)"));
+    }));
+}
+
+export function storePut(key, bytes, name) {
+    const record = { bytes: new Uint8Array(bytes), name, time: Date.now() };
+    return request("readwrite", s => s.put(record, key)).then(() => record.time);
+}
+
+// `{ bytes, name, time }` or null.
+export async function storeGet(key) {
+    const r = await request("readonly", s => s.get(key));
+    return r && r.bytes instanceof Uint8Array ? r : null;
+}
+
+export function storeDelete(key) {
+    return request("readwrite", s => s.delete(key)).then(() => true);
+}
+
+// --- Page lifecycle ---------------------------------------------------------------------
+
+// Call `f` whenever the page is hidden: another tab, a minimised window, closing or
+// navigating away (`visibilitychange` to hidden, and `pagehide`).
+export function onPageHidden(f) {
+    let last = 0;
+    const fire = () => {
+        // Both events come together when the page goes away: run once.
+        const now = performance.now();
+        if (now - last < 200) return;
+        last = now;
+        try { f(); } catch (err) { console.error(err); }
+    };
+    globalThis.document?.addEventListener?.("visibilitychange", () => {
+        if (document.visibilityState === "hidden") fire();
+    });
+    globalThis.addEventListener?.("pagehide", fire);
+}
