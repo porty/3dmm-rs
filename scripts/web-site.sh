@@ -4,10 +4,11 @@
 # Usage: scripts/web-site.sh OUT [--content DIR] [--content-license FILE]
 #                                [--samples DIR] [--samples-license FILE] [--soundfont FILE]
 #                                [--soundfont-license FILE] [--notes FILE]
-#                                [--apps "movie-player actor-viewer bkgd-viewer"] [--dev]
+#                                [--apps "movie-player movie-editor actor-viewer bkgd-viewer"] [--dev]
 #
 #   OUT/index.html            landing page (web/index.html)
-#   OUT/player/ ...           one folder per app (Rune's web build, our web/app.html)
+#   OUT/player/ ...           one folder per app (Rune's web build, our web/app.html):
+#                             player/, editor/, actors/, backgrounds/
 #   OUT/data/content/         --content: the content files (*.3cn, *.3th, *.chk) + files.tsv
 #                             (+ LICENSE.txt from --content-license)
 #   OUT/data/samples/         --samples: sample movies (*.3mm) + files.tsv
@@ -28,7 +29,7 @@ usage="usage: scripts/web-site.sh OUT [--content DIR] [--content-license FILE] [
 out=${1:?$usage}
 shift
 content= samples= soundfont= sf_license= content_license= samples_license= notes= dev=
-apps="movie-player actor-viewer bkgd-viewer"
+apps="movie-player movie-editor actor-viewer bkgd-viewer"
 while (($#)); do
     case "$1" in
         --content) content=${2:?}; shift 2 ;;
@@ -65,8 +66,8 @@ opt=
 command -v wasm-opt >/dev/null && [[ -z $dev ]] && opt=--opt
 
 # folder and page title of each app
-declare -A folder=([movie-player]=player [actor-viewer]=actors [bkgd-viewer]=backgrounds)
-declare -A title=([movie-player]="Movie player" [actor-viewer]="Actor viewer" [bkgd-viewer]="Background viewer")
+declare -A folder=([movie-player]=player [movie-editor]=editor [actor-viewer]=actors [bkgd-viewer]=backgrounds)
+declare -A title=([movie-player]="Movie player" [movie-editor]="Movie editor" [actor-viewer]="Actor viewer" [bkgd-viewer]="Background viewer")
 
 for app in $apps; do
     dir=$out/${folder[$app]:?unknown app $app}

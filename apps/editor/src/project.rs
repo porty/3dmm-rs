@@ -11,13 +11,17 @@ pub const MAX_MOVIE_BYTES: u64 = 256 << 20;
 
 pub struct Project {
     pub editor: Editor,
-    /// Where it was opened from or last saved to.
+    /// Where it was opened from or last saved to (not in a browser, which has no paths).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub path: Option<PathBuf>,
     /// The file name shown (`Untitled.3mm` for a new movie).
     pub name: String,
     /// Bumped by every change to the document (commands, undo, redo). Unique across
     /// projects too, so views made for another movie are never taken for this one's.
     pub generation: u64,
+    /// Unsaved apart from the history: restored from a browser autosave, or the last
+    /// save's write failed after the history was marked saved (web).
+    pub unsaved: bool,
 }
 
 /// A generation no project has had.
@@ -36,6 +40,7 @@ impl Project {
             path: None,
             name: "Untitled.3mm".into(),
             generation: next_generation(),
+            unsaved: false,
         })
     }
 
@@ -50,6 +55,7 @@ impl Project {
             path,
             name,
             generation: next_generation(),
+            unsaved: false,
         })
     }
 
@@ -91,10 +97,12 @@ impl Project {
 
     /// Save to `path` (through a temporary file next to it, so a failed save leaves the
     /// old file alone). Returns the thumbnail notes of [`Project::save_bytes`].
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     pub fn save_to(&mut self, path: &Path, lib: Option<&Library>) -> Result<Vec<String>, String> {
         let (bytes, notes) = self.save_bytes(lib)?;
         write_atomic(path, &bytes)?;
         self.editor.mark_saved();
+        self.unsaved = false;
         self.path = Some(path.to_path_buf());
         if let Some(n) = path.file_name() {
             self.name = n.to_string_lossy().into_owned();
@@ -107,6 +115,7 @@ impl Project {
 /// temporary file created next to it (never following a link there), synced, then
 /// renamed over the target, so a failed save or another editor saving at the same time
 /// leaves a whole file.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     mm_chunky::save_atomic(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
 }

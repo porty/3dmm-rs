@@ -36,6 +36,8 @@ mod sound_panel;
 mod stage;
 mod text_tool;
 mod tools;
+#[cfg(target_arch = "wasm32")]
+mod web;
 
 use std::path::PathBuf;
 
@@ -46,7 +48,9 @@ use mm_edit::{
     ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Command, Costume, Cursor, Effect, Place,
     SceneCommand,
 };
-use mm_gui::files::{FileRequest, FileResult, OpenedResult, open_file_button, save_button};
+use mm_gui::files::OpenedResult;
+#[cfg(not(target_arch = "wasm32"))]
+use mm_gui::files::{FileRequest, FileResult, open_file_button, save_button};
 use mm_gui::rune::ScrollSpec;
 use mm_gui::widgets::{
     button, caption, heading, label, list, slider, spacer, tile, toggle_button, toolbar,
@@ -104,6 +108,9 @@ enum Panel {
     Sounds,
     /// Generic materials for the selected actor's body part set.
     Materials,
+    /// The site's sample movies (in a browser).
+    #[cfg(target_arch = "wasm32")]
+    Samples,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +179,7 @@ fn load_library(_dir: Option<&std::path::Path>) -> Result<Library, String> {
 
 /// The file a Save As… dialog's answer saves to: a name without an extension gets
 /// `.3mm`, unless that would replace a file the dialog never asked about.
+#[cfg(not(target_arch = "wasm32"))]
 fn save_as_path(mut path: PathBuf) -> Result<PathBuf, String> {
     if path.extension().is_none() {
         path.set_extension("3mm");
@@ -287,8 +295,9 @@ struct Studio {
     play_pos: (f64, f64),
     /// The body part set the costume tools change, and the actor it was chosen for.
     costume_set: (Option<i32>, usize),
+    /// The browser side (`web`).
     #[cfg(target_arch = "wasm32")]
-    web: (mm_web::Content, u64),
+    web: web::Web,
 }
 
 impl Studio {
@@ -351,7 +360,7 @@ impl Studio {
             play_pos: (0.0, 0.0),
             costume_set: (None, 0),
             #[cfg(target_arch = "wasm32")]
-            web: (mm_web::Content::new(), 0),
+            web: web::Web::default(),
         }
     }
 
@@ -386,7 +395,7 @@ impl Studio {
 
     /// Whether there are unsaved changes (typing not committed yet counts).
     fn modified(&self) -> bool {
-        self.project.editor.is_modified() || self.typing_pending()
+        self.project.editor.is_modified() || self.typing_pending() || self.project.unsaved
     }
 
     // ---- the document ----
@@ -557,6 +566,8 @@ impl Studio {
         self.tool = Tool::Select;
         self.panel = Panel::Inspector;
         self.thumbs = (0..self.scene_count()).map(|_| (None, true)).collect();
+        #[cfg(target_arch = "wasm32")]
+        self.web.replaced();
     }
 
     fn new_movie(&mut self) {
@@ -569,7 +580,15 @@ impl Studio {
         }
     }
 
+    /// Open a movie's bytes (in a browser one frame after the status line says so).
     fn open_bytes(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
+        #[cfg(target_arch = "wasm32")]
+        self.web_open_bytes(name, path, bytes);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.open_bytes_now(name, path, bytes);
+    }
+
+    fn open_bytes_now(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
         match Project::open(name.clone(), path, bytes) {
             Ok(p) => {
                 self.replace_project(p);
@@ -602,11 +621,18 @@ impl Studio {
         }
     }
 
-    /// Save to the movie's file. Returns whether it saved.
+    /// Save to the movie's file. Returns whether it saved (in a browser the save finishes
+    /// later, so this is false).
     fn save(&mut self) -> bool {
         if !self.commit_text() {
             return false;
         }
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.web_save();
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         match self.project.path.clone() {
             Some(p) => self.save_to(p),
             None => {
@@ -616,6 +642,7 @@ impl Studio {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn save_to(&mut self, path: PathBuf) -> bool {
         if !self.commit_text() {
             return false;
@@ -635,6 +662,7 @@ impl Studio {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn on_save_as(&mut self, r: FileResult) {
         match r {
             Ok(Some(p)) => match save_as_path(p) {
@@ -1347,7 +1375,7 @@ impl App for Studio {
         }
         let mut s = Studio::with_audio(lib, status, !args.no_audio);
         #[cfg(target_arch = "wasm32")]
-        s.web.0.start::<Studio>(|s| &mut s.web.0);
+        s.web_init();
         if let Some(path) = &args.movie {
             let name = path.file_name().map_or_else(
                 || path.display().to_string(),
@@ -1370,23 +1398,15 @@ impl App for Studio {
             t.close_window();
             return false;
         }
+        let now = t.clock();
         #[cfg(target_arch = "wasm32")]
         {
-            if self.web.0.generation != self.web.1 {
-                self.web.1 = self.web.0.generation;
-                if let Some(lib) = self.web.0.lib.clone()
-                    && !self.lib.is_some_and(|l| std::ptr::eq(l, &*lib))
-                {
-                    self.set_library(lib);
-                    self.status = "Content loaded: add a scene (Scenes ▸ + Scene)".into();
-                }
-                changed = true;
-            }
-            if self.web.0.busy() {
-                t.wake_after(std::time::Duration::from_millis(100));
+            let mut wake = None;
+            changed |= self.web_tick(now, &mut wake);
+            if let Some(s) = wake {
+                t.wake_after(std::time::Duration::from_secs_f64(s));
             }
         }
-        let now = t.clock();
         changed |= self.play_tick(now);
         self.follow_sound();
         if self.playing {
@@ -1560,6 +1580,11 @@ impl App for Studio {
             Some(p) => main.child(self.prompt_bar(theme, p)),
             None => main,
         };
+        #[cfg(target_arch = "wasm32")]
+        let main = match self.recovery_bar(theme) {
+            Some(r) => main.child(r),
+            None => main,
+        };
         let stage = self.view.element_with(
             cx,
             "stage",
@@ -1609,8 +1634,16 @@ impl App for Studio {
                     .truncate()
                     .grow(1.0),
             )
-            .child(caption(theme, self.preview_error.clone()).truncate())
-            .child(caption(theme, self.audio.notice.clone()).truncate());
+            .child(caption(theme, self.preview_error.clone()).truncate());
+        #[cfg(target_arch = "wasm32")]
+        let status = status.child(caption(theme, self.web.notice()).truncate());
+        #[cfg(target_arch = "wasm32")]
+        let sound = self
+            .web_sound_notice()
+            .unwrap_or_else(|| self.audio.notice.clone());
+        #[cfg(not(target_arch = "wasm32"))]
+        let sound = self.audio.notice.clone();
+        let status = status.child(caption(theme, sound).truncate());
         main.child(body).child(status)
     }
 }
@@ -1618,37 +1651,10 @@ impl App for Studio {
 /// Views.
 impl Studio {
     fn toolbar(&self, theme: &Theme) -> El {
-        let movie_req =
-            || FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]);
-        let save_req = FileRequest::new("Save the movie")
-            .filter("3DMM movies", &["3mm"])
-            .file_name_opt(self.project.name.clone());
-        let open = if self.modified() {
-            button(theme, "open", "Open…", |s: &mut Studio| {
-                s.guard(Pending::Open);
-            })
-        } else {
-            open_file_button(
-                theme,
-                "open",
-                "Open…",
-                movie_req(),
-                |s: &mut Studio, r| s.on_opened(r),
-            )
-        };
-        let save = if self.project.path.is_some() {
-            button(theme, "save", "Save", |s: &mut Studio| {
-                s.save();
-            })
-        } else {
-            save_button(
-                theme,
-                "save",
-                "Save",
-                save_req.clone(),
-                |s: &mut Studio, r| s.on_save_as(r),
-            )
-        };
+        #[cfg(target_arch = "wasm32")]
+        let [open, save, save_as] = self.web_file_buttons(theme);
+        #[cfg(not(target_arch = "wasm32"))]
+        let [open, save, save_as] = self.file_buttons(theme);
         let undo = match self.project.editor.undo_label() {
             Some(l) => format!("↶ Undo {l}"),
             None => "↶ Undo".into(),
@@ -1657,7 +1663,8 @@ impl Studio {
             Some(l) => format!("↷ Redo {l}"),
             None => "↷ Redo".into(),
         };
-        let items = vec![
+        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
+        let mut items = vec![
             button(theme, "new", "New", |s: &mut Studio| {
                 if s.guard(Pending::New) {
                     s.new_movie();
@@ -1665,13 +1672,23 @@ impl Studio {
             }),
             open,
             save,
-            save_button(
-                theme,
-                "save-as",
-                "Save As…",
-                save_req,
-                |s: &mut Studio, r| s.on_save_as(r),
-            ),
+            save_as,
+        ];
+        #[cfg(target_arch = "wasm32")]
+        items.push(toggle_button(
+            theme,
+            "samples",
+            "Samples…",
+            self.panel == Panel::Samples,
+            |s: &mut Studio| {
+                s.panel = if s.panel == Panel::Samples {
+                    Panel::Inspector
+                } else {
+                    Panel::Samples
+                };
+            },
+        ));
+        items.extend([
             el().w(12.0),
             button(theme, "undo", &undo, |s: &mut Studio| s.undo()),
             button(theme, "redo", &redo, |s: &mut Studio| s.redo()),
@@ -1717,8 +1734,52 @@ impl Studio {
             ),
             spacer(),
             heading(theme, self.project.title()),
-        ];
+        ]);
         toolbar(theme, items)
+    }
+
+    /// Open…, Save and Save As… on the desktop (the system's dialogs).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn file_buttons(&self, theme: &Theme) -> [El; 3] {
+        let movie_req =
+            || FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]);
+        let save_req = FileRequest::new("Save the movie")
+            .filter("3DMM movies", &["3mm"])
+            .file_name_opt(self.project.name.clone());
+        let open = if self.modified() {
+            button(theme, "open", "Open…", |s: &mut Studio| {
+                s.guard(Pending::Open);
+            })
+        } else {
+            open_file_button(
+                theme,
+                "open",
+                "Open…",
+                movie_req(),
+                |s: &mut Studio, r| s.on_opened(r),
+            )
+        };
+        let save = if self.project.path.is_some() {
+            button(theme, "save", "Save", |s: &mut Studio| {
+                s.save();
+            })
+        } else {
+            save_button(
+                theme,
+                "save",
+                "Save",
+                save_req.clone(),
+                |s: &mut Studio, r| s.on_save_as(r),
+            )
+        };
+        let save_as = save_button(
+            theme,
+            "save-as",
+            "Save As…",
+            save_req,
+            |s: &mut Studio, r| s.on_save_as(r),
+        );
+        [open, save, save_as]
     }
 
     /// The stage tools, over the stage.
@@ -1783,6 +1844,11 @@ impl Studio {
             theme,
             format!("Save the changes to {} {what}?", self.project.name),
         )];
+        #[cfg(target_arch = "wasm32")]
+        items.push(button(theme, "prompt-save", "Save…", |s: &mut Studio| {
+            s.web_save()
+        }));
+        #[cfg(not(target_arch = "wasm32"))]
         items.push(if self.project.path.is_some() {
             button(theme, "prompt-save", "Save", |s: &mut Studio| {
                 if s.save() {
@@ -1805,6 +1871,14 @@ impl Studio {
                 "Don't Save, Open",
                 |s: &mut Studio| s.finish_pending(),
             ),
+            #[cfg(target_arch = "wasm32")]
+            Pending::Open => Studio::web_open_button(
+                theme,
+                "prompt-discard",
+                "Don't Save, Open…",
+                Studio::on_opened_confirmed,
+            ),
+            #[cfg(not(target_arch = "wasm32"))]
             Pending::Open => open_file_button(
                 theme,
                 "prompt-discard",
@@ -1898,7 +1972,11 @@ impl Studio {
             .border(1.0, theme.panel_border);
         // In a browser: the content loader (the original content, a zip or a folder).
         #[cfg(target_arch = "wasm32")]
-        let strip = strip.child(self.web.0.view::<Studio>(theme, |s| &mut s.web.0));
+        let strip = strip.child(
+            self.web
+                .content
+                .view::<Studio>(theme, |s| &mut s.web.content),
+        );
         strip
             .child(heading(theme, "Scenes"))
             .child(tools)
@@ -2035,6 +2113,8 @@ impl Studio {
             Panel::Actors => self.actor_browser(theme),
             Panel::Sounds => self.sound_panel(theme),
             Panel::Materials => self.material_browser(theme),
+            #[cfg(target_arch = "wasm32")]
+            Panel::Samples => self.samples_panel(theme),
             Panel::Inspector => match (self.selected_text, self.selected) {
                 (Some(t), _) => self.text_panel(theme, t),
                 (None, Some(arid)) => self.actor_panel(theme, arid),
@@ -2641,10 +2721,12 @@ fn transition_name(t: Transition) -> &'static str {
 }
 
 /// Small builder conveniences.
+#[cfg(not(target_arch = "wasm32"))]
 trait FileRequestExt {
     fn file_name_opt(self, name: String) -> Self;
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl FileRequestExt for FileRequest {
     fn file_name_opt(mut self, name: String) -> Self {
         self.file_name = Some(name);

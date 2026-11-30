@@ -236,6 +236,23 @@ impl EditorAudio {
         }
     }
 
+    /// Whether the movie being played has MIDI music and there is no SoundFont for it yet
+    /// (in a browser the app downloads one: [`EditorAudio::set_font`]).
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn wants_font(&self) -> bool {
+        self.font.is_none()
+            && matches!(self.out, Out::Open(..))
+            && self.timeline.as_ref().is_some_and(|t| t.1.has_midi())
+    }
+
+    /// Use the SoundFont `font` for MIDI music from now on.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn set_font(&mut self, font: Arc<SoundFont>) {
+        self.font = Some(font);
+        // Remade with the SoundFont, so MIDI music is heard.
+        self.loaded = None;
+    }
+
     /// Whether the output is waiting to open (keep ticking).
     pub fn pending(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
