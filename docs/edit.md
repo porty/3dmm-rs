@@ -240,6 +240,8 @@ by `_FComputeLifetime` when the edit made it dirty, which also rewrites every ev
 | `DeleteForward { all }` | `ACTR::FDelete`, `DeleteFwdCore`, `_DeleteFwdCore`, `_TruncateSubRte`, `_DelAddFrame` | The path and events from the frame on (this subroute, or all of them); the previous frame ends with `Freeze 1` + `Step 0`. An actor with nothing left leaves the scene. |
 | `Delete` | `SCEN::FRemActr`, `RemActrCore` | The actor leaves the scene; `cactRef` − 1 (entries at 0 are dropped on save). |
 | `Rename { name }` | `MVIE::FNameActr` | The roll-call name. |
+| `AddText { text, material, place }` | `MVIE::FInsTdt`, `TDT::PtdtNew`, `TDT::FWrite`, then `FSetCostumeCore` | A 3-D text template in the movie (below) and an actor of it, placed as `Add` places one (a meter up); with a material, a `Cost` on body part set 0. |
+| `EditText { arid, text, shape, font, material }` | `ESLT::_FAcceptChanges`, `MVIE::FChangeActrTdt`, `ACTR::FChangeTagTmpl` | When the text, shape or font changed: a new template; the actor takes it and a new arid with a new roll-call entry named by the text, and the old entry loses a reference (`RemFromRollCall` without deleting; dropped on save at 0). Costume events on sets above 0 go. Text of only spaces deletes the actor instead. Then the material, as `AddText`. Other scenes' actors of the old arid keep the old template. |
 | `Chop` | `SCEN::FChopCore` | Every actor gets `DeleteFwdCore(fTrue)` at the frame (one left with nothing is removed), then the scene is chopped as above. |
 
 New roll-call entries are named after the template (`TMPL::GetName`, the `TMPL` chunk
@@ -248,6 +250,26 @@ name; retail does not number duplicates) with `grfbrws` prop and 3-D text flags,
 are named by arid; when a corrupt roll call leaves no free arid (`_aridLim` at
 `i32::MAX`), adding fails rather than reuse one. An actor whose events are off its route
 is refused by every edit. A failing operation changes nothing, also outside the history.
+
+**3-D text** (`text3d.rs`). A 3-D text template is a `TMPL` whose data is only the
+`TMPLF` (rest angles 0, `grftmpl = ftmplTdt`; `swPad`, which `_FWriteTmplf` leaves
+uninitialised, is 0x4D as the shipped Studio's stack leaves it in 59 of the samples' 61)
+named by the text, with a `TDT ` child (chid 0): `TDTF {bo, osk, tdts, TAG tagTdf}`
+(`TAG.pcrf` written as 0). Retail writes it into the working file when the easel's OK is
+pressed, at the lowest free `TMPL` and `TDT ` numbers; the actor's `ACTR` adopts it when
+the scene is written (`ACTR::FWrite`), and `_FDoMtrlTmplGC` deletes it when nothing uses
+it. Here a template made in the session ([`NewTextTemplate`]) keeps the numbers chosen
+then, is part of the movie-level undo state, and is written when the movie is saved,
+before the scenes, as a loner. `ActorEnv::body` builds it with `mm_movie::load::text_body`.
+`TextTemplate` is what the easel lets the user choose: up to 50 characters
+(`kcchMaxTdt`) of Windows-1252, not only spaces, each with a model in the font
+(`TDF::PmodlFetch`), one of the ten shapes (`tdts*`: normal, arch, circle (Y), large
+middle, arch (negative), arch (Z), circle (Z), vertical, grow right, grow left), and a 3-D
+font of the library (`tdfs.3cn`: Arial MT, Arial Round, Comic, Gill Sans, Placard; the
+first is the default, `STDIO::FCmdNewSpletter`, as the product name is the default text).
+The material is a generic `MTRL` on body part set 0, as the easel's colour browser sets
+it; without one the text has `MTRL::PmtrlNew`'s solid default. `MovieDoc::text_template_info`
+reads a template's text, shape and font back (`TDT::GetInfo`).
 
 **Placement.** `Place::Point(i)` is the camera's placement point `i` (0 is `apos`, which
 `BKGD::GetActorPlacePoint` hands out first; retail cycles through them as actors are
@@ -468,6 +490,8 @@ mmedit actor street.3mm size 0 0 1.5               # also: stretch X Y Z, normal
 mmedit actor street.3mm freeze 0 0 --frame 10      # also: unfreeze, exit, cut [--all], del
 mmedit actor street.3mm enter 0 0 --frame 20       # on stage again; roll: from the roll call
 mmedit actor street.3mm rename 0 "Charles"
+mmedit actor street.3mm text3d add 0 "Hello" [--shape arch] [--font Comic] [--material CNO] [--at X,Z]
+mmedit actor street.3mm text3d edit 0 1 [--text T] [--shape S] [--font F] [--material M]  # prints the new arid
 mmedit actor street.3mm path record 0 0 --to 0,20 --to 15,20@3 [--relative] [--frame N]
 mmedit actor street.3mm path mouse 0 0 --at 0:0,0,0 --at 200:4,0,0 ...   # MS:X,Y,Z
 mmedit actor street.3mm path move 0 0 1,0,2 [--subroute | --all] [--ground]
@@ -540,6 +564,7 @@ docs/img/editor.png --at mark:end --size 1400x860 --scale 1`; the marks `backgro
 | Timeline | ◀ ▶ step, the scrubber over the scene's frames, + Frame (`SceneCommand::Extend`), and one lane per actor with its lifetime and the playhead; a click on a lane selects the actor (and goes to its first frame if it isn't alive at the cursor). |
 | Scene panel | Background… (`SetBackground`), the transition (cycled), and the camera views of the background: a click changes the view at the current frame (`SceneCommand::Camera`). |
 | Actor browser | `actor.3th` (`TMTH`) and `prop.3th` (`PRTH`) pictures, and the cast: the roll call's actors not in this scene (`BRWR`). Choose one, then click the floor: the ray through the pixel (`mm_render::Camera::ray`, the inverse of `project`) meets the floor plane y = 0, where every placement point of the shipped backgrounds lies. Where the background's depth buffer (`ZBMP`) shows scenery in front of that floor point, or the ray never reaches the floor, the point below the visible surface is used instead. The result is `ActorOp::Add { place: Place::At { x, z } }` (`AddFromRollCall` for the cast). "Place at the camera's spot" uses the placement points in turn (`Place::Point`). |
+| 3-D text | In the actor browser: the text (the product name to start with), ◀ ▶ font and shape, and Add 3-D text, then a click on the floor (`ActorOp::AddText`). In the actor panel of a selected 3-D text actor: the same three, changed together by Change text (`ActorOp::EditText`; the selection follows the new arid), and Revert. The material is the Materials… browser's on body part set 0. `scripts/text3d.json` places one, changes its shape and gives it an action. |
 | Actor panel | Rotate ±45° about y and tilt (`Rotate`, forward), Smaller/Bigger (`Size` ×0.8, ×1.25), Reset (`Normalize`), Freeze/Unfreeze, Exit stage (`RemoveFromStage`), Delete, Squash/Stretch (`MVIE::FSquashStretchActr`: `Stretch` by `brs`, `1/brs`, `brs` with `brs` 1.25 or 0.8); the path tools and what a drag moves; the template's actions (`Action`); each body-part set's costumes (the template's `GGCM`, cycled with ◀ ▶: `Costume::Custom`); and Materials…: the generic materials of `mtrl.3th` (`MTTH`) on a chosen body part set (`Costume::Generic`). Every edit is one `ActorCommand` at the cursor's frame. |
 | Text panel | For the selected box: Edit text (a Rune text field over the box on the stage; Shift+Enter or Enter makes a new paragraph), the font (the four the text metrics know), size (A− A+ through the Studio's sizes), bold, italic, underline, alignment, colour (the default, drawn yellow, and studio palette colours), background, Story or Credits, Hide/Show from this frame, Delete. While typing, the style tools change the selected characters, and with only a caret the formatting of what is typed there next (`TXRG::FApplyChp`); otherwise the whole box. After a style button the field gets the keyboard back, and keys that would edit the movie (Delete, Backspace, Enter, letter shortcuts) go to the field instead while typing. Typing is committed as one "Typing" step when it ends (Esc, Done, a click outside the box, another command), after a 1.5 s pause, and before Save, Save As…, New, Open… and closing (which stop if it can't be stored; uncommitted typing counts as unsaved): the regions that changed (a Myers character diff; regions under 3 characters apart are one) are replaced by one `TypingCommand`, so the rest keeps its formatting. Characters a box can't store (outside Windows-1252, control characters) are left out of the field with a message; the rest is kept. Lone CR or LF paragraph marks from other programs are one typed line break. Hiding a box at its first frame deletes it and ends the typing. A box stored off the stage or larger than it (another program's) is fitted onto the stage when dragged. Drag a box to move it and its corners to resize it (`SetRect`). |
 | Sound panel | The library's sounds by class (Effects `SFTH`, Music `SMTH`, Speech `SVTH`, named as in `sound.3th`) with a filter, and the movie's own sounds; Import… (`SoundOp::Import`: a WAVE is a speech sound on the Speech tab, else an effect; a MIDI file is music). Add the chosen sound at this frame to the scene (Loop: the Looper) or to the selected actor (Match motion: the Matcher), Queue (Ctrl). The listener lists the sounds at this frame (`MovieDoc::sounds_at`) with Vol −/+ (eighths) and Delete. |
@@ -712,6 +737,14 @@ M5 adds these tests (the sample ones need `MM_MOVIES_DIR` and `MM_CONTENT_DIR`):
 | `tests/sound_samples.rs` | Every scene sound event of the samples (281 in 118 scenes, with queued sounds and user sounds) rebuilt by `SoundOp::Add` among the scene's other frame events: all 118 files byte for byte the same as the original's with the scene rewritten (library chids as the encoder writes them). Every actor sound event (376 on 143 actors) rebuilt on the actor without its sounds: 117 actors come out the same, 23 more up to the order of events at one route location and user sounds' chids (history: the sound was added before the frame's other events, or the chid was taken in the working file), and 3 were added to paths changed afterwards. Sound edits on a scene of every sample (183) undo and redo by bytes, add no invariant problems, and the movies decode, reopen unchanged, play with no new warnings and undo back to the original files. |
 | `apps/edit/tests/cli.rs` | A script with library and imported scene and actor sounds, queueing, volume, a motion-matched sound deleted and a wait-for-sound pause plays 30 pictures without warnings and equals the same one-shot `mmedit sound` commands; bad sound edits (MIDI on an actor, unknown sound, nothing to delete, volume over 100%, an effect added as music, a MIDI file) leave the file alone. |
 
+M10 adds these 3-D text tests (`MM_CONTENT_DIR`; the sample ones also `MM_MOVIES_DIR`):
+
+| Test | Checks |
+|---|---|
+| `tests/text3d.rs` | A new actor in each of the ten shapes, with and without a material: the events `Add` makes (a meter up), the lowest free `TMPL` numbers, the roll call (name, `cactRef` 1, prop and 3-D text flags); the saved `TMPL` and `TDT ` bytes; reopened unchanged and rewritten to the same movie; changing text and font (a new arid and entry, the old entry at 0 dropped on save, the old template collected), a material only (same arid), only spaces (deleted); a copied scene sharing the template. Every step undoes and redoes by bytes and keeps the invariants; the movies play without warnings. Refused: only spaces, 51 characters, shape 10, a character outside Windows-1252, a missing font, a non-font, a non-material. On the samples: all 61 3-D text templates made again from their text, shape and font: the `TDT ` chunks byte for byte (23 also in `TAG.pcrf`, retail's pointer), the `TMPL`s for 59 (the other two have `swPad` 0x4C), every one accepted as the easel would; 51 text changes (the first 3-D text actor of every scene that has one) undo and redo by bytes, play with no new warnings and undo back to the original files; the 7 sample text actors placed and edited only at their first frame, made again by `AddText` (moved up or down as the place tool's drag leaves them) and the same operations: 5 byte for byte (the other two were recordings that stayed on one point, M3's `Freeze 0`). |
+| `apps/edit/tests/text3d_cli.rs` | A script adding, changing and moving 3-D text plays without warnings, has the roll call `FChangeActrTdt` leaves, and equals the same one-shot `mmedit actor text3d` commands; bad edits leave the file alone; blank text deletes. |
+| `apps/editor` `text3d_panel` | A session through the panel's handlers (place, material, change text and shape) saves the same bytes as the `mm-edit` commands. |
+
 ## Limits
 
 - Retail's real numbering depends on the order in which the user visited the scenes.
@@ -725,7 +758,12 @@ M5 adds these tests (the sample ones need `MM_MOVIES_DIR` and `MM_CONTENT_DIR`):
   actor only to its frame, so the same holds.
 - Not ported yet: re-recording that rejoins the old path and motion fill (`FEndRecord`
   with `_fRejoin`), moving with `fmafOrient` (the place tool), chopping back across
-  actors (`DeleteBackCore`), copy and paste, sooner/later, and new 3-D text actors.
+  actors (`DeleteBackCore`), copy and paste, and sooner/later.
+- 3-D text: the easel's preview, its rotate button and Transmogrify (a random shape, font
+  and material) are not offered; the material of a new 3-D text actor is chosen once it
+  is on stage (the same `Cost` event). `AEVCOST.cmid` of a material, uninitialised in
+  retail, is written as 0. Retail places a new 3-D text actor by dragging it
+  (`StartPlaceActor`); here a click places it and a drag of the Select tool moves it.
 - Text: an edited box is saved in the fresh form, while retail keeps the MPEs its edit
   history left (two retail boxes in the samples have such leftovers); sub- and
   superscript and character background colours (not in the Studio's UI) are kept but
