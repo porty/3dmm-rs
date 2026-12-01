@@ -941,6 +941,10 @@ impl Studio {
         let Some((r, None)) = self.web.offers.first().cloned() else {
             return;
         };
+        // A movie restored before and not kept yet: its record stays, let go.
+        if let Some(old) = self.web.restoring.take() {
+            web::lock_release(&old.key);
+        }
         self.web.restoring = Some(Restoring {
             key: r.key.clone(),
             asked: (self.version(), self.typing_pending()),
