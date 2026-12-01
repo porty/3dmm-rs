@@ -4,8 +4,8 @@
 
 use super::*;
 use mm_edit::{
-    CharChange, Editor, MouseSample, MovieDoc, PathCommand, PathInput, PathOp, PathPoint,
-    SoundCommand, SoundOp, SoundTarget, TextCommand, TextOp,
+    CharChange, Editor, MouseSample, MovieDoc, PasteCommand, PathCommand, PathInput, PathOp,
+    PathPoint, SoundCommand, SoundOp, SoundTarget, TextCommand, TextOp,
 };
 use mm_gui::{Modifiers, MouseButton, ViewEvent, ViewInput};
 use mm_movie::file::SoundType;
@@ -1043,4 +1043,261 @@ fn drags_near_the_horizon() {
         "{}",
         s.status
     );
+}
+
+/// A press of the actor shown at the current frame: its middle.
+fn actor_point(s: &mut Studio, arid: i32) -> (f32, f32) {
+    s.present();
+    let (cam, _) = s.shown_camera().unwrap();
+    let r = stage::bounds(&s.shown.as_ref().unwrap().state, arid, &cam).unwrap();
+    ((r[0] + r[2]) / 2.0, r[1] * 0.67 + r[3] * 0.33)
+}
+
+fn recorded_samples(s: &Studio) -> Vec<MouseSample> {
+    let tools::Gesture::Record { samples, .. } = &s.gesture else {
+        panic!("recording");
+    };
+    samples.clone()
+}
+
+/// M10's record keys: Ctrl+Shift re-records and rejoins, Ctrl held cycles the cels,
+/// Up raises the walk; each session saves as the same `mm-edit` commands.
+#[test]
+fn rerecord_cycle_and_lift_keys() {
+    let Some((mut s, mut ed, lib, _, arid)) = setup() else {
+        return;
+    };
+    let mods = |shift: bool, command: bool, time: f64| ViewInput {
+        time,
+        mods: Modifiers {
+            shift,
+            command,
+            ..Modifiers::default()
+        },
+    };
+    s.set_tool(Tool::Record);
+    let run_record = |s: &mut Studio,
+                      ed: &mut Editor,
+                      frame: i32,
+                      rejoin: bool,
+                      cycle: bool,
+                      samples: Vec<MouseSample>| {
+        let mut cmd = PathCommand::new(
+            env_of(s),
+            0,
+            frame,
+            PathOp::Record {
+                arid,
+                input: PathInput::Mouse(samples),
+                freeze: false,
+                ground: false,
+                rejoin,
+                cycle,
+            },
+        );
+        ed.run(&mut cmd).unwrap();
+    };
+    // A first walk to the right, with Up held a while (it goes up).
+    let (px, py) = actor_point(&mut s, arid);
+    down(&mut s, px, py, at(1.0));
+    for k in 1..=30 {
+        drag(
+            &mut s,
+            px + k as f32 * 3.0,
+            py,
+            at(1.0 + f64::from(k) / 20.0),
+        );
+        if k % 5 == 0 {
+            s.clock = 1.0 + f64::from(k) / 20.0;
+            assert!(key(&mut s, Key::Up, false));
+        }
+    }
+    s.gesture_tick(2.6);
+    let samples = recorded_samples(&s);
+    assert!(samples.last().unwrap().point.y > samples[0].point.y);
+    up(&mut s, at(2.7));
+    assert_eq!(s.project.editor.undo_label(), Some("Record Path"));
+    run_record(&mut s, &mut ed, 1, false, false, samples);
+    same_file(&s, ed.clone(), lib);
+    // Up and Down only steer a recording.
+    s.gesture = tools::Gesture::None;
+
+    // Re-record from frame 2 with Ctrl+Shift: a detour, joined again.
+    s.set_frame(2);
+    let (px, py) = actor_point(&mut s, arid);
+    down(&mut s, px, py, mods(true, true, 5.0));
+    for k in 1..=12 {
+        drag(
+            &mut s,
+            px + k as f32,
+            py + k as f32 * 2.0,
+            mods(true, true, 5.0 + f64::from(k) / 20.0),
+        );
+    }
+    s.gesture_tick(5.9);
+    let samples = recorded_samples(&s);
+    up(&mut s, mods(true, true, 6.0));
+    assert_eq!(s.project.editor.undo_label(), Some("Re-record Path"));
+    run_record(&mut s, &mut ed, 2, true, false, samples);
+    same_file(&s, ed.clone(), lib);
+
+    // Ctrl held without moving at frame 1: the cels go on.
+    s.set_frame(1);
+    let (px, py) = actor_point(&mut s, arid);
+    down(&mut s, px, py, mods(false, true, 8.0));
+    for k in 1..=8 {
+        s.gesture_tick(8.0 + f64::from(k) * tools::FRAME_S);
+    }
+    let samples = recorded_samples(&s);
+    assert!(samples.iter().all(|m| m.cycle));
+    up(&mut s, mods(false, true, 9.5));
+    assert_eq!(s.project.editor.undo_label(), Some("Record Path"));
+    run_record(&mut s, &mut ed, 1, false, true, samples);
+    same_file(&s, ed, lib);
+}
+
+/// Ctrl+C and Ctrl+V on an actor, the pasted actor placed by a drag (retail's place
+/// tool), "Copy path" pasted onto it, Ctrl+X; text boxes and scenes; each as the same
+/// `mm-edit` commands.
+#[test]
+fn cut_copy_paste_and_place() {
+    let Some((mut s, mut ed, lib, _, arid)) = setup() else {
+        return;
+    };
+    // A walk to copy.
+    s.extend_scene();
+    s.extend_scene();
+    s.set_frame(1);
+    s.set_tool(Tool::Record);
+    let (px, py) = actor_point(&mut s, arid);
+    down(&mut s, px, py, at(1.0));
+    for k in 1..=30 {
+        drag(
+            &mut s,
+            px - k as f32 * 3.0,
+            py + k as f32,
+            at(1.0 + f64::from(k) / 20.0),
+        );
+    }
+    let samples = recorded_samples(&s);
+    up(&mut s, at(2.6));
+    ed.run(&mut PathCommand::new(
+        env_of(&s),
+        0,
+        1,
+        PathOp::Record {
+            arid,
+            input: PathInput::Mouse(samples),
+            freeze: false,
+            ground: false,
+            rejoin: false,
+            cycle: false,
+        },
+    ))
+    .unwrap();
+    ed.run(&mut SceneCommand::Extend { scene: 0, frame: 3 })
+        .unwrap();
+    same_file(&s, ed.clone(), lib);
+    s.set_tool(Tool::Select);
+
+    // Ctrl+C at frame 2, Ctrl+V at frame 3.
+    s.set_frame(2);
+    assert!(key(&mut s, Key::Command('c'), true));
+    let clip = ed
+        .doc()
+        .copy_actor(env_of(&s), 0, 2, arid, false, false)
+        .unwrap();
+    match (&s.clipboard, &clip) {
+        (Some(mm_edit::Clip::Actor(a)), mm_edit::Clip::Actor(b)) => {
+            assert_eq!(a.name, b.name);
+            assert_eq!(a.actor, b.actor);
+        }
+        _ => panic!("an actor on the clipboard"),
+    }
+    s.set_frame(3);
+    s.selected = None;
+    assert!(key(&mut s, Key::Command('v'), true));
+    let copy = s.selected.unwrap();
+    assert_ne!(copy, arid);
+    let mut paste = PasteCommand::new(Some(env_of(&s)), 0, 3, clip);
+    ed.run(&mut paste).unwrap();
+    assert_eq!(paste.pasted, Some(mm_edit::Pasted::Actor(copy)));
+    same_file(&s, ed.clone(), lib);
+
+    // The place tool's drag: every motion an FMoveRoute with fmafOrient.
+    let (qx, qy) = actor_point(&mut s, copy);
+    down(&mut s, qx, qy, at(4.0));
+    for k in 1..=10 {
+        drag(
+            &mut s,
+            qx + k as f32 * 4.0,
+            qy - k as f32,
+            at(4.0 + f64::from(k) / 20.0),
+        );
+    }
+    let tools::Gesture::Move {
+        place: Some(moves),
+        scope,
+        ..
+    } = s.gesture.clone()
+    else {
+        panic!("placing");
+    };
+    assert_eq!(scope, MoveScope::Scene);
+    up(&mut s, at(4.6));
+    assert_eq!(s.project.editor.undo_label(), Some("Place Actor"));
+    assert!(s.placing.is_none());
+    ed.run(&mut PathCommand::new(
+        env_of(&s),
+        0,
+        3,
+        PathOp::Place {
+            arid: copy,
+            moves,
+            scope,
+            ground: false,
+        },
+    ))
+    .unwrap();
+    same_file(&s, ed.clone(), lib);
+
+    // "Copy path" of the first actor from frame 1, pasted onto the copy at frame 4.
+    s.selected = Some(arid);
+    s.set_frame(1);
+    s.copy_path(false);
+    let clip = ed
+        .doc()
+        .copy_actor(env_of(&s), 0, 1, arid, false, true)
+        .unwrap();
+    s.selected = Some(copy);
+    s.set_frame(4);
+    assert!(key(&mut s, Key::Command('v'), true));
+    let mut paste = PasteCommand::new(Some(env_of(&s)), 0, 4, clip);
+    paste.onto = Some(copy);
+    ed.run(&mut paste).unwrap();
+    same_file(&s, ed.clone(), lib);
+
+    // Ctrl+X on the first actor at frame 2.
+    s.selected = Some(arid);
+    s.set_frame(2);
+    assert!(key(&mut s, Key::Command('x'), true));
+    ed.run(&mut mm_edit::CutCommand::new(
+        Some(env_of(&s)),
+        0,
+        2,
+        mm_edit::CutWhat::Actor { arid, all: false },
+    ))
+    .unwrap();
+    same_file(&s, ed.clone(), lib);
+
+    // With nothing selected, the scene: copied and pasted after it.
+    s.selected = None;
+    s.selected_text = None;
+    assert!(key(&mut s, Key::Command('c'), true));
+    assert!(key(&mut s, Key::Command('v'), true));
+    let clip = ed.doc().copy_scene(Some(env_of(&s)), 0).unwrap();
+    ed.run(&mut PasteCommand::new(Some(env_of(&s)), 1, 0, clip))
+        .unwrap();
+    assert_eq!(s.scene_count(), 2);
+    same_file(&s, ed, lib);
 }

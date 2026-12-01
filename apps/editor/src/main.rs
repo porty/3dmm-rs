@@ -32,6 +32,7 @@
 mod audio;
 mod autosave;
 mod browse;
+mod clipboard;
 mod project;
 mod sound_panel;
 mod stage;
@@ -217,7 +218,8 @@ type PresentKey = (u64, usize, i32, u64, Option<i32>, Option<usize>);
 /// The keyboard shortcuts, for the status line (H or ?).
 const KEYS_HELP: &str = "Keys: V select · R record · P points (Enter finishes) · T story text · \
 C credits text · A actors · N sounds · G respect ground · Space play · ←/→ frame · Home/End · \
-+ add frame · PgUp/PgDn scene · Del delete · Ctrl+Z/Y undo/redo · Ctrl+S save · Esc cancel";
++ add frame · PgUp/PgDn scene · Del delete · Ctrl+X/C/V cut/copy/paste (Shift: all of the actor) · \
+Ctrl+Z/Y undo/redo · Ctrl+S save · Esc cancel";
 
 /// The picture shown and what it was made for.
 struct Shown {
@@ -304,6 +306,11 @@ struct Studio {
     costume_set: (Option<i32>, usize),
     /// The 3-D text easel.
     text3d: text3d_panel::Text3dUi,
+    /// What Cut or Copy took (the app's own clipboard, on the web too).
+    clipboard: Option<mm_edit::Clip>,
+    /// A pasted actor waiting to be placed (`arid`, scene, frame): dragging it with
+    /// Select there is retail's place tool.
+    placing: Option<(i32, usize, i32)>,
     /// The browser side (`web`).
     #[cfg(target_arch = "wasm32")]
     web: web::Web,
@@ -369,6 +376,8 @@ impl Studio {
             play_pos: (0.0, 0.0),
             costume_set: (None, 0),
             text3d: Default::default(),
+            clipboard: None,
+            placing: None,
             #[cfg(target_arch = "wasm32")]
             web: web::Web::default(),
         }
@@ -531,6 +540,12 @@ impl Studio {
 
     /// Drop a selection that no longer names an actor of the current scene.
     fn check_selection(&mut self) {
+        if self
+            .placing
+            .is_some_and(|(a, _, _)| Some(a) != self.selected)
+        {
+            self.placing = None;
+        }
         if let Some(arid) = self.selected
             && !self.scene_arids().contains(&arid)
         {
@@ -1520,7 +1535,15 @@ impl App for Studio {
                 _ => {}
             }
         }
+        if self.editing.is_some() && matches!(e.key, Key::Command('x' | 'c' | 'v')) {
+            // The text field's own cut, copy and paste.
+            return false;
+        }
         match &e.key {
+            Key::Up | Key::Down if self.lift_record(matches!(e.key, Key::Up)) => {}
+            Key::Command('x') => self.copy(true, e.mods.shift),
+            Key::Command('c') => self.copy(false, e.mods.shift),
+            Key::Command('v') => self.paste(),
             Key::Command('z') if e.mods.shift => self.redo(),
             Key::Command('z') => self.undo(),
             Key::Command('y') => self.redo(),
@@ -2551,6 +2574,25 @@ impl Studio {
                     if frozen { "frozen" } else { "moving" }
                 ),
             ))
+            .child(
+                row()
+                    .gap(6.0)
+                    .child(button(theme, "actor-cut", "Cut", |s: &mut Studio| {
+                        s.copy(true, false)
+                    }))
+                    .child(button(theme, "actor-copy", "Copy", |s: &mut Studio| {
+                        s.copy(false, false)
+                    }))
+                    .child(button(
+                        theme,
+                        "actor-copy-path",
+                        "Copy path",
+                        |s: &mut Studio| s.copy_path(false),
+                    ))
+                    .child(button(theme, "actor-paste", "Paste", |s: &mut Studio| {
+                        s.paste()
+                    })),
+            )
             .child(
                 row()
                     .gap(6.0)

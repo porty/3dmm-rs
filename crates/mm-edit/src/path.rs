@@ -127,6 +127,16 @@ pub enum PathOp {
     /// `ACTR::FTweakRoute` (Compose with Ctrl): show the actor moved by `delta` at
     /// this route location only.
     Tweak { arid: i32, delta: Xyz, ground: bool },
+    /// The place tool's drag (`MVU::_PositionActr` after adding or pasting an actor,
+    /// at the frame it entered): each mouse motion is an `FMoveRoute` with
+    /// `fmafOrient` (and `fmafEntireScene` or `fmafEntireSubrte` as `scope` says), so the
+    /// actor turns towards where it is dragged as it goes.
+    Place {
+        arid: i32,
+        moves: Vec<Xyz>,
+        scope: MoveScope,
+        ground: bool,
+    },
 }
 
 impl PathOp {
@@ -137,6 +147,7 @@ impl PathOp {
             PathOp::Record { .. } => "Record Path",
             PathOp::Move { .. } => "Move Path",
             PathOp::Tweak { .. } => "Tweak Path",
+            PathOp::Place { .. } => "Place Actor",
         }
     }
 
@@ -145,7 +156,8 @@ impl PathOp {
         match self {
             PathOp::Record { arid, .. }
             | PathOp::Move { arid, .. }
-            | PathOp::Tweak { arid, .. } => *arid,
+            | PathOp::Tweak { arid, .. }
+            | PathOp::Place { arid, .. } => *arid,
         }
     }
 }
@@ -581,6 +593,24 @@ impl MovieDoc {
                     return Err(off_world("the moved path"));
                 }
                 if !ap.move_route_orient(*delta, *scope, *ground, *orient, &mut sink)? {
+                    return Ok(frame);
+                }
+                frame
+            }
+            PathOp::Place {
+                moves,
+                scope,
+                ground,
+                ..
+            } => {
+                let mut moved = false;
+                for d in moves {
+                    if !within(*d, 2 * WORLD_MAX) || !moved_within(ap.route_position(), *d) {
+                        return Err(off_world("the placed actor"));
+                    }
+                    moved |= ap.move_route_orient(*d, *scope, *ground, true, &mut sink)?;
+                }
+                if !moved {
                     return Ok(frame);
                 }
                 frame

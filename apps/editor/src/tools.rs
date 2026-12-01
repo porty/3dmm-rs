@@ -71,6 +71,9 @@ pub enum Gesture {
         scope: MoveScope,
         tweak: bool,
         vertical: bool,
+        /// Placing a pasted actor (retail's place tool, `fmafOrient`): the motions so
+        /// far, one per mouse event.
+        place: Option<Vec<Xyz>>,
     },
     /// Recording a walk.
     Record {
@@ -92,6 +95,14 @@ pub enum Gesture {
         relative: bool,
         /// Whether the mouse went anywhere (a click or a jitter records nothing).
         moved: bool,
+        /// Ctrl+Shift at the press: re-record and rejoin the old path.
+        rejoin: bool,
+        /// Ctrl at the press: the cels cycle while it is held (`_fCyclingCels`).
+        cycle: bool,
+        /// How far Up and Down (the mouse's third axis, `kdwrMousePerSecond`) raised
+        /// the walk, and when an arrow was last seen.
+        lift: f32,
+        arrow_at: f64,
     },
     /// A new text box's rectangle.
     TextRect {
@@ -371,6 +382,7 @@ impl Studio {
                         if picked.is_some() {
                             self.status = format!("Selected {}", self.actor_name(arid));
                         }
+                        let placing = self.placing == Some((arid, scene, frame));
                         self.gesture = Gesture::Move {
                             arid,
                             scene,
@@ -384,18 +396,25 @@ impl Studio {
                             limit: stage::far_limit(&cam, at),
                             relative: false,
                             delta: Xyz::default(),
-                            scope: if inp.mods.shift {
+                            scope: if placing {
+                                // StartPlaceActor(fTrue): the whole path.
+                                MoveScope::Scene
+                            } else if inp.mods.shift {
                                 MoveScope::Subroute
                             } else {
                                 self.move_scope
                             },
-                            tweak: inp.mods.command,
-                            vertical: inp.mods.alt,
+                            tweak: inp.mods.command && !placing,
+                            vertical: inp.mods.alt && !placing,
+                            place: placing.then(Vec::new),
                         };
                     }
                     Tool::Record => {
-                        // Shift keeps the pose (retail: Shift without Ctrl).
+                        // Shift keeps the pose (retail: Shift without Ctrl); Ctrl cycles
+                        // the cels; Ctrl+Shift re-records, joining the old path again.
                         let freeze = inp.mods.shift && !inp.mods.command;
+                        let rejoin = inp.mods.shift && inp.mods.command;
+                        let cycle = inp.mods.command && !rejoin;
                         self.gesture = Gesture::Record {
                             arid,
                             scene,
@@ -407,7 +426,7 @@ impl Studio {
                                 time: 0,
                                 point: xyz(stage::in_world(at)),
                                 freeze,
-                                cycle: false,
+                                cycle,
                             }],
                             freeze,
                             press: (x, y),
@@ -415,10 +434,21 @@ impl Studio {
                             limit: stage::far_limit(&cam, at),
                             relative: false,
                             moved: false,
+                            rejoin,
+                            cycle,
+                            lift: 0.0,
+                            arrow_at: f64::NEG_INFINITY,
                         };
                         self.scratch_due = true;
                         self.status = format!(
-                            "Recording {}: drag the walk, release to stop",
+                            "{} {}: drag the walk (Up/Down: higher, lower), release to stop",
+                            if rejoin {
+                                "Re-recording"
+                            } else if cycle {
+                                "Cycling the cels of"
+                            } else {
+                                "Recording"
+                            },
                             self.actor_name(arid)
                         );
                     }
@@ -442,6 +472,7 @@ impl Studio {
                 relative,
                 delta,
                 vertical,
+                place,
                 ..
             } => {
                 let d = if *vertical {
@@ -470,7 +501,18 @@ impl Studio {
                     }
                 };
                 *last = (x, y);
-                *delta = xyz(stage::in_world(*at + d) - *at);
+                let new = xyz(stage::in_world(*at + d) - *at);
+                if let Some(moves) = place {
+                    let step = Xyz::new(
+                        new.x.wrapping_sub(delta.x),
+                        new.y.wrapping_sub(delta.y),
+                        new.z.wrapping_sub(delta.z),
+                    );
+                    if step != Xyz::default() {
+                        moves.push(step);
+                    }
+                }
+                *delta = new;
                 self.scratch_due = true;
             }
             Gesture::Record {
@@ -483,6 +525,7 @@ impl Studio {
                 limit,
                 relative,
                 moved,
+                lift,
                 ..
             } => {
                 let prev = samples.last().map(|s| vec3(s.point));
@@ -506,12 +549,12 @@ impl Studio {
                 if (x - press.0).abs() > 2.0 || (y - press.1).abs() > 2.0 {
                     *moved = true;
                 }
-                let p = stage::in_world(p);
+                let p = stage::in_world(p + Vec3::new(0.0, *lift, 0.0));
                 let s = MouseSample {
                     time: ms(inp.time - *t0),
                     point: xyz(p),
                     freeze: inp.mods.shift && !inp.mods.command,
-                    cycle: false,
+                    cycle: inp.mods.command,
                 };
                 let n = samples.len();
                 match samples.last_mut() {
@@ -571,11 +614,19 @@ impl Studio {
                 delta,
                 scope,
                 tweak,
+                place,
                 ..
             } if *delta != Xyz::default() => Some((
                 *scene,
                 *frame,
-                if *tweak {
+                if let Some(moves) = place {
+                    PathOp::Place {
+                        arid: *arid,
+                        moves: moves.clone(),
+                        scope: *scope,
+                        ground: self.ground,
+                    }
+                } else if *tweak {
                     PathOp::Tweak {
                         arid: *arid,
                         delta: *delta,
@@ -597,6 +648,8 @@ impl Studio {
                 frame,
                 samples,
                 freeze,
+                rejoin,
+                cycle,
                 ..
             } => Some((
                 *scene,
@@ -606,8 +659,8 @@ impl Studio {
                     input: PathInput::Mouse(samples.clone()),
                     freeze: *freeze,
                     ground: self.ground,
-                    cycle: false,
-                    rejoin: false,
+                    cycle: *cycle,
+                    rejoin: *rejoin,
                 },
             )),
             _ => None,
@@ -663,11 +716,24 @@ impl Studio {
         }
         match g {
             Gesture::None => {}
-            Gesture::Record { moved: false, .. } => {
+            Gesture::Record {
+                moved: false,
+                cycle,
+                ref samples,
+                ..
+            } if !(cycle
+                && samples
+                    .last()
+                    .is_some_and(|s| s.time >= mm_edit::path::CYCLE_MS)) =>
+            {
                 // A click (or a jitter) is no walk: nothing changes.
                 self.status = "Nothing recorded: drag to walk the actor".into();
             }
             Gesture::Move { .. } | Gesture::Record { .. } => {
+                if matches!(g, Gesture::Move { place: Some(_), .. }) {
+                    // The place tool goes back to Compose after its drag.
+                    self.placing = None;
+                }
                 self.gesture = g;
                 let op = self.gesture_op();
                 self.gesture = Gesture::None;
@@ -720,6 +786,52 @@ impl Studio {
                 false
             }
         }
+    }
+
+    /// Up or Down while recording (`MVU::_MouseDrag`'s arrow keys, the mouse's third
+    /// axis, which the Studio's default XZ mode maps to height): the walk goes up or
+    /// down by `kdwrMousePerSecond` (100) pixels a second the key is held, at the
+    /// recording's 0.2 units a pixel (times 1.1 and the actor's depth over 100).
+    /// Returns whether a recording took it.
+    pub(crate) fn lift_record(&mut self, up: bool) -> bool {
+        let now = self.clock;
+        let Gesture::Record {
+            t0,
+            samples,
+            cam,
+            moved,
+            lift,
+            arrow_at,
+            ..
+        } = &mut self.gesture
+        else {
+            return false;
+        };
+        // The time since the keyboard was last sampled (a key's first press counts a
+        // frame; held, the key repeats).
+        let dt = (now - *arrow_at).clamp(0.0, FRAME_S);
+        let dt = if dt > 0.0 { dt } else { FRAME_S };
+        *arrow_at = now;
+        let Some(&last) = samples.last() else {
+            return true;
+        };
+        let p = vec3(last.point);
+        let depth = ((p.z - cam.position().z).abs() / 100.0).max(1.0);
+        let d = (dt * 100.0) as f32 * 0.2 * 1.1 * depth * if up { 1.0 } else { -1.0 };
+        *lift += d;
+        let s = MouseSample {
+            time: ms(now - *t0).max(last.time),
+            point: xyz(stage::in_world(p + Vec3::new(0.0, d, 0.0))),
+            ..last
+        };
+        let n = samples.len();
+        match samples.last_mut() {
+            Some(l) if l.time >= s.time && n > 1 => *l = s,
+            _ => samples.push(s),
+        }
+        *moved = true;
+        self.scratch_due = true;
+        true
     }
 
     // ---- clicked points ----
@@ -803,7 +915,8 @@ impl Studio {
             }
             Tool::Place(_) => "Place: click the floor where the actor goes (Esc cancels)",
             Tool::Record => {
-                "Record: drag to walk the selected actor from this frame (Shift: keep the pose); \
+                "Record: drag to walk the selected actor from this frame (Shift: keep the pose; \
+                 Ctrl: cycle cels; Ctrl+Shift: re-record and rejoin; Up/Down: higher, lower); \
                  rest to stand"
             }
             Tool::Points => "Points: click the walk's points, then Finish (Enter); Esc cancels",
