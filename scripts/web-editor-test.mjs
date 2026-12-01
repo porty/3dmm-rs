@@ -1,10 +1,10 @@
 // Headless Chromium checks of the web editor's autosave and saving (docs/edit.md, "In a
 // browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
-// deployed site); with no names every check runs (about two minutes). Needs
+// deployed site); with no names every check runs (about three minutes). Needs
 // `playwright-core` (PLAYWRIGHT: its module path or name) and a Chromium (CHROMIUM: its
 // executable, default /usr/bin/chromium). Exits non-zero if a check fails.
 
@@ -77,6 +77,32 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 async function loaded(p) { await waitText(p, /Opened JUNGLE/i, 120000); await p.mouse.click(700, 707); }
 async function edit(p) { await p.keyboard.press('+'); }
 const mine = recs => recs.filter(r => String(r.key).startsWith('editor-autosave'));
+// Put records into the store as a page that is gone left them: `[key, name, ageMs]`, the
+// bytes those of the sample JUNGLE; `beats`: heartbeats `[key, ageMs]`.
+async function plant(page, recs, beats = []) {
+  await page.evaluate(([recs, beats]) => fetch('../data/samples/JUNGLE.3MM').then(r => r.arrayBuffer()).then(buf => new Promise((res, rej) => {
+    const r = indexedDB.open('3dmm-rs', 1);
+    r.onupgradeneeded = () => r.result.createObjectStore('store');
+    r.onsuccess = () => {
+      const tx = r.result.transaction('store', 'readwrite');
+      for (const [key, name, age] of recs) tx.objectStore('store').put({ bytes: new Uint8Array(buf), name, time: Date.now() - age }, key);
+      for (const [key, age] of beats) tx.objectStore('store').put({ time: Date.now() - age }, key);
+      tx.oncomplete = () => { r.result.close(); res(); };
+      tx.onerror = () => rej(tx.error);
+    };
+  })), [recs, beats]);
+}
+async function dropRecord(page, key) {
+  await page.evaluate(key => new Promise((res, rej) => {
+    const r = indexedDB.open('3dmm-rs', 1);
+    r.onsuccess = () => {
+      const tx = r.result.transaction('store', 'readwrite');
+      tx.objectStore('store').delete(key);
+      tx.oncomplete = () => { r.result.close(); res(); };
+      tx.onerror = () => rej(tx.error);
+    };
+  }), key);
+}
 
 // Item 8: the 30 s cap counts from the first change, before any store.
 if (want('cap')) {
@@ -378,6 +404,150 @@ if (want('download')) {
   const w = await open(ctx, '?movie=JUNGLE', nofsa);
   await waitText(w, /Unsaved changes to JUNGLE.3mm were kept/, 20000);
   check(true, 'changed after the download and closed: offered');
+  await ctx.close();
+}
+
+// Changes made while Restore reads the record are asked about again, not lost.
+if (want('race')) {
+  console.log('== race');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '', () => {
+    // Read-only transactions (the record's read) complete only when the test says so.
+    const desc = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, 'oncomplete');
+    Object.defineProperty(IDBTransaction.prototype, 'oncomplete', {
+      configurable: true, get: desc.get,
+      set(f) {
+        const tx = this;
+        desc.set.call(this, f && window.__hold && tx.mode === 'readonly' ? e => { window.__held = () => f.call(tx, e); } : f);
+      },
+    });
+  });
+  await plant(p, [['editor-autosave:gone-race', 'KEPT.3mm', 5000]]);
+  await p.goto(BASE + 'editor/?movie=JUNGLE');
+  await loaded(p);
+  await waitText(p, /Unsaved changes to KEPT.3mm were kept/, 10000);
+  await p.evaluate(() => { window.__hold = true; window.__held = null; });
+  await click(p, 'Restore');
+  await sleep(500);
+  check(await p.evaluate(() => !!window.__held), 'the record\'s read is held');
+  check(await has(p, 'Restoring…'), 'the button says Restoring…');
+  await p.mouse.click(700, 707);
+  await edit(p);
+  await sleep(300);
+  await p.evaluate(() => { window.__hold = false; window.__held(); });
+  let t = await waitText(p, /before restoring/, 5000);
+  check(/changed meanwhile/.test(t) && /frame 2 \(1–2\)/.test(t), 'a change made while reading: asked again, the movie kept');
+  await click(p, "Don't Save, Restore");
+  t = await waitText(p, /Restored KEPT.3mm/, 10000);
+  check(true, 'Don\'t Save, Restore restores it then');
+  await sleep(3000);
+  check(!mine(await records(p)).some(r => r.key === 'editor-autosave:gone-race'), 'its record went once kept');
+  await ctx.close();
+}
+
+// A restored movie whose own record can't be written doesn't block Restore; its record
+// goes when it is saved, and stays (for later) when it is replaced first.
+if (want('restorefail')) {
+  console.log('== restorefail');
+  const ctx = await b.newContext();
+  const failing = () => {
+    const put = IDBObjectStore.prototype.put;
+    IDBObjectStore.prototype.put = function (v, k) {
+      if (window.__failPut && String(k).startsWith('editor-autosave')) throw new DOMException('full', 'QuotaExceededError');
+      return put.call(this, v, k);
+    };
+  };
+  const p = await open(ctx, '', `(${fsa})();(${failing})();`);
+  await plant(p, [['editor-autosave:gone-a', 'AAA.3mm', 5000], ['editor-autosave:gone-b', 'BBB.3mm', 9000]]);
+  await p.goto(BASE + 'editor/?movie=JUNGLE');
+  await loaded(p);
+  await waitText(p, /Unsaved changes to AAA.3mm were kept.*1 more/, 20000);
+  await p.evaluate(() => { window.__failPut = true; });
+  await click(p, 'Restore');
+  await waitText(p, /Restored AAA.3mm/, 10000);
+  await waitText(p, /autosave failed/, 5000);
+  check(await has(p, 'Restore') && !(await has(p, 'Restoring…')), 'the next offer can be restored after the failed write');
+  check(mine(await records(p)).some(r => r.key === 'editor-autosave:gone-a'), 'the restored record stays');
+  check(await leaveWarning(p), 'leaving asks');
+  // Saved: the record it came from goes.
+  await click(p, 'Save As…');
+  await waitText(p, /Saved AAA.3mm/, 10000);
+  await sleep(1000);
+  check(!mine(await records(p)).some(r => r.key === 'editor-autosave:gone-a'), 'the restored record goes once the movie is saved');
+  // Restore the next, its write failing; then replaced: its record stays.
+  await click(p, 'Restore');
+  await waitText(p, /Restored BBB.3mm/, 10000);
+  await waitText(p, /autosave failed/, 5000);
+  await click(p, 'New');
+  await waitText(p, /before starting a new movie/, 5000);
+  await click(p, "Don't Save");
+  await waitText(p, /New movie/, 5000);
+  await sleep(1000);
+  check(mine(await records(p)).some(r => r.key === 'editor-autosave:gone-b'), 'replaced before kept: the restored record stays');
+  await p.evaluate(() => { window.__failPut = false; });
+  const q = await open(ctx);
+  await waitText(q, /Unsaved changes to BBB.3mm were kept/, 10000);
+  check(true, 'and another tab offers it');
+  await ctx.close();
+}
+
+// Without Web Locks (old browsers, http:// origins other than localhost): heartbeats tell
+// live tabs; only records gone quiet are offered or deleted, and a live tab whose record
+// went writes it again.
+if (want('nolocks')) {
+  console.log('== nolocks');
+  const ctx = await b.newContext();
+  const nolocks = () => { Object.defineProperty(Navigator.prototype, 'locks', { configurable: true, get: () => undefined }); };
+  const a = await open(ctx, '?movie=JUNGLE', nolocks);
+  check(await a.evaluate(() => navigator.locks === undefined), 'no Web Locks');
+  await loaded(a);
+  await edit(a); await edit(a);
+  await sleep(3000);
+  const recA = mine(await records(a));
+  check(recA.length === 1, 'tab A has a record');
+  const beatA = recA[0].key.replace('editor-autosave', 'editor-beat');
+  // A's record old, its heartbeat recent; a quiet record and a quiet done one.
+  await plant(a, [['editor-autosave:quiet', 'QUIET.3mm', 600000]], [['editor-beat:quiet', 600000]]);
+  await a.evaluate(([key]) => new Promise(res => {
+    const r = indexedDB.open('3dmm-rs', 1);
+    r.onsuccess = () => {
+      const tx = r.result.transaction('store', 'readwrite');
+      const s = tx.objectStore('store');
+      const g = s.get(key);
+      g.onsuccess = () => { g.result.time = Date.now() - 600000; s.put(g.result, key); };
+      const d = s.get('editor-autosave:quiet');
+      d.onsuccess = () => { s.put({ ...d.result, done: true }, 'editor-autosave:quiet-done'); };
+      tx.oncomplete = () => { r.result.close(); res(); };
+    };
+  }), [recA[0].key]);
+  const all = await records(a);
+  check(all.some(r => r.key === beatA), 'tab A has a heartbeat');
+  const bp = await open(ctx, '?movie=JUNGLE', nolocks);
+  await loaded(bp);
+  let t = await waitText(bp, /Unsaved changes to QUIET.3mm were kept/, 10000);
+  check(!/1 more/.test(t), 'tab B offers the quiet record only, not beating tab A\'s');
+  await sleep(500);
+  let keys = (await records(bp)).map(r => r.key);
+  check(keys.includes(recA[0].key), 'tab B did not delete A\'s record');
+  check(!keys.includes('editor-autosave:quiet-done'), 'tab B deleted the quiet done record');
+  // Another tab took A's record (A looked gone): A writes it again.
+  await dropRecord(a, recA[0].key);
+  await a.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.visibilityState;
+  });
+  await sleep(500);
+  check(await leaveWarning(a), 'tab A finds its record gone: leaving asks');
+  await sleep(3000);
+  check(mine(await records(a)).some(r => r.key === recA[0].key && r.size > 0), 'tab A wrote its record again');
+  check(!(await leaveWarning(a)), 'and leaving does not ask once it is');
+  // Restoring the quiet record deletes it (it is still quiet).
+  await click(bp, 'Restore');
+  await waitText(bp, /Restored QUIET.3mm/, 10000);
+  await sleep(3000);
+  keys = (await records(bp)).map(r => r.key);
+  check(!keys.includes('editor-autosave:quiet') && keys.includes(recA[0].key), 'restored: the quiet record went, A\'s stayed');
   await ctx.close();
 }
 await b.close();
