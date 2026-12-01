@@ -329,6 +329,56 @@ pub enum ActorArg {
         #[command(subcommand)]
         op: PathArg,
     },
+    /// Add or change 3-D text actors (the Studio's 3-D text easel)
+    Text3d {
+        #[command(subcommand)]
+        op: Text3dArg,
+    },
+}
+
+/// A 3-D text operation. Shapes are by name (`normal`, `arch`, `circle-y`,
+/// `large-middle`, `arch-negative`, `arch-z`, `circle-z`, `vertical`, `grow-right`,
+/// `grow-left`) or number; fonts (the 3-D fonts of `tdfs.3cn`: "Arial MT", "Arial
+/// Round", "Comic", "Gill Sans", "Placard") and materials by name or chunk number.
+#[derive(Subcommand, Debug, Clone)]
+pub enum Text3dArg {
+    /// A new 3-D text actor (`MVIE::FInsTdt`): a meter above the placement point, facing
+    /// the camera
+    Add {
+        scene: usize,
+        /// The text (at most 50 Windows-1252 characters)
+        text: String,
+        /// The shape (default normal)
+        #[arg(long)]
+        shape: Option<String>,
+        /// The 3-D font (default the first, as the Studio's easel)
+        #[arg(long)]
+        font: Option<String>,
+        /// A material (as the easel's colour browser); default the solid default
+        #[arg(long)]
+        material: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+        #[command(flatten)]
+        place: PlaceArgs,
+    },
+    /// Change a 3-D text actor's text, shape, font or material (`MVIE::FChangeActrTdt`:
+    /// a changed text, shape or font makes a new roll-call entry with a new arid, which
+    /// is printed; text of only spaces deletes the actor)
+    Edit {
+        scene: usize,
+        arid: i32,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        shape: Option<String>,
+        #[arg(long)]
+        font: Option<String>,
+        #[arg(long)]
+        material: Option<String>,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+    },
 }
 
 /// A path operation. Positions are world units (a meter is 10), `X,Z` (on the floor)
@@ -972,6 +1022,9 @@ impl Session {
         if let ActorArg::Path { op } = op {
             return self.path_op(&env, op);
         }
+        if let ActorArg::Text3d { op } = op {
+            return self.text3d_op(&env, op);
+        }
         let (scene, arid, frame, op) = match op.clone() {
             ActorArg::Add {
                 scene,
@@ -1079,23 +1132,10 @@ impl Session {
             } => {
                 let costume = match (cmid, material) {
                     (Some(c), None) => Costume::Custom(c),
-                    (None, Some(m)) => {
-                        let tag = match lib.find_by_name(&m, &[EntryKind::Material]).first() {
-                            Some(e) => e.tag,
-                            None => {
-                                let cno: u32 = m
-                                    .parse()
-                                    .map_err(|_| Fail(format!("no material \"{m}\"")))?;
-                                lib.find_by_cno(EntryKind::Material, cno)
-                                    .ok_or_else(|| Fail(format!("no material {cno}")))?
-                                    .tag
-                            }
-                        };
-                        Costume::Generic {
-                            set: set.unwrap_or(0),
-                            material: tag,
-                        }
-                    }
+                    (None, Some(m)) => Costume::Generic {
+                        set: set.unwrap_or(0),
+                        material: find_entry(&lib, EntryKind::Material, "material", &m)?,
+                    },
                     _ => return fail("costume needs --cmid N or --material M --set N"),
                 };
                 (scene, Some(arid), frame, ActorOp::Costume { arid, costume })
@@ -1205,10 +1245,90 @@ impl Session {
                 let scene = self.editor()?.cursor().scene.unwrap_or(0);
                 (scene, None, None, ActorOp::Rename { arid, name })
             }
-            ActorArg::Path { .. } => unreachable!("handled above"),
+            ActorArg::Path { .. } | ActorArg::Text3d { .. } => unreachable!("handled above"),
         };
         let frame = self.actor_frame(scene, arid, frame)?;
         let mut cmd = ActorCommand::new(&env, scene, frame, op);
+        self.editor()?.run(&mut cmd)?;
+        Ok(cmd.arid.unwrap_or_default())
+    }
+
+    /// Run a 3-D text operation; returns the arid (the new one when a change made one).
+    fn text3d_op(&mut self, env: &ActorEnv<'_>, op: &Text3dArg) -> Result<i32> {
+        let lib = env.library();
+        let shape = |s: &Option<String>| -> Result<Option<i32>> {
+            s.as_deref()
+                .map(|s| {
+                    mm_edit::TextTemplate::parse_shape(s).ok_or_else(|| {
+                        Fail(format!(
+                            "no shape \"{s}\" (shapes: {})",
+                            mm_edit::text3d::SHAPE_KEYS.join(", ")
+                        ))
+                    })
+                })
+                .transpose()
+        };
+        let font = |s: &Option<String>| -> Result<Option<mm_core::Tag>> {
+            s.as_deref()
+                .map(|s| find_entry(lib, EntryKind::Font, "3-D font", s))
+                .transpose()
+        };
+        let material = |s: &Option<String>| -> Result<Option<mm_core::Tag>> {
+            s.as_deref()
+                .map(|s| find_entry(lib, EntryKind::Material, "material", s))
+                .transpose()
+        };
+        let (scene, arid, frame, op) = match op {
+            Text3dArg::Add {
+                scene,
+                text,
+                shape: sh,
+                font: f,
+                material: m,
+                frame,
+                place: p,
+            } => {
+                let font = match font(f)? {
+                    Some(t) => t,
+                    None => {
+                        default_fonts(lib)
+                            .first()
+                            .ok_or_else(|| Fail("the content has no 3-D fonts".into()))?
+                            .tag
+                    }
+                };
+                let op = ActorOp::AddText {
+                    text: mm_edit::TextTemplate {
+                        text: text.clone(),
+                        shape: shape(sh)?.unwrap_or(0),
+                        font,
+                    },
+                    material: material(m)?,
+                    place: place(p)?,
+                };
+                (*scene, None, *frame, op)
+            }
+            Text3dArg::Edit {
+                scene,
+                arid,
+                text,
+                shape: sh,
+                font: f,
+                material: m,
+                frame,
+            } => {
+                let op = ActorOp::EditText {
+                    arid: *arid,
+                    text: text.clone(),
+                    shape: shape(sh)?,
+                    font: font(f)?,
+                    material: material(m)?,
+                };
+                (*scene, Some(*arid), *frame, op)
+            }
+        };
+        let frame = self.actor_frame(scene, arid, frame)?;
+        let mut cmd = ActorCommand::new(env, scene, frame, op);
         self.editor()?.run(&mut cmd)?;
         Ok(cmd.arid.unwrap_or_default())
     }
@@ -2334,4 +2454,27 @@ undo",
         let e = s.run_script("scene add --bkgd 3").unwrap_err();
         assert!(e.0.contains("needs the content"), "{e}");
     }
+}
+
+/// A content entry of `kind` by name (case-insensitive) or chunk number.
+fn find_entry(lib: &Library, kind: EntryKind, what: &str, s: &str) -> Result<mm_core::Tag> {
+    if let Some(e) = lib.find_by_name(s, &[kind]).first() {
+        return Ok(e.tag);
+    }
+    let cno: u32 = s
+        .trim()
+        .parse()
+        .map_err(|_| Fail(format!("no {what} \"{s}\"")))?;
+    Ok(lib
+        .find_by_cno(kind, cno)
+        .ok_or_else(|| Fail(format!("no {what} {cno}")))?
+        .tag)
+}
+
+/// The 3-D fonts in the order the easel's font browser shows them (`TFTH` by number;
+/// the first is the default, `STDIO::FCmdNewSpletter`).
+pub fn default_fonts(lib: &Library) -> Vec<&mm_content::Entry> {
+    let mut v: Vec<_> = lib.entries_of(EntryKind::Font).collect();
+    v.sort_by_key(|e| (e.tag.sid, e.tag.cno));
+    v
 }
