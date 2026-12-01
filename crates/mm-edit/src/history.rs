@@ -52,6 +52,7 @@ struct MovieState {
     arid_lim: i32,
     sounds: Vec<crate::doc::UserSound>,
     imports: Vec<crate::sound::ImportedSound>,
+    text_templates: Vec<crate::text3d::NewTextTemplate>,
     dirty: bool,
 }
 
@@ -79,6 +80,7 @@ impl MovieDoc {
             arid_lim: self.arid_lim,
             sounds: self.sounds.clone(),
             imports: self.imports.clone(),
+            text_templates: self.text_templates.clone(),
             dirty: self.dirty,
         }
     }
@@ -90,6 +92,7 @@ impl MovieDoc {
         std::mem::swap(&mut self.arid_lim, &mut s.arid_lim);
         std::mem::swap(&mut self.sounds, &mut s.sounds);
         std::mem::swap(&mut self.imports, &mut s.imports);
+        std::mem::swap(&mut self.text_templates, &mut s.text_templates);
         std::mem::swap(&mut self.dirty, &mut s.dirty);
     }
 }
@@ -155,6 +158,7 @@ impl Change {
                         now.arid_lim,
                         &now.imports,
                     )
+                    && m.text_templates == now.text_templates
             }
         }
     }
@@ -174,6 +178,7 @@ impl Change {
                     + m.sources.iter().map(|s| 16 + s.1.len()).sum::<usize>()
                     + m.sounds.len() * 128
                     + m.imports.len() * 128
+                    + m.text_templates.len() * 128
             }
         }
     }

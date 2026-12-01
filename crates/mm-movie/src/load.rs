@@ -449,6 +449,37 @@ fn load_material(lib: &Library, crf: &Crf, tag: &Tag) -> Result<LoadedMaterial> 
     })
 }
 
+/// The template of a 3-D text actor from its parts: the `TMPL` data (`TMPLF`) and name
+/// (the text), and its `TDT ` child (`TDT::_FInit` → `_FInitLists`). `tag` is the tag
+/// actors use for it; the font is resolved in `crf`'s sources.
+pub fn text_body(
+    lib: &Library,
+    crf: &Crf,
+    tag: Tag,
+    source: Source,
+    tmpl_data: &[u8],
+    name: &str,
+    info: TdtInfo,
+) -> Result<Body> {
+    let fr = lib
+        .resolve_in(&info.font, crf)?
+        .ok_or_else(|| Error::not_found(format!("3-D font {}", show_tag(&info.font))))?;
+    let (template, missing) =
+        tdt::build_template(tag.cno, tmpl_data, name, info.shape, &fr.file, fr.id.number)?;
+    Ok(Body::new(
+        tag,
+        fr.file.clone(),
+        source,
+        template,
+        Some(TextBody {
+            text: name.to_string(),
+            shape: info.shape,
+            font: info.font,
+            missing_chars: missing,
+        }),
+    ))
+}
+
 /// Load the template an actor refers to: a template of the library, or one in the
 /// movie (3-D text, built from its `TDT` and 3-D font; unusually, a whole template).
 pub fn load_body(lib: &Library, crf: &Crf, tag: &Tag) -> Result<Body> {
@@ -458,30 +489,8 @@ pub fn load_body(lib: &Library, crf: &Crf, tag: &Tag) -> Result<Body> {
         let c = r
             .chunk()
             .ok_or_else(|| Error::not_found(format!("{}", r.id)))?;
-        let fr = lib
-            .resolve_in(&info.font, crf)?
-            .ok_or_else(|| Error::not_found(format!("3-D font {}", show_tag(&info.font))))?;
         let name = c.name.clone().unwrap_or_default();
-        let (template, missing) = tdt::build_template(
-            r.id.number,
-            &r.file.data(c)?,
-            &name,
-            info.shape,
-            &fr.file,
-            fr.id.number,
-        )?;
-        return Ok(Body::new(
-            *tag,
-            fr.file.clone(),
-            source,
-            template,
-            Some(TextBody {
-                text: name,
-                shape: info.shape,
-                font: info.font,
-                missing_chars: missing,
-            }),
-        ));
+        return text_body(lib, crf, *tag, source, &r.file.data(c)?, &name, info);
     }
     let template = ActorTemplate::load(&r.file, r.id.number)?;
     Ok(Body::new(*tag, r.file.clone(), source, template, None))

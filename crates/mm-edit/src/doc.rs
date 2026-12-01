@@ -45,6 +45,10 @@ pub struct MovieDoc {
     /// as `MSND` + `WAVE` at their chunk numbers when the movie is saved. Each is also in
     /// `sounds`.
     pub(crate) imports: Vec<crate::sound::ImportedSound>,
+    /// 3-D text templates made since the file was loaded (`MVIE::FInsTdt`,
+    /// `FChangeActrTdt`), written as `TMPL` + `TDT ` at their chunk numbers when the
+    /// movie is saved.
+    pub(crate) text_templates: Vec<crate::text3d::NewTextTemplate>,
     /// Movie-level changes (title, roll call, sources).
     pub(crate) dirty: bool,
 }
@@ -292,6 +296,7 @@ impl MovieDoc {
             loaded_scenes,
             sounds,
             imports: Vec::new(),
+            text_templates: Vec::new(),
             dirty: false,
         })
     }

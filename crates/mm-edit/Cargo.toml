@@ -16,6 +16,7 @@ mm-core = { path = "../mm-core" }
 mm-chunky = { path = "../mm-chunky" }
 mm-bkgd = { path = "../mm-bkgd" }
 mm-content = { path = "../mm-content" }
+mm-model = { path = "../mm-model" }
 mm-image = { path = "../mm-image" }
 mm-movie = { path = "../mm-movie", default-features = false }
 mm-audio = { path = "../mm-audio" }

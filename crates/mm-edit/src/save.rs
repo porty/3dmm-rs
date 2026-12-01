@@ -275,6 +275,12 @@ impl MovieDoc {
             s.write(&mut w.doc, self.mvie, w.fmt)?;
             w.created.extend([s.msnd, s.wave]);
         }
+        // So were 3-D text templates (`TDT::FWrite` from `MVIE::FInsTdt` and
+        // `FChangeActrTdt`), as loners the actors' `ACTR`s adopt.
+        for t in &self.text_templates {
+            t.write(&mut w.doc, w.fmt)?;
+            w.created.extend([t.tmpl, t.tdt]);
+        }
         let dirty: Vec<(usize, &SceneDoc)> = self
             .scenes
             .iter()

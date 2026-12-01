@@ -59,7 +59,7 @@ impl<'l> ActorEnv<'l> {
         self.lib
     }
 
-    fn crf(&self, doc: &MovieDoc, tag: &Tag) -> Crf {
+    pub(crate) fn crf(&self, doc: &MovieDoc, tag: &Tag) -> Crf {
         let sources = SourceOverlay::from_sources(
             self.lib,
             doc.sources().iter().map(|(sid, t)| (*sid, t.as_str())),
@@ -78,6 +78,9 @@ impl<'l> ActorEnv<'l> {
             && let Some(b) = self.bodies.borrow().get(tag)
         {
             return Ok(b.clone());
+        }
+        if let Some(t) = doc.new_text_template(tag) {
+            return Ok(Arc::new(t.body(self, doc)?));
         }
         let b = Arc::new(mm_movie::load::load_body(
             self.lib,
@@ -234,6 +237,26 @@ pub enum ActorOp {
     DeleteForward { arid: i32, all: bool },
     /// `SCEN::FRemActr`: the actor leaves the scene.
     Delete { arid: i32 },
+    /// `MVIE::FInsTdt` (the 3-D text easel's OK on a new actor): a new 3-D text template
+    /// in the movie and an actor of it, on stage at the frame as [`ActorOp::Add`]; then
+    /// the easel's material, if one was chosen (`FSetCostumeCore` on body part set 0).
+    AddText {
+        text: crate::TextTemplate,
+        material: Option<Tag>,
+        place: Place,
+    },
+    /// The 3-D text easel's OK on an actor: when the text, shape or font changed,
+    /// `MVIE::FChangeActrTdt` (a new template; the actor becomes a new roll-call entry
+    /// with a new arid named by the text, and the old entry loses a reference; text of
+    /// only spaces deletes the actor instead); then the material, if one was chosen.
+    /// `None` keeps the actor's.
+    EditText {
+        arid: i32,
+        text: Option<String>,
+        shape: Option<i32>,
+        font: Option<Tag>,
+        material: Option<Tag>,
+    },
     /// `MVIE::FNameActr`: rename the actor in the roll call.
     Rename { arid: i32, name: String },
     /// `SCEN::FChopCore`: the scene ends at the frame; every actor loses what comes
@@ -247,6 +270,8 @@ impl ActorOp {
     pub fn label(&self) -> &'static str {
         match self {
             ActorOp::Add { .. } | ActorOp::AddFromRollCall { .. } => "Add Actor",
+            ActorOp::AddText { .. } => "Add 3-D Text",
+            ActorOp::EditText { .. } => "Change 3-D Text",
             ActorOp::AddOnStage { .. } => "Bring On Stage",
             ActorOp::Action { .. } => "Action",
             ActorOp::Costume { .. } => "Costume",
@@ -267,7 +292,7 @@ impl ActorOp {
     /// The actor it changes (the new one's arid is only known afterwards).
     pub fn arid(&self) -> Option<i32> {
         match self {
-            ActorOp::Add { .. } | ActorOp::Chop => None,
+            ActorOp::Add { .. } | ActorOp::AddText { .. } | ActorOp::Chop => None,
             ActorOp::AddFromRollCall { arid, .. }
             | ActorOp::AddOnStage { arid, .. }
             | ActorOp::Action { arid, .. }
@@ -280,7 +305,8 @@ impl ActorOp {
             | ActorOp::RemoveFromStage { arid }
             | ActorOp::DeleteForward { arid, .. }
             | ActorOp::Delete { arid }
-            | ActorOp::Rename { arid, .. } => Some(*arid),
+            | ActorOp::Rename { arid, .. }
+            | ActorOp::EditText { arid, .. } => Some(*arid),
         }
     }
 }
@@ -367,16 +393,7 @@ impl MovieDoc {
         let mut sink = EditSink::default();
         match op {
             ActorOp::Add { template, place } => {
-                // _aridLim++: a corrupt roll call can leave no free arid (it saturates at
-                // i32::MAX), and the new actor must not take one that is in use.
-                let arid = self.arid_lim;
-                if self.roll_call_entry(arid).is_some()
-                    || self.open_scene(scene)?.actor_index(arid).is_some()
-                {
-                    return Err(Error::invalid(format!(
-                        "no free actor id (actor {arid} exists already)"
-                    )));
-                }
+                let arid = self.new_arid(scene)?;
                 let chunk = if template.sid == SID_USE_CRF {
                     let id = ChunkId::new(template.ctg, template.cno);
                     if !self.chunks.contains(id) {
@@ -389,6 +406,45 @@ impl MovieDoc {
                 self.add_actor(env, scene, frame, *template, chunk, arid, *place, &mut sink)?;
                 Ok(arid)
             }
+            ActorOp::AddText {
+                text,
+                material,
+                place,
+            } => {
+                let arid = self.new_arid(scene)?;
+                self.check_text_template(env, text)?;
+                if let Some(m) = material {
+                    check_material(env, m)?;
+                }
+                let template = self.add_text_template(text)?;
+                let chunk = ChunkId::new(template.ctg, template.cno);
+                let added = self.add_actor(
+                    env,
+                    scene,
+                    frame,
+                    template,
+                    Some(chunk),
+                    arid,
+                    *place,
+                    &mut sink,
+                );
+                if let Err(e) = added {
+                    self.text_templates.pop();
+                    return Err(e);
+                }
+                self.ensure_source(text.font.sid);
+                if let Some(m) = material {
+                    self.text_material(env, scene, frame, arid, *m)?;
+                }
+                Ok(arid)
+            }
+            ActorOp::EditText {
+                arid,
+                text,
+                shape,
+                font,
+                material,
+            } => self.edit_text(env, scene, frame, *arid, text, *shape, *font, *material),
             ActorOp::AddFromRollCall { arid, place } => {
                 let entry = self
                     .roll_call_entry(*arid)
@@ -402,7 +458,8 @@ impl MovieDoc {
                 // 3-D text: the template is the TMPL embedded in an ACTR of the actor (the
                 // roll call's tag can be stale), as ActorDoc::decode finds it.
                 let chunk = if template.sid == SID_USE_CRF {
-                    let id = self.text_template(*arid).ok_or_else(|| {
+                    let made = self.new_text_template(&template).map(|t| t.tmpl);
+                    let id = self.text_template(*arid).or(made).ok_or_else(|| {
                         Error::not_found(format!(
                             "3-D text actor {arid}: no embedded template in the movie"
                         ))
@@ -616,6 +673,141 @@ impl MovieDoc {
         Ok(())
     }
 
+    /// `_aridLim++` for a new actor: a corrupt roll call can leave no free arid (it
+    /// saturates at `i32::MAX`), and the new actor must not take one that is in use.
+    fn new_arid(&mut self, scene: usize) -> Result<i32> {
+        let arid = self.arid_lim;
+        if self.roll_call_entry(arid).is_some()
+            || self.open_scene(scene)?.actor_index(arid).is_some()
+        {
+            return Err(Error::invalid(format!(
+                "no free actor id (actor {arid} exists already)"
+            )));
+        }
+        Ok(arid)
+    }
+
+    /// The easel's material on a 3-D text actor: `ACTR::FSetCostumeCore(0, tagMtrl, ...)`.
+    fn text_material(
+        &mut self,
+        env: &ActorEnv<'_>,
+        scene: usize,
+        frame: i32,
+        arid: i32,
+        material: Tag,
+    ) -> Result<()> {
+        let op = ActorOp::Costume {
+            arid,
+            costume: Costume::Generic { set: 0, material },
+        };
+        self.actor_op(env, scene, frame, &op).map(|_| ())
+    }
+
+    /// [`ActorOp::EditText`]: `ESLT::_FAcceptChanges` on an actor.
+    #[allow(clippy::too_many_arguments)]
+    fn edit_text(
+        &mut self,
+        env: &ActorEnv<'_>,
+        scene: usize,
+        frame: i32,
+        arid: i32,
+        text: &Option<String>,
+        shape: Option<i32>,
+        font: Option<Tag>,
+        material: Option<Tag>,
+    ) -> Result<i32> {
+        let s = self.open_scene(scene)?;
+        let i = s.actor_index(arid).ok_or_else(|| no_actor(scene, arid))?;
+        let tag = s.actors[i].actor.template;
+        let old = self.text_template_info(env, &tag)?;
+        let new = crate::TextTemplate {
+            text: text.clone().unwrap_or_else(|| old.text.clone()),
+            shape: shape.unwrap_or(old.shape),
+            font: font.unwrap_or(old.font),
+        };
+        if new != old && crate::text3d::is_blank(&new.text) {
+            // FChangeActrTdt: "delete the actor" (FRemActr)
+            return self.actor_op(env, scene, frame, &ActorOp::Delete { arid });
+        }
+        if new != old {
+            self.check_text_template(env, &new)?;
+        }
+        if let Some(m) = &material {
+            check_material(env, m)?;
+        }
+        let mut arid_now = arid;
+        if new != old {
+            let new_arid = self.arid_lim;
+            if self.roll_call_entry(new_arid).is_some() {
+                return Err(Error::invalid(format!(
+                    "no free actor id (actor {new_arid} exists already)"
+                )));
+            }
+            let template = self.add_text_template(&new)?;
+            let s = self.open_scene(scene)?;
+            let a = &mut s.actors[i];
+            // ACTR::FChangeTagTmpl: the new template; costume events on body part sets
+            // the new body doesn't have (TDTs have one) are removed.
+            a.actor.template = template;
+            a.template_chunk = Some(ChunkId::new(template.ctg, template.cno));
+            let before = a.actor.events.len();
+            let keep: Vec<bool> = a
+                .actor
+                .events
+                .iter()
+                .map(|e| !matches!(e.kind, mm_movie::file::ActorEventKind::Costume { set, .. } if set >= 1))
+                .collect();
+            if keep.iter().any(|k| !k) {
+                let mut it = keep.iter();
+                a.actor
+                    .events
+                    .retain(|_| *it.next().expect("one per event"));
+                // The data order lists entries; drop the removed ones and renumber.
+                a.event_layout = match &a.event_layout {
+                    Layout::Order(o) if o.len() == before => {
+                        let mut new_index = Vec::with_capacity(before);
+                        let mut n = 0;
+                        for k in &keep {
+                            new_index.push(n);
+                            n += usize::from(*k);
+                        }
+                        let o: Vec<usize> = o
+                            .iter()
+                            .filter(|&&e| keep[e])
+                            .map(|&e| new_index[e])
+                            .collect();
+                        if o.windows(2).all(|w| w[0] < w[1]) {
+                            Layout::Index
+                        } else {
+                            Layout::Order(o)
+                        }
+                    }
+                    _ => Layout::Index,
+                };
+            }
+            // pactr->SetArid(aridNil); FAddToRollCall(pactr, pstn): a new entry.
+            a.actor.arid = new_arid;
+            s.dirty = true;
+            self.roll_call.push(RollCallEntry {
+                name: new.text.clone(),
+                arid: new_arid,
+                ref_count: 1,
+                browser_flags: BRWS_PROP | BRWS_TDT,
+                template,
+            });
+            self.arid_lim = self.arid_lim.max(new_arid.saturating_add(1));
+            // RemFromRollCall(pactrDup): the old entry stays, with one reference less.
+            self.count_refs(&[arid], -1);
+            self.ensure_source(new.font.sid);
+            self.dirty = true;
+            arid_now = new_arid;
+        }
+        if let Some(m) = material {
+            self.text_material(env, scene, frame, arid_now, m)?;
+        }
+        Ok(arid_now)
+    }
+
     /// The `TMPL` embedded in an `ACTR` of 3-D text actor `arid` (an open scene's, else
     /// one of the loaded file), if it is still in the movie.
     fn text_template(&self, arid: i32) -> Option<ChunkId> {
@@ -624,7 +816,7 @@ impl MovieDoc {
             for a in &d.actors {
                 if a.actor.arid == arid
                     && let Some(id) = a.template_chunk
-                    && self.chunks.contains(id)
+                    && self.has_template(id)
                 {
                     return Some(id);
                 }
@@ -642,6 +834,17 @@ impl MovieDoc {
             self.chunks.contains(t.id).then_some(t.id)
         })
     }
+}
+
+/// A generic material of the library (`MTRL`), as the easel's colour browser offers.
+fn check_material(env: &ActorEnv<'_>, m: &Tag) -> Result<()> {
+    if m.ctg != tags::MTRL || env.library().resolve(m)?.is_none() {
+        return Err(Error::not_found(format!(
+            "material {} is not in the library",
+            mm_movie::load::show_tag(m)
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn no_actor(scene: usize, arid: i32) -> Error {

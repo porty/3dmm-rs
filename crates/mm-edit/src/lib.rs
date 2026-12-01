@@ -21,6 +21,8 @@
 //!   sounds.
 //! * [`text`] creates and edits text boxes: text, formatting, alignment, type,
 //!   lifetime.
+//! * [`text3d`] makes 3-D text templates for new and changed 3-D text actors
+//!   ([`ActorOp::AddText`], [`ActorOp::EditText`]).
 //! * `thumb` (feature `render`) draws scene thumbnails as `SCEN::_UpdateThumbnail` does.
 //! * [`diff`] compares two movies semantically: decoded structures with chunk numbers
 //!   and child ids factored out, and the bytes of every chunk the decoder does not
@@ -40,6 +42,7 @@ pub mod path;
 mod save;
 pub mod sound;
 pub mod text;
+pub mod text3d;
 #[cfg(feature = "render")]
 pub mod thumb;
 
@@ -55,3 +58,4 @@ pub use path::{Drag, MouseSample, PathCommand, PathInput, PathOp, PathPoint};
 pub use save::{SaveOptions, blank_thumbnail};
 pub use sound::{SoundCommand, SoundHere, SoundOp, SoundTarget, convert_wave, find_sound};
 pub use text::{CharChange, TextCommand, TextOp, TypingCommand};
+pub use text3d::TextTemplate;
