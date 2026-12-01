@@ -60,9 +60,8 @@ pub struct Web {
     /// Records of tabs that are gone, offered for restoring (newest first), each locked by
     /// this tab while offered. The first is shown; `Some(error)` when it can't be read.
     offers: Vec<(RecordInfo, Option<String>)>,
-    /// The record being restored: its key, and the serial of the movie restored from it
-    /// once open (the record goes once this tab's own record has that movie).
-    restoring: Option<(String, Option<u64>)>,
+    /// The record being restored.
+    restoring: Option<Restoring>,
     /// Leaving the page asks first (`set_leave_warning`).
     leave_warning: bool,
     /// `?movie=NAME`: open that sample once the content is there.
@@ -70,6 +69,18 @@ pub struct Web {
     /// The SoundFont was asked for (once), its download, and its bytes waiting to be parsed.
     font_asked: bool,
     font: Option<web::Progress>,
+}
+
+/// A restore under way.
+struct Restoring {
+    key: String,
+    /// The movie's version, and whether typing was pending, when the restore was asked
+    /// for: the state the user agreed to replace. Changes made while the record is read
+    /// are asked about again.
+    asked: (autosave::Version, bool),
+    /// Once open, the serial of the restored movie: the record goes once this tab's own
+    /// record has that movie, or it is saved.
+    opened: Option<u64>,
 }
 
 #[derive(Default)]
@@ -100,6 +111,11 @@ impl Web {
     /// handle is taken over by `web_open_bytes` once the file opened).
     pub fn replaced(&mut self) {
         self.serial += 1;
+        // A restored movie replaced before this tab's record had it: its record stays
+        // (offered again by a later visit).
+        if let Some(r) = self.restoring.take_if(|r| r.opened.is_some()) {
+            web::lock_release(&r.key);
+        }
         if let Some(old) = self.handle.take() {
             old.drop_handle();
         }
@@ -527,6 +543,8 @@ impl Studio {
             self.web.handle = handle;
         }
         self.status = format!("{verb} {name}{note}");
+        // A restored movie saved: the record it came from is not needed any more.
+        self.restored_kept(self.web.serial);
         // The changes were saved: whatever waited for that (New, Open) goes ahead, unless
         // there were more changes while the file was being written.
         if self.prompt.is_some() {
@@ -818,7 +836,7 @@ impl Studio {
         } else {
             format!("{:.0} days ago", mins / 1440.0)
         };
-        let restoring = self.web.restoring.is_some();
+        let restoring = self.reading_offer();
         Some(
             bar.child(label(
                 theme,
@@ -838,9 +856,19 @@ impl Studio {
         )
     }
 
+    /// A record is being read for Restore. (A movie restored but not kept yet blocks
+    /// nothing: its record stays until it is kept or saved, and goes back to being offered
+    /// by a later visit if the movie is replaced first.)
+    fn reading_offer(&self) -> bool {
+        self.web
+            .restoring
+            .as_ref()
+            .is_some_and(|r| r.opened.is_none())
+    }
+
     /// Restore: it replaces the movie, so unsaved changes are asked about first.
     fn restore_autosave(&mut self) {
-        if self.web.restoring.is_some() || self.web.offers.is_empty() {
+        if self.reading_offer() || self.web.offers.is_empty() {
             return;
         }
         if self.guard(Pending::Restore) {
@@ -854,12 +882,16 @@ impl Studio {
         let Some((r, None)) = self.web.offers.first().cloned() else {
             return;
         };
-        self.web.restoring = Some((r.key.clone(), None));
+        self.web.restoring = Some(Restoring {
+            key: r.key.clone(),
+            asked: (self.version(), self.typing_pending()),
+            opened: None,
+        });
         self.status = format!("Restoring {}…", r.name);
         web::spawn::<Studio, _, _>(async move {
             let got = web::store_get(&r.key, MAX_AUTOSAVE_BYTES).await;
             move |s: &mut Studio| {
-                s.web.restoring = None;
+                let asked = s.web.restoring.take().map(|r| r.asked);
                 let rec = match got {
                     Ok(Some(rec)) => rec,
                     Ok(None) => {
@@ -873,6 +905,13 @@ impl Studio {
                         return;
                     }
                 };
+                // Changed while the record was read: the changes are asked about again (the
+                // answer restores, reading the record anew).
+                if asked != Some((s.version(), s.typing_pending())) && s.modified() {
+                    s.status = format!("Not restored yet: {} changed meanwhile", s.project.name);
+                    s.prompt = Some(Pending::Restore);
+                    return;
+                }
                 match project::Project::open(rec.name.clone(), None, rec.bytes) {
                     Ok(mut p) => {
                         // Unsaved until saved.
@@ -883,7 +922,11 @@ impl Studio {
                             rec.name,
                             s.scene_count()
                         );
-                        s.web.restoring = Some((r.key.clone(), Some(s.web.serial)));
+                        s.web.restoring = Some(Restoring {
+                            key: r.key.clone(),
+                            asked: (s.version(), false),
+                            opened: Some(s.web.serial),
+                        });
                         s.web.offers.retain(|(o, _)| o.key != r.key);
                         // Into this tab's record at once; the old record goes after.
                         if !s.web.autosave.busy {
@@ -899,15 +942,13 @@ impl Studio {
         });
     }
 
-    /// This tab's record has the movie of `serial`: a record it was restored from goes.
+    /// This tab's record has the movie of `serial`, or it was saved: a record it was
+    /// restored from goes.
     fn restored_kept(&mut self, serial: u64) {
-        let Some((key, Some(of))) = self.web.restoring.clone() else {
+        let Some(Restoring { key, .. }) = self.web.restoring.take_if(|r| r.opened == Some(serial))
+        else {
             return;
         };
-        if of != serial {
-            return;
-        }
-        self.web.restoring = None;
         web::spawn::<Studio, _, _>(async move {
             let r = web::store_delete(&key).await;
             web::lock_release(&key);
@@ -936,12 +977,7 @@ impl Studio {
         let Some((r, _)) = self.web.offers.first().cloned() else {
             return;
         };
-        if self
-            .web
-            .restoring
-            .as_ref()
-            .is_some_and(|(k, _)| *k == r.key)
-        {
+        if self.web.restoring.as_ref().is_some_and(|x| x.key == r.key) {
             return;
         }
         self.web.offers.remove(0);
