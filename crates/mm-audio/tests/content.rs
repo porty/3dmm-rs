@@ -109,6 +109,44 @@ fn every_library_sound_decodes() {
     }
 }
 
+/// Every library song (`MIDS`) written as a standard MIDI file and imported back as the
+/// Studio's MIDI import does is the same stream, byte for byte.
+#[test]
+fn every_library_song_survives_smf_and_back() {
+    let Some(content) = env_dir("MM_CONTENT_DIR") else {
+        eprintln!("MM_CONTENT_DIR not set (absolute); skipping");
+        return;
+    };
+    let mut files = Vec::new();
+    find(&content, "3cn", &mut files);
+    let (mut n, mut same) = (0, 0);
+    let mut differ = Vec::new();
+    for p in &files {
+        let f = mm_chunky::ChunkyFile::open(p).unwrap();
+        for c in f.chunks_with_tag(mm_core::ChunkTag::new(b"MIDS")) {
+            let d = f.data(c).unwrap();
+            n += 1;
+            let (smf, _) = mids::to_smf(&d);
+            let back = mids::from_smf(&smf).unwrap_or_else(|e| panic!("{}: {e}", c.id.number.0));
+            if back[..] == d[..] {
+                same += 1;
+            } else {
+                // Not byte for byte: still the same events at the same times.
+                assert_eq!(
+                    mids::parse(&back),
+                    mids::parse(&d),
+                    "MIDS {}",
+                    c.id.number.0
+                );
+                differ.push(c.id.number.0);
+            }
+        }
+    }
+    eprintln!("{n} songs, {same} byte for byte; differ: {differ:?}");
+    assert!(n >= 299, "{n}");
+    assert_eq!(same, n, "{differ:?}");
+}
+
 fn movies() -> Option<(mm_content::Library, Vec<PathBuf>)> {
     let (Some(content), Some(mdir)) = (env_dir("MM_CONTENT_DIR"), env_dir("MM_MOVIES_DIR")) else {
         eprintln!("MM_CONTENT_DIR / MM_MOVIES_DIR not set (absolute); skipping");

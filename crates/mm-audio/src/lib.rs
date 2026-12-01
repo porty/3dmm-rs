@@ -1,7 +1,9 @@
 //! Sound for 3D Movie Maker movies, in pure Rust.
 //!
 //! - [`wave`]: RIFF WAVE decoding (PCM, MS ADPCM, IMA ADPCM) to mono samples.
-//! - [`mids`]: Kauai midi streams (`MIDS`): timed events, standard MIDI files.
+//! - [`adpcm`]: MS ADPCM encoding, as the Studio's sound import stores sounds.
+//! - [`mids`]: Kauai midi streams (`MIDS`): timed events, standard MIDI files both
+//!   ways.
 //! - [`timeline`]: a movie's sound cues (from `mm_movie`'s player) with their data,
 //!   which MIDI stream is heard when, and the end fade.
 //! - [`mixer`]: a deterministic software mixer of a timeline, at any rate, from any
@@ -15,6 +17,7 @@
 //! Without the `cpal` feature the crate builds for `wasm32-unknown-unknown`. The
 //! engine's sound rules and how they are reproduced are in `docs/audio.md`.
 
+pub mod adpcm;
 pub mod mids;
 pub mod mixer;
 pub mod realtime;

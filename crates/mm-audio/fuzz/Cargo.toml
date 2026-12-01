@@ -34,3 +34,17 @@ path = "fuzz_targets/soundfont.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "smf_import"
+path = "fuzz_targets/smf_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "adpcm_encode"
+path = "fuzz_targets/adpcm_encode.rs"
+test = false
+doc = false
+bench = false
