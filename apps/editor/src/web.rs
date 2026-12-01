@@ -23,7 +23,7 @@ use mm_gui::web::{self, FileHandleId, FileKind, SaveTarget};
 use mm_gui::widgets::{button, caption, heading, label, spacer};
 use mm_gui::{El, Theme, col, row};
 
-use crate::autosave::{self, Next, RecordInfo, Timing};
+use crate::autosave::{self, Live, Next, RecordInfo, Timing};
 use crate::{Panel, Pending, Studio, project};
 
 /// Movies, for the open and save dialogs.
@@ -87,6 +87,9 @@ struct Restoring {
 struct Autosave {
     /// This tab's record key (and the name of the Web Lock it holds).
     key: String,
+    /// No Web Locks: pages are told apart by their heartbeats (see `autosave`), and
+    /// records of other pages are deleted only while still old enough.
+    beats: bool,
     /// The store was looked at (records of other tabs listed and claimed).
     ready: bool,
     timing: Timing,
@@ -166,9 +169,45 @@ impl Studio {
         self.web.autosave.key = own.clone();
         web::spawn::<Studio, _, _>(async move {
             // This tab's lock first: from now on no other tab offers or deletes its record.
-            web::lock_hold(&own).await;
+            let locked = web::lock_hold(&own).await;
+            let held = if locked {
+                web::locks_held().await
+            } else {
+                None
+            };
+            let beats = if held.is_none() {
+                // No Web Locks: a heartbeat instead (it also finds this tab's record gone).
+                web::heartbeat(&autosave::beat_key(&own), &own, autosave::BEAT_S, |found| {
+                    web::land::<Studio>(move |s| s.autosave_beat(found))
+                });
+                let list = web::store_list(autosave::BEAT_PREFIX).await;
+                let list: Vec<_> = list
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|b| (b.key, b.time_ms))
+                    .collect();
+                // Heartbeats of pages long gone.
+                let now = web::date_now_ms();
+                for (k, t) in &list {
+                    if !autosave::recent(*t, now) {
+                        let _ =
+                            web::store_delete_stale(k, k, now - autosave::LIVE_S * 1000.0).await;
+                    }
+                }
+                Some(list)
+            } else {
+                None
+            };
             let listed = web::store_list(autosave::KEY_PREFIX).await;
-            let live = web::locks_held().await;
+            let now = web::date_now_ms();
+            let live = match (&held, &beats) {
+                (Some(h), _) => Live::Locks(h),
+                (None, b) => Live::Beats {
+                    beats: b.as_deref().unwrap_or_default(),
+                    now_ms: now,
+                },
+            };
+            let no_locks = held.is_none();
             let mut offers = Vec::new();
             let mut error = None;
             match listed {
@@ -183,17 +222,20 @@ impl Studio {
                             done: r.done,
                         })
                         .collect();
-                    let found = autosave::orphans(list, &own, live.as_deref());
+                    let found = autosave::orphans(list, &own, live);
                     // Downloaded and closed unchanged: not needed any more.
                     for r in found.stale {
-                        if live.is_none() || web::lock_hold(&r.key).await {
+                        if no_locks {
+                            let _ = delete_stale(&r.key, now).await;
+                        } else if web::lock_hold(&r.key).await {
                             let _ = web::store_delete(&r.key).await;
                             web::lock_release(&r.key);
                         }
                     }
                     for r in found.offer {
-                        // Claimed while offered: a tab starting now doesn't offer it too.
-                        if live.is_none() || web::lock_hold(&r.key).await {
+                        // Claimed while offered: a tab starting now doesn't offer it too
+                        // (without Web Locks it can't be claimed).
+                        if no_locks || web::lock_hold(&r.key).await {
                             let bad = match r.size {
                                 None => Some("not a movie record".to_string()),
                                 Some(n) if n > MAX_AUTOSAVE_BYTES => {
@@ -209,6 +251,7 @@ impl Studio {
             }
             move |s: &mut Studio| {
                 s.web.autosave.ready = true;
+                s.web.autosave.beats = no_locks;
                 s.web.offers = offers;
                 if let Some(e) = error {
                     s.web.autosave.notice = format!("no autosave ({e})");
@@ -766,6 +809,22 @@ impl Studio {
         });
     }
 
+    /// A heartbeat (no Web Locks): whether this tab's record is still in the store. One
+    /// deleted by another tab (this one looked gone: frozen, say) is written again, and
+    /// leaving asks first until it is.
+    fn autosave_beat(&mut self, found: bool) {
+        let a = &mut self.web.autosave;
+        if found || !a.has_record || a.busy {
+            return;
+        }
+        a.has_record = false;
+        a.keep_record = false;
+        a.timing.forget();
+        if self.modified() {
+            self.web.autosave.notice = "autosave lost: writing it again".into();
+        }
+    }
+
     /// Delete this tab's record.
     fn autosave_delete(&mut self) {
         let a = &mut self.web.autosave;
@@ -949,9 +1008,9 @@ impl Studio {
         else {
             return;
         };
+        let beats = self.web.autosave.beats;
         web::spawn::<Studio, _, _>(async move {
-            let r = web::store_delete(&key).await;
-            web::lock_release(&key);
+            let r = delete_offered(&key, beats).await;
             move |s: &mut Studio| {
                 if let Err(e) = r {
                     s.web.autosave.notice = format!("autosave: {e}");
@@ -982,9 +1041,9 @@ impl Studio {
         }
         self.web.offers.remove(0);
         self.status = format!("Discarded the changes kept for {}", r.name);
+        let beats = self.web.autosave.beats;
         web::spawn::<Studio, _, _>(async move {
-            let res = web::store_delete(&r.key).await;
-            web::lock_release(&r.key);
+            let res = delete_offered(&r.key, beats).await;
             move |s: &mut Studio| {
                 if let Err(e) = res {
                     s.status = format!("Discard: {e}");
@@ -1048,6 +1107,29 @@ impl Studio {
             mm_web::mb(total)
         ))
     }
+}
+
+/// Delete the record `key` of a page that is gone: with Web Locks this tab holds its lock
+/// (let go once it is deleted); without, only while it and its page's heartbeat are still
+/// old enough.
+async fn delete_offered(key: &str, beats: bool) -> Result<(), String> {
+    if beats {
+        delete_stale(key, web::date_now_ms()).await.map(|_| ())
+    } else {
+        let r = web::store_delete(key).await;
+        web::lock_release(key);
+        r
+    }
+}
+
+/// Delete record `key` unless it or its page's heartbeat is recent at `now_ms`.
+async fn delete_stale(key: &str, now_ms: f64) -> Result<bool, String> {
+    web::store_delete_stale(
+        key,
+        &autosave::beat_key(key),
+        now_ms - autosave::LIVE_S * 1000.0,
+    )
+    .await
 }
 
 /// A file size for people: KB below a megabyte.

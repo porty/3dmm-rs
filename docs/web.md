@@ -137,15 +137,21 @@ adds, all in `mm_gui::web` (`web.js`):
   `mm_gui::web::lock_hold`); at start a tab lists the records (`store_list`, bytes not
   copied) and offers those whose lock nobody holds, locking each while it offers it, so a
   live tab's record is never offered to or deleted by another. Restore asks about unsaved
-  changes first and deletes the old record only once the restored movie is in the tab's
-  own record. A save in place deletes the tab's record once the write is done; after a
+  changes first (and again if the movie changed while the record was being read) and
+  deletes the old record only once the restored movie is in the tab's own record or
+  saved; a restored movie replaced before that leaves the record to be offered again. A save in place deletes the tab's record once the write is done; after a
   download the record stays marked *done* and a later visit deletes it (unless the movie
   changed since). Records are size-checked before their bytes are copied out of
   IndexedDB (`store_get` refuses non-records and records over the limit). Until a change
   is in the store (typing not committed yet, a save still being written), leaving the
   page asks first (`beforeunload`, `mm_gui::web::set_leave_warning`). It is a per-browser
   safety net, not storage: private windows and cleared site data lose it. Without Web
-  Locks (browsers before 2022) every other record is offered.
+  Locks (browsers before 2022, `http://` origins other than `localhost`) each tab writes a
+  heartbeat (`editor-beat:<session id>`, every 20 s and when shown again), and only
+  records whose record and heartbeat are both older than 3 minutes are offered (several
+  tabs may offer the same one) or deleted (checked again in the deleting transaction,
+  `storeDeleteStale`); a tab whose record went anyway (frozen meanwhile) finds out on
+  its next heartbeat and writes it again, leaving asking first until it has.
 - **Page hidden.** `mm_gui::web::on_page_hidden` listens on the window in the capture
   phase; what it lands in the app runs in the same task (Rune drains updates from a
   microtask), so switching tabs or minimising stores the changes at once even though the

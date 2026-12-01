@@ -7,6 +7,13 @@
 //! are gone: those are offered, newest first, each claimed (locked) by the page offering
 //! it, so no other page offers or deletes it meanwhile. A record its page marked done (the
 //! movie was downloaded, unchanged since) is deleted instead of offered.
+//!
+//! Without Web Locks (older browsers) a page can't tell: each page then writes a heartbeat,
+//! `editor-beat:<session id>`, every [`BEAT_S`] (and when it is shown again), and a record
+//! counts as its page's while the record or its heartbeat is younger than [`LIVE_S`]. Older
+//! ones are offered, unclaimed (several pages may offer one), and deleted only if still
+//! that old when deleted. A page whose record went anyway (it was frozen, say) finds out
+//! on its next heartbeat and writes it again.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 /// Seconds without a change before the autosave.
@@ -17,9 +24,25 @@ pub const EVERY_S: f64 = 30.0;
 /// Keys of autosave records start with this (an older version used it alone).
 pub const KEY_PREFIX: &str = "editor-autosave";
 
+/// Keys of heartbeats start with this.
+pub const BEAT_PREFIX: &str = "editor-beat";
+/// Seconds between heartbeats (without Web Locks).
+pub const BEAT_S: f64 = 20.0;
+/// Without Web Locks, a record is its page's while it or its heartbeat is younger than
+/// this: browsers run a hidden page's timers as rarely as once a minute.
+pub const LIVE_S: f64 = 180.0;
+
 /// The record key (and lock name) of session `id`.
 pub fn record_key(id: &str) -> String {
     format!("{KEY_PREFIX}:{id}")
+}
+
+/// The heartbeat key of the page of record `key`.
+pub fn beat_key(key: &str) -> String {
+    format!(
+        "{BEAT_PREFIX}{}",
+        key.strip_prefix(KEY_PREFIX).unwrap_or(key)
+    )
 }
 
 /// The movie's version as the autosave sees it: `(serial, generation)`, the serial
@@ -139,13 +162,48 @@ pub struct Orphans {
     pub stale: Vec<RecordInfo>,
 }
 
-/// The records of pages that are gone: not this page's (`own`), not of a live page
-/// (`live`: the locks held; `None` where the browser can't tell, when all are taken).
-pub fn orphans(records: Vec<RecordInfo>, own: &str, live: Option<&[String]>) -> Orphans {
+/// How to tell the pages that are alive.
+#[derive(Debug, Clone, Copy)]
+pub enum Live<'a> {
+    /// The Web Locks held (each live page holds its record's).
+    Locks(&'a [String]),
+    /// No Web Locks: the heartbeats (`(key, time_ms)`) and the time now.
+    Beats {
+        beats: &'a [(String, f64)],
+        now_ms: f64,
+    },
+}
+
+impl Live<'_> {
+    /// Whether record `r`'s page may be alive.
+    pub fn has(&self, r: &RecordInfo) -> bool {
+        match *self {
+            Live::Locks(held) => held.contains(&r.key),
+            Live::Beats { beats, now_ms } => {
+                let beat = beat_key(&r.key);
+                let last = beats
+                    .iter()
+                    .filter(|(k, _)| *k == beat)
+                    .fold(r.time_ms, |t, (_, b)| t.max(*b));
+                recent(last, now_ms)
+            }
+        }
+    }
+}
+
+/// Whether something of `time_ms` is younger than [`LIVE_S`] at `now_ms` (or from the
+/// future: another clock).
+pub fn recent(time_ms: f64, now_ms: f64) -> bool {
+    now_ms - time_ms < LIVE_S * 1000.0
+}
+
+/// The records of pages that are gone: not this page's (`own`), not of a page that may be
+/// alive.
+pub fn orphans(records: Vec<RecordInfo>, own: &str, live: Live<'_>) -> Orphans {
     let (stale, mut offer): (Vec<_>, Vec<_>) = records
         .into_iter()
         .filter(|r| r.key.starts_with(KEY_PREFIX) && r.key != own)
-        .filter(|r| live.is_none_or(|l| !l.contains(&r.key)))
+        .filter(|r| !live.has(r))
         .partition(|r| r.done);
     offer.sort_by(|a, b| b.time_ms.total_cmp(&a.time_ms));
     Orphans { offer, stale }
@@ -262,13 +320,57 @@ mod tests {
             r("something-else", 7.0),
         ];
         let keys = |v: Vec<RecordInfo>| v.into_iter().map(|r| r.key).collect::<Vec<_>>();
-        let o = orphans(all.clone(), &own, Some(&live));
+        let o = orphans(all.clone(), &own, Live::Locks(&live));
         assert_eq!(
             keys(o.offer),
             [record_key("gone2"), record_key("gone1"), KEY_PREFIX.into()]
         );
         assert_eq!(o.stale, [downloaded]);
-        // Without Web Locks every other record is taken.
-        assert_eq!(orphans(all, &own, None).offer.len(), 4);
+    }
+
+    /// Without Web Locks a record is its page's while it or its page's heartbeat is
+    /// recent; only older ones are offered or deleted.
+    #[test]
+    fn without_locks_heartbeats_tell() {
+        let now = 1_000_000_000.0;
+        let ago = |s: f64| now - s * 1000.0;
+        let r = |id: &str, t: f64, done: bool| RecordInfo {
+            key: record_key(id),
+            name: format!("{id}.3mm"),
+            time_ms: t,
+            size: Some(10),
+            done,
+        };
+        assert_eq!(beat_key(&record_key("x")), "editor-beat:x");
+        let beats = vec![
+            (beat_key(&record_key("beating")), ago(30.0)),
+            (beat_key(&record_key("stopped")), ago(LIVE_S + 1.0)),
+            (beat_key(&record_key("done-beating")), ago(5.0)),
+        ];
+        let all = vec![
+            r("me", ago(1000.0), false),
+            // Written long ago, its page still beating: alive.
+            r("beating", ago(1000.0), false),
+            // Written just now, no heartbeat seen yet: alive.
+            r("fresh", ago(10.0), false),
+            // Neither recent: gone.
+            r("stopped", ago(LIVE_S + 5.0), false),
+            r("silent", ago(5000.0), false),
+            r("done-beating", ago(1000.0), true),
+            r("done-gone", ago(1000.0), true),
+            // From another clock, ahead: alive.
+            r("future", now + 60_000.0, false),
+        ];
+        let o = orphans(
+            all,
+            &record_key("me"),
+            Live::Beats {
+                beats: &beats,
+                now_ms: now,
+            },
+        );
+        let keys = |v: Vec<RecordInfo>| v.into_iter().map(|r| r.key).collect::<Vec<_>>();
+        assert_eq!(keys(o.offer), [record_key("stopped"), record_key("silent")]);
+        assert_eq!(keys(o.stale), [record_key("done-gone")]);
     }
 }

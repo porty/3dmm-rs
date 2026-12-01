@@ -502,6 +502,56 @@ export function storeDelete(key) {
     return request("readwrite", s => s.delete(key)).then(() => true);
 }
 
+// Delete the record under `key` (and the heartbeat under `beatKey`) unless the record's or
+// the heartbeat's time is `since` or later: its page may be alive. Resolves to whether the
+// record is gone.
+export async function storeDeleteStale(key, beatKey, since) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+        const s = tx.objectStore(STORE);
+        let gone = false;
+        const rec = s.get(key);
+        const beat = s.get(beatKey);
+        // Requests of a transaction complete in order: the record's is done here.
+        beat.onsuccess = () => {
+            const time = v => Number(v?.time) || 0;
+            if (Math.max(time(rec.result), time(beat.result)) < since) {
+                s.delete(key);
+                s.delete(beatKey);
+                gone = true;
+            } else {
+                gone = rec.result === undefined;
+            }
+        };
+        tx.oncomplete = () => resolve(gone);
+        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted"));
+    });
+}
+
+// A heartbeat, for telling live pages without Web Locks: `{ time }` under `key` now, every
+// `ms` and whenever the page is shown again; after each, `f(found)` with whether the store
+// has a record under `watch`. Lives as long as the page.
+export function heartbeat(key, watch, ms, f) {
+    const beat = () => openDb().then(db => new Promise((resolve, reject) => {
+        const tx = db.transaction(STORE, "readwrite");
+        const s = tx.objectStore(STORE);
+        s.put({ time: Date.now() }, key);
+        const count = s.count(watch);
+        tx.oncomplete = () => resolve(count.result > 0);
+        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed"));
+        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted"));
+    })).then(found => {
+        try { f(found); } catch (err) { console.error(err); }
+    }, () => {});
+    beat();
+    setInterval(beat, ms);
+    globalThis.addEventListener?.("visibilitychange", () => {
+        if (document.visibilityState === "visible") beat();
+    }, { capture: true });
+}
+
 // --- Tabs -------------------------------------------------------------------------------
 //
 // Web Locks (every current browser) tell this page's records from those of pages that are

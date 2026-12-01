@@ -74,6 +74,10 @@ extern "C" {
     fn js_store_get(key: &str) -> Promise;
     #[wasm_bindgen(js_name = storeDelete)]
     fn js_store_delete(key: &str) -> Promise;
+    #[wasm_bindgen(js_name = storeDeleteStale)]
+    fn js_store_delete_stale(key: &str, beat_key: &str, since: f64) -> Promise;
+    #[wasm_bindgen(js_name = heartbeat)]
+    fn js_heartbeat(key: &str, watch: &str, ms: f64, f: &Function);
     #[wasm_bindgen(js_name = storeMarkDone)]
     fn js_store_mark_done(key: &str, done: bool) -> Promise;
     #[wasm_bindgen(js_name = storeList)]
@@ -689,6 +693,27 @@ pub async fn store_delete(key: &str) -> Result<(), String> {
         .await
         .map(|_| ())
         .map_err(js_error)
+}
+
+/// Delete the record under `key` and the heartbeat under `beat_key` (see [`heartbeat`])
+/// unless either was written at `since_ms` or later (ms since 1970): the page that keeps
+/// them may be alive. Returns whether the record is gone.
+pub async fn store_delete_stale(key: &str, beat_key: &str, since_ms: f64) -> Result<bool, String> {
+    JsFuture::from(js_store_delete_stale(key, beat_key, since_ms))
+        .await
+        .map(|v| v.as_bool().unwrap_or(false))
+        .map_err(js_error)
+}
+
+/// A heartbeat in the store, for telling the pages that are alive where the browser has
+/// no Web Locks: `{ time }` under `key` now, every `every_s` seconds and whenever the
+/// page is shown again (browsers may run a hidden page's timers only once a minute);
+/// `f(found)` after each, with whether the store has a record under `watch`. Lives as
+/// long as the page.
+pub fn heartbeat(key: &str, watch: &str, every_s: f64, f: impl FnMut(bool) + 'static) {
+    let f = Closure::<dyn FnMut(bool)>::new(f);
+    js_heartbeat(key, watch, every_s * 1000.0, f.as_ref().unchecked_ref());
+    f.forget();
 }
 
 // ---- Page lifecycle ----
