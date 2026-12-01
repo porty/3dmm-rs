@@ -505,12 +505,15 @@ pub enum SoundArg {
         /// The sound (omit with --wav)
         #[arg(required_unless_present = "wav")]
         sound: Option<String>,
-        /// Import this WAVE file and add it
+        /// Import this WAVE (or MIDI) file and add it
         #[arg(long, conflicts_with = "sound")]
         wav: Option<PathBuf>,
         /// The imported sound's name (default: the file name)
         #[arg(long, requires = "wav")]
         name: Option<String>,
+        /// Store the imported WAVE as 8-bit PCM instead of MS ADPCM
+        #[arg(long, requires = "wav")]
+        pcm: bool,
         #[command(flatten)]
         who: SoundWho,
         #[arg(long = "loop")]
@@ -524,12 +527,15 @@ pub enum SoundArg {
         #[arg(long = "type")]
         sty: Option<StyArg>,
     },
-    /// Import a WAVE file as a sound of the movie (converted to 11 kHz 8-bit mono as
-    /// 3D Movie Maker does); prints its `user:CNO`
+    /// Import a WAVE file (converted to 11 kHz mono MS ADPCM as 3D Movie Maker does) or
+    /// a standard MIDI file (as music) as a sound of the movie; prints its `user:CNO`
     Import {
         file: PathBuf,
         #[arg(long)]
         name: Option<String>,
+        /// Store a WAVE as 11 kHz 8-bit PCM instead of MS ADPCM
+        #[arg(long)]
+        pcm: bool,
         #[arg(long = "type", default_value = "speech")]
         sty: StyArg,
     },
@@ -1481,8 +1487,14 @@ impl Session {
         Ok(mm_edit::find_sound(&lib, name)?)
     }
 
-    /// Import a WAVE file; returns its tag.
-    fn import(&mut self, file: &Path, name: Option<&str>, sty: SoundType) -> Result<mm_core::Tag> {
+    /// Import a WAVE or MIDI file; returns its tag.
+    fn import(
+        &mut self,
+        file: &Path,
+        name: Option<&str>,
+        sty: SoundType,
+        pcm: bool,
+    ) -> Result<mm_core::Tag> {
         let data = std::fs::read(file).map_err(|e| io_fail(e, file))?;
         let name = match name {
             Some(n) => n.to_string(),
@@ -1500,6 +1512,7 @@ impl Session {
                 name,
                 sty,
                 file: data.into(),
+                pcm,
             },
         );
         self.editor()?
@@ -1523,8 +1536,13 @@ impl Session {
             None => SoundTarget::Scene,
         };
         let (scene, frame, op) = match op.clone() {
-            SoundArg::Import { file, name, sty } => {
-                let tag = self.import(&file, name.as_deref(), sty.into())?;
+            SoundArg::Import {
+                file,
+                name,
+                sty,
+                pcm,
+            } => {
+                let tag = self.import(&file, name.as_deref(), sty.into(), pcm)?;
                 let _ = writeln!(self.out, "user:{}", tag.cno.0);
                 return Ok(());
             }
@@ -1563,6 +1581,7 @@ impl Session {
                 sound,
                 wav,
                 name,
+                pcm,
                 who,
                 looping,
                 queue,
@@ -1572,7 +1591,7 @@ impl Session {
                 let tag = match (&sound, &wav) {
                     (_, Some(file)) => {
                         let s = sty.map_or(SoundType::Speech, SoundType::from);
-                        self.import(file, name.as_deref(), s)?
+                        self.import(file, name.as_deref(), s, pcm)?
                     }
                     (Some(s), None) => self.sound_tag(s)?,
                     (None, None) => return fail("add needs a sound or --wav"),

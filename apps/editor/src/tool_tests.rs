@@ -486,6 +486,7 @@ fn sounds() {
             name: "hello there".into(),
             sty: SoundType::Speech,
             file: std::sync::Arc::from(wave()),
+            pcm: false,
         },
     );
     ed.run(&mut imp).unwrap();
@@ -541,6 +542,45 @@ fn sounds() {
     .unwrap();
     assert!(s.refresh_sounds_here());
     assert_eq!(s.sound.here.as_ref().unwrap().1.len(), 3);
+
+    // A MIDI file imports as music (whatever the tab), and replaces the scene's music.
+    let song =
+        b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0d\0\x90\x3c\x64\x81\x40\x80\x3c\0\0\xff\x2f\0";
+    let midi = s.import_sound("tune.mid", song.to_vec()).unwrap();
+    assert_eq!(s.sound_name(&midi), "tune");
+    s.sound.looping = false;
+    s.add_sound();
+    let mut imp = SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Import {
+            name: "tune".into(),
+            sty: SoundType::Effect,
+            file: std::sync::Arc::from(&song[..]),
+            pcm: false,
+        },
+    );
+    ed.run(&mut imp).unwrap();
+    assert_eq!(imp.tag, Some(midi));
+    ed.run(&mut SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Add {
+            target: SoundTarget::Scene,
+            sound: midi,
+            looping: false,
+            queue: false,
+            volume: None,
+            sty: None,
+        },
+    ))
+    .unwrap();
+    assert!(s.refresh_sounds_here());
+    let here = s.sound.here.as_ref().unwrap().1.clone();
+    let music = here.iter().find(|h| h.sty == SoundType::Music).unwrap();
+    assert_eq!(music.sounds, [midi]);
     same_file(&s, ed, lib);
 
     // Play makes the sound timeline (no output in tests).

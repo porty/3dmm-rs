@@ -44,6 +44,55 @@ event or malformed data ends the stream, and the stream's length, which is also 
 period, is the time of its last event (`MDWS::_FInit`). `mids::to_smf` writes a standard
 MIDI file (one tick = 1 ms) for other synthesizers.
 
+## Encoding: the sound import
+
+The Studio's import (`MSND::FCopyWave`, `FCopyMidi`; `mm_edit::sound`) stores user sounds
+in two forms, which `mm-audio` now writes too.
+
+**MS ADPCM** (`mm_audio::adpcm`). Retail converts the file to 11 025 Hz 8-bit mono and asks
+the ACM for MS ADPCM at that rate: the fmt chunk of every one of the 39 imports in the
+samples is 50 bytes (`cbSize` 32), mono, 11 025 Hz, `nAvgBytesPerSec` 5644, 256-byte blocks
+of 500 samples, the 7 standard coefficient pairs, then `fact` (the source's sample count)
+and `data` with no pad byte. A last partial block holds an even number of samples (an odd
+last one is dropped; `fact` still counts it). `msadpcm.acm`'s encoder, as the stored blocks
+show it:
+
+- the 8-bit source is widened to `(b − 128) << 8` (every block header sample is a
+  multiple of 256);
+- the prediction is `(s1·c1 + s2·c2) >> 8` (shifted: with the decoder's division 60 469 of
+  1.3 million nibbles would be impossible from an 8-bit source; with the shift none is),
+  and the nibble is `(x − p) / delta` truncated toward zero (rounding makes 212 656
+  impossible);
+- each block starts from `adpcmEncode4Bit_FirstDelta`: the absolute errors of the first
+  three predictions summed over 12, at least 16 (2 654 of the 2 655 stored deltas);
+- the predictor is chosen by trial-encoding the block with all seven, smallest sum of
+  `err² >> 7` first (this picks the stored one in 97 % of blocks even from a source
+  reconstructed from the decoding; the rest are near ties).
+
+The encoder does all of this, but rounds nibbles to the nearest step by default
+(`Rounding::Nearest`; `Rounding::TowardZero` is retail's), which loses much less in the same
+format. On the 453 distinct waves of `snds.3cn` and the samples, converted to 11 025 Hz
+8-bit as the import does (`examples/adpcm_survey.rs`), the mean SNR against that source
+is 23.7 dB, against 19.2 dB truncating and 21.6 dB for ffmpeg's `adpcm_ms` (256-byte
+blocks). The original PCM of a retail import can't be recovered, so no byte comparison with
+retail's output is possible; re-encoding the decoded imports picks the same predictor in
+83 % of blocks.
+
+**MIDS from a standard MIDI file** (`mids::from_smf`, `MIDS::PmidsReadNative`). The header
+and every chunk must fit the file; chunks other than `MTrk` are skipped; format 0 reads only
+its first track with an event, format 1 merges its tracks by tick (the earliest event, the
+earlier track on a tie), format 2 or a single track plays them in turn. Ticks become ms at
+120 bpm (`RAT(500, division)`) until a tempo event from any track changes it
+(`RAT(tempo, 1000·division)`, `LwMulDiv` truncating, a fault when the quotient overflows 32
+bits, which we refuse); SMPTE division uses `1000 / (fps · ticks per frame)` (29 is 30) and
+ignores tempo. Each track is read as `MSTP::FGetEvent` does (variable-length numbers
+without a byte limit, running status sticking after system exclusive and meta events, end of
+track or anything malformed ending the track), and each event is written with its status
+byte and its delta in ms: system exclusive and meta events are dropped, system common
+messages kept. Files over 8 MiB or 4 million events are refused, as is a file with no event
+(retail would store an empty stream). Every one of the 299 library songs, written out by
+`to_smf` and read back, is the same stream byte for byte.
+
 ## Mixer semantics
 
 What the engine does, and what `mm-audio` does:
@@ -211,7 +260,10 @@ that would add to it wait for a later callback.
   fade) plus "any range renders the same".
 - With `MM_CONTENT_DIR` and `MM_MOVIES_DIR` (and optionally `MM_SOUNDFONT`),
   `tests/content.rs` decodes every sound of the library and the movies and mixes a part of
-  every movie.
+  every movie, and takes every library song through SMF and back byte for byte.
+- Encoding: unit tests and proptest (any samples encode, decode to the predicted length;
+  any bytes as an SMF are safe), fuzz targets `smf_import` and `adpcm_encode` (a minute
+  each, clean), `examples/adpcm_survey.rs` for the quality against ffmpeg.
 - Headless player (`movie-player Venus31.3mm --audio-capture out.wav --snap x.png --at 30`):
   the 30 s captured are bit-identical to `mmmovie audio` (waves and MIDI, offset 0). After
   `--seek-time 100`, the waves are bit-identical to the offline mix at 100 s.

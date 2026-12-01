@@ -1,6 +1,7 @@
 //! Sounds against the sample movies (editor milestone M5): the samples' scene and actor
-//! sound events rebuilt by the sound operations, and sound edits on every sample that
-//! undo exactly and play without new warnings. Needs `MM_MOVIES_DIR` and
+//! sound events rebuilt by the sound operations, and sound edits (WAVE imports as MS
+//! ADPCM and as PCM, a MIDI import) on every sample that undo exactly and play without
+//! new warnings. Needs `MM_MOVIES_DIR` and
 //! `MM_CONTENT_DIR`; skipped when unset.
 
 mod common;
@@ -261,6 +262,10 @@ fn sample_sound_edits_undo_save_and_play() {
     );
     file.extend_from_slice(&(wav.len() as u32).to_le_bytes());
     file.extend_from_slice(&wav);
+    // A song: a note for a second (format 0, 96 ticks a beat).
+    let song: std::sync::Arc<[u8]> = std::sync::Arc::from(
+        &b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0d\0\x90\x3c\x64\x81\x40\x80\x3c\0\0\xff\x2f\0"[..],
+    );
     let mut edited = 0;
     for (name, orig) in &samples {
         let mut ed = Editor::new(MovieDoc::open(orig.clone()).unwrap());
@@ -302,6 +307,25 @@ fn sample_sound_edits_undo_save_and_play() {
                     name: "edit.wav".into(),
                     sty: SoundType::Speech,
                     file: file.clone().into(),
+                    pcm: false,
+                },
+            ),
+            (
+                f,
+                SoundOp::Import {
+                    name: "edit-pcm.wav".into(),
+                    sty: SoundType::Effect,
+                    file: file.clone().into(),
+                    pcm: true,
+                },
+            ),
+            (
+                f,
+                SoundOp::Import {
+                    name: "edit.mid".into(),
+                    sty: SoundType::Effect,
+                    file: song.clone(),
+                    pcm: false,
                 },
             ),
         ];

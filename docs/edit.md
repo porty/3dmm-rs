@@ -346,7 +346,7 @@ number.
 | `Add { target: Actor { arid, motion_match }, .. }` | `MVIE::FAddActrSnd`, `ACTR::FSetSnd`, `FSetSndCore` | An `AEVSND` at the actor's current place (`_FAddDoAev`: a non-queued sound replaces this frame's sounds of its type), motion matched to the current cel with the Matcher tool (`celn = _celnCur % ccel`), then the "no sound" events of its queue that follow, up to the next real one, go. MIDI is refused (`ercSocNoActrMidi`), as is a type other than speech or effect, and an actor not on stage. |
 | `Remove { target, sty }` | `SCEN::RemSndCore`, `ACTR::FDeleteSndCore` | The listener's delete: this frame's sound of the type (for a motion-matched one, those of the current cel back to the action's start). |
 | `Volume { target, sty, volume }` | `SCEN::SetSndVlmCore`, `ACTR::FSetVlmSnd` | The listener's volume (0..=0x10000). |
-| `Import { name, sty, file }` | `MVIE::FCopySndFileToMvie`, `MSND::FCopyWave`, `FWriteWave` | A new user sound (effect or speech). |
+| `Import { name, sty, file, pcm }` | `MVIE::FCopySndFileToMvie`, `MSND::FCopyWave`, `FWriteWave`, `FCopyMidi`, `FWriteMidi` | A new user sound: a WAVE as effect or speech (MS ADPCM, or 8-bit PCM with `pcm`), a MIDI file as music. |
 
 `MovieDoc::sounds_at(env, scene, frame)` lists what the listener shows (`SCEN::FQuerySnd`,
 `ACTR::FQuerySnd`). `SoundCommand { env, scene, frame, op }` runs an operation as an
@@ -362,17 +362,25 @@ Library sounds store chid 0 (garbage in retail for queued scene sounds and actor
 sounds).
 
 **Import.** Retail converts the file to 11 025 Hz 8-bit mono through the ACM,
-compresses that to MS ADPCM, and keeps the original file instead when that is smaller.
-There is no MS ADPCM encoder yet (design §7), so `convert_wave` converts to 11 025 Hz
-8-bit mono PCM (the `mm-audio` decoder and its band-limited resampler, stereo mixed
-down, rounded), which retail plays as well, and keeps the original file when it is
-smaller and in a format retail plays (PCM 8 or 16-bit or MS ADPCM, mono or stereo).
+compresses that to MS ADPCM, and keeps the original file instead when the compressed
+file's RIFF length is larger than the original file. `convert_wave` does the same: 11 025 Hz
+8-bit mono (the `mm-audio` decoder and its band-limited resampler, stereo mixed down,
+rounded; AudioMan's converter is closed source), then `mm_audio::adpcm` in the format of
+every retail import (256-byte blocks of 500 samples, the standard coefficients, `fact`,
+no pad; see [audio.md](audio.md#encoding-the-sound-import)), keeping the original when it is
+in a format retail plays (PCM 8 or 16-bit or MS ADPCM, mono or stereo). `pcm` (`--pcm`,
+`convert_wave_pcm`) stores 8-bit PCM instead, as M5 did.
 Anything the decoder reads can be imported (PCM 8 to 32-bit, IEEE float, MS and IMA
 ADPCM, 1 000 to 192 000 Hz, up to 10 minutes; the rate and length are checked, and
 whether the original is kept is decided, before anything the size of the sound is
-allocated); other formats (GSM, MP3, ...) and MIDI files are refused with a message (`MSND::FCopyMidi` is milestone M10). The `MSND` (16-byte `MSNDF`, full default
+allocated); other formats (GSM, MP3, ...) are refused with a message. A standard MIDI
+file (`MThd`; retail goes by the `.mid` extension) is converted as `MSND::FCopyMidi` does
+(`MIDS::PmidsReadNative`, `mm_audio::mids::from_smf`: tracks merged, tempo applied, system
+exclusive and meta events dropped) into a `MIDS` and stored as music whatever type was
+asked (retail passes the type only to the WAVE import); malformed files, files over 8 MiB
+and songs over 30 minutes are refused. The `MSND` (16-byte `MSNDF`, full default
 volume, named after the file as `FNI::GetLeaf` names it, or the name given) gets the
-lowest free chunk number, its `WAVE` child (chid 0) too, and it becomes a child of
+lowest free chunk number, its `WAVE` or `MIDS` child (chid 0) too, and it becomes a child of
 `MVIE` at the lowest free `MSND` chid (`_ChidMvieNewSnd`). The chunks are written
 when the movie is saved, first, as retail wrote them at import time; until then they
 are part of the movie-level state, so undo removes them. A plain Save keeps unused
@@ -468,7 +476,8 @@ mmedit sound street.3mm add 0 "funny moment 1" --loop  # library sound, by name 
 mmedit sound street.3mm add 0 "baby laugh" --frame 5 [--queue] [--volume 40]
 mmedit sound street.3mm add 0 --wav hello.wav [--name "Hi"] --frame 8   # import + add
 mmedit sound street.3mm add 0 "balloon creak" --actor 0 [--match] --frame 3
-mmedit sound street.3mm import hello.wav [--name N] [--type effect]  # prints user:CNO
+mmedit sound street.3mm import hello.wav [--name N] [--type effect] [--pcm]  # prints user:CNO
+mmedit sound street.3mm import song.mid [--name N]   # MIDI: stored as music
 mmedit sound street.3mm volume 0 effect 40 --frame 5 [--actor 0 [--match]]
 mmedit sound street.3mm del 0 effect --frame 5 [--actor 0 [--match]]
 mmedit sound street.3mm list 0 --frame 5            # what the listener shows
@@ -533,7 +542,7 @@ docs/img/editor.png --at mark:end --size 1400x860 --scale 1`; the marks `backgro
 | Actor browser | `actor.3th` (`TMTH`) and `prop.3th` (`PRTH`) pictures, and the cast: the roll call's actors not in this scene (`BRWR`). Choose one, then click the floor: the ray through the pixel (`mm_render::Camera::ray`, the inverse of `project`) meets the floor plane y = 0, where every placement point of the shipped backgrounds lies. Where the background's depth buffer (`ZBMP`) shows scenery in front of that floor point, or the ray never reaches the floor, the point below the visible surface is used instead. The result is `ActorOp::Add { place: Place::At { x, z } }` (`AddFromRollCall` for the cast). "Place at the camera's spot" uses the placement points in turn (`Place::Point`). |
 | Actor panel | Rotate ±45° about y and tilt (`Rotate`, forward), Smaller/Bigger (`Size` ×0.8, ×1.25), Reset (`Normalize`), Freeze/Unfreeze, Exit stage (`RemoveFromStage`), Delete, Squash/Stretch (`MVIE::FSquashStretchActr`: `Stretch` by `brs`, `1/brs`, `brs` with `brs` 1.25 or 0.8); the path tools and what a drag moves; the template's actions (`Action`); each body-part set's costumes (the template's `GGCM`, cycled with ◀ ▶: `Costume::Custom`); and Materials…: the generic materials of `mtrl.3th` (`MTTH`) on a chosen body part set (`Costume::Generic`). Every edit is one `ActorCommand` at the cursor's frame. |
 | Text panel | For the selected box: Edit text (a Rune text field over the box on the stage; Shift+Enter or Enter makes a new paragraph), the font (the four the text metrics know), size (A− A+ through the Studio's sizes), bold, italic, underline, alignment, colour (the default, drawn yellow, and studio palette colours), background, Story or Credits, Hide/Show from this frame, Delete. While typing, the style tools change the selected characters, and with only a caret the formatting of what is typed there next (`TXRG::FApplyChp`); otherwise the whole box. After a style button the field gets the keyboard back, and keys that would edit the movie (Delete, Backspace, Enter, letter shortcuts) go to the field instead while typing. Typing is committed as one "Typing" step when it ends (Esc, Done, a click outside the box, another command), after a 1.5 s pause, and before Save, Save As…, New, Open… and closing (which stop if it can't be stored; uncommitted typing counts as unsaved): the regions that changed (a Myers character diff; regions under 3 characters apart are one) are replaced by one `TypingCommand`, so the rest keeps its formatting. Characters a box can't store (outside Windows-1252, control characters) are left out of the field with a message; the rest is kept. Lone CR or LF paragraph marks from other programs are one typed line break. Hiding a box at its first frame deletes it and ends the typing. A box stored off the stage or larger than it (another program's) is fitted onto the stage when dragged. Drag a box to move it and its corners to resize it (`SetRect`). |
-| Sound panel | The library's sounds by class (Effects `SFTH`, Music `SMTH`, Speech `SVTH`, named as in `sound.3th`) with a filter, and the movie's own sounds; Import WAV… (`SoundOp::Import`, a speech sound on the Speech tab, else an effect). Add the chosen sound at this frame to the scene (Loop: the Looper) or to the selected actor (Match motion: the Matcher), Queue (Ctrl). The listener lists the sounds at this frame (`MovieDoc::sounds_at`) with Vol −/+ (eighths) and Delete. |
+| Sound panel | The library's sounds by class (Effects `SFTH`, Music `SMTH`, Speech `SVTH`, named as in `sound.3th`) with a filter, and the movie's own sounds; Import… (`SoundOp::Import`: a WAVE is a speech sound on the Speech tab, else an effect; a MIDI file is music). Add the chosen sound at this frame to the scene (Loop: the Looper) or to the selected actor (Match motion: the Matcher), Queue (Ctrl). The listener lists the sounds at this frame (`MovieDoc::sounds_at`) with Vol −/+ (eighths) and Delete. |
 | Sound | Play makes the movie's sound timeline (a pose-less pass of the player, `mm_audio::TimelineBuilder`), mixes it (`Mixer`; MIDI with a SoundFont found as the player finds one) and feeds the default output through `mm_audio::Controller` following the picture's clock, as `movie-player` does; an edit made during Play remakes the timeline from the new preview. The output is opened on the first Play, on a worker thread; `--no-audio` turns it off, and a build without the default `sound` feature (no `cpal`; CI type-checks 32-bit Linux so) has none. |
 
 Keys: V select, R record, P points (Enter finishes), T story text, C credits text, A actors,
@@ -603,7 +612,7 @@ events), the actor selected at frame 5. The restore offer after a reload:
 | Open… | Where the browser has the File System Access API (Chromium), its open dialog, keeping the file's handle so Save writes it in place (the browser asks for permission at the first save); elsewhere `<input type="file">`. **Samples…** lists the site's sample movies (and movies found in a loaded zip or folder). Both ask first when there are unsaved changes. |
 | Save, Save As… | Save writes in place when the movie came from (or was last saved to) such a file; otherwise it is Save As. A file chosen in Open… is saved to only if it opened: one that fails to open, or whose open is cancelled at the unsaved-changes prompt, is forgotten. Save As shows the system's save dialog where there is one (`showSaveFilePicker`; the write replaces the file whole when it closes) and otherwise offers the movie as a download (`<a download>`). The movie stays unsaved (autosave record kept, leaving the page asking first) until the write is done; then the state it wrote counts as saved (`Editor::save_point`/`mark_saved_at`), so changes made during the write stay unsaved, and a New or Open waiting for the save goes ahead only if there were none. The bytes are the same as on the desktop: changed scenes' thumbnails redrawn, checked to read back. Ctrl+S saves (and doesn't reach the browser's own "save page"). |
 | Autosave | Each tab keeps its own record in IndexedDB (database `3dmm-rs`, key `editor-autosave:<session id>`: the movie as Save would write it, its name and the time) while there are unsaved changes: 2 s after the last change; at most 30 s after the first change the record lacks, typing included (typing that never pauses is committed for it); never mid-gesture or while playing; and at once when the page is hidden. Movies over 64 MB are not autosaved. A save (in place) deletes the tab's record. **Download:** the page can't tell whether the file was kept, so the record stays, marked *done*; a later visit deletes it once the tab is gone, unless the movie changed after the download (which unmarks it). **Tabs:** each tab holds a Web Lock named after its record, so another tab never offers or deletes it; a tab starting up offers the records of tabs that are gone (newest first, one bar at a time, each locked by the tab offering it), **Restore** (asking first if the current movie has unsaved changes; the movie opens as unsaved, goes into this tab's record, and only then is the old record deleted) or **Discard**. Records that aren't readable or are over 64 MB are offered for Discard only. Autosaving goes on while the offer is up. While there are changes the record doesn't have (or typing, or a save being written), leaving the page asks first (`beforeunload`). |
-| Import WAV… | The file input; the import is the same as on the desktop. |
+| Import… | The file input (WAVE or MIDI); the import is the same as on the desktop. |
 | Sound | The output opens on the first Play, which is a click or key press, so the browser allows it; `mm-gui`'s `web.js` resumes it on later gestures if the browser suspends it, and the status line says *click anywhere to turn the sound on* while it waits. The site's SoundFont (32 MB, cached) is downloaded only when a movie with MIDI music plays, and parsed on a tick of its own with playback held. |
 | Keys | As on the desktop. Rune leaves browser shortcuts the app doesn't use to the browser, and while a text box is being typed in, letters go into the text, not to the tool shortcuts; when the field has lost the keyboard (a style button took it), Backspace, Delete, Enter and letters (AltGr ones too) edit the text and give the field the keyboard back. |
 | Long jobs | Opening a movie, saving and parsing the SoundFont run one frame after the status line says what is happening; thumbnails are redrawn one scene a frame. Saving THEBOOK (17 scenes, 444 KB) shows no long task over 50 ms in headless Chromium; opening it ~50 ms after start-up's wasm instantiation (~150 ms). |

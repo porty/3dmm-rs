@@ -88,7 +88,7 @@ enum Cmd {
         #[command(subcommand)]
         op: TextArg,
     },
-    /// Add, change or delete scene and actor sounds; import WAVE files (library sounds
+    /// Add, change or delete scene and actor sounds; import WAVE and MIDI files (library sounds
     /// and actor sounds need the content)
     Sound {
         /// The movie (.3mm), changed in place unless --out is given (`list` only

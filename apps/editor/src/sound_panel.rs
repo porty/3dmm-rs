@@ -1,7 +1,7 @@
 //! The sound panel (milestone M7c): the library's sounds by class with their names
 //! (retail's sound browsers, `BRWM`), the movie's own (imported) sounds, adding the chosen
 //! one to the scene or to the selected actor (the Sounder, Looper and Matcher tools, Ctrl
-//! to queue), importing a WAVE file (`MVIE::FCopySndFileToMvie`), and the listener
+//! to queue), importing a WAVE or MIDI file (`MVIE::FCopySndFileToMvie`), and the listener
 //! (`ESLL`): the sounds at this frame with their volume, and deleting them. Every change is
 //! a `SoundCommand` (`mm_edit::sound`).
 
@@ -174,7 +174,8 @@ impl Studio {
         });
     }
 
-    /// A WAVE file was chosen: import it as an effect (or speech, on the speech tab).
+    /// A sound file was chosen: import a WAVE as an effect (or speech, on the speech
+    /// tab), a MIDI file as music.
     pub(crate) fn import_sound(&mut self, name: &str, bytes: Vec<u8>) -> Option<Tag> {
         let stem = std::path::Path::new(name)
             .file_stem()
@@ -187,6 +188,7 @@ impl Studio {
             name: stem,
             sty,
             file: Arc::from(bytes),
+            pcm: false,
         })?;
         self.sound.tab = SoundTab::Movie;
         self.sound.pick = Some(tag);
@@ -315,7 +317,7 @@ impl Studio {
                 caption(
                     theme,
                     if self.sound.tab == SoundTab::Movie {
-                        "No sounds in the movie: Import WAV… adds one."
+                        "No sounds in the movie: Import… adds one (WAV or MIDI)."
                     } else {
                         "No sounds (load the content library)."
                     },
@@ -326,8 +328,9 @@ impl Studio {
         c = c.child(open_file_button(
             theme,
             "snd-import",
-            "Import WAV…",
-            FileRequest::new("Import a sound").filter("WAVE sounds", &["wav"]),
+            "Import…",
+            FileRequest::new("Import a sound")
+                .filter("Sounds (WAVE, MIDI)", &["wav", "mid", "midi"]),
             |s: &mut Studio, r| s.on_wave(r),
         ));
         // Where it goes and how.

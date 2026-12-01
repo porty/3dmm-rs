@@ -1,5 +1,5 @@
 //! Sound operations (editor milestone M5) on a movie made from the content: scene and
-//! actor sounds from the library and from imported WAVE files. Every operation undoes
+//! actor sounds from the library and from imported WAVE and MIDI files. Every operation undoes
 //! and redoes to the same saved bytes and keeps the invariants; the movie saves,
 //! reopens and plays without warnings, and an imported sound plays through `mm-audio`
 //! exactly as it was converted. The conversion tests need no files; the rest need
@@ -12,6 +12,7 @@ use std::sync::Arc;
 use mm_content::{EntryKind, Library};
 use mm_core::{SID_USE_CRF, Tag};
 use mm_edit::sound::{IMPORT_RATE, VOLUME_FULL};
+use mm_edit::sound::{MAX_MIDI_IMPORT_SECONDS, convert_midi, convert_wave_pcm};
 use mm_edit::{
     ActorCommand, ActorEnv, ActorOp, BackgroundInfo, Editor, MovieDoc, Place, SaveOptions,
     SceneCommand, SoundCommand, SoundOp, SoundTarget, convert_wave,
@@ -77,8 +78,133 @@ fn tone_22k_stereo() -> Vec<u8> {
     wave(1, 2, 22_050, 16, &d)
 }
 
+/// A standard MIDI file of the given format, division and tracks.
+fn smf(fmt: u16, div: u16, tracks: &[&[u8]]) -> Vec<u8> {
+    let mut f = b"MThd\0\0\0\x06".to_vec();
+    f.extend(fmt.to_be_bytes());
+    f.extend((tracks.len() as u16).to_be_bytes());
+    f.extend(div.to_be_bytes());
+    for t in tracks {
+        f.extend(b"MTrk");
+        f.extend((t.len() as u32).to_be_bytes());
+        f.extend(*t);
+    }
+    f
+}
+
+/// Two tracks of a two-second song (96 ticks a beat at 120 bpm).
+fn song() -> Vec<u8> {
+    smf(
+        1,
+        96,
+        &[
+            &[
+                0x00, 0xC0, 0x00, 0x00, 0x90, 60, 100, 0x83, 0x00, 0x80, 60, 0, 0x00, 0xFF, 0x2F,
+                0x00,
+            ],
+            &[
+                0x00, 0xFF, 0x03, 0x01, b'b', 0x60, 0x91, 64, 90, 0x82, 0x20, 64, 0,
+            ],
+        ],
+    )
+}
+
+#[test]
+fn import_compresses_to_ms_adpcm_like_retail() {
+    let out = convert_wave(&tone_22k_stereo()).unwrap();
+    let w = mm_audio::wave::parse(&out).unwrap();
+    // The fmt chunk of every retail import in the sample movies.
+    assert_eq!(
+        (
+            w.format.tag,
+            w.format.channels,
+            w.format.rate,
+            w.format.avg_bytes,
+            w.format.block_align,
+            w.format.bits
+        ),
+        (2, 1, IMPORT_RATE, 5644, 256, 4)
+    );
+    assert_eq!(
+        &w.format.extra[..],
+        &[
+            32, 0, 0xF4, 1, 7, 0, 0, 1, 0, 0, 0, 2, 0, 0xFF, 0, 0, 0, 0, 0xC0, 0, 0x40, 0, 0xF0, 0,
+            0, 0, 0xCC, 1, 0x30, 0xFF, 0x88, 1, 0x18, 0xFF
+        ][..]
+    );
+    assert_eq!(w.fact, Some(5512));
+    assert_eq!(w.data.len(), 11 * 256 + 7 + 5);
+    // The same sound as the 8-bit conversion, less ADPCM's noise.
+    let a = mm_audio::wave::decode(&out).unwrap();
+    let b = mm_audio::wave::decode(&convert_wave_pcm(&tone_22k_stereo()).unwrap()).unwrap();
+    assert_eq!(a.samples.len(), b.samples.len());
+    let (sig, noise) = a
+        .samples
+        .iter()
+        .zip(&b.samples)
+        .fold((0f64, 0f64), |(s, n), (x, y)| {
+            (s + f64::from(*y).powi(2), n + f64::from(x - y).powi(2))
+        });
+    let snr = 10.0 * (sig / noise).log10();
+    assert!(snr > 25.0, "{snr}");
+    // A small file in a format 3DMM plays is kept when the ADPCM would be larger.
+    let small = wave(1, 1, 11_025, 8, &[128; 60]);
+    assert_eq!(convert_wave(&small).unwrap(), small);
+    let big = wave(1, 1, 11_025, 8, &[128; 1000]);
+    assert_eq!(
+        mm_audio::wave::parse(&convert_wave(&big).unwrap())
+            .unwrap()
+            .format
+            .tag,
+        2
+    );
+}
+
+#[test]
+fn midi_import_converts_as_retail() {
+    let m = convert_midi(&song()).unwrap();
+    // Program change and note on at 0, the second track's note at 500 ms, both off at
+    // 2000 ms (the first track first).
+    assert_eq!(
+        m,
+        [
+            0x00, 0xC0, 0x00, 0x00, 0x90, 60, 100, 0x83, 0x74, 0x91, 64, 90, 0x8B, 0x5C, 0x80, 60,
+            0, 0x00, 0x91, 64, 0
+        ]
+    );
+    // Refused: not MIDI, malformed, too long.
+    assert!(convert_midi(b"RIFF").is_err());
+    assert!(convert_midi(&song()[..30]).is_err());
+    let minutes = u64::from(MAX_MIDI_IMPORT_SECONDS) * 1000 + 1;
+    let mut t = vec![0x00, 0x90, 60, 100];
+    // One tick is 5 ms at division 100: a delta of minutes / 5 + 1 ticks.
+    let ticks = (minutes / 5 + 1) as u32;
+    t.extend([
+        0x80 | (ticks >> 21) as u8 & 0x7F,
+        0x80 | (ticks >> 14) as u8 & 0x7F,
+        0x80 | (ticks >> 7) as u8 & 0x7F,
+        ticks as u8 & 0x7F,
+        0x80,
+        60,
+        0,
+    ]);
+    let e = convert_midi(&smf(0, 100, &[&t])).unwrap_err().to_string();
+    assert!(e.contains("longer"), "{e}");
+    // Imported as music whatever type is asked; the data chunk is a MIDS.
+    let mut doc = MovieDoc::new("t").unwrap();
+    let tag = doc
+        .import_wave("song.mid", SoundType::Speech, &song())
+        .unwrap();
+    let s = doc.user_sound(tag.cno).unwrap();
+    assert_eq!(s.info.sty, SoundType::Music);
+    assert_eq!(s.info.kind, Some(mm_movie::sound::SoundKind::Midi));
+    assert_eq!(s.info.duration_ms, Some(2000.0));
+    assert_eq!(doc.imported_sound(tag.cno).unwrap().data(), &m[..]);
+}
+
 #[test]
 fn import_converts_to_11k_8bit_mono() {
+    let convert_wave = convert_wave_pcm;
     let out = convert_wave(&tone_22k_stereo()).unwrap();
     let w = mm_audio::wave::parse(&out).unwrap();
     assert_eq!(
@@ -131,6 +257,10 @@ fn import_converts_to_11k_8bit_mono() {
         .to_string();
     assert!(e.contains("MIDI"), "{e}");
     assert!(
+        doc.import_wave("x.mid", SoundType::Effect, &smf(0, 96, &[]))
+            .is_err()
+    );
+    assert!(
         doc.import_wave("m", SoundType::Music, &tone_22k_stereo())
             .is_err()
     );
@@ -172,6 +302,7 @@ fn imported_sounds_are_saved_as_retail_writes_them() {
             name: "tone.wav".into(),
             sty: SoundType::Speech,
             file: file.clone().into(),
+            pcm: false,
         },
     );
     let before = bytes(ed.doc());
@@ -187,6 +318,7 @@ fn imported_sounds_are_saved_as_retail_writes_them() {
             name: "two".into(),
             sty: SoundType::Effect,
             file: file.clone().into(),
+            pcm: false,
         },
     );
     ed.run(&mut cmd2).unwrap();
@@ -498,6 +630,7 @@ fn sound_operations_undo_save_and_play() {
             name: "tone.wav".into(),
             sty: SoundType::Speech,
             file: file.clone().into(),
+            pcm: false,
         },
     );
     run(&mut ed, &mut c, "import");
@@ -510,6 +643,22 @@ fn sound_operations_undo_save_and_play() {
         let s = ed.doc().scene(0).unwrap();
         assert_eq!(s.user_sounds(), [(0, user.cno), (0, user.cno)]);
     }
+    // An imported song as the scene's music.
+    let mut c = SoundCommand::new(
+        None,
+        0,
+        1,
+        SoundOp::Import {
+            name: "song.mid".into(),
+            sty: SoundType::Effect,
+            file: song().into(),
+            pcm: false,
+        },
+    );
+    run(&mut ed, &mut c, "import midi");
+    let song_tag = c.tag.unwrap();
+    let mut c = SoundCommand::new(None, 0, 14, add_snd(scene, song_tag, false, false));
+    run(&mut ed, &mut c, "scene user song");
 
     // Saved: decodes, reopens to the same bytes, plays without warnings, and the
     // imported sound plays as converted.
@@ -533,6 +682,18 @@ fn sound_operations_undo_save_and_play() {
         .filter(|c| c.name == "tone.wav")
         .collect();
     assert_eq!(tones.len(), 2, "the scene's and the actor's");
+    let songs: Vec<_> = timeline
+        .cues
+        .iter()
+        .filter(|c| c.name == "song.mid")
+        .collect();
+    assert_eq!(songs.len(), 1);
+    match &songs[0].clip {
+        mm_audio::timeline::Clip::Midi(m) => {
+            assert_eq!(**m, mm_audio::mids::parse(&convert_midi(&song()).unwrap()));
+        }
+        _ => panic!("not a song"),
+    }
     for c in tones {
         match &c.clip {
             mm_audio::timeline::Clip::Wave(p) => assert!(**p == want),

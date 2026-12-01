@@ -1,7 +1,8 @@
 //! Sounds (editor milestone M5): scene sounds (`SCEN::FAddSndCore`, `RemSndCore`,
 //! `SetSndVlmCore`), actor sounds (`ACTR::FSetSndCore`, `FDeleteSndCore`,
-//! `FSetVlmSnd`, through the port in `mm_movie::play::actor`), and importing WAVE files
-//! as user sounds (`MVIE::FCopySndFileToMvie`, `MSND::FCopyWave`).
+//! `FSetVlmSnd`, through the port in `mm_movie::play::actor`), and importing WAVE and
+//! MIDI files as user sounds (`MVIE::FCopySndFileToMvie`, `MSND::FCopyWave`,
+//! `MSND::FCopyMidi`).
 //!
 //! A sound is named by its `MSND` tag: a library sound by its product's sid, a user
 //! sound (stored in the movie) by `sid` 0 and the `MSND`'s chunk number. A user sound is
@@ -15,7 +16,7 @@ use mm_core::{ChunkNumber, Error, Result, SID_USE_CRF, Tag};
 use mm_movie::encode::{self, Format};
 use mm_movie::file::{SceneEvent, SceneEventKind, SceneSound, SoundType, tags};
 use mm_movie::play::actor::{ActorPlay, EditLookup, SoundFacts};
-use mm_movie::sound::{SoundInfo, wave_info};
+use mm_movie::sound::{SoundInfo, SoundKind, midi_stream_duration, wave_info};
 
 use crate::actor::{ActorEnv, EditSink, no_actor, play_at, store};
 use crate::doc::{MovieDoc, SceneDoc, UserSound};
@@ -35,14 +36,15 @@ pub struct ImportedSound {
     /// Chid under `MVIE` (`_ChidMvieNewSnd`).
     pub(crate) chid: u32,
     pub(crate) msnd: ChunkId,
+    /// The data chunk: `WAVE`, or `MIDS` for a MIDI import.
     pub(crate) wave: ChunkId,
     pub(crate) info: SoundInfo,
-    /// The `WAVE` chunk's data (a RIFF WAVE file).
+    /// The data chunk's data (a RIFF WAVE file, or a midi stream).
     pub(crate) data: Arc<[u8]>,
 }
 
 impl ImportedSound {
-    /// `MSND::FWriteWave` + `FAdoptChild(kctgMvie, ..., chid)`.
+    /// `MSND::FWriteWave` (or `FWriteMidi`) + `FAdoptChild(kctgMvie, ..., chid)`.
     pub(crate) fn write(&self, doc: &mut ChunkyDoc, mvie: ChunkId, fmt: Format) -> Result<()> {
         doc.insert(
             self.msnd,
@@ -55,7 +57,7 @@ impl ImportedSound {
         Ok(())
     }
 
-    /// The `WAVE` data.
+    /// The `WAVE` or `MIDS` data.
     pub fn data(&self) -> &[u8] {
         &self.data
     }
@@ -70,19 +72,35 @@ pub const MAX_IMPORT_RATE: u32 = 192_000;
 /// 11 025 Hz 8-bit, far more than the Studio's recorder makes).
 pub const MAX_IMPORT_SECONDS: u32 = 600;
 
-/// The `WAVE` chunk the Studio's import would store for a sound file: the sound
-/// converted to 11 025 Hz 8-bit mono PCM, or the file itself when that is smaller and
-/// in a format 3D Movie Maker plays (PCM 8 or 16-bit, MS ADPCM; mono or stereo).
+/// Longest MIDI file that can be imported, in seconds (half an hour).
+pub const MAX_MIDI_IMPORT_SECONDS: u32 = 1800;
+
+/// The `WAVE` chunk the Studio's import would store for a sound file
+/// (`MSND::FCopyWave`): the sound converted to 11 025 Hz 8-bit mono and compressed to
+/// MS ADPCM (256-byte blocks of 500 samples, the format of every retail import), or the
+/// file itself when the compressed file would be larger and the file is in a format
+/// 3D Movie Maker plays (PCM 8 or 16-bit, MS ADPCM; mono or stereo).
 ///
-/// Retail (`MSND::FCopyWave`) converts to 11 025 Hz 8-bit mono through the Windows ACM,
-/// compresses that to MS ADPCM, and keeps the original file instead when the
-/// compressed one would be larger. There is no MS ADPCM encoder here yet (design §7), so
-/// the comparison is with the 8-bit PCM, which retail plays as well. Anything the
-/// decoder reads can be imported: PCM 8/16/24/32-bit, IEEE float, MS and IMA ADPCM, at
+/// The conversion to 11 025 Hz 8-bit is AudioMan's in retail (closed source); here it
+/// is the `mm-audio` decoder and its band-limited resampler, stereo mixed down,
+/// rounded. The 8-bit samples are encoded by [`mm_audio::adpcm`] (msadpcm.acm's block
+/// rules, nibbles rounded to the nearest step). Anything the decoder reads can be
+/// imported: PCM 8/16/24/32-bit, IEEE float, MS and IMA ADPCM, at
 /// [`MIN_IMPORT_RATE`]..=[`MAX_IMPORT_RATE`] Hz, mono or stereo (mixed down), up to
 /// [`MAX_IMPORT_SECONDS`] long. Fails with a message for anything else; the limits are
 /// checked before anything the size of the sound is allocated.
 pub fn convert_wave(file: &[u8]) -> Result<Vec<u8>> {
+    convert(file, true)
+}
+
+/// [`convert_wave`] storing 11 025 Hz 8-bit mono PCM instead of MS ADPCM (twice the
+/// size; retail plays it as well), compared with the original the same way.
+pub fn convert_wave_pcm(file: &[u8]) -> Result<Vec<u8>> {
+    convert(file, false)
+}
+
+fn convert(file: &[u8], adpcm: bool) -> Result<Vec<u8>> {
+    use mm_audio::adpcm::{Layout, Rounding};
     use mm_audio::wave::{self, WaveError, format};
     let bad = |e: WaveError| match e {
         WaveError::Unsupported(t) => Error::unsupported(format!(
@@ -129,8 +147,14 @@ pub fn convert_wave(file: &[u8]) -> Result<Vec<u8>> {
         _ => false,
     } && matches!(f.channels, 1 | 2);
     // `if (cbCompressedFile > cbOriginalFile)` use the original; cbCompressedFile is
-    // the RIFF length (the file less 8 bytes): 36 header bytes, the samples, the pad.
-    if plays && 36 + n + (n & 1) > file.len() as u64 {
+    // the RIFF length (the file less 8 bytes).
+    let layout = Layout::mono(IMPORT_RATE);
+    let riff_len = if adpcm {
+        layout.file_len(n) - 8
+    } else {
+        36 + n + (n & 1)
+    };
+    if plays && riff_len > file.len() as u64 {
         return Ok(file.to_vec());
     }
     let n = usize::try_from(n).map_err(|_| too_long())?;
@@ -147,7 +171,40 @@ pub fn convert_wave(file: &[u8]) -> Result<Vec<u8>> {
         .iter()
         .map(|&v| ((v * 128.0).round() + 128.0).clamp(0.0, 255.0) as u8)
         .collect();
-    pcm8_wave(&bytes, IMPORT_RATE)
+    if !adpcm {
+        return pcm8_wave(&bytes, IMPORT_RATE);
+    }
+    // The ACM widens 8-bit samples to 16 before encoding.
+    let wide: Vec<i16> = bytes
+        .iter()
+        .map(|&b| mm_audio::adpcm::widen_u8(b))
+        .collect();
+    mm_audio::adpcm::wave(&wide, layout, Rounding::Nearest)
+        .ok_or_else(|| Error::too_large("the sound is too long for a WAVE file"))
+}
+
+/// The `MIDS` chunk the Studio's import stores for a standard MIDI file
+/// (`MSND::FCopyMidi`, `MIDS::PmidsReadNative`: tracks merged, tempo applied, system
+/// exclusive and meta events dropped; see [`mm_audio::mids::from_smf`]), up to
+/// [`MAX_MIDI_IMPORT_SECONDS`] long.
+pub fn convert_midi(file: &[u8]) -> Result<Vec<u8>> {
+    use mm_audio::mids::{self, SmfError};
+    let m = mids::from_smf(file).map_err(|e| match e {
+        SmfError::TooLarge => Error::too_large(e.to_string()),
+        _ => Error::invalid(e.to_string()),
+    })?;
+    if mids::parse(&m).duration_ms > u64::from(MAX_MIDI_IMPORT_SECONDS) * 1000 {
+        return Err(Error::too_large(format!(
+            "the song is longer than {} minutes",
+            MAX_MIDI_IMPORT_SECONDS / 60
+        )));
+    }
+    Ok(m)
+}
+
+/// Whether a file is a standard MIDI file (imported as music, whatever type is asked).
+pub fn is_midi(file: &[u8]) -> bool {
+    file.starts_with(b"MThd")
 }
 
 /// A RIFF WAVE of 8-bit mono PCM samples.
@@ -220,29 +277,40 @@ impl MovieDoc {
         self.sounds.iter().find(|s| s.id.number == cno)
     }
 
-    /// `MVIE::FCopySndFileToMvie` for a WAVE file: store `file` (converted as
-    /// [`convert_wave`] does) as a new user sound named `name` of type `sty` (effect or
-    /// speech; the Studio uses the file name, or the name typed when recording), and
-    /// return its tag. The `MSND` gets the lowest free chunk number and the lowest free
-    /// `MSND` chid under `MVIE` (`_ChidMvieNewSnd`); it is written when the movie is
-    /// saved. MIDI files are not imported yet (`MSND::FCopyMidi`, design §1).
-    pub fn import_wave(&mut self, name: &str, sty: SoundType, file: &[u8]) -> Result<Tag> {
-        if !matches!(sty, SoundType::Effect | SoundType::Speech) {
+    /// `MVIE::FCopySndFileToMvie`: store `file` as a new user sound named `name` (the
+    /// Studio uses the file name, or the name typed when recording) and return its tag.
+    /// A standard MIDI file (`MThd`) becomes music ([`convert_midi`], `MSND::FCopyMidi`;
+    /// `sty` is not used, as retail passes it only to the WAVE import); anything else is
+    /// a WAVE of type `sty` (effect or speech), converted as [`convert_wave`] does, or
+    /// as [`convert_wave_pcm`] does with `pcm`. The `MSND` gets the lowest free chunk
+    /// number, its data chunk (`WAVE` or `MIDS`, chid 0) too, and the `MSND` the lowest
+    /// free `MSND` chid under `MVIE` (`_ChidMvieNewSnd`); they are written when the
+    /// movie is saved.
+    pub fn import_sound(
+        &mut self,
+        name: &str,
+        sty: SoundType,
+        file: &[u8],
+        pcm: bool,
+    ) -> Result<Tag> {
+        let midi = is_midi(file);
+        if !midi && !matches!(sty, SoundType::Effect | SoundType::Speech) {
             return Err(Error::invalid(format!(
                 "an imported sound is an effect or speech, not {}",
                 sty.name()
             )));
         }
-        if file.starts_with(b"MThd") {
-            return Err(Error::unsupported(
-                "importing MIDI files is not supported yet (only WAVE files)",
-            ));
-        }
         if name.is_empty() {
             return Err(Error::invalid("a sound needs a name"));
         }
         mm_core::stn::encode_stn(name)?;
-        let data: Arc<[u8]> = convert_wave(file)?.into();
+        let (data, data_tag, sty): (Arc<[u8]>, _, _) = if midi {
+            (convert_midi(file)?.into(), tags::MIDS, SoundType::Music)
+        } else if pcm {
+            (convert_wave_pcm(file)?.into(), tags::WAVE, sty)
+        } else {
+            (convert_wave(file)?.into(), tags::WAVE, sty)
+        };
         let free = |tag: mm_core::ChunkTag, taken: &dyn Fn(ChunkId) -> bool| {
             (0..=u32::MAX)
                 .map(|n| ChunkId::new(tag, ChunkNumber(n)))
@@ -250,7 +318,7 @@ impl MovieDoc {
                 .ok_or_else(|| Error::too_large(format!("no free {tag} number")))
         };
         let msnd = free(tags::MSND, &|id| self.imports.iter().any(|s| s.msnd == id))?;
-        let wave = free(tags::WAVE, &|id| self.imports.iter().any(|s| s.wave == id))?;
+        let wave = free(data_tag, &|id| self.imports.iter().any(|s| s.wave == id))?;
         let used: Vec<u32> = self.sounds.iter().map(|s| s.chid).collect();
         let mvie_msnd_chids: Vec<u32> = self
             .chunks
@@ -266,7 +334,11 @@ impl MovieDoc {
         let chid = (0..=u32::MAX)
             .find(|c| !used.contains(c) && !mvie_msnd_chids.contains(c))
             .ok_or_else(|| Error::too_large("no free MSND chid"))?;
-        let (kind, duration) = wave_info(&data)?;
+        let (kind, duration) = if midi {
+            (SoundKind::Midi, midi_stream_duration(&data)?)
+        } else {
+            wave_info(&data)?
+        };
         let info = SoundInfo {
             name: name.to_string(),
             sty,
@@ -296,7 +368,12 @@ impl MovieDoc {
         })
     }
 
-    /// The `WAVE` data of an imported sound not saved yet.
+    /// [`MovieDoc::import_sound`] with MS ADPCM for a WAVE.
+    pub fn import_wave(&mut self, name: &str, sty: SoundType, file: &[u8]) -> Result<Tag> {
+        self.import_sound(name, sty, file, false)
+    }
+
+    /// The data (`WAVE` or `MIDS`) of an imported sound not saved yet.
     pub fn imported_sound(&self, msnd: ChunkNumber) -> Option<&ImportedSound> {
         self.imports.iter().find(|s| s.msnd.number == msnd)
     }
@@ -336,8 +413,14 @@ impl MovieDoc {
         frame: i32,
         op: &SoundOp,
     ) -> Result<Option<Tag>> {
-        if let SoundOp::Import { name, sty, file } = op {
-            return self.import_wave(name, *sty, file).map(Some);
+        if let SoundOp::Import {
+            name,
+            sty,
+            file,
+            pcm,
+        } = op
+        {
+            return self.import_sound(name, *sty, file, *pcm).map(Some);
         }
         {
             let s = self.open_scene(scene)?;
@@ -745,11 +828,13 @@ pub enum SoundOp {
         sty: SoundType,
         volume: i32,
     },
-    /// `MVIE::FCopySndFileToMvie`: import a WAVE file as a user sound.
+    /// `MVIE::FCopySndFileToMvie`: import a WAVE or MIDI file as a user sound
+    /// ([`MovieDoc::import_sound`]; `pcm` stores a WAVE as 8-bit PCM, not MS ADPCM).
     Import {
         name: String,
         sty: SoundType,
         file: Arc<[u8]>,
+        pcm: bool,
     },
 }
 
