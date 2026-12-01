@@ -787,3 +787,85 @@ fn scripted_text_boxes_save_reopen_and_play() {
     }
     assert!(std::fs::read(&one).unwrap() == before);
 }
+
+/// Copy and paste: within a script (the clipboard stays across `open`) and with
+/// `mmedit paste` from one file into another; re-recording, motion fill, placing with
+/// orientation and chopping back across actors.
+#[test]
+fn copy_paste_rerecord_and_chop_back() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.3mm");
+    let b = dir.path().join("b.3mm");
+    let script = dir.path().join("clip.txt");
+    std::fs::write(
+        &script,
+        format!(
+            r#"new "From"
+scene add --bkgd "MY-Street Background" --cam 1
+scene extend 0 30
+actor add 0 Charlie --frame 1
+actor action 0 0 "Walk Slowly"
+actor path record 0 0 --to 0,15 --relative
+actor path record 0 0 --to 4,2 --to 0,6 --relative --rejoin --frame 3
+actor path fill 0 0 --cels 2 --frame 2
+text add 0 --frame 1
+text set 0 0 "Hello"
+save {a}
+copy actor 0 0 --frame 2
+paste --frame 5 --place 3,3
+copy path 0 0 --frame 1
+paste --frame 6 --onto 1
+copy text 0 0
+paste --frame 3
+cut actor 0 1 --frame 8
+copy scene 0
+save {a}
+new "To"
+scene add --bkgd "MY-Street Background"
+paste
+actor path move 1 0 1,0,0 --subroute --orient
+scene chop-back 1 4
+save {b}
+"#,
+            a = a.display(),
+            b = b.display()
+        ),
+    )
+    .unwrap();
+    let out = ok(bin().args(["--content", &c, "run"]).arg(&script));
+    assert!(out.contains("copied actor"), "{out}");
+    assert!(out.contains("path onto actor 1"), "{out}");
+    assert!(out.contains("scene 1"), "{out}");
+    let m = parse(&b);
+    assert_eq!(m.scenes.len(), 2);
+    assert_eq!(m.scenes[1].first_frame, 4);
+    for f in [&a, &b] {
+        let check = ok(bin().args(["--content", &c, "check"]).arg(f));
+        assert!(check.contains(" 0 warnings"), "{check}");
+    }
+    // From one file into another.
+    let pasted = dir.path().join("pasted.3mm");
+    let out = ok(bin()
+        .args(["--content", &c, "paste"])
+        .arg(&b)
+        .arg("--from")
+        .arg(&a)
+        .arg("-o")
+        .arg(&pasted)
+        .args(["--scene", "1", "--frame", "5", "actor", "0", "0"]));
+    assert!(out.starts_with("actor "), "{out}");
+    let m = parse(&pasted);
+    assert!(m.roll_call.iter().any(|e| e.name.starts_with("Copy of ")));
+    let check = ok(bin().args(["--content", &c, "check"]).arg(&pasted));
+    assert!(check.contains(" 0 warnings"), "{check}");
+    // A path needs an actor to go onto.
+    fails(
+        bin()
+            .args(["--content", &c, "paste"])
+            .arg(&b)
+            .arg("--from")
+            .arg(&a)
+            .args(["path", "0", "0"]),
+    );
+}

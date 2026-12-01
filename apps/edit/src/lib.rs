@@ -802,6 +802,61 @@ fn place(p: &PlaceArgs) -> Result<Place> {
     Ok(Place::Point(p.point.unwrap_or(0)))
 }
 
+/// What to copy or cut (scenes, actors and text boxes are numbered from 0).
+#[derive(Subcommand, Debug, Clone)]
+pub enum ClipArg {
+    /// An actor from a frame on: to the end of that entrance, or everything after
+    /// with --all (Shift in the Studio)
+    Actor {
+        scene: usize,
+        arid: i32,
+        /// Frame (default: the actor's first)
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Only an actor's path from a frame on (the Copy Path tool), to paste onto another
+    /// actor
+    Path {
+        scene: usize,
+        arid: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// A text box (cut hides it from --frame)
+    Text {
+        scene: usize,
+        tbox: usize,
+        #[arg(long, allow_negative_numbers = true)]
+        frame: Option<i32>,
+    },
+    /// A whole scene
+    Scene { scene: usize },
+}
+
+/// Where to paste.
+#[derive(clap::Args, Debug, Clone)]
+pub struct PasteArgs {
+    /// The scene to paste into; for a scene, the position it goes to (default: the
+    /// first scene, or after the last for a scene)
+    #[arg(long = "scene")]
+    pub scene: Option<usize>,
+    /// The frame an actor enters at, a path or a text box starts at (default: the
+    /// scene's first)
+    #[arg(long, allow_negative_numbers = true)]
+    pub frame: Option<i32>,
+    /// The actor a path goes onto
+    #[arg(long)]
+    pub onto: Option<i32>,
+    /// Where a pasted actor goes: X,Z on the floor (default: the camera's placement
+    /// point)
+    #[arg(long, value_name = "X,Z", allow_hyphen_values = true)]
+    pub place: Option<String>,
+}
+
 /// One line of a script.
 #[derive(Parser, Debug)]
 #[command(no_binary_name = true, disable_help_flag = true)]
@@ -841,6 +896,23 @@ pub enum ScriptCmd {
         #[command(subcommand)]
         op: SoundArg,
     },
+    /// Copy an actor, a path, a text box or a scene to the session's clipboard (it
+    /// stays across `open` and `new`, so it pastes into another movie)
+    Copy {
+        #[command(subcommand)]
+        what: ClipArg,
+    },
+    /// Cut: copy, then delete the actor's path from the frame and take it off stage,
+    /// hide the text box from the frame, or delete the scene
+    Cut {
+        #[command(subcommand)]
+        what: ClipArg,
+    },
+    /// Paste the clipboard
+    Paste {
+        #[command(flatten)]
+        to: PasteArgs,
+    },
     /// Set the title
     Title { title: String },
     /// Undo the last steps
@@ -874,6 +946,8 @@ pub struct Session {
     pub warnings: Vec<String>,
     /// Let `new` and `open` drop unsaved changes (`mmedit run --discard`).
     pub discard: bool,
+    /// What `copy` and `cut` took.
+    pub clip: Option<mm_edit::Clip>,
 }
 
 impl Session {
@@ -884,6 +958,7 @@ impl Session {
             out: String::new(),
             warnings: Vec::new(),
             discard: false,
+            clip: None,
         }
     }
 
@@ -1371,6 +1446,119 @@ impl Session {
         let mut cmd = ActorCommand::new(env, scene, frame, op);
         self.editor()?.run(&mut cmd)?;
         Ok(cmd.arid.unwrap_or_default())
+    }
+
+    /// Copy (or cut) to the clipboard; returns what it holds.
+    pub fn copy(&mut self, what: &ClipArg, cut: bool) -> Result<&'static str> {
+        use mm_edit::{CutCommand, CutWhat};
+        let lib = self.lib.clone();
+        let env = match &lib {
+            Some(l) => Some(ActorEnv::new(l)?),
+            None => None,
+        };
+        let need =
+            || Fail("this needs the content: pass --content DIR or set MM_CONTENT_DIR".into());
+        let clip = match what {
+            ClipArg::Actor {
+                scene,
+                arid,
+                frame,
+                all,
+            }
+            | ClipArg::Path {
+                scene,
+                arid,
+                frame,
+                all,
+            } => {
+                let path = matches!(what, ClipArg::Path { .. });
+                let env = env.as_ref().ok_or_else(need)?;
+                let frame = self.actor_frame(*scene, Some(*arid), *frame)?;
+                if cut && !path {
+                    let mut cmd = CutCommand::new(
+                        Some(env),
+                        *scene,
+                        frame,
+                        CutWhat::Actor {
+                            arid: *arid,
+                            all: *all,
+                        },
+                    );
+                    self.editor()?.run(&mut cmd)?;
+                    cmd.clip.expect("a cut takes a clip")
+                } else if cut {
+                    return fail("a path can only be copied");
+                } else {
+                    self.editor()?
+                        .doc()
+                        .copy_actor(env, *scene, frame, *arid, *all, path)?
+                }
+            }
+            ClipArg::Text { scene, tbox, frame } => {
+                if cut {
+                    let frame = match frame {
+                        Some(f) => *f,
+                        None => self.first_frame(*scene)?,
+                    };
+                    let mut cmd = CutCommand::new(None, *scene, frame, CutWhat::TextBox(*tbox));
+                    self.editor()?.run(&mut cmd)?;
+                    cmd.clip.expect("a cut takes a clip")
+                } else {
+                    self.editor()?.doc().copy_text_box(*scene, *tbox)?
+                }
+            }
+            ClipArg::Scene { scene } => {
+                if cut {
+                    let mut cmd = CutCommand::new(env.as_ref(), *scene, 0, CutWhat::Scene);
+                    self.editor()?.run(&mut cmd)?;
+                    cmd.clip.expect("a cut takes a clip")
+                } else {
+                    self.editor()?.doc().copy_scene(env.as_ref(), *scene)?
+                }
+            }
+        };
+        let kind = clip.kind();
+        self.clip = Some(clip);
+        Ok(kind)
+    }
+
+    /// Paste the clipboard; returns what it made, for the user.
+    pub fn paste(&mut self, to: &PasteArgs) -> Result<String> {
+        use mm_edit::{PasteCommand, Pasted};
+        let clip = self
+            .clip
+            .clone()
+            .ok_or_else(|| Fail("the clipboard is empty: copy or cut first".into()))?;
+        let lib = self.lib.clone();
+        let env = match &lib {
+            Some(l) => Some(ActorEnv::new(l)?),
+            None => None,
+        };
+        let is_scene = matches!(clip, mm_edit::Clip::Scene(_));
+        let n = self.editor()?.doc().scene_count();
+        let scene = to.scene.unwrap_or(if is_scene { n } else { 0 });
+        let frame = match (to.frame, is_scene) {
+            (Some(f), _) => f,
+            (None, true) => 0,
+            (None, false) => self.first_frame(scene)?,
+        };
+        let place = match &to.place {
+            Some(p) => {
+                let v = xyz_arg(p)?;
+                Place::At { x: v.x, z: v.z }
+            }
+            None => Place::default(),
+        };
+        let mut cmd = PasteCommand::new(env.as_ref(), scene, frame, clip);
+        cmd.onto = to.onto;
+        cmd.place = place;
+        self.editor()?.run(&mut cmd)?;
+        Ok(match cmd.pasted.expect("ran") {
+            Pasted::Actor(a) => format!("actor {a}"),
+            Pasted::Path(a) => format!("path onto actor {a}"),
+            Pasted::TextBox(t) => format!("text box {t}"),
+            Pasted::Scene(i) => format!("scene {i}"),
+        })
     }
 
     /// Run a path operation; returns the arid.
@@ -1952,6 +2140,18 @@ impl Session {
                 if let Some(t) = self.text_op(op)? {
                     let _ = writeln!(self.out, "text box {t}");
                 }
+            }
+            ScriptCmd::Copy { what } => {
+                let k = self.copy(what, false)?;
+                let _ = writeln!(self.out, "copied {k}");
+            }
+            ScriptCmd::Cut { what } => {
+                let k = self.copy(what, true)?;
+                let _ = writeln!(self.out, "cut {k}");
+            }
+            ScriptCmd::Paste { to } => {
+                let p = self.paste(to)?;
+                let _ = writeln!(self.out, "{p}");
             }
             ScriptCmd::Title { title } => {
                 self.editor()?

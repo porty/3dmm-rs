@@ -8,6 +8,7 @@
 //! * `text`: one text box operation on a file (add, set, move, format, align,
 //!   background, kind, show, hide, del).
 //! * `sound`: one sound operation on a file (add, import, del, volume, list).
+//! * `paste`: copy an actor, path, text box or scene from one movie into another.
 //! * `title`: set the title.
 //! * `run`: a script of commands, with undo and redo.
 //! * `info`: a summary; `check`: play to the end; `thumbs`: the scene thumbnails as PNG.
@@ -20,7 +21,8 @@ use clap::{Parser, Subcommand};
 use mm_content::Library;
 use mm_edit::{MovieDoc, SaveOptions, SceneCommand};
 use mm_edit_cli::{
-    ActorArg, Fail, Op, Result, Session, SoundArg, TextArg, info_json, info_text, play_check,
+    ActorArg, ClipArg, Fail, Op, PasteArgs, Result, Session, SoundArg, TextArg, info_json,
+    info_text, play_check,
 };
 
 #[derive(Parser)]
@@ -100,6 +102,22 @@ enum Cmd {
         #[command(subcommand)]
         op: SoundArg,
     },
+    /// Copy an actor, a path, a text box or a scene of one movie and paste it into
+    /// another (or the same): sounds, 3-D text and source titles come along
+    Paste {
+        /// The movie to paste into, changed in place unless --out is given
+        movie: PathBuf,
+        /// The movie to copy from
+        #[arg(long)]
+        from: PathBuf,
+        /// Write the result here instead
+        #[arg(short, long, global = true)]
+        out: Option<PathBuf>,
+        #[command(flatten)]
+        to: PasteArgs,
+        #[command(subcommand)]
+        what: ClipArg,
+    },
     /// Set the title
     Title {
         movie: PathBuf,
@@ -110,6 +128,7 @@ enum Cmd {
     /// Run a script (one command per line; "-" reads standard input)
     ///
     /// Commands: new [TITLE] | open FILE | scene OP ARGS... | actor OP ARGS... |
+    /// copy WHAT ARGS... | cut WHAT ARGS... | paste [--scene S] [--frame F] |
     /// title TITLE | undo [N] |
     /// redo [N] | save FILE [--purge-sounds] | info. `#` starts a comment; quote words
     /// with spaces in "double quotes". Example:
@@ -216,6 +235,19 @@ fn run(cli: Cli) -> Result<()> {
             if !matches!(op, SoundArg::List { .. }) {
                 s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
             }
+        }
+        Cmd::Paste {
+            movie,
+            from,
+            out,
+            to,
+            what,
+        } => {
+            s.open(&from)?;
+            s.copy(&what, false)?;
+            s.open(&movie)?;
+            println!("{}", s.paste(&to)?);
+            s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;
         }
         Cmd::Title { movie, title, out } => {
             s.open(&movie)?;
