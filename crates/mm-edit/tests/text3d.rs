@@ -658,3 +658,59 @@ fn sample_text_actors_rebuild() {
     );
     assert!(same * 2 >= total, "{same} of {total}");
 }
+
+/// Changing the text takes a new arid as adding does: never one an actor of the scene
+/// has, even when the roll call (corrupt: an entry missing) doesn't list it.
+#[test]
+fn edit_text_arid_not_taken_in_the_scene() {
+    let Some(lib) = library() else { return };
+    let env = ActorEnv::new(&lib).unwrap();
+    let font = fonts(&lib)[0];
+    let mut ed = new_movie(&lib);
+    let mut arids = Vec::new();
+    for word in ["one", "two"] {
+        let mut cmd = ActorCommand::new(
+            &env,
+            0,
+            1,
+            ActorOp::AddText {
+                text: TextTemplate {
+                    text: word.into(),
+                    shape: 0,
+                    font,
+                },
+                material: None,
+                place: Place::default(),
+            },
+        );
+        ed.run(&mut cmd).unwrap();
+        arids.push(cmd.arid.unwrap());
+    }
+    // The second actor's roll-call entry gone: the next arid is the second actor's.
+    let mut d = mm_chunky::ChunkyDoc::from_bytes(bytes(ed.doc())).unwrap();
+    let mvie = d.chunks_with_tag(tags::MVIE).next().unwrap().0;
+    let gst = d
+        .get(mvie)
+        .unwrap()
+        .kids
+        .iter()
+        .find(|k| k.chid == ChildId(0) && k.id.tag == tags::GST)
+        .unwrap()
+        .id;
+    let mut rc = ed.doc().roll_call().to_vec();
+    rc.retain(|e| e.arid != arids[1]);
+    let data = encode::roll_call(&rc, Format::RETAIL).unwrap();
+    d.replace_data(gst, mm_chunky::ChunkData::Raw(data))
+        .unwrap();
+    let mut doc = MovieDoc::open(d.to_bytes().unwrap()).unwrap();
+    assert_eq!(doc.arid_lim(), arids[1]);
+    let op = ActorOp::EditText {
+        arid: arids[0],
+        text: Some("three".into()),
+        shape: None,
+        font: None,
+        material: None,
+    };
+    let e = doc.actor_op(&env, 0, 1, &op).unwrap_err();
+    assert!(e.to_string().contains("no free actor id"), "{e}");
+}

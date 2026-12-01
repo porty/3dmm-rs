@@ -737,12 +737,7 @@ impl MovieDoc {
         }
         let mut arid_now = arid;
         if new != old {
-            let new_arid = self.arid_lim;
-            if self.roll_call_entry(new_arid).is_some() {
-                return Err(Error::invalid(format!(
-                    "no free actor id (actor {new_arid} exists already)"
-                )));
-            }
+            let new_arid = self.new_arid(scene)?;
             let template = self.add_text_template(&new)?;
             let s = self.open_scene(scene)?;
             let a = &mut s.actors[i];
