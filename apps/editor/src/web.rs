@@ -106,6 +106,21 @@ impl Web {
         self.drop_picked();
     }
 
+    /// Forget `h` unless it is the file Save writes in place (a Save As file that wasn't
+    /// written, or was written for a movie replaced meanwhile).
+    fn release_handle(&mut self, h: FileHandleId) {
+        if self.handle != Some(h) {
+            h.drop_handle();
+        }
+    }
+
+    /// [`Web::release_handle`] for a save target not written.
+    fn release_target(&mut self, target: &SaveTarget) {
+        if let SaveTarget::File(h, _) = target {
+            self.release_handle(*h);
+        }
+    }
+
     /// Forget the handle of a file chosen in Open… that is not going to open.
     pub fn drop_picked(&mut self) {
         if let Some(h) = self.picked.take() {
@@ -424,11 +439,13 @@ impl Studio {
     /// The movie stays unsaved (its autosave record kept, leaving the page asking first)
     /// until the write is done; then the state it wrote counts as saved.
     fn web_write(&mut self, target: SaveTarget) {
-        if self.web.saving {
+        if self.web.saving || self.web.job.is_some() {
             self.status = "Busy saving: try again in a moment".into();
+            self.web.release_target(&target);
             return;
         }
         if !self.commit_text() {
+            self.web.release_target(&target);
             return;
         }
         let name = match &target {
@@ -439,6 +456,7 @@ impl Studio {
                 Ok(b) => b,
                 Err(e) => {
                     s.status = e;
+                    s.web.release_target(&target);
                     return;
                 }
             };
@@ -469,17 +487,22 @@ impl Studio {
                                     let n = if n.is_empty() { name } else { n };
                                     s.web_saved(n, Some(h), "Saved", &note, point);
                                 }
-                                Ok(n) => s.status = format!("Saved {n}"),
-                                Err(e) => s.status = format!("Save: {e}"),
+                                // Replaced meanwhile: that movie isn't this file's.
+                                Ok(n) => {
+                                    s.status = format!("Saved {n}");
+                                    s.web.release_handle(h);
+                                }
+                                Err(e) => {
+                                    s.status = format!("Save: {e}");
+                                    s.web.release_handle(h);
+                                }
                             }
                         }
                     });
                 }
             }
         });
-        if !queued {
-            self.status = "Busy: try again in a moment".into();
-        }
+        debug_assert!(queued, "no job waits (checked above)");
     }
 
     /// The movie as it was at `point` was saved as `name` (to the file of `handle`, or
