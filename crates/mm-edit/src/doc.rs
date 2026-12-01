@@ -51,7 +51,13 @@ pub struct MovieDoc {
     pub(crate) text_templates: Vec<crate::text3d::NewTextTemplate>,
     /// Movie-level changes (title, roll call, sources).
     pub(crate) dirty: bool,
+    /// Which opened movie this is (copies of it share it): a clip pasted back into the
+    /// movie it came from uses its sounds and templates rather than copies.
+    pub(crate) identity: u64,
 }
+
+/// The next [`MovieDoc::identity`].
+static NEXT_IDENTITY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// A scene of a [`MovieDoc`], index = `SCEN` child id of `MVIE`.
 #[derive(Debug, Clone)]
@@ -298,6 +304,7 @@ impl MovieDoc {
             imports: Vec::new(),
             text_templates: Vec::new(),
             dirty: false,
+            identity: NEXT_IDENTITY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
 

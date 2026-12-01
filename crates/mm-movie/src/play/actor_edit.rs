@@ -2586,3 +2586,347 @@ impl ActorPlay {
         Ok(moved)
     }
 }
+
+// ---- clipboard ----------------------------------------------------------------------
+//
+// `ACTREDIT.CPP`: `FCopy`, `FCopyRte`, `FPaste`, `FPasteRte` (`ACLP`, the actor
+// clipboard object). The clipboard actor is a plain `ActorFile`: route, events (their
+// `nfrm` as they were; pasting recomputes the lifetime) and no origin.
+
+impl ActorPlay {
+    /// `ACTR::FCopy`: the actor from this frame to the end of this subroute (or, with
+    /// `entire_scene`, of the scene). The events of this subroute before the frame are
+    /// gathered at the start and merged (`Actn` on the current cel; sounds of this
+    /// frame and the current action's motion-matched ones; tweaks and held rotations of
+    /// this frame; no `Rem`); the later ones keep their places, relative to the
+    /// current point, which becomes the first node. The first node is the current
+    /// node with the distance left to the next (`FCopy` takes the node's position even
+    /// between nodes, as the original does).
+    pub fn copy_actor(&self, entire_scene: bool) -> Result<ActorFile> {
+        self.check_on_stage()?;
+        let add = self.iaev_add_cur.expect("checked on stage");
+        let cur = self.rtel_cur;
+        let mut rpt = self.rpt(cur.irpt);
+        let dwr_old = rpt.dwr;
+        rpt.dwr = dwr_old.wrapping_sub(cur.offset);
+        let mut c = ActorPlay::new_actor(self.body.clone(), 0, self.arid);
+        let push = |c: &mut ActorPlay, e: &Ev, rtel: Rtel, kind: ActorEventKind| {
+            let at = c.events.len();
+            let seq = c.next_seq;
+            c.next_seq += 1;
+            c.insert_aev(
+                at,
+                Ev {
+                    aet: e.aet,
+                    nfrm: e.nfrm,
+                    rtel,
+                    kind,
+                    seq,
+                },
+                false,
+            );
+            at
+        };
+        // The earlier events of this subroute, at the start.
+        for iaev in add..self.iaev_cur {
+            let e = &self.events[iaev];
+            let mut kind = e.kind.clone();
+            match e.aet {
+                AET_ACTN => {
+                    if let ActorEventKind::Action { anid, .. } = kind {
+                        kind = ActorEventKind::Action {
+                            anid,
+                            cel: self.celn_cur,
+                        };
+                    }
+                }
+                AET_ADD | AET_COST | AET_PULL | AET_SIZE | AET_ROTF | AET_FREEZE | AET_STEP
+                | AET_MOVE => {}
+                AET_SND => {
+                    let ActorEventKind::Sound(s) = &e.kind else {
+                        continue;
+                    };
+                    let this_frame = s.cel == SMM_NIL && iaev >= self.iaev_frm_min;
+                    let current_mm =
+                        self.iaev_actn_cur.is_some_and(|a| iaev > a) && s.cel != SMM_NIL;
+                    if !this_frame && !current_mm {
+                        continue;
+                    }
+                }
+                // BUG1950 is not defined: this frame's.
+                AET_TWEAK | AET_ROTH => {
+                    if iaev < self.iaev_frm_min {
+                        continue;
+                    }
+                }
+                _ => continue,
+            }
+            let at = push(&mut c, e, Rtel::default(), kind);
+            c.merge_aev(0, at);
+        }
+        // The rest, relative to the current point.
+        for e in &self.events[self.iaev_cur..] {
+            if !entire_scene && e.aet == AET_ADD && !c.events.is_empty() {
+                break;
+            }
+            let mut r = e.rtel;
+            r.irpt -= cur.irpt;
+            if r.irpt == 0 {
+                if r.offset == cur.offset {
+                    r.offset = 0;
+                    r.dnfrm = if r.dnfrm < cur.dnfrm {
+                        0
+                    } else {
+                        r.dnfrm - cur.dnfrm
+                    };
+                } else if rpt.dwr == 0 {
+                    r.offset = 0;
+                } else {
+                    r.offset = r.offset.wrapping_sub(cur.offset);
+                }
+            }
+            push(&mut c, e, r, e.kind.clone());
+        }
+        // The route: the point we are at, then the rest of the subroute (or route).
+        let n = self.route.len() as i32;
+        let mut route = vec![rpt];
+        if cur.irpt + 1 < n {
+            let mut lim = n;
+            if !entire_scene {
+                for irpt in cur.irpt..n {
+                    if self.rpt(irpt).dwr == 0 {
+                        lim = irpt + 1;
+                        break;
+                    }
+                }
+            }
+            route.extend((cur.irpt + 1..lim).map(|i| self.rpt(i)));
+        } else {
+            route[0].dwr = 0;
+        }
+        let first = c.events.first().map_or(self.nfrm_first, |e| e.nfrm);
+        Ok(ActorFile {
+            chid: 0,
+            cno: mm_core::ChunkNumber(0),
+            arid: self.arid,
+            origin: Xyz::default(),
+            first_frame: first,
+            last_frame: None,
+            template: self.body.tag,
+            route,
+            events: c
+                .events
+                .iter()
+                .map(|e| ActorEvent {
+                    frame: e.nfrm,
+                    rtel: e.rtel,
+                    kind: e.kind.clone(),
+                })
+                .collect(),
+        })
+    }
+
+    /// `ACTR::FCopyRte`: the route from the current point (a node there, its distance
+    /// to the next node) to the end of this subroute, or of every subroute with
+    /// `entire_scene`.
+    pub fn copy_route(&self, entire_scene: bool) -> Result<Vec<RoutePoint>> {
+        self.check_on_stage()?;
+        let cur = self.rtel_cur;
+        let node = self.rpt(cur.irpt);
+        let n = self.route.len() as i32;
+        let mut rpt = RoutePoint {
+            xyz: self.xyz_from_rtel(&cur),
+            dwr: 0,
+        };
+        if cur.offset == 0 {
+            rpt.dwr = node.dwr;
+        } else if node.dwr > 0 && cur.irpt < n - 1 {
+            let next = self.rpt(cur.irpt + 1).xyz;
+            rpt.dwr = brfixed::length3(
+                next.x.wrapping_sub(rpt.xyz.x),
+                next.y.wrapping_sub(rpt.xyz.y),
+                next.z.wrapping_sub(rpt.xyz.z),
+            );
+            if rpt.dwr == 0 {
+                rpt.dwr = R_EPS;
+            }
+        }
+        let mut out = vec![rpt];
+        if !entire_scene && rpt.dwr == 0 {
+            return Ok(out);
+        }
+        let mut lim = n;
+        if !entire_scene {
+            for irpt in cur.irpt + 1..n {
+                if self.rpt(irpt).dwr == 0 {
+                    lim = irpt + 1;
+                    break;
+                }
+            }
+        }
+        for irpt in cur.irpt + 1..lim {
+            let r = self.rpt(irpt);
+            out.push(r);
+            if !entire_scene && r.dwr == 0 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `ACTR::FPaste` + `SCEN::FPasteActrCore`: a copied actor (`clip`, from
+    /// [`ActorPlay::copy_actor`]) enters at `frame`, at the placement point
+    /// (`_GetNewOrigin`; the whole path is moved so that its first node is there),
+    /// with arid `arid`. 3-D text turns to face the camera. The lifetime is recomputed.
+    pub fn paste_actor(
+        body: std::sync::Arc<crate::load::Body>,
+        index: usize,
+        clip: &ActorFile,
+        arid: i32,
+        frame: i32,
+        place: &Placement,
+        sink: &mut dyn ActorSink,
+    ) -> Result<ActorPlay> {
+        let Some(ActorEventKind::Add { offset, .. }) = clip.events.first().map(|e| &e.kind) else {
+            return Err(Error::invalid("nothing to paste: the copy has no entrance"));
+        };
+        let offset = *offset;
+        if clip.route.is_empty() {
+            return Err(Error::invalid("nothing to paste: the copy has no path"));
+        }
+        let mut af = clip.clone();
+        af.arid = arid;
+        af.origin = Xyz::default();
+        af.first_frame = frame;
+        af.last_frame = None;
+        let mut a = ActorPlay::new(body, index, &af);
+        a.check_route()?;
+        a.nfrm_first = frame;
+        a.life_dirty = true;
+        a.nfrm_cur = frame - 1;
+        let xyz = a.new_origin(place);
+        let dnfrm = a.events[0].nfrm.wrapping_sub(frame);
+        let r0 = a.route[0].xyz;
+        a.dxyz_sub_rte = Xyz::default();
+        a.dxyz_full_rte = Xyz::new(
+            xyz.x.wrapping_sub(r0.x).wrapping_sub(offset.x),
+            xyz.y.wrapping_sub(r0.y).wrapping_sub(offset.y),
+            xyz.z.wrapping_sub(r0.z).wrapping_sub(offset.z),
+        );
+        for e in &mut a.events {
+            e.nfrm = e.nfrm.wrapping_sub(dnfrm);
+        }
+        // Rotate 3-D text to face the camera.
+        if a.is_text()
+            && let ActorEventKind::Add { offset, rotation } = a.events[0].kind
+        {
+            let rotation = [rotation[0], place.yaw, rotation[2]];
+            a.put_var(0, ActorEventKind::Add { offset, rotation });
+        }
+        a.update_xyz_rte();
+        a.compute_lifetime(sink);
+        a.set_state_rewound();
+        a.goto_frame(frame, sink);
+        Ok(a)
+    }
+
+    /// `ACTR::FPasteRte`: the copied route (`route`, from [`ActorPlay::copy_route`])
+    /// replaces the rest of this subroute from the current point (a node is inserted
+    /// there if the actor is between two), moved to start here; the events of the
+    /// replaced part go, the actor walks on (`Step kdwrNil`) and the new end gets
+    /// `Freeze 1`, `Step 0`.
+    pub fn paste_route(&mut self, route: &[RoutePoint], sink: &mut dyn ActorSink) -> Result<()> {
+        self.check_on_stage()?;
+        let crpt_new = route.len() as i32 - 1;
+        if crpt_new <= 0 {
+            return Err(Error::invalid(
+                "nothing to paste: the copied path has one point",
+            ));
+        }
+        let mut rpt_cur = RoutePoint {
+            xyz: self.xyz_from_rtel(&self.rtel_cur),
+            dwr: 0,
+        };
+        if self.rtel_cur.offset != 0 {
+            let dwr_cur = self.rtel_cur.offset;
+            self.rtel_cur.irpt += 1;
+            self.rtel_cur.offset = 0;
+            self.rtel_cur.dnfrm = 0;
+            let irpt = self.rtel_cur.irpt;
+            self.insert_rpt(irpt as usize, rpt_cur, dwr_cur);
+            self.xyz_cur = self.xyz_from_rtel(&self.rtel_cur);
+            self.adjust_aev_for_rte_ins(irpt, 0);
+        }
+        let cur = self.rtel_cur.irpt;
+        // Delete to the end of this subroute.
+        let mut crpt_del = 0;
+        for irpt in cur + 1..self.route.len() as i32 {
+            crpt_del += 1;
+            if self.rpt(irpt).dwr == 0 {
+                break;
+            }
+        }
+        if crpt_del > 0 {
+            let at = cur as usize;
+            self.route.drain(at..at + crpt_del as usize);
+        }
+        // The events to the end of the subroute go; later ones move.
+        let mut iaev = self.iaev_cur;
+        while iaev < self.events.len() {
+            if self.events[iaev].rtel.irpt > cur + crpt_del {
+                self.events[iaev].rtel.irpt += crpt_new - crpt_del;
+                iaev += 1;
+            } else {
+                self.remove_aev(iaev);
+            }
+        }
+        // The new route, moved to start here.
+        let d = Xyz::new(
+            rpt_cur.xyz.x.wrapping_sub(route[0].xyz.x),
+            rpt_cur.xyz.y.wrapping_sub(route[0].xyz.y),
+            rpt_cur.xyz.z.wrapping_sub(route[0].xyz.z),
+        );
+        for (k, r) in route.iter().enumerate().skip(1) {
+            let at = (cur as usize + k).min(self.route.len());
+            self.route.insert(
+                at,
+                RoutePoint {
+                    xyz: r.xyz.plus(d),
+                    dwr: r.dwr,
+                },
+            );
+        }
+        let next = self.rpt(cur + 1).xyz;
+        rpt_cur.dwr = brfixed::length3(
+            next.x.wrapping_sub(rpt_cur.xyz.x),
+            next.y.wrapping_sub(rpt_cur.xyz.y),
+            next.z.wrapping_sub(rpt_cur.xyz.z),
+        );
+        if rpt_cur.dwr == 0 {
+            rpt_cur.dwr = R_EPS;
+        }
+        if cur as usize >= self.route.len() {
+            self.route.push(rpt_cur);
+        } else {
+            self.route[cur as usize] = rpt_cur;
+        }
+        // Force continuation onto the newly pasted path.
+        self.set_step(DWR_NIL, sink);
+        // The new end of the path.
+        let rtel = Rtel {
+            irpt: cur + crpt_new,
+            offset: 0,
+            dnfrm: 0,
+        };
+        for kind in [ActorEventKind::Freeze(true), ActorEventKind::Step(0)] {
+            let mut ev = self.ev(kind);
+            ev.rtel = rtel;
+            let at = self.iaev_cur;
+            self.insert_aev(at, ev, true);
+        }
+        self.life_dirty = true;
+        let xyz = self.xyz_cur;
+        self.position_body(xyz);
+        Ok(())
+    }
+}

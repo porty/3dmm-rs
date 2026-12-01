@@ -34,6 +34,7 @@
 #![forbid(unsafe_code)]
 
 pub mod actor;
+pub mod clip;
 pub mod diff;
 pub mod doc;
 pub mod history;
@@ -47,6 +48,7 @@ pub mod text3d;
 pub mod thumb;
 
 pub use actor::{ActorCommand, ActorEnv, ActorOp, Costume, Place};
+pub use clip::{Clip, CutCommand, CutWhat, PasteCommand, Pasted};
 pub use diff::{Difference, playback_diff, semantic_diff};
 pub use doc::{
     ActorDoc, MovieDoc, Problem, SceneDoc, SceneInfo, SceneSlot, StartEvent, StartKind, TboxDoc,
