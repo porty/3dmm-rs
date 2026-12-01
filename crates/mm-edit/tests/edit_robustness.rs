@@ -245,6 +245,8 @@ fn malformed_route_locations_are_refused() {
         }]),
         freeze: false,
         ground: false,
+        cycle: false,
+        rejoin: false,
     };
     doc.path_op(&env, 0, 1, &walk).unwrap();
     for bad in [i32::MAX, -1, 1000] {
@@ -300,6 +302,7 @@ fn dense_and_late_mouse_input() {
                     at.z,
                 ),
                 freeze: false,
+                cycle: false,
             })
             .collect()
     };
@@ -310,6 +313,8 @@ fn dense_and_late_mouse_input() {
             input,
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         };
         let end = doc.path_op(&env, 0, 1, &op).unwrap();
         (end, actor(&doc, 0, arid))
@@ -336,6 +341,7 @@ fn dense_and_late_mouse_input() {
                 0,
             ),
             freeze: false,
+            cycle: false,
         })
         .collect();
     let (end, _) = record(PathInput::Drags(drags));
@@ -356,6 +362,8 @@ fn points_within_a_step_record_nothing() {
             input: PathInput::Points(points),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         };
         let e = ed.run(&mut PathCommand::new(&env, 0, 1, op)).unwrap_err();
         assert!(e.to_string().contains("record"), "{e}");

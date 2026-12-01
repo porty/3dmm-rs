@@ -263,6 +263,10 @@ pub enum ActorOp {
     /// after it (`ACTR::DeleteFwdCore(fTrue)`, actors left with nothing are removed),
     /// then the text boxes and scene events are chopped ([`SceneDoc::chop`]).
     Chop,
+    /// `SCEN::FChopBackCore`: the scene starts at the frame; every actor loses what
+    /// comes before it (`ACTR::DeleteBackCore`, actors left with nothing are removed),
+    /// then the text boxes and scene events are chopped ([`SceneDoc::chop_back`]).
+    ChopBack,
 }
 
 impl ActorOp {
@@ -286,13 +290,16 @@ impl ActorOp {
             ActorOp::Delete { .. } => "Delete Actor",
             ActorOp::Rename { .. } => "Rename Actor",
             ActorOp::Chop => "Chop",
+            ActorOp::ChopBack => "Chop Back",
         }
     }
 
     /// The actor it changes (the new one's arid is only known afterwards).
     pub fn arid(&self) -> Option<i32> {
         match self {
-            ActorOp::Add { .. } | ActorOp::AddText { .. } | ActorOp::Chop => None,
+            ActorOp::Add { .. } | ActorOp::AddText { .. } | ActorOp::Chop | ActorOp::ChopBack => {
+                None
+            }
             ActorOp::AddFromRollCall { arid, .. }
             | ActorOp::AddOnStage { arid, .. }
             | ActorOp::Action { arid, .. }
@@ -480,13 +487,19 @@ impl MovieDoc {
                 self.dirty = true;
                 Ok(*arid)
             }
-            ActorOp::Chop => {
+            ActorOp::Chop | ActorOp::ChopBack => {
+                let back = matches!(op, ActorOp::ChopBack);
                 let s = self.scene(scene).expect("opened above").clone();
                 let mut removed = Vec::new();
                 let mut kept = s.clone();
                 for (i, a) in s.actors.iter().enumerate() {
                     let mut ap = play_at(env, self, a, i, frame, &mut sink)?;
-                    if ap.chop(&mut sink)? && !ap.is_empty() {
+                    let alive = if back {
+                        ap.chop_back(&mut sink)?
+                    } else {
+                        ap.chop(&mut sink)?
+                    };
+                    if alive && !ap.is_empty() {
                         store(&mut ap, &mut kept.actors[i], &mut sink);
                     } else {
                         removed.push(i);
@@ -496,7 +509,11 @@ impl MovieDoc {
                     kept.remove_actor(i);
                 }
                 let arids: Vec<i32> = removed.iter().map(|&i| s.actors[i].actor.arid).collect();
-                kept.chop(frame)?;
+                if back {
+                    kept.chop_back(frame)?;
+                } else {
+                    kept.chop(frame)?;
+                }
                 *self.open_scene(scene)? = kept;
                 self.count_refs(&arids, -1);
                 if !arids.is_empty() {
@@ -853,7 +870,7 @@ pub struct ActorCommand<'e, 'l> {
     pub frame: i32,
     pub op: ActorOp,
     /// The arid the last run changed (the new actor's for [`ActorOp::Add`]; -1 for
-    /// [`ActorOp::Chop`]).
+    /// [`ActorOp::Chop`] and [`ActorOp::ChopBack`]).
     pub arid: Option<i32>,
 }
 
@@ -884,7 +901,7 @@ impl Command for ActorCommand<'_, '_> {
             frame: self.frame,
         };
         Ok(match self.op {
-            ActorOp::Chop => Effect::Scene(self.scene),
+            ActorOp::Chop | ActorOp::ChopBack => Effect::Scene(self.scene),
             _ => Effect::Actor {
                 scene: self.scene,
                 arid,

@@ -154,6 +154,8 @@ fn record_move_tweak_undo_and_play() {
         input: PathInput::Points(points.clone()),
         freeze: false,
         ground: true,
+        cycle: false,
+        rejoin: false,
     };
     let mut cmd = PathCommand::new(&env, 0, 1, op);
     run(&mut ed, &mut cmd, "record points");
@@ -216,6 +218,8 @@ fn record_move_tweak_undo_and_play() {
                 input: PathInput::Points(points.clone()),
                 freeze: false,
                 ground: true,
+                cycle: false,
+                rejoin: false,
             },
         );
         ed2.run(&mut cmd).unwrap();
@@ -238,6 +242,8 @@ fn record_move_tweak_undo_and_play() {
             }]),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     run(&mut ed, &mut cmd, "re-record");
@@ -283,6 +289,8 @@ fn record_move_tweak_undo_and_play() {
             }]),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     run(&mut ed, &mut cmd, "re-record between nodes");
@@ -316,6 +324,7 @@ fn record_move_tweak_undo_and_play() {
                 delta: xyz(1.0, -5.0, 2.0),
                 scope,
                 ground: true,
+                orient: false,
             },
         );
         run(&mut ed, &mut cmd, what);
@@ -372,6 +381,7 @@ fn record_move_tweak_undo_and_play() {
             delta: Xyz::default(),
             scope: MoveScope::FromHere,
             ground: false,
+            orient: false,
         },
     ))
     .unwrap();
@@ -395,6 +405,8 @@ fn record_move_tweak_undo_and_play() {
                 input: PathInput::Points(vec![]),
                 freeze: false,
                 ground: false,
+                cycle: false,
+                rejoin: false,
             },
         ),
     ] {
@@ -447,6 +459,7 @@ fn recording_in_place_leaves_freeze_0() {
             time: i * FRAME_MS,
             point: at,
             freeze: false,
+            cycle: false,
         })
         .collect();
     // A frame for each sample from kdtsThreshRte on.
@@ -464,6 +477,8 @@ fn recording_in_place_leaves_freeze_0() {
             input: PathInput::Mouse(samples),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     run(&mut ed, &mut cmd, "stand");
@@ -502,6 +517,8 @@ fn recording_in_place_leaves_freeze_0() {
             input: PathInput::Drags(vec![]),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     ed.run(&mut cmd).unwrap();
@@ -576,6 +593,8 @@ fn far_away_input_and_unordered_mouse_samples_are_refused() {
             input: PathInput::Points(points),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     assert!(e.contains("too far"), "{e}");
@@ -586,6 +605,7 @@ fn far_away_input_and_unordered_mouse_samples_are_refused() {
                     time,
                     point,
                     freeze: false,
+                    cycle: false,
                 })
                 .collect(),
         )
@@ -597,6 +617,8 @@ fn far_away_input_and_unordered_mouse_samples_are_refused() {
             input: mouse(&[(0, at), (500, Xyz::new(-max, 0, -max))]),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     assert!(e.contains("too far"), "{e}");
@@ -612,6 +634,8 @@ fn far_away_input_and_unordered_mouse_samples_are_refused() {
             ]),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     assert!(e.contains("back in time"), "{e}");
@@ -622,6 +646,7 @@ fn far_away_input_and_unordered_mouse_samples_are_refused() {
             delta: Xyz::new(max, 0, 0),
             scope: MoveScope::Scene,
             ground: false,
+            orient: false,
         },
         PathOp::Tweak {
             arid,
@@ -647,6 +672,8 @@ fn far_away_input_and_unordered_mouse_samples_are_refused() {
             ]),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     run(&mut ed, &mut cmd, "ordered mouse");

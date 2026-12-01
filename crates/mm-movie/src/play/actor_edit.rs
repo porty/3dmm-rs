@@ -23,7 +23,7 @@ use mm_content::Tag;
 use mm_core::{Error, Result, SID_USE_CRF};
 use mm_math::brfixed;
 use mm_math::brmatrix as bm;
-use mm_model::tmpl::FACTN_STATIC;
+use mm_model::tmpl::{FACTN_ROTATE_X, FACTN_ROTATE_Y, FACTN_ROTATE_Z, FACTN_STATIC};
 
 use super::{ActorPlay, ActorSink, Ev, Wear, fixed_of, fx_of};
 use crate::file::{
@@ -1707,6 +1707,161 @@ impl ActorPlay {
         Ok(self.delete_fwd_core(true, None, sink))
     }
 
+    /// `DeleteBackCore` as `SCEN::FChopBackCore` runs it on every actor: delete the
+    /// path and events before this frame. The current point becomes the first node
+    /// (its orientation kept, `_SaveCurPathOrien`); the earlier events of this subroute
+    /// move to it (their frame now), merging as they go: tweaks and sounds of earlier
+    /// frames go, `RotH` takes the current rotation (`BUG1870`), `Actn` the current
+    /// cel; earlier subroutes go. An actor off stage here loses everything before.
+    /// Returns whether anything of the actor is left. There is no shift in time.
+    pub fn chop_back(&mut self, sink: &mut dyn ActorSink) -> Result<bool> {
+        self.check_route()?;
+        Ok(self.delete_back_core(sink))
+    }
+
+    fn delete_back_core(&mut self, sink: &mut dyn ActorSink) -> bool {
+        // Nop if not yet at the first frame.
+        if self.nfrm_cur <= self.nfrm_first {
+            return !self.events.is_empty();
+        }
+        if self.life_dirty {
+            self.compute_lifetime(sink);
+        }
+        let cur = self.rtel_cur;
+        let mut rpt_old = self.rpt(cur.irpt);
+        let dwr_new = rpt_old.dwr.wrapping_sub(cur.offset);
+        self.save_cur_path_orien();
+        // Offsets of the events between the previous and the next node.
+        for iaev in self.iaev_cur..self.events.len() {
+            let r = &mut self.events[iaev].rtel;
+            if r.irpt > cur.irpt {
+                break;
+            }
+            if r.offset == cur.offset {
+                r.offset = 0;
+                // ("Event list out of order" if dnfrm is less.)
+                r.dnfrm = if r.dnfrm < cur.dnfrm {
+                    0
+                } else {
+                    r.dnfrm - cur.dnfrm
+                };
+            }
+            r.offset = if dwr_new == 0 {
+                0
+            } else {
+                r.offset.wrapping_sub(cur.offset)
+            };
+        }
+        // The current point is the route's new first node.
+        rpt_old.xyz = self.xyz_from_rtel(&cur);
+        rpt_old.dwr = dwr_new;
+        if let Some(r) = usize::try_from(cur.irpt)
+            .ok()
+            .and_then(|i| self.route.get_mut(i))
+        {
+            *r = rpt_old;
+        }
+        let mut dnrpt = cur.irpt;
+        self.rtel_cur = Rtel::default();
+        // Merge the earlier events.
+        let mut iaev = 0;
+        while iaev < self.iaev_cur {
+            let below_add = self.iaev_add_cur.is_some_and(|a| iaev < a);
+            if !self.on_stage || below_add {
+                self.remove_aev(iaev);
+                continue;
+            }
+            match self.events[iaev].aet {
+                AET_ROTH => {
+                    // BUG1870: the current rotation, so a static segment keeps it.
+                    let m = fixed_of(&self.xfrm.cur_fx);
+                    self.put_var(iaev, ActorEventKind::RotateHold(m));
+                }
+                AET_TWEAK | AET_SND => {
+                    if iaev < self.iaev_frm_min {
+                        self.remove_aev(iaev);
+                        continue;
+                    }
+                    if iaev == 0 {
+                        iaev += 1;
+                        continue;
+                    }
+                }
+                AET_ACTN => {
+                    if let ActorEventKind::Action { anid, .. } = self.events[iaev].kind {
+                        let cel = self.celn_cur;
+                        self.put_var(iaev, ActorEventKind::Action { anid, cel });
+                    }
+                }
+                AET_REM => {
+                    // ("Offstage case should be already handled".)
+                    self.remove_aev(iaev);
+                    continue;
+                }
+                _ => {}
+            }
+            let aet = self.events[iaev].aet;
+            self.events[iaev].rtel = self.rtel_cur;
+            self.events[iaev].nfrm = self.nfrm_cur;
+            let new = if iaev > 0 {
+                self.merge_aev(0, iaev)
+            } else {
+                iaev
+            };
+            if aet == AET_ADD {
+                self.iaev_add_cur = Some(new);
+            }
+            if aet == AET_ACTN {
+                self.iaev_actn_cur = Some(new);
+            }
+            if new >= iaev {
+                iaev += 1;
+            }
+        }
+        // The later events' nodes; the first section of the route goes (BUG1866: an
+        // actor off stage also loses the current point, counted before the events are
+        // moved).
+        if dnrpt > 0 {
+            if !self.on_stage {
+                dnrpt += 1;
+            }
+            for iaev in self.iaev_cur..self.events.len() {
+                self.events[iaev].rtel.irpt -= dnrpt;
+            }
+            let n = (dnrpt as usize).min(self.route.len());
+            self.route.drain(..n);
+        }
+        let alive = !self.events.is_empty();
+        if self.events.is_empty() {
+            self.init_state();
+        } else {
+            self.nfrm_first = self.events[0].nfrm;
+            self.life_dirty = true;
+            self.iaev_frm_min = 0;
+        }
+        self.compute_lifetime(sink);
+        alive
+    }
+
+    /// `_SaveCurPathOrien`: keep the path orientation of a moving segment in the `Add`
+    /// event (`SetAddOrient` without a motion).
+    fn save_cur_path_orien(&mut self) {
+        let Some(add) = self.iaev_add_cur else {
+            return;
+        };
+        if self.is_text() {
+            return;
+        }
+        let irpt = self.events[add].rtel.irpt;
+        if self.rpt(irpt).dwr == 0 {
+            return;
+        }
+        if let ActorEventKind::Add { offset, .. } = self.events[add].kind {
+            let rotation = self.xfrm.path;
+            self.put_var(add, ActorEventKind::Add { offset, rotation });
+        }
+    }
+
     /// `_InitState`.
     fn init_state(&mut self) {
         self.hide();
@@ -1763,13 +1918,46 @@ pub const RECORD_HOLD_MS: u32 = 750;
 pub const RECORD_START_DISTANCE: Brs = 2 * ONE;
 
 /// What a recording session keeps between mouse events (`_tsInsert`, `_dxyzRaw`,
-/// `_dnfrmGap`; `_fPathInserted` and `_rtelInsert` only matter when rejoining).
+/// `_dnfrmGap`, and for re-recording `_fRejoin`, `_fPathInserted`, `_rtelInsert`).
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct RecordState {
     ts_insert: u32,
     dxyz_raw: Xyz,
     dnfrm_gap: i32,
+    /// `_fRejoin`: re-recording joins the old path again where the recording ends.
+    rejoin: bool,
+    /// `_fPathInserted`: the recording added a node or stood a frame.
+    path_inserted: bool,
+    /// `_rtelInsert`: where the recording started.
+    rtel_insert: Rtel,
 }
+
+/// `kdwrFast`: a fast mouse move (world units) for the place tool's orientation.
+const KDWR_FAST: Brs = 3 * ONE;
+/// `krOriWeightMin`: the orientation weight of a slow move (`BR_SCALAR(0.1)`).
+const KR_ORI_WEIGHT_MIN: Brs = 6553;
+/// `krAngleMin`, `krAngleMax`: the angular changes that bound the place tool's speed.
+const KR_ANGLE_MIN: Brs = 6553;
+const KR_ANGLE_MAX: Brs = 26214;
+
+/// `_BraAvgAngle`: `w1 * a1 + (1 - w1) * a2`, across 0 the short way.
+fn avg_angle(a1: u16, a2: u16, w1: Brs) -> u16 {
+    let (r1, r2) = (i32::from(a1), i32::from(a2));
+    let w2 = ONE.wrapping_sub(w1);
+    let mut t: Brs = 0;
+    if r1.wrapping_sub(r2).wrapping_abs() > ONE / 2 {
+        t = t.wrapping_add(if r2 > r1 { w1 } else { w2 });
+    }
+    t = t.wrapping_add(fixed::mul(r1, w1));
+    t = t.wrapping_add(fixed::mul(r2, w2));
+    if t > ONE {
+        t &= ONE - 1;
+    }
+    t as u16
+}
+
+/// `kdwrMax`: a large distance.
+const DWR_MAX: Brs = 32767 << 16;
 
 /// What one [`ActorPlay::record_move`] did (`*pfStepFrm`, `*pfStepRte`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1834,6 +2022,15 @@ impl ActorPlay {
     /// the rest of the subroute (`DeleteFwdCore(fFalse)`, see
     /// [`ActorPlay::delete_rest_of_subroute`]), as the Studio does.
     pub fn begin_record(&mut self, sink: &mut dyn ActorSink) -> Result<()> {
+        self.begin_record_mode(true, sink)
+    }
+
+    /// `FBeginRecord(fReplace)`: with `replace` false (re-recording, the Studio's
+    /// Ctrl+Shift press) the rest of the subroute stays and [`ActorPlay::end_record_mode`]
+    /// joins the new path to it at the nearest later node (`_fRejoin`); a recording from
+    /// the end of a subroute has nothing to join. A one-node stub that left the stage
+    /// next (`Rem` at the next node) loses that node and its `Rem` and is not rejoined.
+    pub fn begin_record_mode(&mut self, replace: bool, sink: &mut dyn ActorSink) -> Result<()> {
         self.check_on_stage()?;
         if self.record_step().is_none_or(|d| d <= 0) {
             return Err(Error::invalid(format!(
@@ -1843,6 +2040,31 @@ impl ActorPlay {
             )));
         }
         let mut rpt = self.rpt(self.rtel_cur.irpt);
+        self.rec.path_inserted = false;
+        // Do not rejoin to a one point offstage stub.
+        self.rec.rejoin = !replace && rpt.dwr != 0;
+        if self.rec.rejoin {
+            let irpt_next = self.rtel_cur.irpt + 1;
+            let mut iaev = self.iaev_cur;
+            while iaev < self.events.len() {
+                if irpt_next < self.events[iaev].rtel.irpt {
+                    break;
+                }
+                if self.events[iaev].aet == AET_REM {
+                    self.rec.rejoin = false;
+                    self.remove_aev(iaev);
+                    let cur = self.iaev_cur;
+                    self.adjust_aev_for_rte_del(irpt_next, cur);
+                    if let Ok(i) = usize::try_from(irpt_next)
+                        && i < self.route.len()
+                    {
+                        self.route.remove(i);
+                    }
+                    continue;
+                }
+                iaev += 1;
+            }
+        }
         // Recording must go on from the current point: insert it.
         if self.rtel_cur.offset != 0 {
             let dwr_cur = self.rtel_cur.offset;
@@ -1874,6 +2096,7 @@ impl ActorPlay {
             };
             self.rec.dnfrm_gap -= nfrm_add.wrapping_sub(nfrm_prev);
         }
+        self.rec.rtel_insert = self.rtel_cur;
         self.mode_record = true;
         self.rec.dxyz_raw = Xyz::default();
         Ok(())
@@ -1937,6 +2160,7 @@ impl ActorPlay {
             if self.dwr_step != 0 {
                 self.set_step(0, sink);
             }
+            self.rec.path_inserted = true;
             step.frame = true;
             let next = self.nfrm_cur + 1;
             self.goto_frame(next, sink);
@@ -1975,6 +2199,7 @@ impl ActorPlay {
             *r = rpt_cur;
         }
         self.adjust_aev_for_rte_ins(irpt + 1, self.iaev_cur);
+        self.rec.path_inserted = true;
         step.frame = true;
         step.route = true;
         self.rec.dnfrm_gap += 1;
@@ -1990,16 +2215,160 @@ impl ActorPlay {
     /// (`Freeze 1`, `Step 0`); a press that never became a recording (motion fill)
     /// puts back the end-of-path freeze if the actor is at the end of its subroute.
     pub fn end_record(&mut self, sink: &mut dyn ActorSink) {
-        if self.mode_record {
+        self.end_record_mode(true, sink)
+    }
+
+    /// `FEndRecord(fReplace)`. Re-recording (`replace` false) that rejoins
+    /// (`_fRejoin`, see [`ActorPlay::begin_record_mode`]) links the last recorded node
+    /// to the old node nearest to where the actor is now (later in the subroute), moves
+    /// the old path's events from where the recording started up to that node onto it
+    /// (`Actn`, `Tweak`, `Freeze`, `Step` and `Rem` events there are deleted), deletes
+    /// the old nodes in between and fills the action forward (`_PrepActnFill`).
+    /// Without a node to join (`BUG1961`), the events up to the next subroute move to
+    /// the frame after the recording's end, which ends the subroute (`Freeze 1`,
+    /// `Step 0`).
+    pub fn end_record_mode(&mut self, replace: bool, sink: &mut dyn ActorSink) {
+        let iaev_join_first = self.iaev_cur;
+        if self.mode_record && (!self.on_stage || replace) {
             let cur = self.iaev_cur;
             self.delete_fwd_core_raw(false, Some(cur));
             self.add_freeze(true, sink);
             self.set_step(0, sink);
-        } else if self.is_done_aev_sub(self.iaev_cur, self.rtel_cur) {
-            self.add_freeze(true, sink);
+        } else if !self.mode_record || !self.rec.path_inserted || !self.on_stage {
+            // Motion fill: FSetAction removed the end-of-path freeze.
+            if self.is_done_aev_sub(self.iaev_cur, self.rtel_cur) {
+                self.add_freeze(true, sink);
+            }
+        } else {
+            self.rejoin(replace, iaev_join_first, sink);
         }
         self.life_dirty = true;
+        // BUG1973
+        self.rec.rejoin = false;
         self.mode_record = false;
+    }
+
+    /// The rejoining half of `FEndRecord`.
+    fn rejoin(&mut self, replace: bool, iaev_join_first: usize, sink: &mut dyn ActorSink) {
+        // On !fReplace, force continuation to the remainder of the route.
+        if self.dwr_step == 0 {
+            self.set_step(DWR_NIL, sink);
+        }
+        let mut rtel_join = self.rtel_cur;
+        let rejoin = self.rec.rejoin && self.rtel_cur.irpt + 1 < self.route.len() as i32;
+        if !rejoin {
+            // The events at later times of this point: the join is a frame ahead.
+            rtel_join.dnfrm = 1;
+        } else {
+            let mut irpt_lim = self.route.len() as i32;
+            if let Some(e) = self.events[self.iaev_cur..]
+                .iter()
+                .find(|e| e.aet == AET_ADD)
+            {
+                irpt_lim = e.rtel.irpt;
+            }
+            // The join node: the nearest one later in this subroute.
+            rtel_join = Rtel {
+                irpt: self.rtel_cur.irpt + 1,
+                offset: 0,
+                dnfrm: 0,
+            };
+            let mut dwr_min = DWR_MAX;
+            let xyz = self.xyz_cur;
+            let dist = |p: Xyz| {
+                brfixed::length3(
+                    xyz.x.wrapping_sub(p.x),
+                    xyz.y.wrapping_sub(p.y),
+                    xyz.z.wrapping_sub(p.z),
+                )
+            };
+            for irpt in self.rtel_cur.irpt + 1..irpt_lim {
+                let rpt = self.rpt(irpt);
+                let dwr = dist(rpt.xyz);
+                if dwr < dwr_min {
+                    dwr_min = dwr;
+                    rtel_join.irpt = irpt;
+                }
+                // Do not join across subroutes.
+                if rpt.dwr == 0 {
+                    break;
+                }
+            }
+            // The last recorded node leads to the join node (never 0: that would end
+            // the path).
+            let join = self.rpt(rtel_join.irpt).xyz;
+            let mut dwr = dist(join);
+            if dwr == 0 {
+                dwr = R_EPS;
+            }
+            if let Some(r) = usize::try_from(self.rtel_cur.irpt)
+                .ok()
+                .and_then(|i| self.route.get_mut(i))
+            {
+                r.dwr = dwr;
+            }
+        }
+        // Move the displaced events to the join point; delete intervening action,
+        // tweak, freeze, step and rem events.
+        let mut iaev = self.iaev_cur;
+        while iaev < self.events.len() {
+            let e = &self.events[iaev];
+            // BUG1961: gather events up to but not beyond the next add event.
+            if e.aet == AET_ADD || (rejoin && e.rtel >= rtel_join) {
+                break;
+            }
+            if e.rtel > self.rec.rtel_insert {
+                if matches!(
+                    e.aet,
+                    AET_TWEAK | AET_STEP | AET_REM | AET_ACTN | AET_FREEZE
+                ) {
+                    self.remove_aev(iaev);
+                    continue;
+                }
+                self.events[iaev].rtel = rtel_join;
+                let new = self.merge_aev(iaev_join_first, iaev);
+                if new < iaev {
+                    continue;
+                }
+            }
+            iaev += 1;
+        }
+        if rejoin {
+            // Delete the path before the join point.
+            let mut irpt = rtel_join.irpt - 1;
+            while irpt > self.rtel_cur.irpt {
+                let cur = self.iaev_cur;
+                self.adjust_aev_for_rte_del(irpt, cur);
+                self.route.remove(irpt as usize);
+                irpt -= 1;
+            }
+            // Spec: an action fill forward.
+            let anid = self.anid_cur;
+            self.prep_actn_fill(
+                iaev_join_first,
+                anid,
+                anid,
+                faet(AET_TWEAK) | faet(AET_FREEZE) | faet(AET_ACTN),
+            );
+        }
+        // BUG1961
+        if !replace && !rejoin {
+            self.add_freeze(true, sink);
+            self.set_step(0, sink);
+        }
+    }
+
+    /// The record tool's Ctrl (`_fCyclingCels`): `FSetActionCore` with the current
+    /// action and the next cel; `freeze` is Shift without Ctrl (so false while
+    /// cycling).
+    pub fn cycle_cel(
+        &mut self,
+        freeze: bool,
+        sounds: &dyn EditLookup,
+        sink: &mut dyn ActorSink,
+    ) -> Result<()> {
+        let (anid, cel) = (self.anid_cur, self.celn_cur.wrapping_add(1));
+        self.set_action(anid, cel, freeze, sounds, sink)
     }
 
     /// `FTweakRoute`: show the actor moved by `d` from where it is, at this route
@@ -2018,11 +2387,45 @@ impl ActorPlay {
         Ok(())
     }
 
+    /// `FMoveRoute` (the Compose tool, and with `orient` the place tool's
+    /// `fmafOrient`): translate the path by `d`. Returns whether it moved.
+    ///
+    /// With `orient` the actor also turns towards the motion: the path orientation is
+    /// backed out of the current matrix, the motion's direction (`_ApplyRotFromVec`)
+    /// is averaged into the `Add` event's angles (`SetAddOrient`, weighted by the
+    /// motion's length over `kdwrFast`), the motion is shortened in inverse proportion
+    /// to how far the actor turned (`krAngleMin`..`krAngleMax`), and this frame's
+    /// rotations take the new orientation (`RotH` events get the matrix; a `RotF` adds
+    /// one). It is only used at the subroute's first frame (the place tool), as the
+    /// original asserts; 3-D text is not turned.
+    pub fn move_route_orient(
+        &mut self,
+        d: Xyz,
+        scope: MoveScope,
+        ground: bool,
+        orient: bool,
+        sink: &mut dyn ActorSink,
+    ) -> Result<bool> {
+        if !orient || d == Xyz::default() {
+            return self.move_route(d, scope, ground, sink);
+        }
+        self.check_on_stage()?;
+        let add = self.iaev_add_cur.expect("checked on stage");
+        if self.events[add].nfrm != self.nfrm_cur {
+            return Err(Error::invalid(format!(
+                "actor {} can only be placed (moved with orientation) at the frame it \
+                 entered ({}), not at frame {}",
+                self.arid, self.events[add].nfrm, self.nfrm_cur
+            )));
+        }
+        self.move_route_core(d, scope, ground, true, sink)
+    }
+
     /// `FMoveRoute` (the Compose tool, without `fmafOrient`): translate the path by `d`.
     /// Returns whether it moved.
     pub fn move_route(
         &mut self,
-        mut d: Xyz,
+        d: Xyz,
         scope: MoveScope,
         ground: bool,
         sink: &mut dyn ActorSink,
@@ -2033,9 +2436,134 @@ impl ActorPlay {
         if scope != MoveScope::Scene {
             self.check_on_stage()?;
         }
+        self.move_route_core(d, scope, ground, false, sink)
+    }
+
+    /// `_ApplyRotFromVec(&dxyz, pvNil, &xa, &ya, &za, &grfbra)` as `FMoveRoute` calls
+    /// it: the yaw and the rotations it found (`fbraRotateY`, `fbraRotateX`). `*pxa`
+    /// gets the pitch (or the yaw), then 0: the original stores `aZero` through `pxa`
+    /// where it meant `pza`, so the pitch is never used and `za` is left as it was
+    /// (uninitialised in `FMoveRoute`; no `fbraRotateZ` is ever set, so only the speed
+    /// sees it, and here it is the `Add` event's: no change).
+    fn rot_angles_from_vec(&self, v: Xyz) -> (u16, u16, u32) {
+        let dwr = fixed::abs_max3(v.x, v.y, v.z).wrapping_add(ONE);
+        let rx = fixed::div(v.x, dwr);
+        let rz = fixed::div(v.z, dwr);
+        let frac = |r: Brs| (r / 2) as i16;
+        let mut grfbra = 0;
+        let mut ya = 0;
+        if self.grfactn & FACTN_ROTATE_Y != 0 && (v.x != 0 || v.z != 0) {
+            ya = bm::atan2(i32::from(frac(rx)), i32::from(frac(rz)));
+            grfbra |= FACTN_ROTATE_Y;
+        }
+        if self.grfactn & FACTN_ROTATE_X != 0 && v.y != 0 {
+            grfbra |= FACTN_ROTATE_X;
+        }
+        (0, ya, grfbra)
+    }
+
+    /// `SetAddOrient` with a motion: the `Add` event's angles move towards `new` by a
+    /// weight of the motion's length over `kdwrFast` (at least `krOriWeightMin`).
+    fn set_add_orient_weighted(&mut self, new: [u16; 3], grfbra: u32, d: Xyz) {
+        let add = self.iaev_add_cur.expect("on stage");
+        let ActorEventKind::Add {
+            offset,
+            mut rotation,
+        } = self.events[add].kind
+        else {
+            return;
+        };
+        let dwr = brfixed::length3(d.x, d.y, d.z);
+        let w = lw_bound(brfixed::brs_div(dwr, KDWR_FAST), KR_ORI_WEIGHT_MIN, ONE);
+        for (i, bit) in [FACTN_ROTATE_X, FACTN_ROTATE_Y, FACTN_ROTATE_Z]
+            .into_iter()
+            .enumerate()
+        {
+            if grfbra & bit != 0 {
+                rotation[i] = avg_angle(new[i], rotation[i], w);
+            }
+        }
+        self.put_var(add, ActorEventKind::Add { offset, rotation });
+        self.xfrm.path = rotation;
+    }
+
+    fn move_route_core(
+        &mut self,
+        mut d: Xyz,
+        scope: MoveScope,
+        ground: bool,
+        orient: bool,
+        sink: &mut dyn ActorSink,
+    ) -> Result<bool> {
         let yr_cur_old = self.xyz_cur.y.wrapping_add(self.dxyz_rte.y);
         if ground && yr_cur_old >= 0 && d.y.wrapping_add(yr_cur_old) < 0 {
             d.y = yr_cur_old.wrapping_neg();
+        }
+        if orient && !self.is_text() {
+            // Back the path orientation out of the current matrix.
+            let mut m = self.xfrm.cur_fx;
+            let [px, py, pz] = self.xfrm.path;
+            if pz != 0 {
+                m = bm::post_rotate_z(&m, pz.wrapping_neg());
+            }
+            if py != 0 {
+                m = bm::post_rotate_y(&m, py.wrapping_neg());
+            }
+            if px != 0 {
+                m = bm::post_rotate_x(&m, px.wrapping_neg());
+            }
+            let add = self.iaev_add_cur.expect("checked on stage");
+            let old = match self.events[add].kind {
+                ActorEventKind::Add { rotation, .. } => rotation,
+                _ => [0; 3],
+            };
+            let (xa, ya, grfbra) = self.rot_angles_from_vec(d);
+            let za = old[2];
+            self.set_add_orient_weighted([xa, ya, za], grfbra, d);
+            // Speed inversely proportional to the angular change.
+            let now = match self.events[add].kind {
+                ActorEventKind::Add { rotation, .. } => rotation,
+                _ => [0; 3],
+            };
+            let change = |a1: u16, a2: u16| {
+                let (mut r1, mut r2) = (i32::from(a1), i32::from(a2));
+                let dr = r1.wrapping_sub(r2).wrapping_abs();
+                if dr > ONE / 2 {
+                    if r2 > r1 {
+                        r1 = r1.wrapping_add(ONE);
+                    } else {
+                        r2 = r2.wrapping_add(ONE);
+                    }
+                    return r1.wrapping_sub(r2).wrapping_abs();
+                }
+                dr
+            };
+            let dwra = brfixed::length3(change(xa, now[0]), change(ya, now[1]), change(za, now[2]));
+            let dwra = lw_bound(dwra, KR_ANGLE_MIN, KR_ANGLE_MAX);
+            let dwra = brfixed::brs_div(brfixed::rcp(dwra), brfixed::rcp(KR_ANGLE_MIN));
+            d = Xyz::new(
+                fixed::mul(d.x, dwra),
+                fixed::mul(d.y, dwra),
+                fixed::mul(d.z, dwra),
+            );
+            // _LoadAddOrien(&aevadd, fTrue): bmat34Cur holds the full rotation.
+            m = bm::post_rotate_x(&m, now[0]);
+            m = bm::post_rotate_y(&m, now[1]);
+            m = bm::post_rotate_z(&m, now[2]);
+            self.xfrm.cur_fx = m;
+            self.xfrm.path = now;
+            // Every rotate event of this frame takes it.
+            let mut iaev = add + 1;
+            while iaev < self.iaev_cur {
+                match self.events[iaev].aet {
+                    AET_ROTH => self.put_var(iaev, ActorEventKind::RotateHold(fixed_of(&m))),
+                    AET_ROTF => {
+                        self.add_do_aev(ActorEventKind::RotateHold(fixed_of(&m)), sink);
+                    }
+                    _ => {}
+                }
+                iaev += 1;
+            }
         }
         match scope {
             MoveScope::Scene => self.dxyz_full_rte = self.dxyz_full_rte.plus(d),

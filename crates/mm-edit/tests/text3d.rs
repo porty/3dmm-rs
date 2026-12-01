@@ -577,6 +577,7 @@ fn sample_text_actors_rebuild() {
                         delta: mm_movie::file::Xyz::new(0, dy, 0),
                         scope: mm_movie::play::actor::MoveScope::Subroute,
                         ground: false,
+                        orient: false,
                     };
                     d.path_op(&env, si, a.first_frame, &op).unwrap();
                 }

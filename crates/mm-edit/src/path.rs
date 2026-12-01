@@ -53,6 +53,9 @@ pub struct Drag {
     pub delta: Xyz,
     /// Shift held (`fmafFreeze`): the cel stays.
     pub freeze: bool,
+    /// Ctrl held: while it has been held since the press, the actor cycles through
+    /// its cels instead of recording (`_fCyclingCels`, a cel every `kdtsCycleCels`).
+    pub cycle: bool,
 }
 
 /// A mouse position in the world.
@@ -62,7 +65,12 @@ pub struct MouseSample {
     pub time: u32,
     pub point: Xyz,
     pub freeze: bool,
+    /// Ctrl held (see [`Drag::cycle`]).
+    pub cycle: bool,
 }
+
+/// `kdtsCycleCels`: how often (ms) a held Ctrl steps the cel (`kdtsFrame * 3`).
+pub const CYCLE_MS: u32 = 3 * FRAME_MS;
 
 /// A clicked point of [`PathInput::Points`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,19 +98,31 @@ pub enum PathOp {
     /// Record the path from this frame on, replacing the rest of the subroute.
     /// `freeze` is Shift at the press (the action's cel stays) and, for
     /// [`PathInput::Points`], during the drag; `ground` keeps the path from going
-    /// below the floor (`fmafGround`, retail's "respect ground").
+    /// below the floor (`fmafGround`, retail's "respect ground"). With `rejoin` (the
+    /// Studio's Ctrl+Shift press, `FRecordDefault` false) it re-records: the rest of the
+    /// subroute stays, and where the recording ends the path joins it again at the
+    /// nearest later node (`FEndRecord` with `_fRejoin`). `cycle` is Ctrl at the press:
+    /// while Ctrl stays held ([`Drag::cycle`]) the cels cycle instead of recording.
+    /// An input that never starts a recording is a motion fill: the press's
+    /// `FSetAction` (the action from here on, `_PrepActnFill`) and the end-of-path
+    /// freeze put back.
     Record {
         arid: i32,
         input: PathInput,
         freeze: bool,
         ground: bool,
+        rejoin: bool,
+        cycle: bool,
     },
-    /// `ACTR::FMoveRoute` (the Compose tool) by `delta` (world, 16.16).
+    /// `ACTR::FMoveRoute` (the Compose tool) by `delta` (world, 16.16). With `orient`
+    /// (`fmafOrient`, the place tool after adding or pasting an actor, at the frame it
+    /// entered) the actor turns towards the motion and moves less the more it turns.
     Move {
         arid: i32,
         delta: Xyz,
         scope: MoveScope,
         ground: bool,
+        orient: bool,
     },
     /// `ACTR::FTweakRoute` (Compose with Ctrl): show the actor moved by `delta` at
     /// this route location only.
@@ -113,6 +133,7 @@ impl PathOp {
     /// The menu label.
     pub fn label(&self) -> &'static str {
         match self {
+            PathOp::Record { rejoin: true, .. } => "Re-record Path",
             PathOp::Record { .. } => "Record Path",
             PathOp::Move { .. } => "Move Path",
             PathOp::Tweak { .. } => "Tweak Path",
@@ -194,6 +215,7 @@ impl Driver<'_> {
                 time: m.time.saturating_sub(*press),
                 delta: sub(m.point, *anchor),
                 freeze: m.freeze,
+                cycle: m.cycle,
             }),
             Driver::Points {
                 points,
@@ -217,6 +239,7 @@ impl Driver<'_> {
                             time: *time,
                             delta: d,
                             freeze: *freeze,
+                            cycle: false,
                         });
                     }
                     let target = points.get(*next)?;
@@ -242,6 +265,7 @@ impl Driver<'_> {
                         time: *time,
                         delta: d,
                         freeze: *freeze,
+                        cycle: false,
                     });
                 }
             }
@@ -324,6 +348,16 @@ fn moved_within(a: Xyz, b: Xyz) -> bool {
         .all(|&(p, d)| (i64::from(p) + i64::from(d)).abs() <= i64::from(WORLD_MAX))
 }
 
+/// How the record tool was pressed: Shift (`freeze`), Ctrl (`cycle`), both
+/// (re-recording, `rejoin`), and "respect ground".
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RecordPress {
+    pub freeze: bool,
+    pub ground: bool,
+    pub rejoin: bool,
+    pub cycle: bool,
+}
+
 /// Record a path on `ap` (at its frame) as the record tool does. Returns the frame the
 /// recording ended at. The input is checked first ([`WORLD_MAX`]; mouse and drag times
 /// must not go back), and the recording is refused if the path leaves the world.
@@ -335,6 +369,36 @@ pub fn record(
     ground: bool,
     sink: &mut dyn ActorSink,
 ) -> Result<i32> {
+    let press = RecordPress {
+        freeze,
+        ground,
+        ..RecordPress::default()
+    };
+    record_with(ap, env, input, press, sink)
+}
+
+/// [`record`] with all of the press's modifiers (`MVU::_MouseDown`, `_MouseDrag`,
+/// `_MouseUp` for `toolRecordSameAction`).
+pub fn record_with(
+    ap: &mut ActorPlay,
+    env: &ActorEnv<'_>,
+    input: &PathInput,
+    press: RecordPress,
+    sink: &mut dyn ActorSink,
+) -> Result<i32> {
+    let RecordPress {
+        freeze,
+        ground,
+        rejoin,
+        cycle,
+    } = press;
+    // Ctrl+Shift with the default (record) mode re-records, unfrozen, not cycling.
+    let (freeze, mut cycling) = if rejoin {
+        (false, false)
+    } else {
+        (freeze, cycle)
+    };
+    let replace = !rejoin;
     check_input(input)?;
     if !within(ap.node_position(), WORLD_MAX) {
         return Err(off_world("the actor"));
@@ -369,16 +433,35 @@ pub fn record(
     // in its own clock, it went without the actor reaching a new frame.
     let mut idle_since = 0u32;
     let mut recorded = false;
+    let mut cycled = 0u32;
     while let Some(drag) = driver.next(ap) {
-        if !ap.is_recording() && ap.is_record_valid(drag.delta, drag.time) {
-            ap.begin_record(sink)?;
-            ap.delete_rest_of_subroute(sink);
+        // fFrozen: Shift without Ctrl.
+        let frozen = drag.freeze && !drag.cycle;
+        // Stopped cycling cels.
+        if cycling && !drag.cycle {
+            cycling = false;
+            ts_last = drag.time;
+        }
+        if !cycling && !ap.is_recording() && ap.is_record_valid(drag.delta, drag.time) {
+            ap.begin_record_mode(replace, sink)?;
+            if replace {
+                ap.delete_rest_of_subroute(sink);
+            }
             recorded = true;
         }
         let mut step = RecordStep::default();
-        if ap.is_recording() && drag.time.wrapping_sub(ts_last) >= FRAME_MS {
+        if cycling {
+            if drag.time.wrapping_sub(ts_last) >= CYCLE_MS {
+                ts_last = drag.time;
+                ap.cycle_cel(frozen, env, sink)?;
+                cycled += 1;
+                if cycled > MAX_RECORD_FRAMES as u32 {
+                    return Err(Error::invalid("too many cels cycled"));
+                }
+            }
+        } else if ap.is_recording() && drag.time.wrapping_sub(ts_last) >= FRAME_MS {
             ts_last = drag.time;
-            step = ap.record_move(drag.delta, drag.freeze, ground, drag.time, sink)?;
+            step = ap.record_move(drag.delta, frozen, ground, drag.time, sink)?;
         }
         driver.feedback(&drag, step);
         if step.route && !within(ap.node_position(), WORLD_MAX) {
@@ -407,8 +490,23 @@ pub fn record(
             )
         }));
     }
-    ap.end_record(sink);
+    ap.end_record_mode(replace, sink);
     Ok(ap.frame())
+}
+
+/// The input of a motion fill with the record tool: a press held `cycles` ×
+/// [`CYCLE_MS`] with Ctrl (each step the next cel), or a click (`cycles` 0).
+pub fn fill_input(cycles: u32) -> PathInput {
+    PathInput::Drags(
+        (1..=cycles)
+            .map(|k| Drag {
+                time: k * CYCLE_MS,
+                delta: Xyz::default(),
+                freeze: false,
+                cycle: true,
+            })
+            .collect(),
+    )
 }
 
 impl MovieDoc {
@@ -460,18 +558,29 @@ impl MovieDoc {
                 input,
                 freeze,
                 ground,
+                rejoin,
+                cycle,
                 ..
-            } => record(&mut ap, env, input, *freeze, *ground, &mut sink)?,
+            } => {
+                let press = RecordPress {
+                    freeze: *freeze,
+                    ground: *ground,
+                    rejoin: *rejoin,
+                    cycle: *cycle,
+                };
+                record_with(&mut ap, env, input, press, &mut sink)?
+            }
             PathOp::Move {
                 delta,
                 scope,
                 ground,
+                orient,
                 ..
             } => {
                 if !within(*delta, 2 * WORLD_MAX) || !moved_within(ap.route_position(), *delta) {
                     return Err(off_world("the moved path"));
                 }
-                if !ap.move_route(*delta, *scope, *ground, &mut sink)? {
+                if !ap.move_route_orient(*delta, *scope, *ground, *orient, &mut sink)? {
                     return Ok(frame);
                 }
                 frame

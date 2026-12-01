@@ -131,6 +131,7 @@ fn record_by_dragging() {
         time: ((t - t0) * 1000.0).round() as u32,
         point: tools::xyz(stage::plane_point(&cam, y, x, py).unwrap()),
         freeze: false,
+        cycle: false,
     };
     down(&mut s, 272.0, 250.0, at(t0));
     expect.push(point(272.0, 250.0, t0));
@@ -174,6 +175,8 @@ fn record_by_dragging() {
             input: PathInput::Mouse(expect),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     );
     ed.run(&mut cmd).unwrap();
@@ -222,6 +225,8 @@ fn record_by_points() {
             input: PathInput::Points(expect),
             freeze: false,
             ground: false,
+            cycle: false,
+            rejoin: false,
         },
     ))
     .unwrap();
@@ -273,6 +278,7 @@ fn move_and_tweak_by_dragging() {
             delta,
             scope: MoveScope::FromHere,
             ground: false,
+            orient: false,
         },
     ))
     .unwrap();

@@ -165,6 +165,7 @@ fn drags_for(
                     time: t,
                     delta: rest,
                     freeze: frz,
+                    cycle: false,
                 });
             }
         }
@@ -198,6 +199,7 @@ fn drags_for(
             time: t,
             delta: d,
             freeze: frz,
+            cycle: false,
         });
         raw = d;
         t_ins = t;
@@ -611,6 +613,8 @@ fn sample_path_edits_undo_save_and_play() {
                             ]),
                             freeze: false,
                             ground: true,
+                            cycle: false,
+                            rejoin: false,
                         },
                     ),
                     (
@@ -620,6 +624,7 @@ fn sample_path_edits_undo_save_and_play() {
                             delta: d(1, 1),
                             scope: MoveScope::FromHere,
                             ground: true,
+                            orient: false,
                         },
                     ),
                     (
@@ -629,6 +634,7 @@ fn sample_path_edits_undo_save_and_play() {
                             delta: d(-1, 0),
                             scope: MoveScope::Subroute,
                             ground: true,
+                            orient: false,
                         },
                     ),
                     (

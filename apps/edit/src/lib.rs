@@ -120,7 +120,7 @@ pub enum Op {
         #[arg(allow_negative_numbers = true)]
         frame: i32,
     },
-    /// Start the scene at a frame
+    /// Start the scene at a frame (actors' paths are cut too, with the content)
     ChopBack {
         scene: usize,
         #[arg(allow_negative_numbers = true)]
@@ -407,6 +407,10 @@ pub enum PathArg {
         /// Don't go below the floor
         #[arg(long)]
         ground: bool,
+        /// Re-record: keep the rest of the path and join it again where the recording
+        /// ends (Ctrl+Shift in the Studio)
+        #[arg(long, conflicts_with = "freeze")]
+        rejoin: bool,
         #[arg(long)]
         frame: Option<i32>,
     },
@@ -428,6 +432,22 @@ pub enum PathArg {
         freeze: bool,
         #[arg(long)]
         ground: bool,
+        /// Re-record and rejoin the old path (Ctrl+Shift)
+        #[arg(long, conflicts_with = "freeze")]
+        rejoin: bool,
+        #[arg(long)]
+        frame: Option<i32>,
+    },
+    /// Motion fill: click the actor with the record tool (its action from here on,
+    /// `FSetAction`); with --cels N, hold Ctrl to step N cels on
+    Fill {
+        scene: usize,
+        arid: i32,
+        #[arg(long, default_value_t = 0)]
+        cels: u32,
+        /// Keep the cel (Shift)
+        #[arg(long)]
+        freeze: bool,
         #[arg(long)]
         frame: Option<i32>,
     },
@@ -444,6 +464,10 @@ pub enum PathArg {
         all: bool,
         #[arg(long)]
         ground: bool,
+        /// Turn the actor towards the motion as the place tool does (`fmafOrient`; at
+        /// the frame the actor entered)
+        #[arg(long)]
+        orient: bool,
         #[arg(long)]
         frame: Option<i32>,
     },
@@ -977,18 +1001,28 @@ impl Session {
                 wait: wait.into(),
             },
             Op::Extend { scene, frame } => SceneCommand::Extend { scene, frame },
-            Op::Chop { scene, frame } => {
-                // With actors, SCEN::FChopCore also cuts their paths (needs the content).
+            Op::Chop { scene, frame } | Op::ChopBack { scene, frame } => {
+                let back = matches!(op, Op::ChopBack { .. });
+                // With actors, SCEN::FChopCore (FChopBackCore) also cuts their paths
+                // (DeleteFwdCore, DeleteBackCore; needs the content).
                 let has_actors = !self.editor()?.doc().scene_arids(scene)?.is_empty();
                 if has_actors && let Some(lib) = self.lib.clone() {
                     let env = ActorEnv::new(&lib)?;
-                    let mut cmd = ActorCommand::new(&env, scene, frame, ActorOp::Chop);
+                    let op = if back {
+                        ActorOp::ChopBack
+                    } else {
+                        ActorOp::Chop
+                    };
+                    let mut cmd = ActorCommand::new(&env, scene, frame, op);
                     self.editor()?.run(&mut cmd)?;
                     return Ok(());
                 }
-                SceneCommand::Chop { scene, frame }
+                if back {
+                    SceneCommand::ChopBack { scene, frame }
+                } else {
+                    SceneCommand::Chop { scene, frame }
+                }
             }
-            Op::ChopBack { scene, frame } => SceneCommand::ChopBack { scene, frame },
             Op::Rename { scene, name } => SceneCommand::Rename { scene, name },
         };
         self.editor()?.run(&mut cmd)?;
@@ -1353,6 +1387,9 @@ impl Session {
             }
             | PathArg::Tweak {
                 scene, arid, frame, ..
+            }
+            | PathArg::Fill {
+                scene, arid, frame, ..
             } => (*scene, *arid, *frame),
         };
         let frame = self.actor_frame(scene, Some(arid), frame)?;
@@ -1373,6 +1410,7 @@ impl Session {
                 points,
                 freeze,
                 ground,
+                rejoin,
                 ..
             } => {
                 let points = points
@@ -1397,12 +1435,15 @@ impl Session {
                     input: PathInput::Points(points),
                     freeze: *freeze,
                     ground: *ground,
+                    rejoin: *rejoin,
+                    cycle: false,
                 }
             }
             PathArg::Mouse {
                 samples,
                 freeze,
                 ground,
+                rejoin,
                 ..
             } => {
                 let samples = samples
@@ -1417,6 +1458,7 @@ impl Session {
                                 .map_err(|_| Fail(format!("{m}: expected MS:X,Y,Z")))?,
                             point: origin.plus(xyz_arg(at)?),
                             freeze: *freeze,
+                            cycle: false,
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1425,13 +1467,24 @@ impl Session {
                     input: PathInput::Mouse(samples),
                     freeze: *freeze,
                     ground: *ground,
+                    rejoin: *rejoin,
+                    cycle: false,
                 }
             }
+            PathArg::Fill { cels, freeze, .. } => PathOp::Record {
+                arid,
+                input: mm_edit::path::fill_input(*cels),
+                freeze: *freeze,
+                ground: false,
+                rejoin: false,
+                cycle: *cels > 0,
+            },
             PathArg::Move {
                 delta,
                 subroute,
                 all,
                 ground,
+                orient,
                 ..
             } => PathOp::Move {
                 arid,
@@ -1444,6 +1497,7 @@ impl Session {
                     MoveScope::FromHere
                 },
                 ground: *ground,
+                orient: *orient,
             },
             PathArg::Tweak { delta, ground, .. } => PathOp::Tweak {
                 arid,

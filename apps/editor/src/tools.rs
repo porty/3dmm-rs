@@ -407,6 +407,7 @@ impl Studio {
                                 time: 0,
                                 point: xyz(stage::in_world(at)),
                                 freeze,
+                                cycle: false,
                             }],
                             freeze,
                             press: (x, y),
@@ -510,6 +511,7 @@ impl Studio {
                     time: ms(inp.time - *t0),
                     point: xyz(p),
                     freeze: inp.mods.shift && !inp.mods.command,
+                    cycle: false,
                 };
                 let n = samples.len();
                 match samples.last_mut() {
@@ -585,6 +587,7 @@ impl Studio {
                         delta: *delta,
                         scope: *scope,
                         ground: self.ground,
+                        orient: false,
                     }
                 },
             )),
@@ -603,6 +606,8 @@ impl Studio {
                     input: PathInput::Mouse(samples.clone()),
                     freeze: *freeze,
                     ground: self.ground,
+                    cycle: false,
+                    rejoin: false,
                 },
             )),
             _ => None,
@@ -763,6 +768,8 @@ impl Studio {
             input: PathInput::Points(p.points),
             freeze: false,
             ground: self.ground,
+            cycle: false,
+            rejoin: false,
         };
         self.path_command(p.scene, p.frame, op)
     }
