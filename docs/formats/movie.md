@@ -181,7 +181,10 @@ word rotate X/Y/Z, wave, reveal, walk, hop, stretch) of 1, 12 or 24 cels, all st
 path rotation, step 5.0 (walk: 1.0), whose matrices come from the shape (`tdts*`: normal,
 arch, circle Y, large middle, arch negative, arch Z, circle Z, vertical, grow right, grow
 left) and character widths (`TDT::_Pglbmat34Build`, `_ApplyShape`, `_ApplyAction`).
-`crates/mm-movie/src/tdt.rs` builds an `mm_model::ActorTemplate` from that.
+`crates/mm-movie/src/tdt.rs` builds an `mm_model::ActorTemplate` from that; its shapes and
+actions match `TDT.CPP` case by case (compared for M10), computed in `f32` rather than
+BRender's fixed point and sine table. New and changed 3-D text templates are written by
+`mm_edit::text3d` ([edit.md](../edit.md#actor-operations)).
 
 ## Text boxes
 

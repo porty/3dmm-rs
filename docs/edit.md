@@ -258,7 +258,7 @@ named by the text, with a `TDT ` child (chid 0): `TDTF {bo, osk, tdts, TAG tagTd
 (`TAG.pcrf` written as 0). Retail writes it into the working file when the easel's OK is
 pressed, at the lowest free `TMPL` and `TDT ` numbers; the actor's `ACTR` adopts it when
 the scene is written (`ACTR::FWrite`), and `_FDoMtrlTmplGC` deletes it when nothing uses
-it. Here a template made in the session ([`NewTextTemplate`]) keeps the numbers chosen
+it. Here a template made in the session (`NewTextTemplate`) keeps the numbers chosen
 then, is part of the movie-level undo state, and is written when the movie is saved,
 before the scenes, as a loner. `ActorEnv::body` builds it with `mm_movie::load::text_body`.
 `TextTemplate` is what the easel lets the user choose: up to 50 characters
