@@ -168,7 +168,7 @@ is at, retail's `_nfrmCur`: new frame events go after the events already at that
 | `set_transition`, `set_scene_name` | `SetTransitionCore`, `SetNameCore` | |
 | `set_pause(i, frame, wait)` | `FPauseCore` | Sets, replaces or (`Wait::None`) removes the pause at `frame`. The Studio offers "until click" and "until the sounds end". |
 | `extend_scene(i, frame)` | `SCEN::FGotoFrm` | Past the last frame: the scene ends there. Before the first: the first frame moves back and takes its camera change with it (`_MoveBackFirstFrame`). |
-| `chop` / `chop_back(i, frame)` | `FChopCore`, `FChopBackCore` | The scene ends (starts) at `frame`; frame events after (before) it go, except that chopping back keeps the latest camera change, moved to `frame`; text boxes that start after (end before) the cut go, the others last to the end (start at the cut). These scene-level functions refuse while an actor lives across the cut; `ActorOp::Chop` (below) chops actors too. Chopping back across actors (`ACTR::DeleteBackCore`) is not ported yet. |
+| `chop` / `chop_back(i, frame)` | `FChopCore`, `FChopBackCore` | The scene ends (starts) at `frame`; frame events after (before) it go, except that chopping back keeps the latest camera change, moved to `frame`; text boxes that start after (end before) the cut go, the others last to the end (start at the cut). These scene-level functions refuse while an actor lives across the cut; `ActorOp::Chop` and `ActorOp::ChopBack` (below) chop actors too. |
 | `insert_scene`, `remove_scene(at)` | `FInsScenCore`, `FRemScenCore` | Later scenes move; the scene's actors are counted in (out of) the roll call (`FAddActrsToRollCall`, `RemActrsFromRollCall`). Entries left at `cactRef` 0 are dropped when saving. |
 | `duplicate_scene(i, at)` | | A copy (`origin` none), its actors counted again. Retail has no such command. |
 | `move_scene(from, to)` | the scene sorter, `FSetCmvi` | Only the chids change: the scenes stay stored. |
@@ -243,6 +243,7 @@ by `_FComputeLifetime` when the edit made it dirty, which also rewrites every ev
 | `AddText { text, material, place }` | `MVIE::FInsTdt`, `TDT::PtdtNew`, `TDT::FWrite`, then `FSetCostumeCore` | A 3-D text template in the movie (below) and an actor of it, placed as `Add` places one (a meter up); with a material, a `Cost` on body part set 0. |
 | `EditText { arid, text, shape, font, material }` | `ESLT::_FAcceptChanges`, `MVIE::FChangeActrTdt`, `ACTR::FChangeTagTmpl` | When the text, shape or font changed: a new template; the actor takes it and a new arid with a new roll-call entry named by the text, and the old entry loses a reference (`RemFromRollCall` without deleting; dropped on save at 0). Costume events on sets above 0 go. Text of only spaces deletes the actor instead. Then the material, as `AddText`. Other scenes' actors of the old arid keep the old template. |
 | `Chop` | `SCEN::FChopCore` | Every actor gets `DeleteFwdCore(fTrue)` at the frame (one left with nothing is removed), then the scene is chopped as above. |
+| `ChopBack` | `SCEN::FChopBackCore`, `ACTR::DeleteBackCore`, `_SaveCurPathOrien` | Every actor loses what comes before the frame: where it is becomes its first node (the distance left to the next node; the `Add` takes the path's orientation there), the earlier events of this subroute move to it and merge (tweaks and sounds of earlier frames go, `RotH` takes the current rotation (`BUG1870`), `Actn` the current cel), earlier subroutes go; one off stage there loses everything before (`BUG1866`), one left with nothing is removed. No shift in time. Then the scene is chopped back as above. |
 
 New roll-call entries are named after the template (`TMPL::GetName`, the `TMPL` chunk
 name; retail does not number duplicates) with `grfbrws` prop and 3-D text flags, and
@@ -300,10 +301,10 @@ cursor to the scene and frame, and returns `Effect::Actor { scene, arid }`.
 
 ## Paths
 
-`path.rs` records, moves and tweaks paths (milestone M4) with the port of the `ACTR`
-functions in `play/actor_edit.rs`: `FIsRecordValid`, `FBeginRecord`, `FRecordMove` and
-`FEndRecord` in replace mode, `_FGetDwrRecord`, `FMoveRoute` (without `fmafOrient`) and
-`FTweakRoute`. While recording, playback runs no events, doesn't move the actor back to
+`path.rs` records, moves and tweaks paths (milestone M4; re-recording, motion fill, cel
+cycling and the place tool came with M10) with the port of the `ACTR` functions in
+`play/actor_edit.rs`: `FIsRecordValid`, `FBeginRecord`, `FRecordMove` and `FEndRecord`
+(both modes), `_FGetDwrRecord`, `FMoveRoute` (with `fmafOrient`) and `FTweakRoute`. While recording, playback runs no events, doesn't move the actor back to
 `Step`/`Actn` events inside a step, and leaves the lifetime for the end (`_fModeRecord`).
 
 `PathOp::Record { arid, input, freeze, ground }` is the Studio's record tool
@@ -322,6 +323,26 @@ functions in `play/actor_edit.rs`: `FIsRecordValid`, `FBeginRecord`, `FRecordMov
    Shift toggles `Freeze`; `ground` stops the path at the floor (`fmafGround`).
 3. The release: `FEndRecord` ends the subroute there (`Freeze 1`, `Step 0`); a press that
    never became a recording puts back the end-of-path `Freeze`.
+
+The press's modifiers are retail's (`MVU::_MouseDown`/`_MouseDrag`): `freeze` is Shift.
+With `cycle` (Ctrl at the press, `_fCyclingCels`) no recording starts while Ctrl stays
+held (`Drag::cycle`, `MouseSample::cycle`): every `kdtsCycleCels` (500 ms) the actor goes
+to its action's next cel (`FSetActionCore(anid, celn + 1)`, unfrozen); when Ctrl is let
+go the clock restarts and the drag can record. With `rejoin` (Ctrl+Shift, which makes
+`FRecordDefault` false for the press) it **re-records**: `FBeginRecord(fReplace =
+fFalse)` keeps the rest of the subroute (a one-node stub that leaves the stage next
+loses that node and its `Rem`, and there is nothing to join from a subroute's last
+node), the new nodes go in before the old ones, and on the release `FEndRecord` joins
+them: the old node nearest to where the actor is (later in the subroute) is the join,
+the last recorded node gets the distance to it (`rEps` if 0), the old events from where
+the recording started up to the join move onto it and merge (`Actn`, `Tweak`, `Freeze`,
+`Step` and `Rem` there are deleted), the old nodes in between go, and the action is
+filled forward (`_PrepActnFill`); the actor walks on along the old path. With nothing to
+join (`BUG1961`) the displaced events up to the next subroute move to the frame after the
+recording, which ends the subroute (`Freeze 1`, `Step 0`). An input that never starts a
+recording is a **motion fill**: the press's `FSetAction` (the current action and cel
+from here on, `_PrepActnFill`) and the release putting back the end-of-path freeze;
+`path::fill_input(n)` is a press held `n` cel steps with Ctrl.
 
 Mouse sample times are measured from the first sample (the press) and must not go back
 (nor may drag times). Clicked points that never start a recording (all within a step of
@@ -350,10 +371,45 @@ A recording that stays on one point is what the samples' single-point actors wit
 `PathOp::Move { arid, delta, scope, ground }` is `FMoveRoute`: `MoveScope::FromHere`
 adds a `Move` event (the rest of this subroute moves), `Subroute` changes the `Add`
 offset (`fmafEntireSubrte`, Shift), `Scene` the actor's origin (`fmafEntireScene`).
-`PathOp::Tweak` is `FTweakRoute` (Compose with Ctrl): a `Tweak` event that shows the
-actor moved at this route location only. `PathCommand { env, scene, frame, op }` runs
+With `orient` it is the place tool (`fmafOrient`, at the frame the actor entered, as the
+original asserts): the path orientation is backed out of the current matrix, the
+motion's yaw (`_ApplyRotFromVec`; its pitch is lost, as the original stores `aZero`
+through `pxa` where it meant `pza`) is averaged into the `Add` angles weighted by the
+motion's length over `kdwrFast` (3 units; at least 0.1, `SetAddOrient`,
+`_BraAvgAngle`), the motion shrinks in proportion to the angular change (bounded by
+`krAngleMin` and `krAngleMax`: × 0.25..1), and this frame's `RotH` events take the new
+matrix (a `RotF` adds one). `za`, uninitialised in `FMoveRoute`, is taken as the `Add`
+event's. 3-D text moves without turning. `PathOp::Place { moves, scope }` is a whole
+place-tool drag, an oriented move per mouse motion (`MVU::_PositionActr`: the whole
+subroute, or every subroute after a paste). `PathOp::Tweak` is `FTweakRoute` (Compose
+with Ctrl): a `Tweak` event that shows the actor moved at this route location only. `PathCommand { env, scene, frame, op }` runs
 them as undoable commands, and `MovieDoc::actor_position` tells where an actor is and
 its recording step at a frame.
+
+## Cut, copy and paste
+
+`clip.rs` (M10) ports the Studio's clipboard objects. A `Clip` is self-contained: what it
+needs from its movie travels with it (`Carry`): the user sounds its events play (the
+`MSND` and its `WAVE` or `MIDS`; `ACTR::FPaste` saves them in the new movie,
+`MVIE::FSaveTagSnd`), the 3-D text templates (`BUG1888`: `TAGM::FSaveTag` into the
+movie; here the text, shape and font, made again as a new template), and the titles of
+the products its content comes from (retail merges every opened movie's source list into
+the session's, `TAGM::FMergeGstSource`). Pasted into the movie it came from (the same
+`MovieDoc` or a copy of it, an undo snapshot), a clip uses that movie's sounds and
+templates. Anything else stored in a movie is refused (retail writes none).
+
+| Clip | Copy | Paste |
+|---|---|---|
+| `Actor` | `MovieDoc::copy_actor` = `ACLP::PaclpNew` → `ACTR::FCopy`: from the frame to the end of the subroute (Shift: the scene). The events of the subroute before the frame are gathered at the start and merged (`Actn` on the current cel; this frame's sounds and the current action's motion-matched ones; this frame's tweaks and held rotations, `BUG1950` undefined; no `Rem`); the later ones stay where they are relative to the current point, which becomes the first node with the distance left (at the node's position: `FCopy` takes the node, not the point between nodes). The name is "Copy of" and the actor's, unless it starts with "Copy of" (`idsEngineCopyOf`). | `FDup` + `MVIE::FPasteActr` → `SCEN::FPasteActrCore` → `ACTR::FPaste`: a new arid (`_aridLim`), the whole path moved so its first node is at the placement point (`_GetNewOrigin`), the lifetime from the frame, 3-D text facing the camera; user sounds get this scene's chids (`FChidFromUserSndCno`); a roll-call entry with the name. Retail then starts the place tool (`StartPlaceActor(fTrue)`): `PathOp::Place` with `MoveScope::Scene`. |
+| `Path` | `copy_actor(.., path = true)` = `ACTR::FCopyRte` (the Copy Path tool): from the current point (a node there, its distance to the next) to the end of the subroute (or of the route). | `MVIE::FPasteActrPath` → `ACTR::FPasteRte` onto the selected actor (`PasteCommand::onto`): the rest of its subroute from the frame is replaced by the copy moved to start where it is (a node inserted between two), the replaced part's events go, the actor walks on (`Step kdwrNil`) and the new end gets `Freeze 1`, `Step 0`. |
+| `TextBox` | `copy_text_box` = `TBOX::FDup`: text, rectangle, background, type (not the lifetime). | `TCLP::FPaste`: moved to the Studio's place for new boxes (`kxpDefaultTbox`, `kypDefaultTbox`) and cut to the stage, shown from the frame to the end (`SCEN::FAddTbox`). |
+| `Scene` | `copy_scene`: the scene with its thumbnail's data, the roll-call entries of its cast, the movie's `_aridLim`. Unknown children are dropped (retail would). | Inserted at a position. From the same movie it is a duplicate (the cast counted again). From another it is the scene sorter's import (`MVIE::FAddToCmvi` + `FSetCmvi`): its actors' arids move up by this movie's `_aridLim`, which grows by the other's (`_FAddMvieToRollCall`), the cast joins the roll call, and the sounds (`_FAdoptMsndInMvie`) and 3-D text come along. |
+
+`PasteCommand` runs a paste as one undoable step (`Pasted` says what it made). The cut is
+`CutCommand`, which takes the clip when it runs: an actor as `MVU::_ClearSel` (`ACTR::FDelete`
+from the frame, the subroute or with `all` everything after, then off stage there,
+`FRemFromStageCore`, or out of the scene when nothing is left), a text box hidden from
+the frame (`MVIE::FHideTbox`), a scene removed.
 
 ## Sounds
 
@@ -492,9 +548,10 @@ mmedit actor street.3mm enter 0 0 --frame 20       # on stage again; roll: from 
 mmedit actor street.3mm rename 0 "Charles"
 mmedit actor street.3mm text3d add 0 "Hello" [--shape arch] [--font Comic] [--material CNO] [--at X,Z]
 mmedit actor street.3mm text3d edit 0 1 [--text T] [--shape S] [--font F] [--material M]  # prints the new arid
-mmedit actor street.3mm path record 0 0 --to 0,20 --to 15,20@3 [--relative] [--frame N]
+mmedit actor street.3mm path record 0 0 --to 0,20 --to 15,20@3 [--relative] [--frame N] [--rejoin]
 mmedit actor street.3mm path mouse 0 0 --at 0:0,0,0 --at 200:4,0,0 ...   # MS:X,Y,Z
-mmedit actor street.3mm path move 0 0 1,0,2 [--subroute | --all] [--ground]
+mmedit actor street.3mm path fill 0 0 [--cels N] [--freeze] --frame 5   # motion fill, Ctrl cel steps
+mmedit actor street.3mm path move 0 0 1,0,2 [--subroute | --all] [--ground] [--orient]
 mmedit actor street.3mm path tweak 0 0 0,2,0 --frame 5
 mmedit sound street.3mm add 0 "funny moment 1" --loop  # library sound, by name or cno
 mmedit sound street.3mm add 0 "baby laugh" --frame 5 [--queue] [--volume 40]
@@ -511,7 +568,15 @@ mmedit text street.3mm format 0 0 --bold --italic --size 24 --font Arial --color
 mmedit text street.3mm align 0 0 center [--range A..B]
 mmedit text street.3mm move 0 0 20,20,300,150         # also: background 0 0 15|none,
 mmedit text street.3mm hide 0 0 20                    #   kind 0 0 story|credits, show, del
+mmedit paste to.3mm --from from.3mm actor 0 2 [--frame F] [--all] --scene 1 --frame 4 [--place X,Z]
+mmedit paste to.3mm --from from.3mm path 0 2 --scene 0 --frame 3 --onto 1
+mmedit paste to.3mm --from from.3mm text 0 0 --scene 0     # also: scene 3 [--scene POS]
 ```
+
+In a script, `copy WHAT ...` and `cut WHAT ...` (`actor`, `path`, `text`, `scene`, as for
+`paste`) fill the session's clipboard, which stays across `open` and `new`, and `paste
+[--scene S] [--frame F] [--onto ARID] [--place X,Z]` pastes it (a scene goes after the
+last one by default).
 
 Actor commands need the content. `--frame` defaults to the actor's first frame (the
 scene's for `add`); `info` lists each scene's actors. Path positions are world units
@@ -522,8 +587,8 @@ lists them); volumes are percent; text boxes are numbered from 0 in each scene (
 lists them), `\n` in their text starts a paragraph, and `--frame` defaults to the box's
 first frame; `--frame` defaults to the scene's first frame, or the
 actor's with `--actor`. `--freeze` keeps the cel and
-`--ground` keeps the path above the floor. With the content, `scene chop` also
-cuts the actors' paths.
+`--ground` keeps the path above the floor. With the content, `scene chop` and `scene
+chop-back` also cut the actors' paths.
 
 Backgrounds are found by their `BKGD` name in the content or by chunk number. `cam` checks
 the view against the scene's background in the content and is refused when the
@@ -560,7 +625,8 @@ docs/img/editor.png --at mark:end --size 1400x860 --scale 1`; the marks `backgro
 | Toolbar | New, Open…, Save, Save As…, Undo/Redo named after the step (`Editor::undo_label`), Play/Pause, Add Actor…, Sounds…. Saving redraws the changed scenes' thumbnails (`thumb::redraw_thumbnails`), checks that the bytes read back, and writes atomically (`mm_chunky::save_atomic`: a uniquely named temporary file, synced, renamed; through a symbolic link to its target, a dangling link refused; the replaced file's permissions kept, the temporary file private (0600) until it gets them, and the directory synced on Unix; a read-only file refused; long names fit the 255-byte limit; the result is a new file, so the saving user owns it and other hard links keep the old contents). Save As… adds `.3mm` to a bare name unless that file exists. New, Open… and closing the window ask first when there are unsaved changes (`Editor::is_modified`): Save (As…), Don't Save, Cancel; Ctrl+S answers the prompt too, and a file chosen in Open… after edits made while the dialog was up waits for the answer. |
 | Scene strip | The scenes' thumbnails: the stored `THUM` of an unchanged scene, otherwise the first frame reduced as `_UpdateThumbnail` does (`thumb::reduce`), redrawn one scene a frame after an edit (an undo redraws only the scene it touched). + Scene opens the background browser (`bkgds.3th` `BKTH` pictures), then that background's camera views (`CATH`); a click adds the scene after the current one (`SceneCommand::Add`). Dup, Del, ▲/▼ Move. |
 | Stage | The frame at the cursor: the document serialised (`MovieDoc::to_bytes`), loaded (`Movie::load_bytes`), played to the frame (`Player::seek`) and drawn by the player's `FrameRenderer`, so the stage shows what would be saved. The movie is rebuilt only when the document changes (a generation counter, unique across the movies opened, so nothing made for one movie, such as its sound, is taken for the next). Over it: the selected actor's outline and its walk (where it is each frame, a pose-less pass of the scene), clicked points, a recording's mouse trail, text box frames and handles. Play runs from the cursor to the end of the movie at the pictures' own durations, with sound (below). |
-| Stage tools | Above the stage (retail `MVU::SetTool`, `_MouseDown`/`_MouseDrag`/`_MouseUp`). **Select** (`toolCompose`): a press picks an actor (its posed triangles) or a text box; dragging the actor moves its path (`PathOp::Move`: from this frame, or the subroute or the whole scene as the actor panel sets; Shift the subroute), Ctrl tweaks this frame only (`PathOp::Tweak`), Alt moves up and down; the drag point follows the floor plane at the actor's height under the mouse. Near the horizon, where a pixel is a huge distance (the plane point more than 6× as far from the camera as the press), motion is mapped as retail maps all of it (`MVU::MouseToWorld`: the pixel motion along the camera's right and towards it, flattened onto the floor, × 0.02, or 0.2 while recording, × 1.1 × max(1, actor depth / 100)), and points stay within half of `WORLD_MAX`, so a drag over the horizon is kept rather than refused. **Record** (`toolRecordSameAction`): dragging records the selected actor's walk from the cursor's frame (re-recording the rest of a path from the middle): each mouse position on that plane, timed by the window clock, is a `PathInput::Mouse` sample, and while the mouse rests the tick adds a sample a frame (`kdtsFrame`, 166 ms), as retail's mouse keeps reporting, so the actor stands; Shift (without Ctrl) keeps the pose (`freeze`). A click or a jitter of a pixel or two records nothing (no step, the movie stays unchanged). Not ported yet: retail's Up/Down arrows moving the actor in depth while recording (the "mouse Z", `kdwrMousePerSecond`) and Ctrl cycling cels. While dragging, the operation runs on a copy of the document at most once a frame and the stage shows the result (the actor where the recording has taken it, ~40 ms a picture in a debug build). **Points**: clicks add the points of a walk (`PathInput::Points`), "Stand 1 s" holds at the last one, Finish or Enter records. **Story Text** / **Credits**: dragging a rectangle makes a text box (`TextOp::Add`; a click makes one of the Studio's 140 × 100 size), and typing goes into it. "Respect ground" is `fmafGround`. Each gesture is one command when the mouse is released. |
+| Stage tools | Above the stage (retail `MVU::SetTool`, `_MouseDown`/`_MouseDrag`/`_MouseUp`). **Select** (`toolCompose`): a press picks an actor (its posed triangles) or a text box; dragging the actor moves its path (`PathOp::Move`: from this frame, or the subroute or the whole scene as the actor panel sets; Shift the subroute), Ctrl tweaks this frame only (`PathOp::Tweak`), Alt moves up and down; the drag point follows the floor plane at the actor's height under the mouse. Near the horizon, where a pixel is a huge distance (the plane point more than 6× as far from the camera as the press), motion is mapped as retail maps all of it (`MVU::MouseToWorld`: the pixel motion along the camera's right and towards it, flattened onto the floor, × 0.02, or 0.2 while recording, × 1.1 × max(1, actor depth / 100)), and points stay within half of `WORLD_MAX`, so a drag over the horizon is kept rather than refused. **Record** (`toolRecordSameAction`): dragging records the selected actor's walk from the cursor's frame (re-recording the rest of a path from the middle): each mouse position on that plane, timed by the window clock, is a `PathInput::Mouse` sample, and while the mouse rests the tick adds a sample a frame (`kdtsFrame`, 166 ms), as retail's mouse keeps reporting, so the actor stands; Shift (without Ctrl) keeps the pose (`freeze`). Ctrl at the press cycles the cels while it is held (a cel every 500 ms, also with the mouse still) and Ctrl+Shift re-records, joining the old path where the drag ends (`rejoin`); Up and Down while recording raise and lower the walk (the "mouse Z" the Studio's default XZ mode maps to height: `kdwrMousePerSecond`, 100 pixels a second of the key, at the recording's scale). A click or a jitter of a pixel or two records nothing (no step, the movie stays unchanged). While dragging, the operation runs on a copy of the document at most once a frame and the stage shows the result (the actor where the recording has taken it, ~40 ms a picture in a debug build). **Points**: clicks add the points of a walk (`PathInput::Points`), "Stand 1 s" holds at the last one, Finish or Enter records. **Story Text** / **Credits**: dragging a rectangle makes a text box (`TextOp::Add`; a click makes one of the Studio's 140 × 100 size), and typing goes into it. "Respect ground" is `fmafGround`. Each gesture is one command when the mouse is released. |
+| Clipboard | Ctrl+C and Ctrl+X take the selected text box, else the selected actor (from this frame; Shift: everything after it, not only this entrance), else the current scene; "Copy path" in the actor panel takes only the path. Ctrl+V pastes an actor or text box at this frame, a path onto the selected actor, a scene after the current one. The clipboard is the app's own, in the browser too, and outlives Open… and New, so it pastes into another movie. A pasted actor stands at the camera's placement point; dragging it there with Select is retail's place tool (`PathOp::Place`: the whole path moves and the actor turns towards the drag). While typing in a box the keys are the text field's. |
 | Timeline | ◀ ▶ step, the scrubber over the scene's frames, + Frame (`SceneCommand::Extend`), and one lane per actor with its lifetime and the playhead; a click on a lane selects the actor (and goes to its first frame if it isn't alive at the cursor). |
 | Scene panel | Background… (`SetBackground`), the transition (cycled), and the camera views of the background: a click changes the view at the current frame (`SceneCommand::Camera`). |
 | Actor browser | `actor.3th` (`TMTH`) and `prop.3th` (`PRTH`) pictures, and the cast: the roll call's actors not in this scene (`BRWR`). Choose one, then click the floor: the ray through the pixel (`mm_render::Camera::ray`, the inverse of `project`) meets the floor plane y = 0, where every placement point of the shipped backgrounds lies. Where the background's depth buffer (`ZBMP`) shows scenery in front of that floor point, or the ray never reaches the floor, the point below the visible surface is used instead. The result is `ActorOp::Add { place: Place::At { x, z } }` (`AddFromRollCall` for the cast). "Place at the camera's spot" uses the placement points in turn (`Place::Point`). |
@@ -573,7 +639,8 @@ docs/img/editor.png --at mark:end --size 1400x860 --scale 1`; the marks `backgro
 Keys: V select, R record, P points (Enter finishes), T story text, C credits text, A actors,
 N sounds, G respect ground, Space play/pause, Left/Right frame, Home/End first/last frame,
 + add a frame, PageUp/PageDown scene, Delete deletes the selected text box or actor, Enter
-types in the selected box, Escape cancels a gesture, typing, points or a tool, Ctrl+Z
+types in the selected box, Escape cancels a gesture, typing, points or a tool, Ctrl+X,
+Ctrl+C and Ctrl+V cut, copy and paste, Up/Down raise and lower a recording, Ctrl+Z
 undo, Ctrl+Y or Ctrl+Shift+Z redo, Ctrl+S save, H or ? shows the keys. The status line
 says what the current tool does. Command line: `mmeditor [MOVIE.3mm] [--content DIR]
 [--seek SCENE:FRAME] [--no-audio]`; the content comes from `--content` or
@@ -611,9 +678,9 @@ runs the real binary with `--script … --snap …` on `scripts/new-movie.json`,
 an actor sound; the typed text, bold, 18 px, centred); it is skipped when Rune finds no
 GPU adapter.
 
-**Not yet** (later milestones): the place tool's drag (`fmafOrient`), rotate and size by
-dragging, picking a body part on the stage for the costume tools, sooner/later, copy and
-paste, previewing a sound in the browser, recording a sound, the scene sorter as drag and
+**Not yet** (later milestones): rotate and size by dragging, picking a body part on the
+stage for the costume tools, sooner/later, the place drag for actors added from the
+browser (it follows a paste only), previewing a sound in the browser, recording a sound, the scene sorter as drag and
 drop, and the volume as a slider.
 
 ### In a browser (M8)
@@ -716,7 +783,7 @@ M4 adds these tests:
 
 | Test | Checks |
 |---|---|
-| `tests/path_samples.rs` | Recorded sample actors (one subroute; 95 with several nodes and 48 that stood on one point) rebuilt by recording, with the input worked out from their stored nodes: for each node a smoothed motion that `BrsDiv`/`BrsMul` take exactly to the next node, the raw motion that smooths to it, resting motions for the frames stood, and a press wherever an `Actn` shows the user pressed again (going on from the end, or re-recording over a path when the `Actn` comes before the frame's `Freeze`). An input is found for 135 of the 143, and 99 paths come out byte for byte (`PATH`); of the 44 whose other events only use ported operations, 26 have the same `GGAE` too, data order included (14 standing on one point). The others were recorded with another action than the one they have now, re-recorded with rejoining, moved with `fmafOrient`, or cut back (a first node away from the origin). Path edits on two actors of a scene of every sample (112: re-recording from a frame through two points, moving from a frame, moving the subroute, tweaking): each undoes and redoes by bytes and adds no invariant problems; the movies decode, reopen unchanged, play with no new warnings and undo back to the original files. |
+| `tests/path_samples.rs` | Recorded sample actors (one subroute; 95 with several nodes and 48 that stood on one point) rebuilt by recording, with the input worked out from their stored nodes: for each node a smoothed motion that `BrsDiv`/`BrsMul` take exactly to the next node, the raw motion that smooths to it, resting motions for the frames stood, and a press wherever an `Actn` shows the user pressed again (going on from the end, or re-recording over a path when the `Actn` comes before the frame's `Freeze`). Since M10, the 12 that were cut back (a first node away from the origin: `DeleteBackCore`) are rebuilt from a made-up beginning (from the origin, a node a frame with the cels' steps, as many frames as the cel the cut left counts, the last three straight along the orientation the cut left in the `Add`) and chopped back where they start. An input is found for 131 of the 143, and 120 paths come out byte for byte (`PATH`; 4 of them cut back; before M10, 99 of 135, the rebuild then keeping the first variant tried rather than the one whose path matches); of the 43 whose other events only use ported operations, 26 have the same `GGAE` too, data order included (14 standing on one point). The others were recorded with another action than the one they have now, re-recorded with rejoining (the old nodes the join deleted can't be told from the file), or have events of tools not ported. Path edits on two actors of a scene of every sample (187: re-recording from a frame through two points, moving from a frame, moving the subroute, tweaking, re-recording with rejoin, placing with orientation, and chopping the scene back): each undoes and redoes by bytes and adds no invariant problems; the movies decode, reopen unchanged, play with no new warnings and undo back to the original files. |
 | `tests/paths.rs` | A new movie: recording through clicked points (a node a frame, each `dwr` the step, the stand, the end events, the scene and cursor at the end), deterministically; re-recording from a frame at a node and between two nodes (a node inserted where the actor is); moving in the three scopes with the ground; tweaking; a recording in place from mouse samples (`Freeze 0`, `Step 0`, and the end after as many frames as it rested); failures change nothing. Every edit undoes and redoes by bytes, and the movie plays without warnings. |
 | `tests/edit_robustness.rs` | 3-D text from the roll call (`GRAVEYRD.3MM` saves after the original is deleted; `VENUS31.3MM`'s stale tags), corrupt reference counts and arids, events off the route, placing at the origin, dense and late-timed mouse input, points within a step, a failed costume change outside the history. |
 | `apps/edit/tests/cli.rs` | A script recording, moving, tweaking, re-recording and recording from mouse samples plays without warnings and equals the same one-shot `mmedit actor path` commands; bad path edits leave the file alone. |
@@ -745,6 +812,17 @@ M10 adds these 3-D text tests (`MM_CONTENT_DIR`; the sample ones also `MM_MOVIES
 | `apps/edit/tests/text3d_cli.rs` | A script adding, changing and moving 3-D text plays without warnings, has the roll call `FChangeActrTdt` leaves, and equals the same one-shot `mmedit actor text3d` commands; bad edits leave the file alone; blank text deletes. |
 | `apps/editor` `text3d_panel` | A session through the panel's handlers (place, material, change text and shape) saves the same bytes as the `mm-edit` commands. |
 
+M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
+`MM_MOVIES_DIR`):
+
+| Test | Checks |
+|---|---|
+| `tests/rerecord.rs` | On a recorded walk: re-recording from frame 2 with rejoin (the old start and end kept, one end node, the detour sideways, fewer nodes than old plus new, the actor walking on after the recording); re-recording from the end (`BUG1961`: the subroute ends there); a motion fill (the path unchanged) and Ctrl held three cel steps (the cel three on); the place tool's orientation (the yaw turning towards the drag, the move shortened, refused after the entry frame); chopping back in the middle of the walk (the scene, the actor's first frame and its position there) and at its end (one node). Every step undoes and redoes by bytes, keeps the invariants and plays without warnings. |
+| `tests/clipboard.rs` | In a movie: an actor copied from frame 3 and pasted at frame 5 (the name "Copy of", the same steps, as long as the rest of the walk), copied whole and pasted again ("Copy of" once), its path pasted onto the copy (the same shape from there, the end freeze), refused without an actor, a text box (at 177,78, from the frame, the text), cuts of an actor (off stage), a text box (hidden), a scene, and a scene pasted as a duplicate. Into another movie: an actor with an imported sound (the sound comes along, the event names it), a 3-D text actor (a new template with the text), a whole scene (arids above the movie's `_aridLim`, which grows, the cast in the roll call, the sound again). Every sample's first scene and its first actor pasted into a new movie (23 scenes, 17 actors on the 24 samples). Every paste and cut undoes and redoes by bytes, keeps the invariants, reopens to the same bytes and plays without warnings. |
+| `tests/path_samples.rs` | The cut-back rebuild and the sample edits above. |
+| `apps/edit/tests/cli.rs` | A script re-recording with `--rejoin`, a motion fill, copying and pasting an actor, a path and a text box, cutting, copying a scene into a new movie, placing with `--orient` and chopping back across actors; both files play without warnings; `mmedit paste` from one file into another (the "Copy of" entry), and a path with nothing to go onto refused. |
+| `apps/editor` `tool_tests` | Ctrl+Shift re-recording, Ctrl cel cycling with the mouse still, Up raising a recording; Ctrl+C/Ctrl+V of an actor, its place drag, Copy path pasted onto it, Ctrl+X, a scene copied and pasted: each session saves the same bytes as the `mm-edit` commands. |
+
 ## Limits
 
 - Retail's real numbering depends on the order in which the user visited the scenes.
@@ -756,9 +834,12 @@ M10 adds these 3-D text tests (`MM_CONTENT_DIR`; the sample ones also `MM_MOVIES
 - Retail updates events' `nfrm` whenever it plays an actor, so the stored values of
   events after the last frame the user visited can be stale. An operation here plays the
   actor only to its frame, so the same holds.
-- Not ported yet: re-recording that rejoins the old path and motion fill (`FEndRecord`
-  with `_fRejoin`), moving with `fmafOrient` (the place tool), chopping back across
-  actors (`DeleteBackCore`), copy and paste, and sooner/later.
+- Not ported yet: sooner/later (`FSoonerLater`). The clipboard is the app's: other
+  programs don't see it, and retail's clipboard formats (`ACLP`, `TCLP` are in-memory
+  objects, never written) have no file form to match.
+- A clip pasted into the movie it came from uses its sounds and templates; one pasted
+  after that movie was saved and reopened brings copies (a reopened file is another
+  `MovieDoc`). Pasted sounds and 3-D text are written as new chunks, as imports are.
 - 3-D text: the easel's preview, its rotate button and Transmogrify (a random shape, font
   and material) are not offered; the material of a new 3-D text actor is chosen once it
   is on stage (the same `Cost` event). `AEVCOST.cmid` of a material, uninitialised in
@@ -767,7 +848,7 @@ M10 adds these 3-D text tests (`MM_CONTENT_DIR`; the sample ones also `MM_MOVIES
 - Text: an edited box is saved in the fresh form, while retail keeps the MPEs its edit
   history left (two retail boxes in the samples have such leftovers); sub- and
   superscript and character background colours (not in the Studio's UI) are kept but
-  can't be set; copy and paste of boxes is M10.
+  can't be set.
 - Sounds: imports are 8-bit PCM where retail stores MS ADPCM, and MIDI files are not
   imported (both M10). `_FAddAevDefMm` passes `FSetSndCore` its arguments shifted
   (`fQueue = vlm`, `vlm = sty`, `sty = 1`); the port passes them as meant. No shipped
