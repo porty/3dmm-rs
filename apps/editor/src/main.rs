@@ -35,6 +35,7 @@ mod browse;
 mod project;
 mod sound_panel;
 mod stage;
+mod text3d_panel;
 mod text_tool;
 mod tools;
 #[cfg(target_arch = "wasm32")]
@@ -94,6 +95,8 @@ enum Placing {
     Template(Tag),
     /// An actor of the movie's roll call (the cast), brought into this scene.
     Cast(i32),
+    /// A new 3-D text actor (`text3d_panel`).
+    Text3d,
 }
 
 /// What the right-hand column shows.
@@ -299,6 +302,8 @@ struct Studio {
     play_pos: (f64, f64),
     /// The body part set the costume tools change, and the actor it was chosen for.
     costume_set: (Option<i32>, usize),
+    /// The 3-D text easel.
+    text3d: text3d_panel::Text3dUi,
     /// The browser side (`web`).
     #[cfg(target_arch = "wasm32")]
     web: web::Web,
@@ -363,6 +368,7 @@ impl Studio {
             audio: audio::EditorAudio::new(sound),
             play_pos: (0.0, 0.0),
             costume_set: (None, 0),
+            text3d: Default::default(),
             #[cfg(target_arch = "wasm32")]
             web: web::Web::default(),
         }
@@ -413,6 +419,7 @@ impl Studio {
     /// The document changed: views refresh.
     fn changed(&mut self, effect: Effect) {
         self.project.touched();
+        self.text3d.editing = None;
         let n = self.scene_count();
         self.thumbs.resize_with(n, || (None, true));
         match effect {
@@ -962,6 +969,11 @@ impl Studio {
         let arid = self.actor_op(match what {
             Placing::Template(template) => ActorOp::Add { template, place },
             Placing::Cast(arid) => ActorOp::AddFromRollCall { arid, place },
+            Placing::Text3d => ActorOp::AddText {
+                text: self.new_text_template()?,
+                material: None,
+                place,
+            },
         })?;
         self.last_place = Some(place);
         self.selected = Some(arid);
@@ -2335,6 +2347,7 @@ impl Studio {
                     |s: &mut Studio| s.place_at_point(),
                 ));
         }
+        c = c.child(self.text3d_add_section(theme));
         for (prop, title) in [(false, "Actors"), (true, "Props")] {
             let tiles: Vec<El> = self
                 .catalog
@@ -2598,6 +2611,9 @@ impl Studio {
                         s.delete_actor()
                     })),
             );
+        if body.is_text() {
+            c = c.child(self.text3d_edit_section(theme, arid));
+        }
         // Squash and stretch (`toolSquashStretch`).
         c = c.child(
             row()

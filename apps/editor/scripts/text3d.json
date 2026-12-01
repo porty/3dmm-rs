@@ -1,0 +1,21 @@
+{"events": [
+  {"t": 0.3, "type": "tap", "key": "scene-add"},
+  {"t": 1.2, "type": "tap", "key": "bg-0"},
+  {"t": 2.1, "type": "tap", "key": "cam-0"},
+  {"t": 2.4, "type": "tap", "key": "frame-add"},
+  {"t": 2.7, "type": "tap", "key": "frame-prev"},
+  {"t": 3.0, "type": "tap", "key": "tool-actor"},
+  {"t": 3.3, "type": "tap", "key": "t3d-new-shape-next"},
+  {"t": 3.5, "type": "tap", "key": "t3d-new-font-next"},
+  {"t": 3.7, "type": "tap", "key": "t3d-new-font-next"},
+  {"t": 3.9, "type": "tap", "key": "t3d-add"},
+  {"t": 4.6, "type": "mark", "name": "browser"},
+  {"t": 4.7, "type": "tap", "x": 700, "y": 560},
+  {"t": 5.2, "type": "tap", "key": "t3d-edit-shape-next"},
+  {"t": 5.4, "type": "tap", "key": "t3d-edit-shape-next"},
+  {"t": 5.6, "type": "tap", "key": "t3d-apply"},
+  {"t": 6.0, "type": "tap", "key": "actions-row-2"},
+  {"t": 6.3, "type": "tap", "key": "save-as"},
+  {"t": 6.5, "type": "file-dialog", "path": "target/mmeditor-text3d.3mm"},
+  {"t": 7.4, "type": "mark", "name": "end"}
+]}

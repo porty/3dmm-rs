@@ -2235,6 +2235,29 @@ pub fn play_check(lib: &Library, bytes: Vec<u8>) -> Result<(usize, Vec<String>, 
     Ok((digests.len(), warnings, h))
 }
 
+/// A content entry of `kind` by name (case-insensitive) or chunk number.
+fn find_entry(lib: &Library, kind: EntryKind, what: &str, s: &str) -> Result<mm_core::Tag> {
+    if let Some(e) = lib.find_by_name(s, &[kind]).first() {
+        return Ok(e.tag);
+    }
+    let cno: u32 = s
+        .trim()
+        .parse()
+        .map_err(|_| Fail(format!("no {what} \"{s}\"")))?;
+    Ok(lib
+        .find_by_cno(kind, cno)
+        .ok_or_else(|| Fail(format!("no {what} {cno}")))?
+        .tag)
+}
+
+/// The 3-D fonts in the order the easel's font browser shows them (`TFTH` by number;
+/// the first is the default, `STDIO::FCmdNewSpletter`).
+pub fn default_fonts(lib: &Library) -> Vec<&mm_content::Entry> {
+    let mut v: Vec<_> = lib.entries_of(EntryKind::Font).collect();
+    v.sort_by_key(|e| (e.tag.sid, e.tag.cno));
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2454,27 +2477,4 @@ undo",
         let e = s.run_script("scene add --bkgd 3").unwrap_err();
         assert!(e.0.contains("needs the content"), "{e}");
     }
-}
-
-/// A content entry of `kind` by name (case-insensitive) or chunk number.
-fn find_entry(lib: &Library, kind: EntryKind, what: &str, s: &str) -> Result<mm_core::Tag> {
-    if let Some(e) = lib.find_by_name(s, &[kind]).first() {
-        return Ok(e.tag);
-    }
-    let cno: u32 = s
-        .trim()
-        .parse()
-        .map_err(|_| Fail(format!("no {what} \"{s}\"")))?;
-    Ok(lib
-        .find_by_cno(kind, cno)
-        .ok_or_else(|| Fail(format!("no {what} {cno}")))?
-        .tag)
-}
-
-/// The 3-D fonts in the order the easel's font browser shows them (`TFTH` by number;
-/// the first is the default, `STDIO::FCmdNewSpletter`).
-pub fn default_fonts(lib: &Library) -> Vec<&mm_content::Entry> {
-    let mut v: Vec<_> = lib.entries_of(EntryKind::Font).collect();
-    v.sort_by_key(|e| (e.tag.sid, e.tag.cno));
-    v
 }

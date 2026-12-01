@@ -27,7 +27,7 @@ use mm_movie::play::actor::MoveScope;
 use mm_render::Camera;
 
 use crate::stage::{self, Preview};
-use crate::{Panel, Placing, Studio, Tool, fixed};
+use crate::{Panel, Studio, Tool, fixed};
 
 /// `kdtsFrame` in seconds: how often the record tool hands on the mouse.
 pub const FRAME_S: f64 = mm_edit::path::FRAME_MS as f64 / 1000.0;
@@ -794,9 +794,7 @@ impl Studio {
                 "Select: click an actor or text box; drag an actor to move its path (Shift: \
                  whole subroute, Ctrl: this frame only, Alt: up/down); drag a box or its corners"
             }
-            Tool::Place(Placing::Template(_)) | Tool::Place(Placing::Cast(_)) => {
-                "Place: click the floor where the actor goes (Esc cancels)"
-            }
+            Tool::Place(_) => "Place: click the floor where the actor goes (Esc cancels)",
             Tool::Record => {
                 "Record: drag to walk the selected actor from this frame (Shift: keep the pose); \
                  rest to stand"
