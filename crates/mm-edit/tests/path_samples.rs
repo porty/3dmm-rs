@@ -1,6 +1,8 @@
 //! Path recording (editor milestone M4) against the sample movies: recorded sample
 //! actors are rebuilt by recording, with the mouse input worked out from their stored
-//! route nodes, and compared byte for byte (`PATH` and `GGAE`). Needs `MM_MOVIES_DIR`
+//! route nodes, and compared byte for byte (`PATH` and `GGAE`). Actors whose path was
+//! cut back (`DeleteBackCore`, M10) are rebuilt from a made-up beginning and chopped
+//! back. Needs `MM_MOVIES_DIR`
 //! and `MM_CONTENT_DIR`; skipped when unset.
 
 mod common;
@@ -265,6 +267,123 @@ fn presses(a: &ActorFile) -> Vec<Press> {
     out
 }
 
+/// Nodes from the origin to `target` (not included), on the floor, `n` segments whose
+/// lengths are `len(k)`: the last three straight along `yaw` into the target (so the
+/// path's orientation there is `yaw`), the others zigzag there from the origin, the
+/// last two of them as the sides of a triangle.
+fn prefix_nodes(target: Xyz, n: usize, len: &dyn Fn(usize) -> i32, yaw: f64) -> Option<Vec<Xyz>> {
+    if target.y != 0 || n < 5 {
+        return None;
+    }
+    let f = |v: i32| f64::from(v);
+    let a = yaw / 65536.0 * std::f64::consts::TAU;
+    let dir = (a.sin(), a.cos());
+    let t = (f(target.x), f(target.z));
+    let mut tail = Vec::new();
+    let mut q = t;
+    for k in (n - 3..n).rev() {
+        q = (q.0 - dir.0 * f(len(k)), q.1 - dir.1 * f(len(k)));
+        tail.push(q);
+    }
+    tail.reverse();
+    let goal = tail[0];
+    let m = n - 3;
+    let dist = |p: (f64, f64), q: (f64, f64)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
+    // The point `r1` from `p` and `r2` from `c` (on the `side` of p→c).
+    let meet = |p: (f64, f64), c: (f64, f64), r1: f64, r2: f64, side: f64| {
+        let d = dist(p, c);
+        if d < 1e-6 {
+            return Some((p.0 + r1, p.1));
+        }
+        if d > r1 + r2 + 1.0 || d < (r1 - r2).abs() - 1.0 {
+            return None;
+        }
+        let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+        let h = (r1 * r1 - a * a).max(0.0).sqrt();
+        let u = ((c.0 - p.0) / d, (c.1 - p.1) / d);
+        Some((
+            p.0 + u.0 * a - u.1 * h * side,
+            p.1 + u.1 * a + u.0 * h * side,
+        ))
+    };
+    let mut out = Vec::new();
+    let mut p = (0.0, 0.0);
+    for k in 0..m.saturating_sub(2) {
+        let rest: f64 = (k + 1..m).map(|j| f(len(j))).sum();
+        let lk = f(len(k));
+        let d = dist(p, goal);
+        let last2 = (f(len(m - 2)) - f(len(m - 1))).abs();
+        let want = d.min(0.8 * rest).max(last2 + 0.2 * lk);
+        let want = want.clamp((d - lk).abs(), d + lk);
+        let side = if k % 2 == 0 { 1.0 } else { -1.0 };
+        p = meet(p, goal, lk, want, side)?;
+        out.push(p);
+    }
+    let apex = meet(p, goal, f(len(m - 2)), f(len(m - 1)), 1.0)?;
+    out.push(apex);
+    out.extend(tail);
+    let round = |(x, z): (f64, f64)| Xyz::new(x.round() as i32, 0, z.round() as i32);
+    Some(out.into_iter().map(round).collect())
+}
+
+/// An actor whose path was cut back (`DeleteBackCore`: its first node is not at the
+/// origin) as it may have been before: walked from the origin to that node, a node a
+/// frame with the steps of the cels on the way (at size 1), from the frame the action
+/// started at cel 0 (the cel `DeleteBackCore` stored counts the frames since); the
+/// events merged at the cut back at the start, the others on the same nodes.
+fn uncut(a: &ActorFile, body: &Body, adj: f64) -> Option<ActorFile> {
+    let (anid, cel) = a.events.iter().find_map(|e| match e.kind {
+        ActorEventKind::Action { anid, cel } if e.rtel == Rtel::default() => Some((anid, cel)),
+        _ => None,
+    })?;
+    let yaw = match a.events.first()?.kind {
+        ActorEventKind::Add { rotation, .. } => rotation[1],
+        _ => return None,
+    };
+    let cels = &body.template.actions.get(usize::try_from(anid).ok()?)?.cels;
+    let ccel = cels.len() as i32;
+    if ccel == 0 {
+        return None;
+    }
+    let dist = |c: i32| cels[c.rem_euclid(ccel) as usize].distance;
+    // Recorded at size 1: the cut node's step is its cel's.
+    if dist(cel) != a.route[0].dwr {
+        return None;
+    }
+    let n = usize::try_from(cel).ok()?;
+    // A little shorter than the steps: BrsDiv(step, step) is just under one, so the
+    // recorded nodes fall short of a whole step.
+    let pre = prefix_nodes(
+        a.route[0].xyz,
+        n,
+        &|k| dist(k as i32) - 2,
+        f64::from(yaw) + adj,
+    )?;
+    let mut b = a.clone();
+    let n = n as i32;
+    b.first_frame = a.first_frame - n;
+    b.route = std::iter::once(Xyz::default())
+        .chain(pre)
+        .enumerate()
+        .map(|(k, xyz)| mm_movie::file::RoutePoint {
+            xyz,
+            dwr: dist(k as i32),
+        })
+        .chain(a.route.iter().copied())
+        .collect();
+    for e in &mut b.events {
+        if e.frame == a.first_frame && e.rtel == Rtel::default() {
+            e.frame = b.first_frame;
+            if let ActorEventKind::Action { cel, .. } = &mut e.kind {
+                *cel = 0;
+            }
+        } else {
+            e.rtel.irpt += n;
+        }
+    }
+    Some(b)
+}
+
 fn ggae(a: &ActorFile, layout: &Layout) -> Vec<u8> {
     encode::actor_events(&a.events, Format::RETAIL, layout).unwrap()
 }
@@ -305,6 +424,7 @@ fn replay_op(
 /// their frames and event indices. Without `late`, every operation of the first frame
 /// goes before the first recording; with `browser`, a later press was preceded by
 /// choosing its action in the browser (`FSetAction` twice).
+#[allow(clippy::too_many_arguments)]
 fn rebuild(
     env: &ActorEnv<'_>,
     body: &Arc<Body>,
@@ -313,6 +433,7 @@ fn rebuild(
     rotation: [u16; 3],
     late: bool,
     browser: bool,
+    chop_at: Option<i32>,
 ) -> Result<(Vec<u8>, ActorFile, bool), String> {
     let mut sink = Quiet;
     let mut ap = ActorPlay::new_actor(body.clone(), 0, a.arid);
@@ -423,6 +544,11 @@ fn rebuild(
         ap.goto_frame(e.frame, &mut sink);
         replay_op(&mut ap, &e.kind, &mut sink)?;
     }
+    if let Some(f) = chop_at {
+        // The scene was chopped back there (SCEN::FChopBackCore → DeleteBackCore).
+        ap.goto_frame(f, &mut sink);
+        ap.chop_back(&mut sink).map_err(|e| e.to_string())?;
+    }
     let (ours, order) = ap.to_file(&mut sink);
     let layout = if order.windows(2).all(|w| w[0] < w[1]) {
         Layout::Index
@@ -442,6 +568,7 @@ fn recorded_actors_rebuild_byte_for_byte() {
     let env = ActorEnv::new(&lib).unwrap();
     let (mut same_path, mut same, mut total, mut derived, mut expressible) = (0, 0, 0, 0, 0);
     let (mut single, mut single_same) = (0, 0);
+    let (mut cut_back, mut cut_same, mut cut_path) = (0, 0, 0);
     for (name, bytes) in &samples {
         let mut doc = MovieDoc::open(bytes.clone()).unwrap();
         for si in 0..doc.scene_count() {
@@ -476,7 +603,31 @@ fn recorded_actors_rebuild_byte_for_byte() {
                     continue;
                 };
                 total += 1;
-                if drags_for(a, (0, 0), (a.route.len() - 1, None)).is_none() {
+                // Cut back (its first node away from the origin): rebuilt from how it
+                // may have been, then chopped back where it starts.
+                let cut = a.route[0].xyz != Xyz::default();
+                cut_back += usize::from(cut);
+                // The orientation the cut left is the path's there, from the nodes cut
+                // away: their direction is tried a little either way of it.
+                let sources: Vec<ActorFile> = if cut {
+                    [0.0, 0.5, -0.5, 1.0, -1.0, 1.5, -1.5, 2.0, -2.0]
+                        .iter()
+                        .filter_map(|&adj| uncut(a, &body, adj))
+                        .collect()
+                } else {
+                    vec![a.clone()]
+                };
+                if sources.is_empty() {
+                    eprintln!("{name} scene {si} arid {}: no uncut path", a.arid);
+                    continue;
+                }
+                let chop_at = cut.then_some(a.first_frame);
+                let a_orig = a;
+                let sources: Vec<&ActorFile> = sources
+                    .iter()
+                    .filter(|s| drags_for(s, (0, 0), (s.route.len() - 1, None)).is_some())
+                    .collect();
+                if sources.is_empty() {
                     eprintln!(
                         "{name} scene {si} arid {}: no input reproduces the nodes",
                         a.arid
@@ -486,15 +637,30 @@ fn recorded_actors_rebuild_byte_for_byte() {
                 derived += 1;
                 let want = ggae(a, &ad.event_layout);
                 let mut result = Err(String::new());
-                for (late, browser) in [(false, false), (true, false), (false, true), (true, true)]
-                {
-                    let r = rebuild(&env, &body, a, offset, rotation, late, browser);
-                    let hit = matches!(&r, Ok(r) if r.0 == want);
-                    if hit || result.is_err() {
-                        result = r;
-                    }
-                    if hit {
-                        break;
+                let mut best = 0;
+                'tries: for src in &sources {
+                    for (late, browser) in
+                        [(false, false), (true, false), (false, true), (true, true)]
+                    {
+                        let r = rebuild(&env, &body, src, offset, rotation, late, browser, chop_at);
+                        let score = match &r {
+                            Ok(r) if r.0 == want => 3,
+                            Ok(r) if route(&r.1) == route(a) => 2,
+                            Ok(r)
+                                if r.1.events.first().map(|e| &e.kind)
+                                    == a.events.first().map(|e| &e.kind) =>
+                            {
+                                1
+                            }
+                            _ => 0,
+                        };
+                        if score > best || result.is_err() {
+                            best = score.max(best);
+                            result = r;
+                        }
+                        if score == 3 {
+                            break 'tries;
+                        }
                     }
                 }
                 let (got, ours, complete) = match result {
@@ -504,12 +670,15 @@ fn recorded_actors_rebuild_byte_for_byte() {
                         continue;
                     }
                 };
+                let a = a_orig;
                 let path_ok = route(&ours) == route(a);
                 same_path += usize::from(path_ok);
+                cut_path += usize::from(path_ok && cut);
                 expressible += usize::from(complete);
                 if path_ok && got == want {
                     same += 1;
                     single_same += usize::from(stood);
+                    cut_same += usize::from(cut);
                 } else {
                     eprintln!(
                         "{name} scene {si} arid {}: path {}{} ({} vs {} nodes)",
@@ -548,7 +717,8 @@ fn recorded_actors_rebuild_byte_for_byte() {
     eprintln!(
         "{total} recorded actors: input found for {derived}, path rebuilt for {same_path}, \
          {expressible} with only ported operations, path and events byte for byte for {same} \
-         (of them standing on one point: {single_same} of {single})"
+         (of them standing on one point: {single_same} of {single}); cut back: {cut_back}, \
+         path rebuilt for {cut_path}, byte for byte {cut_same}"
     );
     // Recording reproduces what retail recorded: the paths of most recorded actors, and
     // every event of a good part of those made only with ported tools. The bounds are
@@ -559,6 +729,7 @@ fn recorded_actors_rebuild_byte_for_byte() {
         same * 2 >= expressible && (single == 0 || single_same > 0),
         "{same} of {expressible}; {single_same} of {single}"
     );
+    assert!(cut_back == 0 || cut_path > 0, "no cut-back path rebuilt");
 }
 
 fn doc_bytes(doc: &MovieDoc) -> Vec<u8> {
@@ -645,6 +816,30 @@ fn sample_path_edits_undo_save_and_play() {
                             ground: true,
                         },
                     ),
+                    (
+                        f + 1,
+                        PathOp::Record {
+                            arid,
+                            input: PathInput::Points(vec![PathPoint {
+                                at: here.plus(d(2, 2)),
+                                hold: 0,
+                            }]),
+                            freeze: false,
+                            ground: true,
+                            cycle: false,
+                            rejoin: true,
+                        },
+                    ),
+                    (
+                        f,
+                        PathOp::Move {
+                            arid,
+                            delta: d(1, 0),
+                            scope: MoveScope::Subroute,
+                            ground: true,
+                            orient: true,
+                        },
+                    ),
                 ];
                 for (frame, op) in ops {
                     let before = doc_bytes(ed.doc());
@@ -671,6 +866,32 @@ fn sample_path_edits_undo_save_and_play() {
                 }
             }
             if changed {
+                // Chop the scene back across its actors (DeleteBackCore).
+                let s = ed.doc().scene(si).unwrap().clone();
+                if s.last_frame > s.first_frame + 2 {
+                    let frame = s.first_frame + 2;
+                    let before = doc_bytes(ed.doc());
+                    let mut cmd =
+                        mm_edit::ActorCommand::new(&env, si, frame, mm_edit::ActorOp::ChopBack);
+                    match ed.run(&mut cmd) {
+                        Ok(_) => {
+                            let after = doc_bytes(ed.doc());
+                            let problems: Vec<_> = ed
+                                .doc()
+                                .validate()
+                                .into_iter()
+                                .filter(|p| !known.contains(p))
+                                .collect();
+                            assert!(problems.is_empty(), "{name} chop back: {problems:?}");
+                            assert!(ed.undo());
+                            assert!(doc_bytes(ed.doc()) == before, "{name} chop back: undo");
+                            assert!(ed.redo());
+                            assert!(doc_bytes(ed.doc()) == after, "{name} chop back: redo");
+                            edited += 1;
+                        }
+                        Err(e) => eprintln!("{name} scene {si}: chop back: {e}"),
+                    }
+                }
                 break; // one scene a movie keeps the test quick
             }
         }
