@@ -56,6 +56,8 @@ pub const OWN_COLOURS: usize = 90;
 pub const MAX_CAMERAS: usize = 64;
 /// Lights at most.
 pub const MAX_LIGHTS: usize = 64;
+/// Materials at most.
+pub const MAX_MATERIALS: usize = 4096;
 /// Triangles at most, in all.
 pub const MAX_TRIANGLES: usize = 1 << 21;
 /// Texels in all the textures, by default: 16 M (64 MB as stored).
@@ -561,6 +563,11 @@ fn read_scene(
                         }
                     }
                 };
+                if mats.len() == MAX_MATERIALS {
+                    return Err(Error::too_large(format!(
+                        "more than {MAX_MATERIALS} materials"
+                    )));
+                }
                 mats.push(m);
                 mat_index.insert(r.mat, mats.len() - 1);
                 mats.len() - 1
@@ -734,7 +741,10 @@ struct ViewCam {
     world_to_view: Xf,
     scale: f64,
     aspect: f64,
-    hither: f64,
+    /// The planes the depth pass (`mm-render`, as BRender) clips at: z′ = 0, i.e.
+    /// d = 2·yon·hither/(yon + hither) (about 2 units for 1/5000), and d = yon.
+    near: f64,
+    far: f64,
 }
 
 impl ViewCam {
@@ -747,7 +757,11 @@ impl ViewCam {
             world_to_view: xf.inverse().unwrap_or(Xf::IDENTITY),
             scale: (fov / 2.0).cos() / (fov / 2.0).sin(),
             aspect: 544.0 / 306.0,
-            hither: r.hither.to_f64(),
+            near: {
+                let (h, y) = (r.hither.to_f64(), r.yon.to_f64());
+                2.0 * y * h / (y + h)
+            },
+            far: r.yon.to_f64(),
         }
     }
 }
@@ -848,21 +862,28 @@ fn render_colour(
                 uv: t.uv[k],
             })
             .collect();
-        // Clip to d >= hither (d = −z in view space).
-        let inside = |c: &CV| -c.v[2] >= cam.hither;
-        if !poly.iter().all(inside) {
-            let mut out = Vec::with_capacity(4);
+        // Clip to near <= d <= far (d = −z in view space), where the depth pass clips, so
+        // every pixel with colour has depth.
+        for (plane, sign) in [(cam.near, 1.0), (cam.far, -1.0)] {
+            let dist = |c: &CV| (-c.v[2] - plane) * sign;
+            if poly.iter().all(|c| dist(c) >= 0.0) {
+                continue;
+            }
+            let mut out = Vec::with_capacity(poly.len() + 1);
             for k in 0..poly.len() {
                 let (a, b) = (&poly[k], &poly[(k + 1) % poly.len()]);
-                if inside(a) {
+                let (da, db) = (dist(a), dist(b));
+                if da >= 0.0 {
                     out.push(*a);
                 }
-                if inside(a) != inside(b) {
-                    let (da, db) = (-a.v[2] - cam.hither, -b.v[2] - cam.hither);
+                if (da >= 0.0) != (db >= 0.0) {
                     out.push(lerp_cv(a, b, da / (da - db)));
                 }
             }
             poly = out;
+            if poly.len() < 3 {
+                break;
+            }
         }
         if poly.len() < 3 {
             continue;
@@ -965,22 +986,41 @@ fn to_srgb(c: [f64; 3]) -> [u8; 3] {
 // ---------------------------------------------------------------------------------------
 // Depth (mm-render)
 
-/// Each view's Z buffer, drawn by `mm-render` with the view's camera: the arithmetic
-/// actors are depth-tested with (`floor(32768·(A − B/d))` per pixel, 0xFFFF where
-/// nothing is).
-fn render_depth(scene: &Scene, rec: &CameraRecord) -> Result<Zbmp> {
-    use mm_render::{
-        Camera, Clear, ColorMode, Material, Mesh, MeshFace, MeshVertex, Object, RenderOptions,
-        Renderer, SceneDesc, Target, Texture,
-    };
-    // One mesh per material; alpha-masked textures as 0 (hole) / 1 texels.
-    let mut meshes: Vec<(Mesh, Material)> = Vec::new();
-    for (mi, m) in scene.mats.iter().enumerate() {
-        let mut mesh = Mesh {
-            vertices: Vec::new(),
-            faces: Vec::new(),
+/// The scene as `mm-render` meshes for the depth pass: one mesh per material, built once
+/// for all views. Alpha-masked textures become 0 (hole) / 1 texels; a material whose
+/// colour alone is below its mask's cutoff is invisible (the colour pass draws nothing
+/// of it) and writes no depth.
+fn depth_meshes(scene: &Scene) -> Vec<(mm_render::Mesh, mm_render::Material)> {
+    use mm_render::{Material, Mesh, MeshFace, MeshVertex, Texture};
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); scene.mats.len()];
+    for (i, t) in scene.tris.iter().enumerate() {
+        if let Some(b) = buckets.get_mut(t.mat) {
+            b.push(i);
+        }
+    }
+    let mut meshes = Vec::new();
+    for (m, tris) in scene.mats.iter().zip(&buckets) {
+        if tris.is_empty() {
+            continue;
+        }
+        let texture = m.texture.and_then(|k| scene.texs.get(k));
+        let texture = match (m.alpha, texture) {
+            (Alpha::Mask(cut), Some(t)) => {
+                let px =
+                    t.px.iter()
+                        .map(|c| u8::from(f32::from(c[3]) / 255.0 * m.color[3] >= cut))
+                        .collect();
+                Texture::new(t.w as u32, t.h as u32, px).map(std::sync::Arc::new)
+            }
+            (Alpha::Mask(cut), None) if m.color[3] < cut => continue,
+            _ => None,
         };
-        for t in scene.tris.iter().filter(|t| t.mat == mi) {
+        let mut mesh = Mesh {
+            vertices: Vec::with_capacity(tris.len() * 3),
+            faces: Vec::with_capacity(tris.len()),
+        };
+        for &i in tris {
+            let t = &scene.tris[i];
             let p =
                 t.p.map(|q| Vec3::new(q[0] as f32, q[1] as f32, q[2] as f32));
             let n = (p[1] - p[0]).cross(p[2] - p[0]).normalized();
@@ -998,25 +1038,22 @@ fn render_depth(scene: &Scene, rec: &CameraRecord) -> Result<Zbmp> {
                 d: n.dot(p[0]),
             });
         }
-        if mesh.faces.is_empty() {
-            continue;
-        }
-        let texture = match (m.alpha, m.texture.and_then(|k| scene.texs.get(k))) {
-            (Alpha::Mask(cut), Some(t)) => {
-                let px =
-                    t.px.iter()
-                        .map(|c| u8::from(f32::from(c[3]) / 255.0 * m.color[3] >= cut))
-                        .collect();
-                Texture::new(t.w as u32, t.h as u32, px).map(std::sync::Arc::new)
-            }
-            _ => None,
-        };
         let mut mat = Material::brender_default();
         mat.lit = false;
         mat.two_sided = m.double_sided;
         mat.texture = texture;
         meshes.push((mesh, mat));
     }
+    meshes
+}
+
+/// A view's Z buffer, drawn by `mm-render` with the view's camera: the arithmetic actors
+/// are depth-tested with (`floor(32768·(A − B/d))` per pixel, 0xFFFF where nothing is).
+fn render_depth(
+    meshes: &[(mm_render::Mesh, mm_render::Material)],
+    rec: &CameraRecord,
+) -> Result<Zbmp> {
+    use mm_render::{Camera, Clear, ColorMode, Object, RenderOptions, Renderer, SceneDesc, Target};
     let objects: Vec<Object<'_>> = meshes
         .iter()
         .map(|(mesh, material)| Object {
@@ -1399,6 +1436,7 @@ pub fn import_room(
         ambient: opts.ambient,
     };
     let mut budget = opts.max_raster;
+    let depth_scene = depth_meshes(&scene);
     let mut colour = Vec::with_capacity(records.len());
     let mut depths = Vec::with_capacity(records.len());
     for r in &records {
@@ -1409,7 +1447,7 @@ pub fn import_room(
         let cam = ViewCam::from_record(r);
         let big = render_colour(&scene.tris, &sh, &cam, w * ss, h * ss, sky, &mut budget)?;
         colour.push(downsample(&big, w * ss, h * ss, w, h));
-        depths.push(render_depth(&scene, r)?);
+        depths.push(render_depth(&depth_scene, r)?);
     }
     // Placement points, now that the depth is known.
     for ((r, c), z) in records.iter_mut().zip(&scene.cams).zip(&depths) {

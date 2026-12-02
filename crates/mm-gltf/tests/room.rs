@@ -673,3 +673,127 @@ fn texture_memory_is_bounded() {
     let e = import_room(&many_textures(8, false), None, &opts).unwrap_err();
     assert!(e.to_string().contains("texels"), "{e}");
 }
+
+/// A small scene: triangles (metres) with a material index each, the materials' JSON, and
+/// one camera at `cam` looking down −Z.
+fn scene(tris: &[([[f32; 3]; 3], usize)], materials: serde_json::Value, cam: [f32; 3]) -> Vec<u8> {
+    let mut b = GlbBuilder::default();
+    let nmat = materials.as_array().map_or(0, Vec::len);
+    let mut prims = Vec::new();
+    for m in 0..nmat {
+        let p: Vec<[f32; 3]> = tris.iter().filter(|t| t.1 == m).flat_map(|t| t.0).collect();
+        if p.is_empty() {
+            continue;
+        }
+        let pa = b.floats(&p, Some(ARRAY_BUFFER), true);
+        prims.push(json!({"attributes": {"POSITION": pa}, "material": m}));
+    }
+    let doc = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [{"name": "Room", "mesh": 0}, {"name": "Cam", "camera": 0, "translation": cam}],
+        "cameras": [{"type": "perspective", "perspective": {"yfov": 0.8, "znear": 0.01}}],
+        "meshes": [{"primitives": prims}],
+        "materials": materials,
+    });
+    b.finish(doc).unwrap()
+}
+
+/// Two triangles: an upward floor square `±s` at height `y`.
+fn floor_quad(s: f32, y: f32, mat: usize) -> [([[f32; 3]; 3], usize); 2] {
+    [
+        ([[-s, y, s], [s, y, s], [s, y, -s]], mat),
+        ([[-s, y, s], [s, y, -s], [-s, y, -s]], mat),
+    ]
+}
+
+/// A wall facing +Z at `z`, `±s` wide, from `y0` to `y1`.
+fn wall_quad(s: f32, y0: f32, y1: f32, z: f32, mat: usize) -> [([[f32; 3]; 3], usize); 2] {
+    [
+        ([[-s, y0, z], [s, y0, z], [s, y1, z]], mat),
+        ([[-s, y0, z], [s, y1, z], [-s, y1, z]], mat),
+    ]
+}
+
+const MAGENTA: [u8; 3] = [255, 0, 255];
+
+/// Pixels where the picture and the depth buffer disagree about whether anything is
+/// there (sky magenta, which no material here is).
+fn colour_without_depth(r: &mm_gltf::ImportedRoom) -> usize {
+    let mut bad = 0;
+    for (v, tc) in r.background.views.iter().zip(&r.truecolor) {
+        for (i, &d) in v.depth.depth.iter().enumerate() {
+            let px = &tc.rgba[i * 4..i * 4 + 3];
+            if (px == MAGENTA) != (d == Zbmp::EMPTY) {
+                bad += 1;
+            }
+        }
+    }
+    bad
+}
+
+fn sky_opts() -> RoomOptions {
+    RoomOptions {
+        ss: 1,
+        sky: MAGENTA,
+        ..RoomOptions::default()
+    }
+}
+
+/// An untextured MASK or BLEND material whose alpha is below the cutoff is invisible in
+/// the picture and writes no depth either: an actor behind a glass pane shows.
+#[test]
+fn invisible_glass_writes_no_depth() {
+    let mats = json!([
+        {"pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]}},
+        {"alphaMode": "BLEND", "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.9, 1.0, 0.2]}},
+        {"alphaMode": "MASK", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.0, 0.0, 0.2]}}
+    ]);
+    let mut tris: Vec<_> = floor_quad(4.0, 0.0, 0).to_vec();
+    tris.extend(wall_quad(1.0, 0.0, 3.0, 0.0, 1));
+    tris.extend(wall_quad(1.0, 0.0, 3.0, -1.0, 2));
+    let r = import_room(&scene(&tris, mats, [0.0, 1.6, 5.0]), None, &sky_opts()).unwrap();
+    assert_eq!(colour_without_depth(&r), 0);
+    // Above the floor's horizon behind the panes: nothing at all.
+    let cam = camera(&r, 0);
+    let (x, y, _) = cam
+        .project(units([0.0, 2.5, 0.0]), VIEW_SIZE.0, VIEW_SIZE.1)
+        .unwrap();
+    assert_eq!(
+        r.background.views[0].depth.get(x as u32, y as u32),
+        Some(Zbmp::EMPTY)
+    );
+}
+
+/// Geometry nearer than BRender's hither clip (z′ = 0, about 2 units for 1/5000) or
+/// beyond yon is cut from the picture as from the depth buffer: no pixel has colour
+/// without depth.
+#[test]
+fn colour_and_depth_clip_alike() {
+    let mats = json!([
+        {"pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]}},
+        {"pbrMetallicRoughness": {"baseColorFactor": [0.2, 0.7, 0.2, 1.0]}}
+    ]);
+    // A wall 0.15 m (1.5 units) in front of the camera, a floor reaching past yon.
+    let mut tris: Vec<_> = floor_quad(1000.0, 0.0, 0).to_vec();
+    tris.extend(wall_quad(0.1, 1.5, 1.7, 4.85, 1));
+    let r = import_room(&scene(&tris, mats, [0.0, 1.6, 5.0]), None, &sky_opts()).unwrap();
+    assert_eq!(colour_without_depth(&r), 0);
+}
+
+/// More materials than the importer handles are refused (the depth meshes are built
+/// once per material).
+#[test]
+fn too_many_materials_are_refused() {
+    let n = mm_gltf::room::MAX_MATERIALS + 1;
+    let tris: Vec<_> = (0..n)
+        .map(|k| {
+            let x = k as f32 * 0.01;
+            ([[x, 0.0, 0.0], [x + 0.01, 0.0, 0.0], [x, 0.0, -0.01]], k)
+        })
+        .collect();
+    let mats = serde_json::Value::Array(vec![json!({}); n]);
+    let e = import_room(&scene(&tris, mats, [0.0, 1.6, 5.0]), None, &sky_opts()).unwrap_err();
+    assert!(e.to_string().contains("materials"), "{e}");
+}
