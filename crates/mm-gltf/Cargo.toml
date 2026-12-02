@@ -1,0 +1,26 @@
+[package]
+name = "mm-gltf"
+description = "3D Movie Maker actors and props to and from glTF 2.0, and content packs (add-on products)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+mm-chunky = { path = "../mm-chunky" }
+mm-math = { path = "../mm-math" }
+mm-image = { path = "../mm-image", features = ["png"] }
+mm-model = { path = "../mm-model" }
+mm-content = { path = "../mm-content" }
+mm-render = { path = "../mm-render" }
+gltf = { version = "1.4", default-features = false, features = ["names", "utils", "extras", "KHR_materials_variants", "KHR_texture_transform"] }
+serde_json = "1"
+# Base colour textures: PNG and JPEG, pure Rust.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

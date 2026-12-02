@@ -1,0 +1,146 @@
+//! Content packs: written by `Pack`, read back by our library as an add-on product.
+
+use std::path::PathBuf;
+
+use mm_content::{EntryKind, Library, Tfc};
+use mm_gltf::pack::{THUMB_GOKD, THUMB_SIZE, template_block};
+use mm_gltf::{ImportOptions, Kind, Pack, import};
+use mm_model::ActorTemplate;
+
+fn robot() -> Vec<u8> {
+    std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/robot.glb"))
+        .expect("fixture")
+}
+
+fn fresh(name: &str) -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("pack-test-{name}"));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("tmp");
+    root
+}
+
+#[test]
+fn pack_is_an_add_on_product() {
+    let root = fresh("addon");
+    let dir = root.join("Robots");
+    let data = robot();
+    let actor = import(&data, None, &ImportOptions::default()).expect("import");
+    let prop = import(
+        &data,
+        None,
+        &ImportOptions {
+            name: Some("Robot statue".into()),
+            kind: Some(Kind::Prop),
+            ..ImportOptions::default()
+        },
+    )
+    .expect("import");
+
+    let mut pack = Pack::open_or_create(&dir, Some("Robot Pack"), Some(345)).expect("pack");
+    let a = pack.add(&actor.template, actor.kind).expect("add");
+    let p = pack.add(&prop.template, prop.kind).expect("add");
+    assert_eq!(a.0, template_block(345, 0));
+    assert_eq!(p.0, template_block(345, 1));
+    pack.save().expect("save");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("products.tsv"))
+            .expect("tsv")
+            .lines()
+            .last(),
+        Some("345\tRobot Pack/Robots")
+    );
+    assert!(pack.reg_snippet().contains("\"345\"=\"Robot Pack/Robots\""));
+
+    // Every chunk of a template is numbered in its block.
+    let doc = mm_chunky::ChunkyDoc::open(dir.join("Robots.3cn")).expect("3cn");
+    for (id, _) in doc.iter() {
+        let block = if id.number.0 >= template_block(345, 1) {
+            p.0
+        } else {
+            a.0
+        };
+        assert!((block..block + 0x1000).contains(&id.number.0), "{id}");
+    }
+
+    // Re-importing replaces by name and keeps the number; settings persist.
+    let mut again = Pack::open_or_create(&dir, None, None).expect("reopen");
+    assert_eq!(again.sid(), 345);
+    assert_eq!(again.title(), "Robot Pack/Robots");
+    let mut changed = actor.template.clone();
+    changed.actions.truncate(1);
+    assert_eq!(again.add(&changed, Kind::Actor).expect("replace"), a);
+    again.save().expect("save");
+    assert_eq!(again.entries().len(), 2);
+
+    // Our library: the pack directory alone, and as extra content.
+    let lib = Library::open_dir(&dir).expect("library");
+    let product = &lib.products()[0];
+    assert_eq!(
+        (product.sid, product.registered_title()),
+        (345, Some("Robot Pack/Robots"))
+    );
+    let e = lib.find_template("Robot").expect("listed").clone();
+    assert_eq!(e.kind, EntryKind::Actor);
+    assert_eq!(e.tag.sid, 345);
+    assert_eq!(
+        lib.find_template("Robot statue").expect("listed").kind,
+        EntryKind::Prop
+    );
+    let r = lib.open_entry(&e).expect("open");
+    let t = ActorTemplate::load(&r.file, e.tag.cno).expect("load");
+    assert_eq!(t.actions.len(), 1);
+
+    // Thumbnails as the browsers want them: TFC → GOKD (the shipped bytes) → 72×72 MBMP.
+    let ths: Vec<_> = lib.thumbnails_for(&e.tag).collect();
+    assert_eq!(ths.len(), 1);
+    let th = ths[0];
+    assert_eq!(th.id.tag, mm_core::ChunkTag::new(b"TMTH"));
+    assert!(matches!(th.tfc, Tfc::Content { cno, .. } if cno == e.tag.cno));
+    let gokd = th.gokd.expect("gokd");
+    let f = lib.products()[0].file("Robots.3th").expect("3th");
+    assert_eq!(
+        &*f.data_of(mm_core::ChunkTag::new(b"GOKD"), gokd)
+            .expect("gokd"),
+        &THUMB_GOKD[..]
+    );
+    let img = th.image.expect("image");
+    let mbmp =
+        mm_image::Mbmp::parse(&f.data_of(img.tag, img.number).expect("mbmp")).expect("parse");
+    assert_eq!((mbmp.width(), mbmp.height()), (THUMB_SIZE, THUMB_SIZE));
+    let pic = mbmp.to_image();
+    let colours: std::collections::BTreeSet<u8> = pic.pixels.iter().copied().collect();
+    assert!(colours.len() > 4, "the thumbnail shows something");
+    assert!(
+        colours.iter().all(|&i| (10..=155).contains(&i)),
+        "{colours:?}"
+    );
+    let _ = mm_image::png::save_rgba(
+        root.join("thumb.png"),
+        &pic.to_rgba_image(&mm_image::Palette::studio()),
+    );
+
+    // Added to a library that already has a product with that sid: a local sid, the
+    // registration kept (movies bind it by name).
+    let mut two = Library::open_dir(&dir).expect("library");
+    let other = root.join("Other");
+    let mut p2 = Pack::open_or_create(&other, None, Some(345)).expect("pack");
+    p2.add(&actor.template, Kind::Actor).expect("add");
+    p2.save().expect("save");
+    assert_eq!(two.add_dir(&other).expect("add"), 1);
+    assert_eq!(two.products()[1].sid, mm_content::SID_UNREGISTERED_BASE);
+    assert_eq!(two.products()[1].registered_title(), Some("Other"));
+    // Adding the same directory again does nothing.
+    assert_eq!(two.add_dir(&dir).expect("again"), 0);
+
+    // Removing.
+    let mut again = Pack::open_or_create(&dir, None, None).expect("reopen");
+    assert!(again.remove("robot statue").expect("remove"));
+    again.save().expect("save");
+    assert_eq!(
+        Library::open_dir(&dir)
+            .expect("library")
+            .templates()
+            .count(),
+        1
+    );
+}
