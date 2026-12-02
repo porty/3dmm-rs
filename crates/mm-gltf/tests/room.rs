@@ -610,3 +610,66 @@ fn reimport_replaces_in_place() {
     assert!(!tags.iter().any(|t| t == "BKTH" || t == "CATH"), "{tags:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A quad with `n` textured materials whose images all hold one big PNG, through one
+/// buffer view (`shared`) or a view each.
+fn many_textures(n: usize, shared: bool) -> Vec<u8> {
+    let img = image::RgbaImage::from_pixel(2048, 2048, image::Rgba([90, 120, 200, 255]));
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let mut b = GlbBuilder::default();
+    let mut views = vec![b.view(&png, None)];
+    if !shared {
+        for _ in 1..n {
+            views.push(b.view(&png, None));
+        }
+    }
+    let mut prims = Vec::new();
+    for k in 0..n {
+        let x = k as f32 * 0.1;
+        let p = [
+            [x, 0.0, 0.0],
+            [x + 0.1, 0.0, 0.0],
+            [x + 0.1, 1.0, 0.0],
+            [x, 1.0, 0.0],
+        ];
+        let pa = b.floats(&p, Some(ARRAY_BUFFER), true);
+        let ua = b.floats(
+            &[[0.0f32, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            Some(ARRAY_BUFFER),
+            false,
+        );
+        let ia = b.indices(&[0, 1, 2, 0, 2, 3]);
+        prims.push(
+            json!({"attributes": {"POSITION": pa, "TEXCOORD_0": ua}, "indices": ia, "material": k}),
+        );
+    }
+    let doc = json!({
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0, 1]}],
+        "nodes": [{"mesh": 0}, {"camera": 0, "translation": [0.0, 0.5, 3.0]}],
+        "cameras": [{"type": "perspective", "perspective": {"yfov": 0.8, "znear": 0.1}}],
+        "meshes": [{"primitives": prims}],
+        "materials": (0..n).map(|k| json!({"pbrMetallicRoughness": {"baseColorTexture": {"index": k}}})).collect::<Vec<_>>(),
+        "textures": (0..n).map(|k| json!({"source": k})).collect::<Vec<_>>(),
+        "images": (0..n).map(|k| json!({"bufferView": views[if shared { 0 } else { k }], "mimeType": "image/png"})).collect::<Vec<_>>(),
+    });
+    b.finish(doc).unwrap()
+}
+
+/// Texture memory is bounded: image entries naming one buffer view are decoded once
+/// (200 of them fit a one-texture budget), and distinct big images stop at the texel
+/// budget with an error instead of gigabytes of texels.
+#[test]
+fn texture_memory_is_bounded() {
+    let opts = RoomOptions {
+        ss: 1,
+        max_texels: 1024 * 1024,
+        ..RoomOptions::default()
+    };
+    import_room(&many_textures(200, true), None, &opts).expect("one shared image");
+    let e = import_room(&many_textures(8, false), None, &opts).unwrap_err();
+    assert!(e.to_string().contains("texels"), "{e}");
+}

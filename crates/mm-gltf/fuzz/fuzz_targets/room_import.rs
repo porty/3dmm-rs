@@ -1,6 +1,6 @@
 //! The room importer on arbitrary bytes (`.glb` or `.gltf` JSON, no external files), with
-//! small budgets (no supersampling, at most three views' worth of rasterising, small
-//! textures); whatever it accepts must write as a background that loads back, every view
+//! small budgets (no supersampling, at most three views' worth of rasterising, 1 M
+//! texels of textures); whatever it accepts must write as a background that loads back, every view
 //! decoding to a 544 × 306 picture and depth buffer. (Stored uncompressed: KCD2 under
 //! ASan takes seconds per view, and the codec has fuzz targets of its own.)
 #![no_main]
@@ -13,7 +13,10 @@ use mm_gltf::{RoomOptions, import_room};
 fuzz_target!(|d: &[u8]| {
     let opts = RoomOptions {
         ss: 1,
-        max_texture: 64,
+        // Full-size textures under a small texel budget, so libFuzzer's malloc limit
+        // sees what the budget lets through.
+        max_texture: 1024,
+        max_texels: 1 << 20,
         auto_cameras: Some(1),
         max_raster: 1_200_000,
         ..RoomOptions::default()

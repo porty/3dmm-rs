@@ -58,6 +58,8 @@ pub const MAX_CAMERAS: usize = 64;
 pub const MAX_LIGHTS: usize = 64;
 /// Triangles at most, in all.
 pub const MAX_TRIANGLES: usize = 1 << 21;
+/// Texels in all the textures, by default: 16 M (64 MB as stored).
+pub const MAX_TEXELS: u64 = 1 << 24;
 /// Supersampling at most (per axis).
 pub const MAX_SS: u32 = 8;
 
@@ -87,6 +89,9 @@ pub struct RoomOptions {
     pub scene: Option<usize>,
     /// Textures larger than this (either side) are scaled down.
     pub max_texture: u32,
+    /// Texels at most in all the scene's textures (after scaling; each image source
+    /// counts once): a bound for hostile files.
+    pub max_texels: u64,
     /// Where nothing is drawn (sRGB).
     pub sky: [u8; 3],
     /// The darkest a lit surface gets, as a fraction of its colour at the ramp level
@@ -108,6 +113,7 @@ impl Default for RoomOptions {
             floor: None,
             scene: None,
             max_texture: 1024,
+            max_texels: MAX_TEXELS,
             sky: [0, 0, 0],
             ambient: 0.25,
             max_raster: 4_000_000_000,
@@ -181,14 +187,33 @@ struct Mat {
     emissive: [f32; 3],
 }
 
-/// A decoded texture: linear RGB and alpha.
+/// A decoded texture: sRGB and alpha bytes (4 bytes a texel; [`Tex::sample`] makes them
+/// linear).
 struct Tex {
     w: usize,
     h: usize,
-    px: Vec<[f32; 4]>,
+    px: Vec<[u8; 4]>,
+}
+
+/// sRGB byte → linear.
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| quant::srgb_to_linear(i as u8)))
 }
 
 impl Tex {
+    /// Texel `(i, j)` as linear RGB and alpha.
+    fn texel(&self, i: usize, j: usize) -> [f32; 4] {
+        let lut = srgb_lut();
+        let c = self.px[j * self.w + i];
+        [
+            lut[usize::from(c[0])],
+            lut[usize::from(c[1])],
+            lut[usize::from(c[2])],
+            f32::from(c[3]) / 255.0,
+        ]
+    }
+
     /// Bilinear, repeating.
     fn sample(&self, u: f64, v: f64) -> [f32; 4] {
         let x = u * self.w as f64 - 0.5;
@@ -198,7 +223,7 @@ impl Tex {
         let at = |i: f64, j: f64| {
             let i = (i as i64).rem_euclid(self.w as i64) as usize;
             let j = (j as i64).rem_euclid(self.h as i64) as usize;
-            self.px[j * self.w + i]
+            self.texel(i, j)
         };
         let (a, b, c, d) = (
             at(fx, fy),
@@ -460,7 +485,8 @@ fn read_scene(
     let mut mats: Vec<Mat> = Vec::new();
     let mut mat_index: HashMap<Option<usize>, usize> = HashMap::new();
     let mut texs: Vec<Tex> = Vec::new();
-    let mut tex_index: HashMap<usize, usize> = HashMap::new();
+    let mut tex_index: HashMap<String, usize> = HashMap::new();
+    let mut texels = 0u64;
     let mut tris = Vec::with_capacity(raw.len());
     for r in &raw {
         let mi = match mat_index.get(&r.mat) {
@@ -482,29 +508,33 @@ fn read_scene(
                                 if info.tex_coord() != 0 {
                                     cx.warn("a texture on a second UV set uses the first");
                                 }
-                                let img = info.texture().source().index();
-                                match tex_index.get(&img) {
+                                // Images are decoded once per source (many image
+                                // entries may name one buffer view or file).
+                                let image = info.texture().source();
+                                let key = match image.source() {
+                                    gltf::image::Source::View { view, .. } => {
+                                        format!("view {}", view.index())
+                                    }
+                                    gltf::image::Source::Uri { uri, .. } => format!("uri {uri}"),
+                                };
+                                match tex_index.get(&key) {
                                     Some(&k) => Some(k),
                                     None => {
-                                        let rgba = cx.image_rgba(img)?;
-                                        let px = rgba
-                                            .pixels()
-                                            .map(|p| {
-                                                let c = p.0;
-                                                [
-                                                    quant::srgb_to_linear(c[0]),
-                                                    quant::srgb_to_linear(c[1]),
-                                                    quant::srgb_to_linear(c[2]),
-                                                    f32::from(c[3]) / 255.0,
-                                                ]
-                                            })
-                                            .collect();
+                                        let rgba = cx.image_rgba(image.index())?;
+                                        let n = u64::from(rgba.width()) * u64::from(rgba.height());
+                                        texels = texels.saturating_add(n);
+                                        if texels > opts.max_texels {
+                                            return Err(Error::too_large(format!(
+                                                "the textures have more than {} texels in all (lower --max-texture)",
+                                                opts.max_texels
+                                            )));
+                                        }
                                         texs.push(Tex {
                                             w: rgba.width() as usize,
                                             h: rgba.height() as usize,
-                                            px,
+                                            px: rgba.pixels().map(|p| p.0).collect(),
                                         });
-                                        tex_index.insert(img, texs.len() - 1);
+                                        tex_index.insert(key, texs.len() - 1);
                                         Some(texs.len() - 1)
                                     }
                                 }
@@ -975,7 +1005,7 @@ fn render_depth(scene: &Scene, rec: &CameraRecord) -> Result<Zbmp> {
             (Alpha::Mask(cut), Some(t)) => {
                 let px =
                     t.px.iter()
-                        .map(|c| u8::from(c[3] * m.color[3] >= cut))
+                        .map(|c| u8::from(f32::from(c[3]) / 255.0 * m.color[3] >= cut))
                         .collect();
                 Texture::new(t.w as u32, t.h as u32, px).map(std::sync::Arc::new)
             }
