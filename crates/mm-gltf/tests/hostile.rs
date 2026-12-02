@@ -250,6 +250,87 @@ fn coincident_vertices_keep_their_weights() {
     }
 }
 
+/// A triangle whose node is translated by `path` (x, z per key, at 0, 0.25 .. 1 s).
+fn moving(path: &[[f32; 2]; 5]) -> mm_model::NewAction {
+    let mut bin = triangle();
+    bin.extend(f32s(&[0.0, 0.25, 0.5, 0.75, 1.0]));
+    bin.extend(f32s(
+        &path
+            .iter()
+            .flat_map(|&[x, z]| [x, 0.0, z])
+            .collect::<Vec<_>>(),
+    ));
+    let doc = json!({
+        "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "Body", "mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [tri_accessor(),
+            {"bufferView": 1, "componentType": 5126, "count": 5, "type": "SCALAR", "min": [0], "max": [1]},
+            {"bufferView": 2, "componentType": 5126, "count": 5, "type": "VEC3"}],
+        "animations": [{"name": "Move", "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
+            "samplers": [{"input": 1, "output": 2}]}],
+    });
+    import(
+        &gltf(doc, &bin, &[(0, 36), (36, 20), (56, 60)]),
+        None,
+        &opts(),
+    )
+    .unwrap()
+    .template
+    .actions
+    .remove(0)
+}
+
+/// The root part's horizontal position (x, z) at every cel.
+fn root_path(a: &mm_model::NewAction) -> Vec<[f32; 2]> {
+    a.cels
+        .iter()
+        .map(|c| {
+            let m = a.matrices[c.parts[0].matrix as usize].to_f32().m;
+            [m[3][0], m[3][2]]
+        })
+        .collect()
+}
+
+/// Finding 6: a sway in place (±0.1 m, 1 unit at the default scale) is not root motion;
+/// steady progress is, and only its linear part is taken out.
+#[test]
+fn root_motion_needs_net_progress() {
+    use mm_model::tmpl::{FACTN_ROTATE_Y, FACTN_STATIC};
+    let sway = moving(&[[0.0, 0.0], [0.1, 0.0], [0.0, 0.0], [-0.1, 0.0], [0.0, 0.0]]);
+    assert_eq!(sway.flags, FACTN_STATIC | FACTN_ROTATE_Y);
+    // The sway stays in the animation.
+    let p = root_path(&sway);
+    assert!(p.iter().any(|v| v[0].abs().max(v[1].abs()) > 0.5), "{p:?}");
+
+    // A walk forward (1 m) swaying sideways: moves 10 units, the sway is kept.
+    let walk = moving(&[
+        [0.0, 0.0],
+        [0.25, 0.1],
+        [0.5, 0.0],
+        [0.75, -0.1],
+        [1.0, 0.0],
+    ]);
+    assert_eq!(walk.flags, FACTN_ROTATE_Y);
+    let total: f64 = walk
+        .cels
+        .iter()
+        .map(|c| f64::from(c.distance) / 65536.0)
+        .sum();
+    assert!((total - 10.0).abs() < 0.01, "{total}");
+    // Forward progress is gone; the sideways sway is not.
+    let p = root_path(&walk);
+    let spread = |k: usize| {
+        let (lo, hi) = p
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(l, h), v| (l.min(v[k]), h.max(v[k])));
+        hi - lo
+    };
+    let (a, b) = (spread(0), spread(1));
+    assert!(a.min(b) < 0.01, "progress left: {p:?}");
+    assert!(a.max(b) > 1.0, "sway lost: {p:?}");
+}
+
 #[test]
 fn fuzz_seeds_are_current() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/gltf_import");

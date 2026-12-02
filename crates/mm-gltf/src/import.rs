@@ -2292,8 +2292,17 @@ fn sample(s: &Sampler, t: f64) -> Vec<f64> {
     }
 }
 
-/// Root motion: if the first top-level part travels horizontally, the per-cel distance
-/// (`dwr`, 16.16) and the motion removed from every top-level part.
+/// The horizontal distance below which a root part's travel is not root motion.
+const MIN_TRAVEL: f64 = 0.5;
+
+/// Root motion: if the first top-level part makes steady horizontal progress, the
+/// per-cel distance (`dwr`, 16.16) and that progress removed from every top-level part.
+///
+/// Progress is the net displacement from the first frame to the last. It counts when it
+/// is at least [`MIN_TRAVEL`] and at least half the distance travelled frame by frame, so
+/// a sway or a step back and forth (little net displacement) stays an in-place action.
+/// Only the linear part is removed (the displacement spread evenly over the frames); the
+/// rest (a sway, a bob, uneven speed) stays in the animation.
 fn root_motion(parts: &[Part], local: &mut [Vec<Xf>]) -> Option<Vec<i32>> {
     let n = local.len();
     let root = parts.iter().position(|p| p.parent.is_none())?;
@@ -2304,20 +2313,17 @@ fn root_motion(parts: &[Part], local: &mut [Vec<Xf>]) -> Option<Vec<i32>> {
         .iter()
         .map(|row| [row[root].m[3][0], row[root].m[3][2]])
         .collect();
-    let far = h
-        .iter()
-        .map(|p| ((p[0] - h[0][0]).powi(2) + (p[1] - h[0][1]).powi(2)).sqrt())
-        .fold(0.0, f64::max);
-    if far < 0.5 {
+    let net = [h[n - 1][0] - h[0][0], h[n - 1][1] - h[0][1]];
+    let dist = net[0].hypot(net[1]);
+    let path: f64 = (1..n)
+        .map(|k| (h[k][0] - h[k - 1][0]).hypot(h[k][1] - h[k - 1][1]))
+        .sum();
+    if !(dist >= MIN_TRAVEL && dist >= 0.5 * path) {
         return None;
     }
-    let mut d: Vec<f64> = (1..n)
-        .map(|k| ((h[k][0] - h[k - 1][0]).powi(2) + (h[k][1] - h[k - 1][1]).powi(2)).sqrt())
-        .collect();
-    let mean = d.iter().sum::<f64>() / d.len() as f64;
-    d.insert(0, mean);
+    let step = net.map(|v| v / (n - 1) as f64);
     for (k, row) in local.iter_mut().enumerate() {
-        let off = [h[k][0] - h[0][0], h[k][1] - h[0][1]];
+        let off = step.map(|v| v * k as f64);
         for (pi, p) in parts.iter().enumerate() {
             if p.parent.is_none() {
                 row[pi].m[3][0] -= off[0];
@@ -2325,9 +2331,8 @@ fn root_motion(parts: &[Part], local: &mut [Vec<Xf>]) -> Option<Vec<i32>> {
             }
         }
     }
-    Some(
-        d.into_iter()
-            .map(|v| (v * 65536.0).round().clamp(0.0, f64::from(i32::MAX)) as i32)
-            .collect(),
-    )
+    let d = (dist / (n - 1) as f64 * 65536.0)
+        .round()
+        .clamp(0.0, f64::from(i32::MAX)) as i32;
+    Some(vec![d; n])
 }
