@@ -75,7 +75,9 @@ extern "C" {
     #[wasm_bindgen(js_name = storeDelete)]
     fn js_store_delete(key: &str) -> Promise;
     #[wasm_bindgen(js_name = storeDeleteStale)]
-    fn js_store_delete_stale(key: &str, beat_key: &str, since: f64) -> Promise;
+    fn js_store_delete_stale(key: &str, beat_key: &str, since: f64, until: f64) -> Promise;
+    #[wasm_bindgen(js_name = sleep)]
+    fn js_sleep(ms: f64) -> Promise;
     #[wasm_bindgen(js_name = heartbeat)]
     fn js_heartbeat(key: &str, watch: &str, ms: f64, f: &Function);
     #[wasm_bindgen(js_name = storeMarkDone)]
@@ -428,6 +430,11 @@ pub async fn yield_now() {
     let _ = JsFuture::from(js_next_task()).await;
 }
 
+/// Wait `s` seconds (a timer: a hidden page's may run late).
+pub async fn sleep(s: f64) {
+    let _ = JsFuture::from(js_sleep(s * 1000.0)).await;
+}
+
 // ---- Saving files ----
 
 /// What a file is, for the save and open dialogs: e.g. `("3DMM movies", "3mm",
@@ -620,6 +627,8 @@ pub struct StoredInfo {
     pub size: Option<usize>,
     /// Marked done ([`store_mark_done`]).
     pub done: bool,
+    /// Marked closed by the [`heartbeat`] of its page as the page went.
+    pub closed: bool,
 }
 
 /// Mark the record under `key` done, or not done any more: a mark for the app (the
@@ -651,6 +660,7 @@ pub async fn store_list(prefix: &str) -> Result<Vec<StoredInfo>, String> {
                     .filter(|n| *n >= 0.0)
                     .map(|n| n as usize),
                 done: get("done").and_then(|v| v.as_bool()).unwrap_or(false),
+                closed: get("closed").and_then(|v| v.as_bool()).unwrap_or(false),
             }
         })
         .collect())
@@ -697,9 +707,15 @@ pub async fn store_delete(key: &str) -> Result<(), String> {
 
 /// Delete the record under `key` and the heartbeat under `beat_key` (see [`heartbeat`])
 /// unless either was written at `since_ms` or later (ms since 1970): the page that keeps
-/// them may be alive. Returns whether the record is gone.
-pub async fn store_delete_stale(key: &str, beat_key: &str, since_ms: f64) -> Result<bool, String> {
-    JsFuture::from(js_store_delete_stale(key, beat_key, since_ms))
+/// them may be alive. A record marked closed has no say, nor do times after `until_ms`
+/// (`f64::INFINITY`: every time counts). Returns whether the record is gone.
+pub async fn store_delete_stale(
+    key: &str,
+    beat_key: &str,
+    since_ms: f64,
+    until_ms: f64,
+) -> Result<bool, String> {
+    JsFuture::from(js_store_delete_stale(key, beat_key, since_ms, until_ms))
         .await
         .map(|v| v.as_bool().unwrap_or(false))
         .map_err(js_error)
@@ -708,10 +724,24 @@ pub async fn store_delete_stale(key: &str, beat_key: &str, since_ms: f64) -> Res
 /// A heartbeat in the store, for telling the pages that are alive where the browser has
 /// no Web Locks: `{ time }` under `key` now, every `every_s` seconds and whenever the
 /// page is shown again (browsers may run a hidden page's timers only once a minute);
-/// `f(found)` after each, with whether the store has a record under `watch`. Lives as
-/// long as the page.
-pub fn heartbeat(key: &str, watch: &str, every_s: f64, f: impl FnMut(bool) + 'static) {
-    let f = Closure::<dyn FnMut(bool)>::new(f);
+/// `f(Ok(found))` after each, with whether the store has a record under `watch` (whose
+/// closed mark it clears), or `f(Err(..))` when it could not be written. When the page is
+/// closed (`pagehide`) the heartbeat is deleted and the record marked closed
+/// ([`StoredInfo::closed`]). Lives as long as the page.
+pub fn heartbeat(
+    key: &str,
+    watch: &str,
+    every_s: f64,
+    mut f: impl FnMut(Result<bool, String>) + 'static,
+) {
+    let f = Closure::<dyn FnMut(bool, Option<String>)>::new(
+        move |found: bool, error: Option<String>| {
+            f(match error {
+                Some(e) => Err(e),
+                None => Ok(found),
+            })
+        },
+    );
     js_heartbeat(key, watch, every_s * 1000.0, f.as_ref().unchecked_ref());
     f.forget();
 }

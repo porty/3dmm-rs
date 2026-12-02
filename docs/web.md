@@ -146,12 +146,21 @@ adds, all in `mm_gui::web` (`web.js`):
   is in the store (typing not committed yet, a save still being written), leaving the
   page asks first (`beforeunload`, `mm_gui::web::set_leave_warning`). It is a per-browser
   safety net, not storage: private windows and cleared site data lose it. Without Web
-  Locks (browsers before 2022, `http://` origins other than `localhost`) each tab writes a
-  heartbeat (`editor-beat:<session id>`, every 20 s and when shown again), and only
-  records whose record and heartbeat are both older than 3 minutes are offered (several
-  tabs may offer the same one) or deleted (checked again in the deleting transaction,
-  `storeDeleteStale`); a tab whose record went anyway (frozen meanwhile) finds out on
-  its next heartbeat and writes it again, leaving asking first until it has.
+  Locks (browsers before 2022, and plain-HTTP origins other than `localhost`, such as the
+  site served on a LAN at `http://192.168.x.y:8000/`: Web Locks need a secure context)
+  each tab writes a heartbeat (`editor-beat:<session id>`, every 20 s and when shown
+  again), and only records whose record and heartbeat are both older than 3 minutes are
+  offered (several tabs may offer the same one) or deleted (checked again in the deleting
+  transaction, `storeDeleteStale`). A tab being closed (`pagehide`) marks its record
+  closed in `localStorage` (written at once; IndexedDB work started then is aborted) and
+  tries to delete its heartbeat, so a tab opened right after offers its changes; one
+  shown again from the back-forward cache unmarks it on its heartbeat. A tab that left
+  records alone as possibly alive looks once more 3 minutes later. Times more than 3
+  minutes ahead of the clock (it was put back) are not trusted: such records are offered
+  and deleted only when asked (Discard, or once restored). A tab whose record went anyway
+  (frozen meanwhile) finds out on its next heartbeat and writes it again, leaving asking
+  first until it has; one whose heartbeat can't be written says so in the status line and
+  keeps leaving asking first while it has unsaved changes.
 - **Page hidden.** `mm_gui::web::on_page_hidden` listens on the window in the capture
   phase; what it lands in the app runs in the same task (Rune drains updates from a
   microtask), so switching tabs or minimising stores the changes at once even though the

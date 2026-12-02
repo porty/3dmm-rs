@@ -8,12 +8,19 @@
 //! it, so no other page offers or deletes it meanwhile. A record its page marked done (the
 //! movie was downloaded, unchanged since) is deleted instead of offered.
 //!
-//! Without Web Locks (older browsers) a page can't tell: each page then writes a heartbeat,
-//! `editor-beat:<session id>`, every [`BEAT_S`] (and when it is shown again), and a record
-//! counts as its page's while the record or its heartbeat is younger than [`LIVE_S`]. Older
-//! ones are offered, unclaimed (several pages may offer one), and deleted only if still
-//! that old when deleted. A page whose record went anyway (it was frozen, say) finds out
-//! on its next heartbeat and writes it again.
+//! Without Web Locks (older browsers, `http://` origins other than `localhost`) a page
+//! can't tell: each page then writes a heartbeat, `editor-beat:<session id>`, every
+//! [`BEAT_S`] (and when it is shown again), and a record counts as its page's while the
+//! record or its heartbeat is younger than [`LIVE_S`]. A page being closed (`pagehide`)
+//! marks its record closed (in `localStorage`, written at once) and deletes its heartbeat:
+//! a closed record is its page's no longer, whatever its times (a page shown again from
+//! the back-forward cache unmarks it on its next heartbeat). Older ones are offered,
+//! unclaimed (several pages may offer one), and deleted only if still that old when
+//! deleted. A page that skipped records as possibly alive looks again once [`LIVE_S`] has
+//! passed. A page whose record went anyway (it was frozen, say) finds out on its next
+//! heartbeat and writes it again; one whose heartbeat can't be written keeps leaving the
+//! page asking first. Times more than [`LIVE_S`] ahead of the clock (it was put back)
+//! are not trusted: such a record is offered, never deleted without being asked.
 #![cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 
 /// Seconds without a change before the autosave.
@@ -152,6 +159,9 @@ pub struct RecordInfo {
     pub size: Option<usize>,
     /// Marked done by its page: the movie was downloaded, unchanged since.
     pub done: bool,
+    /// Marked closed by its page as it went (`pagehide`; used without Web Locks): the
+    /// page is gone.
+    pub closed: bool,
 }
 
 /// The records of pages that are gone: those to offer for restoring, newest first, and
@@ -160,6 +170,8 @@ pub struct RecordInfo {
 pub struct Orphans {
     pub offer: Vec<RecordInfo>,
     pub stale: Vec<RecordInfo>,
+    /// How many records of other pages were left as their pages' (alive, or maybe so).
+    pub alive: usize,
 }
 
 /// How to tell the pages that are alive.
@@ -181,32 +193,48 @@ impl Live<'_> {
             Live::Locks(held) => held.contains(&r.key),
             Live::Beats { beats, now_ms } => {
                 let beat = beat_key(&r.key);
-                let last = beats
-                    .iter()
-                    .filter(|(k, _)| *k == beat)
-                    .fold(r.time_ms, |t, (_, b)| t.max(*b));
-                recent(last, now_ms)
+                !r.closed
+                    && beats
+                        .iter()
+                        .filter(|(k, _)| *k == beat)
+                        .map(|(_, t)| *t)
+                        .chain([r.time_ms])
+                        .any(|t| recent(t, now_ms))
             }
         }
     }
 }
 
-/// Whether something of `time_ms` is younger than [`LIVE_S`] at `now_ms` (or from the
-/// future: another clock).
+/// Whether something of `time_ms` is younger than [`LIVE_S`] at `now_ms`: written at most
+/// that long ago, or ahead of `now_ms` by less (a clock put back a little).
 pub fn recent(time_ms: f64, now_ms: f64) -> bool {
-    now_ms - time_ms < LIVE_S * 1000.0
+    now_ms - time_ms < LIVE_S * 1000.0 && !untrusted(time_ms, now_ms)
+}
+
+/// Whether `time_ms` is more than [`LIVE_S`] ahead of `now_ms`: the clock was put back
+/// since, and the time tells nothing.
+pub fn untrusted(time_ms: f64, now_ms: f64) -> bool {
+    time_ms - now_ms > LIVE_S * 1000.0
 }
 
 /// The records of pages that are gone: not this page's (`own`), not of a page that may be
 /// alive.
+/// Without Web Locks a record marked done whose time is not trusted is offered, not
+/// deleted.
 pub fn orphans(records: Vec<RecordInfo>, own: &str, live: Live<'_>) -> Orphans {
-    let (stale, mut offer): (Vec<_>, Vec<_>) = records
+    let (gone, alive): (Vec<_>, Vec<_>) = records
         .into_iter()
         .filter(|r| r.key.starts_with(KEY_PREFIX) && r.key != own)
-        .filter(|r| !live.has(r))
-        .partition(|r| r.done);
+        .partition(|r| !live.has(r));
+    let (stale, mut offer): (Vec<_>, Vec<_>) = gone.into_iter().partition(|r| {
+        r.done && !matches!(live, Live::Beats { now_ms, .. } if untrusted(r.time_ms, now_ms))
+    });
     offer.sort_by(|a, b| b.time_ms.total_cmp(&a.time_ms));
-    Orphans { offer, stale }
+    Orphans {
+        offer,
+        stale,
+        alive: alive.len(),
+    }
 }
 
 #[cfg(test)]
@@ -303,6 +331,7 @@ mod tests {
             time_ms: t,
             size: Some(10),
             done: false,
+            closed: false,
         };
         let own = record_key("me");
         let live = vec![own.clone(), record_key("other-tab")];
@@ -326,6 +355,7 @@ mod tests {
             [record_key("gone2"), record_key("gone1"), KEY_PREFIX.into()]
         );
         assert_eq!(o.stale, [downloaded]);
+        assert_eq!(o.alive, 1);
     }
 
     /// Without Web Locks a record is its page's while it or its page's heartbeat is
@@ -340,6 +370,7 @@ mod tests {
             time_ms: t,
             size: Some(10),
             done,
+            closed: false,
         };
         assert_eq!(beat_key(&record_key("x")), "editor-beat:x");
         let beats = vec![
@@ -358,8 +389,8 @@ mod tests {
             r("silent", ago(5000.0), false),
             r("done-beating", ago(1000.0), true),
             r("done-gone", ago(1000.0), true),
-            // From another clock, ahead: alive.
-            r("future", now + 60_000.0, false),
+            // A little ahead (the clock put back a little): alive.
+            r("ahead", now + 60_000.0, false),
         ];
         let o = orphans(
             all,
@@ -372,5 +403,82 @@ mod tests {
         let keys = |v: Vec<RecordInfo>| v.into_iter().map(|r| r.key).collect::<Vec<_>>();
         assert_eq!(keys(o.offer), [record_key("stopped"), record_key("silent")]);
         assert_eq!(keys(o.stale), [record_key("done-gone")]);
+        assert_eq!(o.alive, 4);
+    }
+
+    /// Without Web Locks a page closed just now (its record marked closed) is gone at
+    /// once, also when the heartbeat it tried to delete is still there.
+    #[test]
+    fn without_locks_closed_pages_are_gone_at_once() {
+        let now = 1_000_000_000.0;
+        let r = |id: &str, closed: bool| RecordInfo {
+            key: record_key(id),
+            name: format!("{id}.3mm"),
+            time_ms: now - 5_000.0,
+            size: Some(10),
+            done: false,
+            closed,
+        };
+        let beats = vec![(beat_key(&record_key("beat-left")), now - 1_000.0)];
+        let o = orphans(
+            vec![r("closed", true), r("beat-left", true), r("open", false)],
+            &record_key("me"),
+            Live::Beats {
+                beats: &beats,
+                now_ms: now,
+            },
+        );
+        let keys = |v: Vec<RecordInfo>| v.into_iter().map(|r| r.key).collect::<Vec<_>>();
+        let mut offer = keys(o.offer);
+        offer.sort();
+        assert_eq!(offer, [record_key("beat-left"), record_key("closed")]);
+        assert_eq!(o.alive, 1);
+    }
+
+    /// Without Web Locks times more than [`LIVE_S`] ahead (the clock was put back) say
+    /// nothing: such records are offered, also when marked done, and their heartbeats
+    /// don't keep them.
+    #[test]
+    fn without_locks_future_times_are_not_trusted() {
+        let now = 1_000_000_000.0;
+        let ahead = now + (LIVE_S + 60.0) * 1000.0;
+        assert!(untrusted(ahead, now) && !recent(ahead, now));
+        assert!(recent(now + 1000.0, now) && !untrusted(now + 1000.0, now));
+        let r = |id: &str, done: bool| RecordInfo {
+            key: record_key(id),
+            name: format!("{id}.3mm"),
+            time_ms: ahead,
+            size: Some(10),
+            done,
+            closed: false,
+        };
+        let beats = vec![(beat_key(&record_key("beat-ahead")), ahead)];
+        let o = orphans(
+            vec![
+                r("future", false),
+                r("future-done", true),
+                RecordInfo {
+                    time_ms: now - 1e7,
+                    ..r("beat-ahead", false)
+                },
+            ],
+            &record_key("me"),
+            Live::Beats {
+                beats: &beats,
+                now_ms: now,
+            },
+        );
+        let mut keys: Vec<_> = o.offer.into_iter().map(|r| r.key).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            [
+                record_key("beat-ahead"),
+                record_key("future"),
+                record_key("future-done")
+            ]
+        );
+        assert!(o.stale.is_empty(), "never deleted unasked");
+        assert_eq!(o.alive, 0);
     }
 }

@@ -407,6 +407,24 @@ const DB_NAME = "3dmm-rs";
 const STORE = "store";
 let dbPromise = null;
 
+// The page is being closed (from its `pagehide` until a `pageshow`): no heartbeat then.
+let pageClosed = false;
+globalThis.addEventListener?.("pagehide", () => { pageClosed = true; }, { capture: true });
+globalThis.addEventListener?.("pageshow", () => { pageClosed = false; }, { capture: true });
+
+// Records whose page went are marked closed in localStorage (see `heartbeat`): written at
+// once, where an IndexedDB transaction started by a page being unloaded is aborted.
+const CLOSED = "3dmm-rs:closed:";
+function closedMark(key) {
+    try { return globalThis.localStorage?.getItem(CLOSED + key) != null; } catch { return false; }
+}
+function setClosedMark(key, on) {
+    try {
+        if (on) globalThis.localStorage?.setItem(CLOSED + key, String(Date.now()));
+        else globalThis.localStorage?.removeItem(CLOSED + key);
+    } catch { /* no localStorage: pages are told apart by their heartbeats alone */ }
+}
+
 
 function openDb() {
     if (!globalThis.indexedDB) return Promise.reject(new Error("this browser has no IndexedDB"));
@@ -467,6 +485,7 @@ export async function storeList(prefix) {
                 time: Number(v?.time) || 0,
                 size: ok ? v.bytes.length : -1,
                 done: !!v?.done,
+                closed: closedMark(String(c.key)),
             });
             c.continue();
         };
@@ -499,13 +518,15 @@ export async function storeMarkDone(key, done) {
 }
 
 export function storeDelete(key) {
-    return request("readwrite", s => s.delete(key)).then(() => true);
+    return request("readwrite", s => s.delete(key)).then(() => { setClosedMark(key, false); return true; });
 }
 
 // Delete the record under `key` (and the heartbeat under `beatKey`) unless the record's or
-// the heartbeat's time is `since` or later: its page may be alive. Resolves to whether the
-// record is gone.
-export async function storeDeleteStale(key, beatKey, since) {
+// the heartbeat's time is `since` or later: its page may be alive. Times after `until`
+// have no say (the clock was put back since), nor any of a record marked closed (its page
+// went). Resolves to whether the record is gone.
+export async function storeDeleteStale(key, beatKey, since, until) {
+    const closed = closedMark(key);
     const db = await openDb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction(STORE, "readwrite");
@@ -515,8 +536,11 @@ export async function storeDeleteStale(key, beatKey, since) {
         const beat = s.get(beatKey);
         // Requests of a transaction complete in order: the record's is done here.
         beat.onsuccess = () => {
-            const time = v => Number(v?.time) || 0;
-            if (Math.max(time(rec.result), time(beat.result)) < since) {
+            const time = v => {
+                const t = Number(v?.time) || 0;
+                return t > until ? -Infinity : t;
+            };
+            if (closed || Math.max(time(rec.result), time(beat.result)) < since) {
                 s.delete(key);
                 s.delete(beatKey);
                 gone = true;
@@ -524,32 +548,57 @@ export async function storeDeleteStale(key, beatKey, since) {
                 gone = rec.result === undefined;
             }
         };
-        tx.oncomplete = () => resolve(gone);
+        tx.oncomplete = () => {
+            if (gone) setClosedMark(key, false);
+            resolve(gone);
+        };
         tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed"));
         tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted"));
     });
 }
 
 // A heartbeat, for telling live pages without Web Locks: `{ time }` under `key` now, every
-// `ms` and whenever the page is shown again; after each, `f(found)` with whether the store
-// has a record under `watch`. Lives as long as the page.
+// `ms` and whenever the page is shown again; after each, `f(found, null)` with whether the
+// store has a record under `watch`, or `f(false, error)` when the heartbeat could not be
+// written. When the page is being closed (`pagehide`) the record under `watch` is marked
+// closed (`storeList`'s `closed`) and the heartbeat deleted: other pages need not wait
+// for the heartbeat to grow old. A page shown again from the back-forward cache unmarks
+// it. Lives as long as the page.
 export function heartbeat(key, watch, ms, f) {
-    const beat = () => openDb().then(db => new Promise((resolve, reject) => {
-        const tx = db.transaction(STORE, "readwrite");
-        const s = tx.objectStore(STORE);
-        s.put({ time: Date.now() }, key);
-        const count = s.count(watch);
-        tx.oncomplete = () => resolve(count.result > 0);
-        tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed"));
-        tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted"));
-    })).then(found => {
-        try { f(found); } catch (err) { console.error(err); }
-    }, () => {});
+    const call = (found, error) => {
+        try { f(found, error); } catch (err) { console.error(err); }
+    };
+    const beat = () => {
+        if (pageClosed) return;
+        setClosedMark(watch, false);
+        openDb().then(db => new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE, "readwrite");
+            const s = tx.objectStore(STORE);
+            s.put({ time: Date.now() }, key);
+            const count = s.count(watch);
+            tx.oncomplete = () => resolve(count.result > 0);
+            tx.onerror = () => reject(tx.error ?? new Error("IndexedDB failed"));
+            tx.onabort = () => reject(tx.error ?? new Error("IndexedDB: aborted (storage full?)"));
+        })).then(found => call(found, null), err => {
+            call(false, String(err?.message ?? err ?? "IndexedDB failed"));
+        });
+    };
     beat();
     setInterval(beat, ms);
     globalThis.addEventListener?.("visibilitychange", () => {
         if (document.visibilityState === "visible") beat();
     }, { capture: true });
+    globalThis.addEventListener?.("pagehide", () => {
+        setClosedMark(watch, true);
+        // Best effort: a page being unloaded may not get to delete it.
+        request("readwrite", s => s.delete(key)).catch(() => {});
+    }, { capture: true });
+    globalThis.addEventListener?.("pageshow", event => { if (event.persisted) beat(); }, { capture: true });
+}
+
+// Resolve after `ms` milliseconds.
+export function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
 }
 
 // --- Tabs -------------------------------------------------------------------------------

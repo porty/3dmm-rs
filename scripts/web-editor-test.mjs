@@ -1,10 +1,10 @@
 // Headless Chromium checks of the web editor's autosave and saving (docs/edit.md, "In a
 // browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
-// deployed site); with no names every check runs (about three minutes). Needs
+// deployed site); with no names every check runs (about six minutes; `rescan` waits three). Needs
 // `playwright-core` (PLAYWRIGHT: its module path or name) and a Chromium (CHROMIUM: its
 // executable, default /usr/bin/chromium). Exits non-zero if a check fails.
 
@@ -548,6 +548,115 @@ if (want('nolocks')) {
   await sleep(3000);
   keys = (await records(bp)).map(r => r.key);
   check(!keys.includes('editor-autosave:quiet') && keys.includes(recA[0].key), 'restored: the quiet record went, A\'s stayed');
+  await ctx.close();
+}
+
+const nolocksInit = () => {
+  Object.defineProperty(Navigator.prototype, 'locks', { configurable: true, get: () => undefined });
+  // `window.failBeat`: heartbeats can't be written.
+  const put = IDBObjectStore.prototype.put;
+  IDBObjectStore.prototype.put = function (value, key) {
+    if (window.failBeat && String(key).startsWith('editor-beat')) throw new DOMException('quota exceeded (test)', 'QuotaExceededError');
+    return put.call(this, value, key);
+  };
+};
+async function showAgain(p) {
+  await p.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'visible' });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete document.visibilityState;
+  });
+}
+
+// Without Web Locks a tab closed (pagehide) deletes its heartbeat and marks its record
+// closed: a tab opened right after offers it.
+if (want('closed')) {
+  console.log('== closed');
+  const ctx = await b.newContext();
+  const a = await open(ctx, '?movie=JUNGLE', nolocksInit);
+  await loaded(a);
+  await edit(a); await edit(a);
+  await sleep(3000);
+  const recA = mine(await records(a));
+  const mark = (p, key) => p.evaluate(key => localStorage.getItem('3dmm-rs:closed:' + key) !== null, key);
+  check(recA.length === 1 && !(await mark(a, recA[0].key)), 'tab A has a record, not marked closed');
+  await a.goto('about:blank');
+  await sleep(500);
+  const c = await open(ctx, '?movie=JUNGLE', nolocksInit);
+  await loaded(c);
+  check((await records(c)).some(r => r.key === recA[0].key) && await mark(c, recA[0].key), 'A\'s record is marked closed');
+  await waitText(c, /Unsaved changes to JUNGLE.3MM were kept/i, 10000);
+  check(true, 'a tab opened right after offers A\'s changes');
+  await click(c, 'Discard');
+  await sleep(1000);
+  check(!(await records(c)).some(r => r.key === recA[0].key) && !(await mark(c, recA[0].key)), 'Discard deletes the closed record and its mark');
+  await ctx.close();
+}
+
+// Without Web Locks a record from the future (the clock was put back) is offered, not
+// kept as a live tab's, and discarding it deletes it.
+if (want('future')) {
+  console.log('== future');
+  const ctx = await b.newContext();
+  const a = await open(ctx, '', nolocksInit);
+  await plant(a, [['editor-autosave:future', 'FUTURE.3mm', -3600000], ['editor-autosave:future-done', 'FUTDONE.3mm', -3600000]]);
+  await a.evaluate(() => new Promise(res => {
+    const r = indexedDB.open('3dmm-rs', 1);
+    r.onsuccess = () => {
+      const tx = r.result.transaction('store', 'readwrite');
+      const s = tx.objectStore('store');
+      const g = s.get('editor-autosave:future-done');
+      g.onsuccess = () => { s.put({ ...g.result, done: true }, 'editor-autosave:future-done'); };
+      tx.oncomplete = () => { r.result.close(); res(); };
+    };
+  }));
+  const p = await open(ctx, '', nolocksInit);
+  const t = await waitText(p, /Unsaved changes to (FUTURE|FUTDONE).3mm were kept/, 30000);
+  check(/1 more/.test(t), 'both future records are offered (the done one too)');
+  let keys = (await records(p)).map(r => r.key);
+  check(keys.includes('editor-autosave:future-done'), 'the future done record is not deleted unasked');
+  await click(p, 'Discard');
+  await sleep(500);
+  await click(p, 'Discard');
+  await sleep(1000);
+  keys = (await records(p)).map(r => r.key);
+  check(!keys.some(k => k.startsWith('editor-autosave:fut')), 'Discard deletes them');
+  await ctx.close();
+}
+
+// Without Web Locks a heartbeat that can't be written keeps leaving the page asking (other
+// tabs may take this one for gone), with a notice; once one is written it stops.
+if (want('beatfail')) {
+  console.log('== beatfail');
+  const ctx = await b.newContext();
+  const a = await open(ctx, '?movie=JUNGLE', nolocksInit);
+  await loaded(a);
+  await edit(a);
+  await sleep(3000);
+  check(!(await leaveWarning(a)), 'autosaved: leaving does not ask');
+  await a.evaluate(() => { window.failBeat = true; });
+  await showAgain(a);
+  await waitText(a, /heartbeat failed/, 5000);
+  check(await leaveWarning(a), 'a heartbeat failed: leaving asks, with a notice');
+  await a.evaluate(() => { window.failBeat = false; });
+  await showAgain(a);
+  await sleep(1000);
+  check(!(await leaveWarning(a)) && !/heartbeat failed/.test(await text(a)), 'a heartbeat written again: leaving does not ask');
+  await ctx.close();
+}
+
+// Without Web Locks a record skipped as a live tab's (it is recent, but its tab went
+// without a pagehide) is offered by a look once it is old enough (LIVE_S, 3 minutes).
+if (want('rescan')) {
+  console.log('== rescan');
+  const ctx = await b.newContext();
+  const a = await open(ctx, '', nolocksInit);
+  await plant(a, [['editor-autosave:vanished', 'VANISHED.3mm', 0]]);
+  const p = await open(ctx, '', nolocksInit);
+  await sleep(5000);
+  check(!/VANISHED/.test(await text(p)), 'a recent record is not offered at first');
+  await waitText(p, /Unsaved changes to VANISHED.3mm were kept/, 200000);
+  check(true, 'it is offered by the second look');
   await ctx.close();
 }
 await b.close();

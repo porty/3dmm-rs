@@ -105,6 +105,8 @@ struct Autosave {
     again: bool,
     /// The last autosave failed or was skipped (too large): the record is not current.
     failed: bool,
+    /// No Web Locks: the last heartbeat could not be written (why).
+    beat_failed: Option<String>,
     /// For the status line.
     notice: String,
 }
@@ -175,86 +177,30 @@ impl Studio {
             } else {
                 None
             };
-            let beats = if held.is_none() {
+            if held.is_none() {
                 // No Web Locks: a heartbeat instead (it also finds this tab's record gone).
-                web::heartbeat(&autosave::beat_key(&own), &own, autosave::BEAT_S, |found| {
-                    web::land::<Studio>(move |s| s.autosave_beat(found))
+                web::heartbeat(&autosave::beat_key(&own), &own, autosave::BEAT_S, |r| {
+                    web::land::<Studio>(move |s| s.autosave_beat(r))
                 });
-                let list = web::store_list(autosave::BEAT_PREFIX).await;
-                let list: Vec<_> = list
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|b| (b.key, b.time_ms))
-                    .collect();
-                // Heartbeats of pages long gone.
-                let now = web::date_now_ms();
-                for (k, t) in &list {
-                    if !autosave::recent(*t, now) {
-                        let _ =
-                            web::store_delete_stale(k, k, now - autosave::LIVE_S * 1000.0).await;
-                    }
-                }
-                Some(list)
-            } else {
-                None
-            };
-            let listed = web::store_list(autosave::KEY_PREFIX).await;
-            let now = web::date_now_ms();
-            let live = match (&held, &beats) {
-                (Some(h), _) => Live::Locks(h),
-                (None, b) => Live::Beats {
-                    beats: b.as_deref().unwrap_or_default(),
-                    now_ms: now,
-                },
-            };
-            let no_locks = held.is_none();
-            let mut offers = Vec::new();
-            let mut error = None;
-            match listed {
-                Ok(list) => {
-                    let list = list
-                        .into_iter()
-                        .map(|r| RecordInfo {
-                            key: r.key,
-                            name: r.name,
-                            time_ms: r.time_ms,
-                            size: r.size,
-                            done: r.done,
-                        })
-                        .collect();
-                    let found = autosave::orphans(list, &own, live);
-                    // Downloaded and closed unchanged: not needed any more.
-                    for r in found.stale {
-                        if no_locks {
-                            let _ = delete_stale(&r.key, now).await;
-                        } else if web::lock_hold(&r.key).await {
-                            let _ = web::store_delete(&r.key).await;
-                            web::lock_release(&r.key);
-                        }
-                    }
-                    for r in found.offer {
-                        // Claimed while offered: a tab starting now doesn't offer it too
-                        // (without Web Locks it can't be claimed).
-                        if no_locks || web::lock_hold(&r.key).await {
-                            let bad = match r.size {
-                                None => Some("not a movie record".to_string()),
-                                Some(n) if n > MAX_AUTOSAVE_BYTES => {
-                                    Some(format!("larger than {} MB", MAX_AUTOSAVE_BYTES >> 20))
-                                }
-                                Some(_) => None,
-                            };
-                            offers.push((r, bad));
-                        }
-                    }
-                }
-                Err(e) => error = Some(e),
             }
+            let (offers, error, alive) = scan_records(&own, held.as_deref()).await;
+            let rescan = held.is_none() && alive > 0;
+            let own2 = own.clone();
             move |s: &mut Studio| {
                 s.web.autosave.ready = true;
-                s.web.autosave.beats = no_locks;
+                s.web.autosave.beats = held.is_none();
                 s.web.offers = offers;
                 if let Some(e) = error {
                     s.web.autosave.notice = format!("no autosave ({e})");
+                }
+                if rescan {
+                    // Records skipped as their pages' may be of pages gone by now (closed
+                    // before marking theirs, say): look once more when they would be old.
+                    web::spawn::<Studio, _, _>(async move {
+                        web::sleep(autosave::LIVE_S + 1.0).await;
+                        let (offers, _, _) = scan_records(&own2, None).await;
+                        move |s: &mut Studio| s.more_offers(offers)
+                    });
                 }
             }
         });
@@ -324,7 +270,7 @@ impl Studio {
             self.typing_pending(),
             a.timing.stored == Some(self.version()),
             a.busy,
-            a.failed,
+            a.failed || a.beat_failed.is_some(),
             self.web.saving,
         );
         if unkept != self.web.leave_warning {
@@ -812,7 +758,23 @@ impl Studio {
     /// A heartbeat (no Web Locks): whether this tab's record is still in the store. One
     /// deleted by another tab (this one looked gone: frozen, say) is written again, and
     /// leaving asks first until it is.
-    fn autosave_beat(&mut self, found: bool) {
+    /// A heartbeat that could not be written lets other tabs take this one for gone (and
+    /// offer or delete its record): leaving asks first while it fails.
+    fn autosave_beat(&mut self, r: Result<bool, String>) {
+        let found = match r {
+            Ok(found) => {
+                if self.web.autosave.beat_failed.take().is_some() {
+                    self.web.autosave.notice.clear();
+                }
+                found
+            }
+            Err(e) => {
+                let a = &mut self.web.autosave;
+                a.notice = format!("autosave: this tab's heartbeat failed ({e})");
+                a.beat_failed = Some(e);
+                return;
+            }
+        };
         let a = &mut self.web.autosave;
         if found || !a.has_record || a.busy {
             return;
@@ -1056,6 +1018,21 @@ impl Studio {
         });
     }
 
+    /// Records found by a later look at the store: offered after those offered already
+    /// (not one this tab offers, is restoring or wrote).
+    fn more_offers(&mut self, offers: Vec<(RecordInfo, Option<String>)>) {
+        for o in offers {
+            let key = &o.0.key;
+            if *key == self.web.autosave.key
+                || self.web.offers.iter().any(|(x, _)| x.key == *key)
+                || self.web.restoring.as_ref().is_some_and(|r| r.key == *key)
+            {
+                continue;
+            }
+            self.web.offers.push(o);
+        }
+    }
+
     // ---- sound ----
 
     /// The site's SoundFont, downloaded once a movie with MIDI music plays, and parsed on
@@ -1113,12 +1090,96 @@ impl Studio {
     }
 }
 
+/// The records of tabs that are gone, offered for restoring (newest first) with what
+/// keeps one from being restored; those marked done are deleted. With Web Locks (`held`:
+/// the locks held) each offered one is claimed; without, heartbeats of pages long gone
+/// are deleted first. Also returns why the store could not be listed, and how many
+/// records were left as their pages' (alive, or maybe so).
+async fn scan_records(
+    own: &str,
+    held: Option<&[String]>,
+) -> (Vec<(RecordInfo, Option<String>)>, Option<String>, usize) {
+    let beats = if held.is_none() {
+        let list: Vec<_> = web::store_list(autosave::BEAT_PREFIX)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|b| (b.key, b.time_ms))
+            .collect();
+        // Heartbeats of pages long gone.
+        let now = web::date_now_ms();
+        for (k, t) in &list {
+            if now - t >= autosave::LIVE_S * 1000.0 {
+                let _ =
+                    web::store_delete_stale(k, k, now - autosave::LIVE_S * 1000.0, f64::INFINITY)
+                        .await;
+            }
+        }
+        list
+    } else {
+        Vec::new()
+    };
+    let listed = match web::store_list(autosave::KEY_PREFIX).await {
+        Ok(l) => l,
+        Err(e) => return (Vec::new(), Some(e), 0),
+    };
+    let now = web::date_now_ms();
+    let live = match held {
+        Some(h) => Live::Locks(h),
+        None => Live::Beats {
+            beats: &beats,
+            now_ms: now,
+        },
+    };
+    let list = listed
+        .into_iter()
+        .map(|r| RecordInfo {
+            key: r.key,
+            name: r.name,
+            time_ms: r.time_ms,
+            size: r.size,
+            done: r.done,
+            closed: r.closed,
+        })
+        .collect();
+    let found = autosave::orphans(list, own, live);
+    // Downloaded and closed unchanged: not needed any more.
+    for r in found.stale {
+        if held.is_none() {
+            let _ = delete_stale(&r.key, now, f64::INFINITY).await;
+        } else if web::lock_hold(&r.key).await {
+            let _ = web::store_delete(&r.key).await;
+            web::lock_release(&r.key);
+        }
+    }
+    let mut offers = Vec::new();
+    for r in found.offer {
+        // Claimed while offered: a tab starting now doesn't offer it too (without Web
+        // Locks it can't be claimed).
+        if held.is_none() || web::lock_hold(&r.key).await {
+            let bad = match r.size {
+                None => Some("not a movie record".to_string()),
+                Some(n) if n > MAX_AUTOSAVE_BYTES => {
+                    Some(format!("larger than {} MB", MAX_AUTOSAVE_BYTES >> 20))
+                }
+                Some(_) => None,
+            };
+            offers.push((r, bad));
+        }
+    }
+    (offers, None, found.alive)
+}
+
 /// Delete the record `key` of a page that is gone: with Web Locks this tab holds its lock
 /// (let go once it is deleted); without, only while it and its page's heartbeat are still
 /// old enough.
 async fn delete_offered(key: &str, beats: bool) -> Result<(), String> {
     if beats {
-        delete_stale(key, web::date_now_ms()).await.map(|_| ())
+        // Asked for: a time too far ahead to be trusted doesn't keep it.
+        let now = web::date_now_ms();
+        delete_stale(key, now, now + autosave::LIVE_S * 1000.0)
+            .await
+            .map(|_| ())
     } else {
         let r = web::store_delete(key).await;
         web::lock_release(key);
@@ -1126,12 +1187,14 @@ async fn delete_offered(key: &str, beats: bool) -> Result<(), String> {
     }
 }
 
-/// Delete record `key` unless it or its page's heartbeat is recent at `now_ms`.
-async fn delete_stale(key: &str, now_ms: f64) -> Result<bool, String> {
+/// Delete record `key` unless it or its page's heartbeat is recent at `now_ms` (times
+/// after `until_ms` not counted; a record marked closed not counted either).
+async fn delete_stale(key: &str, now_ms: f64, until_ms: f64) -> Result<bool, String> {
     web::store_delete_stale(
         key,
         &autosave::beat_key(key),
         now_ms - autosave::LIVE_S * 1000.0,
+        until_ms,
     )
     .await
 }
