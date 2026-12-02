@@ -125,6 +125,18 @@ become the closest of its 17 ramps.
 - 16.16 fixed point everywhere: a part that moves beyond ±32,767 units is an error;
 - at most 32,767 distinct matrices per action (`i16` indices in the cels).
 
+**Resource limits.** A hostile file must not make the importer allocate without bound,
+so it checks these before allocating:
+- each accessor is decoded once and cached (many channels may share one), and all
+  accessors together hold at most 24 Mi components;
+- at most 4 Mi vertices of geometry in all (a mesh is copied into each node using it,
+  and flat shading gives each triangle its own corners);
+- only body part nodes, their model variants and their ancestors are sampled, and the
+  sampled nodes (or body parts, if more) times the cels of every action stay within
+  2 Mi transforms;
+- at most 256 costume choices per body part set (`3dmm_costume`, variant names) and 256
+  material variants.
+
 ### Extras: `3dmm_*`
 
 Our exporter (`mmactor export --template`) writes flat `extras` keys. They make

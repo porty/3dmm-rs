@@ -138,6 +138,15 @@ pub type Resolver<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>>;
 const MAX_INPUT: usize = 512 << 20;
 const MAX_NODES: usize = 65_536;
 const MAX_ELEMENTS: usize = 4 << 20;
+/// Most accessor components decoded in all (each accessor once: they are cached).
+const MAX_TOTAL_ELEMENTS: usize = 24 << 20;
+/// Most vertices of geometry in all (a mesh is copied into every node that uses it).
+const MAX_TOTAL_VERTICES: usize = 4 << 20;
+/// Most sampled transforms kept at once: sampled nodes (or body parts) × cels of every
+/// action. A real actor needs well under 1 % of this.
+const MAX_SAMPLES: usize = 2 << 20;
+/// Most costume choices of one body part set (`3dmm_costume`, variant names).
+pub const MAX_CHOICES: usize = 256;
 const MAX_CELS: usize = 3_600;
 const MAX_ANIMATIONS: usize = 256;
 const MAX_TEXTURE_PIXELS: u64 = 4096 * 4096;
@@ -168,7 +177,8 @@ pub fn import(
     let buffers = load_buffers(&g, resolve)?;
     let mut cx = Cx {
         g: &g,
-        buffers,
+        buffers: Buffers::new(buffers),
+        vertices: 0,
         resolve,
         opts,
         warnings: Vec::new(),
@@ -462,16 +472,53 @@ fn read_strided(
 
 /// Every element of an accessor as `f64`s, `comps` per element (sparse substitution
 /// included). Integers are converted as stored, or normalised when the accessor says so.
-fn accessor(buffers: &[Vec<u8>], a: &gltf::Accessor<'_>) -> Result<(Vec<f64>, usize)> {
+/// The buffers, and every accessor decoded so far (by index) within one budget.
+struct Buffers {
+    data: Vec<Vec<u8>>,
+    cache: std::cell::RefCell<HashMap<usize, Rc<Decoded>>>,
+    decoded: std::cell::Cell<usize>,
+}
+
+/// An accessor's components, flat, and how many make an element.
+struct Decoded {
+    values: Vec<f64>,
+    comps: usize,
+}
+
+impl Buffers {
+    fn new(data: Vec<Vec<u8>>) -> Buffers {
+        Buffers {
+            data,
+            cache: Default::default(),
+            decoded: Default::default(),
+        }
+    }
+}
+
+use std::rc::Rc;
+
+fn accessor(buffers: &Buffers, a: &gltf::Accessor<'_>) -> Result<Rc<Decoded>> {
+    if let Some(d) = buffers.cache.borrow().get(&a.index()) {
+        return Ok(d.clone());
+    }
     let comps = a.dimensions().multiplicity();
     let count = a.count();
     let total = count
         .checked_mul(comps)
         .filter(|&n| n <= MAX_ELEMENTS)
         .ok_or_else(|| Error::too_large("accessor too large"))?;
+    let sum = buffers.decoded.get().saturating_add(total).saturating_add(
+        a.sparse()
+            .map_or(0, |s| s.count().saturating_mul(comps + 1)),
+    );
+    if sum > MAX_TOTAL_ELEMENTS {
+        return Err(Error::too_large("the accessors are too large in all"));
+    }
+    buffers.decoded.set(sum);
+    let buffers_data = &buffers.data;
     let mut out = vec![0.0; total];
     if let Some(v) = a.view() {
-        let bytes = view_bytes(buffers, &v)?;
+        let bytes = view_bytes(buffers_data, &v)?;
         read_strided(
             bytes,
             a.offset(),
@@ -496,7 +543,7 @@ fn accessor(buffers: &[Vec<u8>], a: &gltf::Accessor<'_>) -> Result<(Vec<f64>, us
         };
         let mut idx = vec![0.0; n];
         read_strided(
-            view_bytes(buffers, &iv.view())?,
+            view_bytes(buffers_data, &iv.view())?,
             iv.offset(),
             None,
             n,
@@ -508,7 +555,7 @@ fn accessor(buffers: &[Vec<u8>], a: &gltf::Accessor<'_>) -> Result<(Vec<f64>, us
         let vv = s.values();
         let mut vals = vec![0.0; n * comps];
         read_strided(
-            view_bytes(buffers, &vv.view())?,
+            view_bytes(buffers_data, &vv.view())?,
             vv.offset(),
             None,
             n,
@@ -525,14 +572,14 @@ fn accessor(buffers: &[Vec<u8>], a: &gltf::Accessor<'_>) -> Result<(Vec<f64>, us
             out[i * comps..(i + 1) * comps].copy_from_slice(&vals[j * comps..(j + 1) * comps]);
         }
     }
-    Ok((out, comps))
+    let d = Rc::new(Decoded { values: out, comps });
+    buffers.cache.borrow_mut().insert(a.index(), d.clone());
+    Ok(d)
 }
 
-fn accessor_n<const N: usize>(
-    buffers: &[Vec<u8>],
-    a: &gltf::Accessor<'_>,
-) -> Result<Vec<[f64; N]>> {
-    let (v, comps) = accessor(buffers, a)?;
+fn accessor_n<const N: usize>(buffers: &Buffers, a: &gltf::Accessor<'_>) -> Result<Vec<[f64; N]>> {
+    let d = accessor(buffers, a)?;
+    let (v, comps) = (&d.values, d.comps);
     if comps != N {
         return Err(bad(format!(
             "accessor {} has {comps} components, expected {N}",
@@ -542,12 +589,12 @@ fn accessor_n<const N: usize>(
     Ok(v.as_chunks::<N>().0.to_vec())
 }
 
-fn accessor_scalars(buffers: &[Vec<u8>], a: &gltf::Accessor<'_>) -> Result<Vec<f64>> {
-    let (v, comps) = accessor(buffers, a)?;
-    if comps != 1 {
+fn accessor_scalars(buffers: &Buffers, a: &gltf::Accessor<'_>) -> Result<Rc<Decoded>> {
+    let d = accessor(buffers, a)?;
+    if d.comps != 1 {
         return Err(bad(format!("accessor {} is not scalar", a.index())));
     }
-    Ok(v)
+    Ok(d)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -720,13 +767,23 @@ struct Sampler {
     node: usize,
     property: Property,
     interp: Interpolation,
-    times: Vec<f64>,
-    values: Vec<Vec<f64>>,
+    /// Key times (a scalar accessor, shared with other channels that use it).
+    times: Rc<Decoded>,
+    /// Key values, flat: `comps` per key (3 per key for cubic splines).
+    values: Rc<Decoded>,
+}
+
+impl Sampler {
+    fn times(&self) -> &[f64] {
+        &self.times.values
+    }
 }
 
 struct Cx<'a> {
     g: &'a Gltf,
-    buffers: Vec<Vec<u8>>,
+    buffers: Buffers,
+    /// Vertices of geometry made so far ([`MAX_TOTAL_VERTICES`]).
+    vertices: usize,
     resolve: Option<Resolver<'a>>,
     opts: &'a ImportOptions,
     warnings: Vec<String>,
@@ -1071,7 +1128,8 @@ impl Cx<'_> {
                 }
                 let s = ch.sampler();
                 let times = accessor_scalars(&self.buffers, &s.input())?;
-                let (vals, comps) = accessor(&self.buffers, &s.output())?;
+                let vals = accessor(&self.buffers, &s.output())?;
+                let comps = vals.comps;
                 let want = if prop == Property::Rotation { 4 } else { 3 };
                 if comps != want {
                     return Err(bad(format!(
@@ -1084,14 +1142,15 @@ impl Cx<'_> {
                 } else {
                     1
                 };
-                if vals.len() != times.len() * want * per_key || times.is_empty() {
+                let keys = &times.values;
+                if vals.values.len() != keys.len() * want * per_key || keys.is_empty() {
                     return Err(bad(format!(
                         "animation {ai}: {} keys but {} values",
-                        times.len(),
-                        vals.len() / want
+                        keys.len(),
+                        vals.values.len() / want
                     )));
                 }
-                if times.iter().any(|t| !t.is_finite()) || times.windows(2).any(|w| w[1] < w[0]) {
+                if keys.iter().any(|t| !t.is_finite()) || keys.windows(2).any(|w| w[1] < w[0]) {
                     return Err(bad(format!("animation {ai}: key times not increasing")));
                 }
                 ss.push(Sampler {
@@ -1099,7 +1158,7 @@ impl Cx<'_> {
                     property: prop,
                     interp,
                     times,
-                    values: vals.chunks_exact(want).map(<[f64]>::to_vec).collect(),
+                    values: vals,
                 });
             }
             let name = a
@@ -1110,7 +1169,30 @@ impl Cx<'_> {
             samplers_per.push((name, extras_of(a.extras()), ss));
         }
 
-        // Sample: per action, per cel, every node's world matrix and visibility.
+        // Only body part nodes, their model variants and their ancestors are sampled.
+        let mut needed = vec![false; n_nodes];
+        let mut mark = |mut at: Option<usize>| {
+            while let Some(i) = at {
+                if needed[i] {
+                    break;
+                }
+                needed[i] = true;
+                at = info[i].parent;
+            }
+        };
+        for p in &parts {
+            mark(Some(p.node));
+            for &(v, _) in &p.variants {
+                mark(Some(v));
+            }
+        }
+        let sampled_order: Vec<usize> = order.iter().copied().filter(|&i| needed[i]).collect();
+        let mut slot = vec![usize::MAX; n_nodes];
+        for (k, &i) in sampled_order.iter().enumerate() {
+            slot[i] = k;
+        }
+
+        // Sample: per action, per cel, every sampled node's world matrix and visibility.
         struct Sampled {
             name: String,
             extras: serde_json::Map<String, Value>,
@@ -1120,6 +1202,7 @@ impl Cx<'_> {
             counted: bool,
         }
         let mut sampled = Vec::new();
+        let mut samples = 0usize;
         let actions_src: Vec<(String, serde_json::Map<String, Value>, Vec<Sampler>)> =
             if samplers_per.is_empty() {
                 vec![("At Rest".to_string(), Default::default(), Vec::new())]
@@ -1129,12 +1212,12 @@ impl Cx<'_> {
         for (name, extras, ss) in &actions_src {
             let t0 = ss
                 .iter()
-                .filter_map(|s| s.times.first())
+                .filter_map(|s| s.times().first())
                 .copied()
                 .fold(f64::INFINITY, f64::min);
             let t1 = ss
                 .iter()
-                .filter_map(|s| s.times.last())
+                .filter_map(|s| s.times().last())
                 .copied()
                 .fold(f64::NEG_INFINITY, f64::max);
             let (t0, t1) = if t0.is_finite() && t1.is_finite() {
@@ -1159,11 +1242,20 @@ impl Cx<'_> {
                 self.warn(format!("{name}: cut to {MAX_CELS} cels"));
                 cels = MAX_CELS;
             }
+            samples =
+                samples.saturating_add(cels.saturating_mul(sampled_order.len().max(parts.len())));
+            if samples > MAX_SAMPLES {
+                return Err(Error::too_large(format!(
+                    "{} body parts in {} sampled nodes over these animations' cels are too many transforms (at most {MAX_SAMPLES})",
+                    parts.len(),
+                    sampled_order.len()
+                )));
+            }
             let mut world = Vec::with_capacity(cels);
             let mut visible = Vec::with_capacity(cels);
             for k in 0..cels {
                 let t = t0 + k as f64 / self.opts.fps;
-                let (w, v) = self.pose(&info, &order, ss, t);
+                let (w, v) = self.pose(&info, &sampled_order, &slot, ss, t);
                 world.push(w);
                 visible.push(v);
             }
@@ -1184,7 +1276,7 @@ impl Cx<'_> {
                 let mut hi = f64::NEG_INFINITY;
                 for p in &parts {
                     if let Some(gi) = p.geo {
-                        let m = w0[p.node].then(&rest_inv);
+                        let m = w0[slot[p.node]].then(&rest_inv);
                         for q in &info[p.node].geos[gi].positions {
                             let y = m.point(*q)[1];
                             lo = lo.min(y);
@@ -1278,6 +1370,13 @@ impl Cx<'_> {
         let mut actions = Vec::new();
         for s in &sampled {
             let cels_n = s.world.len();
+            if parts.len().saturating_mul(cels_n) > MAX_SAMPLES {
+                return Err(Error::too_large(format!(
+                    "{}: {} body parts over {cels_n} cels are too many transforms",
+                    s.name,
+                    parts.len()
+                )));
+            }
             // Local matrices per cel per part (template space, 3DMM units).
             let mut local: Vec<Vec<Xf>> = Vec::with_capacity(cels_n);
             for w in &s.world {
@@ -1286,7 +1385,7 @@ impl Cx<'_> {
                     let m = if p.sub {
                         Xf::IDENTITY
                     } else {
-                        let wp = w[p.node];
+                        let wp = w[slot[p.node]];
                         match p.parent {
                             Some(q) => {
                                 let mut qn = q;
@@ -1296,7 +1395,7 @@ impl Cx<'_> {
                                         break;
                                     }
                                 }
-                                match w[parts[qn].node].inverse() {
+                                match w[slot[parts[qn].node]].inverse() {
                                     Some(inv) => wp.then(&inv),
                                     None => {
                                         self.warn("a part's parent has a singular transform");
@@ -1384,9 +1483,9 @@ impl Cx<'_> {
                     let vis = &visible[k];
                     let model = if !p.costumes.is_empty() {
                         CHID_MODEL_NIL as i32
-                    } else if let Some(v) = p.variants.iter().find(|v| vis[v.0]) {
+                    } else if let Some(v) = p.variants.iter().find(|v| vis[slot[v.0]]) {
                         v.1.unwrap_or(empty) as i32
-                    } else if vis[p.node] {
+                    } else if vis[slot[p.node]] {
                         p.model.unwrap_or(empty) as i32
                     } else {
                         empty as i32
@@ -1457,6 +1556,12 @@ impl Cx<'_> {
             .variants()
             .map(|v| v.map(|v| crate::parse_variant_name(v.name())).collect())
             .unwrap_or_default();
+        if variant_names.len() > MAX_CHOICES {
+            return Err(Error::too_large(format!(
+                "{} material variants (at most {MAX_CHOICES})",
+                variant_names.len()
+            )));
+        }
         let named = !variant_names.is_empty() && variant_names.iter().all(Option::is_some);
         let material_count = doc.materials().len();
         let set_count = parts.iter().map(|p| p.set as usize + 1).max().unwrap_or(1);
@@ -1522,6 +1627,12 @@ impl Cx<'_> {
                     )
                     .max()
                     .unwrap_or(0);
+                if max_c >= MAX_CHOICES {
+                    return Err(Error::too_large(format!(
+                        "body part set {s}: costume choice {max_c} (at most {} choices)",
+                        MAX_CHOICES
+                    )));
+                }
                 for c in 1..=max_c {
                     let v = variant_names.iter().position(|n| *n == Some((s, c)));
                     ch.push(build(v, c));
@@ -1634,8 +1745,9 @@ impl Cx<'_> {
         }
         let idx: Vec<u32> = match p.indices() {
             Some(a) => accessor_scalars(&self.buffers, &a)?
-                .into_iter()
-                .map(|v| v as u32)
+                .values
+                .iter()
+                .map(|&v| v as u32)
                 .collect(),
             None => (0..n as u32).collect(),
         };
@@ -1674,6 +1786,17 @@ impl Cx<'_> {
         }
         mappings.sort_unstable();
         mappings.dedup_by_key(|m| m.0);
+        // A mesh is copied into every node using it, and flat shading gives every
+        // triangle its own corners: bound the total before allocating.
+        let made = if normals.is_some() {
+            n
+        } else {
+            tris.len().saturating_mul(3)
+        };
+        self.vertices = self.vertices.saturating_add(made);
+        if self.vertices > MAX_TOTAL_VERTICES {
+            return Err(Error::too_large("too much geometry in all"));
+        }
         let geo = match normals {
             Some(nm) => Geo {
                 positions,
@@ -1808,18 +1931,21 @@ impl Cx<'_> {
     }
 
     /// Every node's world matrix (glTF space, row form) and visibility at time `t`.
+    /// World matrices and visibility of the nodes of `order` (sampled nodes, parents
+    /// first), indexed by `slot[node]`.
     fn pose(
         &self,
         info: &[NodeInfo],
         order: &[usize],
+        slot: &[usize],
         ss: &[Sampler],
         t: f64,
     ) -> (Vec<Xf>, Vec<bool>) {
-        let n = info.len();
+        let n = order.len();
         let mut world = vec![Xf::IDENTITY; n];
         let mut vis = vec![true; n];
         let mut trs: HashMap<usize, Trs3> = HashMap::new();
-        for s in ss {
+        for s in ss.iter().filter(|s| slot[s.node] != usize::MAX) {
             let e = trs.entry(s.node).or_insert((
                 info[s.node].rest_t,
                 info[s.node].rest_r,
@@ -1850,11 +1976,12 @@ impl Cx<'_> {
                 }
             };
             let (pw, pv) = match ni.parent {
-                Some(p) => (world[p], vis[p]),
+                Some(p) => (world[slot[p]], vis[slot[p]]),
                 None => (Xf::IDENTITY, true),
             };
-            world[i] = local.then(&pw);
-            vis[i] = pv && shown && world[i].is_finite();
+            let k = slot[i];
+            world[k] = local.then(&pw);
+            vis[k] = pv && shown && world[k].is_finite();
         }
         (world, vis)
     }
@@ -2020,7 +2147,7 @@ impl Cx<'_> {
                     .views()
                     .nth(v.value())
                     .ok_or_else(|| bad("missing buffer view"))?;
-                view_bytes(&self.buffers, &view)?.to_vec()
+                view_bytes(&self.buffers.data, &view)?.to_vec()
             }
             (None, Some(uri)) => fetch_uri(uri, self.resolve)?,
             (None, None) => return Err(bad("image without data")),
@@ -2103,30 +2230,34 @@ fn same_pose(a: &[Xf], b: &[Xf]) -> bool {
 
 /// glTF sampling at time `t` (clamped to the keys).
 fn sample(s: &Sampler, t: f64) -> Vec<f64> {
-    let n = s.times.len();
+    let times = s.times();
+    let n = times.len();
     let per = if s.interp == Interpolation::CubicSpline {
         3
     } else {
         1
     };
-    let val = |k: usize| -> &Vec<f64> { &s.values[k * per + if per == 3 { 1 } else { 0 }] };
+    let c = s.values.comps;
+    // Element `e` of the values (for cubic splines: in-tangent, value, out-tangent).
+    let at = |e: usize| -> &[f64] { &s.values.values[e * c..(e + 1) * c] };
+    let val = |k: usize| -> &[f64] { at(k * per + if per == 3 { 1 } else { 0 }) };
     const EPS: f64 = 1e-5;
-    if t <= s.times[0] + EPS {
-        return val(0).clone();
+    if t <= times[0] + EPS {
+        return val(0).to_vec();
     }
-    if t >= s.times[n - 1] - EPS {
-        return val(n - 1).clone();
+    if t >= times[n - 1] - EPS {
+        return val(n - 1).to_vec();
     }
     // Last key at or before t.
-    let k = s.times.partition_point(|&x| x <= t + EPS).saturating_sub(1);
-    if (s.times[k] - t).abs() <= EPS || k + 1 >= n {
-        return val(k).clone();
+    let k = times.partition_point(|&x| x <= t + EPS).saturating_sub(1);
+    if (times[k] - t).abs() <= EPS || k + 1 >= n {
+        return val(k).to_vec();
     }
-    let (ta, tb) = (s.times[k], s.times[k + 1]);
+    let (ta, tb) = (times[k], times[k + 1]);
     let dt = tb - ta;
     let u = ((t - ta) / dt).clamp(0.0, 1.0);
     match s.interp {
-        Interpolation::Step => val(k).clone(),
+        Interpolation::Step => val(k).to_vec(),
         Interpolation::Linear => {
             let (a, b) = (val(k), val(k + 1));
             if s.property == Property::Rotation {
@@ -2136,17 +2267,17 @@ fn sample(s: &Sampler, t: f64) -> Vec<f64> {
             }
         }
         Interpolation::CubicSpline => {
-            let a = &s.values[k * 3 + 1];
-            let bt = &s.values[k * 3 + 2];
-            let b = &s.values[(k + 1) * 3 + 1];
-            let at = &s.values[(k + 1) * 3];
+            let a = at(k * 3 + 1);
+            let bt = at(k * 3 + 2);
+            let b = at((k + 1) * 3 + 1);
+            let atan = at((k + 1) * 3);
             let (u2, u3) = (u * u, u * u * u);
             let mut v: Vec<f64> = (0..a.len())
                 .map(|i| {
                     (2.0 * u3 - 3.0 * u2 + 1.0) * a[i]
                         + (u3 - 2.0 * u2 + u) * dt * bt[i]
                         + (-2.0 * u3 + 3.0 * u2) * b[i]
-                        + (u3 - u2) * dt * at[i]
+                        + (u3 - u2) * dt * atan[i]
                 })
                 .collect();
             if s.property == Property::Rotation {

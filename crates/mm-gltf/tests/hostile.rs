@@ -84,3 +84,146 @@ fn every_costume_slot_has_a_material() {
     }
     t.validate().unwrap();
 }
+
+/// `n` nodes with the triangle mesh, and one animation of `cels` cels (by `3dmm_cels`).
+fn many_parts(n: usize, cels: usize) -> Vec<u8> {
+    let nodes: Vec<Value> = (0..n)
+        .map(|i| json!({"name": format!("P{i}"), "mesh": 0}))
+        .collect();
+    let doc = json!({
+        "scene": 0, "scenes": [{"nodes": (0..n).collect::<Vec<_>>()}],
+        "nodes": nodes,
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [tri_accessor()],
+        "animations": [{"channels": [], "samplers": [], "extras": {"3dmm_cels": cels}}],
+    });
+    gltf(doc, &triangle(), &[(0, 36)])
+}
+
+/// Like Astra's `sample.gltf`: one part among thousands of empty nodes, 3600 cels.
+fn many_nodes() -> Vec<u8> {
+    let mut nodes = vec![json!({"name": "Tri", "mesh": 0})];
+    nodes.extend((0..20_000).map(|_| json!({})));
+    let doc = json!({
+        "scene": 0, "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}],
+        "nodes": nodes,
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [tri_accessor()],
+        "animations": [{"channels": [], "samplers": [], "extras": {"3dmm_cels": 3600}}],
+    });
+    gltf(doc, &triangle(), &[(0, 36)])
+}
+
+/// `channels` channels on as many nodes, each with its own sampler; the samplers share
+/// `outputs` output accessors of 4 Mi scalars and one input (sparse: zeros but one
+/// element, so the file stays small).
+fn huge_samplers(channels: usize, outputs: usize) -> Vec<u8> {
+    let keys = (4 << 20) / 3;
+    let sparse = json!({"count": 1, "indices": {"bufferView": 1, "componentType": 5125}, "values": {"bufferView": 2}});
+    let mut accessors = vec![
+        tri_accessor(),
+        json!({"componentType": 5126, "count": keys, "type": "SCALAR", "sparse": sparse}),
+    ];
+    for _ in 0..outputs {
+        accessors
+            .push(json!({"componentType": 5126, "count": keys, "type": "VEC3", "sparse": sparse}));
+    }
+    let nodes: Vec<Value> = (0..channels)
+        .map(|i| json!({"name": format!("P{i}"), "mesh": 0}))
+        .collect();
+    let doc = json!({
+        "scene": 0, "scenes": [{"nodes": (0..channels).collect::<Vec<_>>()}],
+        "nodes": nodes,
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": accessors,
+        "animations": [{
+            "samplers": (0..channels).map(|i| json!({"input": 1, "output": 2 + i % outputs})).collect::<Vec<_>>(),
+            "channels": (0..channels).map(|i| json!({"sampler": i, "target": {"node": i, "path": "translation"}})).collect::<Vec<_>>(),
+        }],
+    });
+    let mut bin = triangle();
+    bin.extend_from_slice(&[0; 16]);
+    gltf(doc, &bin, &[(0, 36), (36, 4), (40, 12)])
+}
+
+/// Astra's `variant.gltf`: a variant naming costume choice 10⁹.
+fn huge_variant() -> Vec<u8> {
+    let doc = json!({
+        "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "Tri", "mesh": 0, "children": [1]}, {"name": "Hat", "mesh": 0, "extras": {"3dmm_costume": 2_000_000_000u32}}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [tri_accessor()],
+        "extensionsUsed": ["KHR_materials_variants"],
+        "extensions": {"KHR_materials_variants": {"variants": [{"name": "set 0 costume 1000000000"}]}},
+    });
+    gltf(doc, &triangle(), &[(0, 36)])
+}
+
+fn too_large(data: &[u8]) -> String {
+    match import(data, None, &opts()) {
+        Ok(_) => panic!("imported"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// Finding 3: sampling keeps only body parts (and their ancestors), within a budget.
+#[test]
+fn sampling_is_bounded() {
+    // Thousands of empty nodes: only the part is sampled, every cel kept.
+    let t = import(&many_nodes(), None, &opts()).unwrap().template;
+    assert_eq!(t.parents.len(), 1);
+    assert_eq!(t.actions[0].cels.len(), 3600);
+    // A thousand parts over 3600 cels: refused before sampling.
+    let e = too_large(&many_parts(1000, 3600));
+    assert!(e.contains("too many transforms"), "{e}");
+    // Fewer cels are fine.
+    assert_eq!(
+        import(&many_parts(1000, 2), None, &opts())
+            .unwrap()
+            .template
+            .parents
+            .len(),
+        1000
+    );
+}
+
+/// Finding 3: an accessor is decoded once however many channels read it, and all of
+/// them together within a budget.
+#[test]
+fn accessors_are_cached_and_bounded() {
+    // 300 channels on one 4 Mi-scalar output: decoded once.
+    import(&huge_samplers(300, 1), None, &opts()).unwrap();
+    // Eight different ones: 32 Mi scalars in all, refused.
+    let e = too_large(&huge_samplers(8, 8));
+    assert!(e.contains("too large in all"), "{e}");
+}
+
+/// Finding 3: costume choice numbers are capped (the cmids must fit GGCM anyway).
+#[test]
+fn costume_choices_are_capped() {
+    let e = too_large(&huge_variant());
+    assert!(e.contains("at most 256 choices"), "{e}");
+}
+
+/// The hostile files are fuzz seeds too (`MM_REGEN_FIXTURES=1` rewrites them).
+#[test]
+fn fuzz_seeds_are_current() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/gltf_import");
+    let seeds: [(&str, Vec<u8>); 4] = [
+        ("many-nodes.gltf", many_nodes()),
+        ("many-parts.gltf", many_parts(1000, 3600)),
+        ("shared-samplers.gltf", huge_samplers(300, 1)),
+        ("huge-variant.gltf", huge_variant()),
+    ];
+    for (name, data) in seeds {
+        assert!(data.len() < 1 << 20, "{name}: within the fuzz max_len");
+        let path = dir.join(name);
+        if std::env::var_os("MM_REGEN_FIXTURES").is_some() {
+            std::fs::write(&path, &data).unwrap();
+        }
+        assert!(
+            std::fs::read(&path).is_ok_and(|d| d == data),
+            "{name} is stale: run with MM_REGEN_FIXTURES=1"
+        );
+    }
+}

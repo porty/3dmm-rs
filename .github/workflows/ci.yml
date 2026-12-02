@@ -225,7 +225,7 @@ jobs:
         run: >
           cargo "+$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} --
           -max_total_time=60 -timeout=20 -max_len=${{ matrix.max_len }}
-          -malloc_limit_mb=1024 -print_final_stats=1
+          -malloc_limit_mb=1024 -rss_limit_mb=2048 -print_final_stats=1
       - name: Cargo.lock unchanged
         working-directory: crates/${{ matrix.crate }}/fuzz
         run: git diff --exit-code -- Cargo.lock

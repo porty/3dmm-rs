@@ -94,3 +94,15 @@ validation:
 
 It also found an overflow in our cel count, which is now capped. After the fixes there
 were no crashes, leaks or timeouts.
+
+The phase 4a reviews then found allocations a small file could blow up, which libFuzzer
+had not reached:
+- sampling every node for every cel (20,000 empty nodes × 3,600 cels);
+- a huge sparse accessor decoded again by each of hundreds of channels;
+- a variant name giving costume choice 10⁹, which made one choice per number up to it.
+
+These are now bounded (see [import.md](import.md#mapping), "Resource limits").
+`crates/mm-gltf/tests/hostile.rs` builds each case and checks for a clean error, and the
+files are committed as seeds (`many-nodes`, `many-parts`, `shared-samplers`,
+`huge-variant`). CI runs the target with `-rss_limit_mb=2048` as well as
+`-malloc_limit_mb=1024`. A 90 s run with the new seeds peaked at 466 MB RSS.
