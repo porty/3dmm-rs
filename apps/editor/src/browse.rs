@@ -276,4 +276,47 @@ mod tests {
         }
         assert!(c.sounds.iter().all(|s| !s.name.is_empty()));
     }
+
+    /// A room imported into a pack (`mmbkgd import`) is in the scene browser with its
+    /// thumbnail and a thumbnail per camera view. Needs MM_CONTENT_DIR; skipped otherwise.
+    #[test]
+    fn imported_room_in_the_browser() {
+        let Ok(mut lib) = Library::from_env() else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let glb = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../crates/mm-gltf/tests/fixtures/room.glb"),
+        )
+        .unwrap();
+        let room = mm_gltf::import_room(
+            &glb,
+            None,
+            &mm_gltf::RoomOptions {
+                name: Some("Test Room".into()),
+                ss: 1,
+                ..mm_gltf::RoomOptions::default()
+            },
+        )
+        .unwrap();
+        let pack_dir = dir.path().join("Rooms");
+        let mut pack =
+            mm_gltf::Pack::open_or_create(&pack_dir, Some("Room Pack"), Some(347)).unwrap();
+        pack.add_background(&room).unwrap();
+        pack.save().unwrap();
+        lib.add_dir(&pack_dir).unwrap();
+        let mut c = Catalog::new(&lib);
+        let b = c
+            .backgrounds
+            .iter()
+            .find(|b| b.name == "Test Room")
+            .expect("the room is listed");
+        assert_eq!(b.tag.sid, 347);
+        assert!(b.image.is_some());
+        let tag = b.tag;
+        let cams = c.cameras(&lib, &tag, 2);
+        assert_eq!(cams.len(), 2);
+        assert!(cams.iter().all(|c| c.image.is_some()));
+    }
 }

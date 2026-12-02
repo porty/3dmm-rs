@@ -2259,12 +2259,14 @@ dependencies = [
  "mm-content",
  "mm-core",
  "mm-edit",
+ "mm-gltf",
  "mm-gui",
  "mm-image",
  "mm-math",
  "mm-movie",
  "mm-render",
  "mm-web",
+ "tempfile",
 ]
 
 [[package]]

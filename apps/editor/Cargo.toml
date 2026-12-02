@@ -31,5 +31,9 @@ mm-audio = { path = "../../crates/mm-audio" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 mm-web = { path = "../../crates/mm-web" }
 
+[dev-dependencies]
+mm-gltf = { path = "../../crates/mm-gltf" }
+tempfile = "3"
+
 [lints]
 workspace = true
