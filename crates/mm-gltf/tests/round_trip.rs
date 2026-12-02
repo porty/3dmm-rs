@@ -59,12 +59,58 @@ fn round_trip(lib: &mm_content::Library, name: &str) -> Outcome {
         }
     }
     assert_eq!(u.set_count, t.set_count, "{name}: sets");
+    assert_eq!(u.part_sets, t.part_sets, "{name}: part sets");
     for s in 0..t.set_count {
         assert_eq!(
             u.costume_count(s),
             t.costume_count(s),
             "{name}: costumes of set {s}"
         );
+        // CMTL by CMTL: a slot for every part of the set (retail's CMTL::Pbmtl reads each
+        // one unchecked), each with the same MTRL, texture and accessory.
+        let members = t.part_sets.iter().filter(|&&p| p as usize == s).count();
+        for c in 0..t.costume_count(s) {
+            let a = &t.custom_materials[&t.costumes[s][c]];
+            let b = &u.custom_materials[&u.costumes[s][c]];
+            assert_eq!(b.parts.len(), members, "{name}: set {s} choice {c}: slots");
+            for (k, (x, y)) in a.parts.iter().zip(&b.parts).take(members).enumerate() {
+                let at = format!("{name}: set {s} choice {c} slot {k}");
+                let (Some(xm), Some(ym)) = (&x.material, &y.material) else {
+                    panic!(
+                        "{at}: MTRL {:?} became {:?}",
+                        x.material.is_some(),
+                        y.material.is_some()
+                    );
+                };
+                assert_eq!(xm.record, ym.record, "{at}: MTRLF");
+                assert_eq!(xm.texture.is_some(), ym.texture.is_some(), "{at}: TMAP");
+                if let (Some(tx), Some(ty)) = (xm.texture, ym.texture) {
+                    let pixels = |f: &mm_chunky::ChunkyFile, id: mm_chunky::ChunkId| {
+                        let t = mm_image::Tmap::parse(&f.data_of(id.tag, id.number).expect("TMAP"))
+                            .expect("TMAP");
+                        let i = t.to_image().expect("TMAP");
+                        (i.width, i.height, i.pixels)
+                    };
+                    // Texels in the shared range (and holes) come back exactly; the few
+                    // shipped texels outside it are remapped into it by design.
+                    let (pa, pb) = (pixels(&r.file, tx), pixels(&file, ty));
+                    assert_eq!((pa.0, pa.1), (pb.0, pb.1), "{at}: TMAP size");
+                    let kept = |i: u8| i == 0 || (10..=155).contains(&i);
+                    let bad =
+                        pa.2.iter()
+                            .zip(&pb.2)
+                            .filter(|&(a, b)| kept(*a) && a != b)
+                            .count();
+                    assert_eq!(bad, 0, "{at}: TMAP texels");
+                }
+                assert_eq!(xm.texture_transform, ym.texture_transform, "{at}: TXXF");
+                // Accessories come back prepared (the renders compare their geometry).
+                assert_eq!(x.model.is_some(), y.model.is_some(), "{at}: accessory");
+                if let (Some(xa), Some(ya)) = (&x.model, &y.model) {
+                    assert_eq!(xa.1.faces.len(), ya.1.faces.len(), "{at}: accessory faces");
+                }
+            }
+        }
     }
 
     // Body part matrices (template space) at every cel of every action.

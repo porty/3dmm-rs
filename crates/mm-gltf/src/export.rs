@@ -453,6 +453,20 @@ pub fn export_template(t: &ActorTemplate, file: &ChunkyFile) -> Result<Vec<u8>> 
         for &(_, vn) in &variant_nodes[i] {
             push_child(&mut o.nodes[part_node[i]], vn);
         }
+        // A part whose node carries no mesh (no geometry, several models, accessories):
+        // its material in every choice of its set, so that every CMTL slot gets its MTRL
+        // back (`CMTL::Pbmtl` reads every slot).
+        if o.nodes[part_node[i]].get("mesh").is_none() {
+            let s = t.part_sets[i] as usize;
+            let mut per_choice = Vec::new();
+            for c in 0..t.costume_count(s) {
+                let sl = slots(t, &outfit(s, c));
+                per_choice.push(json!(o.material(sl.material[i])?));
+            }
+            if !per_choice.is_empty() {
+                o.nodes[part_node[i]]["extras"][keys::COSTUME_MATERIALS] = Value::Array(per_choice);
+            }
+        }
     }
     // Wire the tree.
     for i in 0..n {

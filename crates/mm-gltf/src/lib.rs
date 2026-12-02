@@ -54,6 +54,9 @@ pub mod keys {
     pub const MODEL: &str = "3dmm_model";
     /// Child of a part: the accessory model of costume choice N of the part's set.
     pub const COSTUME: &str = "3dmm_costume";
+    /// Part without a mesh of its own: the glTF material of each choice of its body part
+    /// set (`[choice 0, choice 1, …]`), the material its `CMTL` slots hold.
+    pub const COSTUME_MATERIALS: &str = "3dmm_costume_materials";
     /// Material: the `MTRLF` `[brc, ka, kd, ks, bIndexBase, cIndexRange, rPower]`.
     pub const MTRL: &str = "3dmm_mtrl";
     /// Material: the full `TXXF` (rows of a `br_matrix23`) when it rotates.

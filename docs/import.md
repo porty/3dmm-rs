@@ -99,11 +99,12 @@ matrix relative to its parent per cel, and a material per costume
 | Root motion | `dwr` (distance per cel). It comes from the animation's `3dmm_dwr`, else `--step`, else the root part's horizontal motion, which is then removed because 3DMM moves the actor along its path itself. Without motion the action is stationary (`factnStatic`, `dwr` 2.5, as on the shipped ones). |
 | Material, base colour | A solid `MTRL` on the nearest palette ramp (below). |
 | Material, base colour texture | A textured `MTRL` with a `TMAP` quantised to the studio palette. `KHR_texture_transform` becomes the `TXXF`. |
-| `KHR_materials_variants` | Costumes (`GGCM`, `CMTL`). Variants named `set S costume C` are the choices of body part set S. Any other variant adds one more choice to every set it changes. Without variants each set has one costume. |
+| `KHR_materials_variants` | Costumes (`GGCM`, `CMTL`). Variants named `set S costume C` are the choices of body part set S. Any other variant adds one more choice to every set it changes. Without variants each set has one costume. Every `CMTL` has one slot per part of its set, each with an `MTRL`: a part with no material of its own for a choice gets its recorded one (`3dmm_costume_materials`), else its default choice's, else glTF's default material. |
 | Node name | Ignored, except for the template's name (above). |
 
 **Body part sets.** A part is in the set its `3dmm_set` names, else in its parent
-part's set, so without the key the whole actor is set 0. Costumes change a set at a time,
+part's set, so without the key the whole actor is set 0. Set numbers are then renumbered
+without gaps (a set without parts would be a `CMTL` without slots). Costumes change a set at a time,
 as on the shipped actors.
 
 **Colours.** A texture is mapped into the palette's *shared range*, indices 10–155:
@@ -138,8 +139,10 @@ too. `crates/mm-gltf/src/lib.rs` (`keys`) lists them:
 | `3dmm_template_flags` | root node | `grftmpl` |
 | `3dmm_part`, `3dmm_set` | part node | Part index (also marks a part without a mesh); body part set |
 | `3dmm_model` | child of a part | One of the part's models (`chidModl`), shown while its scale is not 0 |
-| `3dmm_costume` | child of a part | The accessory model of costume choice N of the part's set |
-| `3dmm_mtrl`, `3dmm_txxf`, `3dmm_default_material` | material | The exact `MTRLF`, a rotating `TXXF`, BRender's default material |
+| `3dmm_costume` | child of a part | The accessory model of costume choice N of the part's set (an empty model when the node has no mesh) |
+| `3dmm_costume_materials` | part without a mesh | Its material in each choice of its set (`[choice 0, choice 1, …]`, glTF material indices): what its `CMTL` slots hold |
+| `3dmm_mtrl`, `3dmm_txxf` | material | The exact `MTRLF`, a rotating `TXXF` |
+| `3dmm_default_material` | material | BRender's default material; imported as a plain `MTRL` of its colour, since every `CMTL` slot needs one |
 | `3dmm_flags`, `3dmm_dwr`, `3dmm_cels` | animation | `grfactn`, every cel's `dwr` (16.16), the cel count |
 
 ## Content packs
@@ -240,20 +243,26 @@ missing product.
 - **Round trip** (`crates/mm-gltf/tests/round_trip.rs`, needs `MM_CONTENT_DIR`).
   - Each shipped template goes through `export_template` → glTF → `import` → a pack
     (sid 900) → `Library::open_dir`, and is compared with the original.
-  - Compared exactly: flags, rest, action names, flags, cel counts and every `dwr`, sets
-    and costume counts.
+  - Compared exactly: flags, rest, action names, flags, cel counts and every `dwr`, body
+    part sets and costume counts.
+  - Compared CMTL by CMTL: every costume has one slot per part of its set, and every slot
+    has an `MTRL` (retail's `BODY::SetPartSetCmtl` and `CMTL::Pbmtl` read each one
+    unchecked). Each slot's `MTRLF`, texture, `TXXF` and accessory match the original's.
+    Texels inside the shared range 10–155 match exactly. Shipped texels outside it are
+    remapped into it by design, which a few textures (Airplane's) have.
   - Every body part's world matrix at every cel of every action is compared.
   - Renders are compared: 160×120 indexed BRender-faithful frames of the first, middle
     and last actions, at their first, middle and last cels, in the first and last
     costumes, from two sides.
-  - **Tolerance:** at most 0.2% of a frame's pixels may differ. This allows for edge
-    pixels that flip between two faces when a vertex moves by a 16.16 rounding step,
-    since glTF stores `f32`.
+  - **Tolerance:** at most 0.2% of a frame's pixels may differ, to allow for edge pixels
+    that flip between two faces if a vertex moves by a 16.16 rounding step (glTF stores
+    `f32`).
   - **Result for all 66 shipped templates** (`MM_ROUND_TRIP_ALL=1`, 24 s in release):
-    1,462 frames, 0.0007% of pixels differ overall, and the worst frame differs in
-    0.031% (6 of 19,200 pixels, Benedict and Jerzy). 55 templates are pixel-identical in
-    every frame, and the world matrices are equal everywhere. The default run checks 9
-    templates (182 frames, 0.0003%).
+    all 1,462 frames are pixel-identical, the world matrices are equal everywhere, and
+    every CMTL slot matches. The default run checks 9 templates (182 frames). An earlier
+    version left `CMTL` slots of parts without a mesh empty (39 of the 66 templates); our
+    renderer fell back to another material there, which showed as a few differing edge
+    pixels, and retail would have crashed.
   - The pack holding all 66 is 33.1 MB, against `tmpls.3cn`'s 32.0 MB.
 - **Writer** (`crates/mm-model/tests/real_data.rs`). Every template chunk in the content
   is decoded and re-encoded byte for byte: 13,774 of 13,774.

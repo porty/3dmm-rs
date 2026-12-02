@@ -1260,6 +1260,10 @@ impl Cx<'_> {
                         return Err(Error::too_large("an accessory is too large for one BMDL"));
                     }
                     c.2 = Some(add_model(g.model(scale)?)?);
+                } else {
+                    // An accessory node without a mesh: an empty accessory model (the
+                    // shipped templates have such placeholders; glTF has no empty mesh).
+                    c.2 = Some(add_model(Model::prepared(&[], &[])?)?);
                 }
             }
         }
@@ -1434,6 +1438,13 @@ impl Cx<'_> {
             }
         }
 
+        // Body part sets numbered without gaps (a set with no parts would be a CMTL
+        // without slots).
+        let used_sets: std::collections::BTreeSet<i16> = parts.iter().map(|p| p.set).collect();
+        for p in &mut parts {
+            p.set = used_sets.iter().position(|&x| x == p.set).unwrap_or(0) as i16;
+        }
+
         // Materials and costumes.
         let mut mats = MaterialTable::default();
         let parts_mat = |p: &Part| -> Option<&Geo> {
@@ -1447,6 +1458,7 @@ impl Cx<'_> {
             .map(|v| v.map(|v| crate::parse_variant_name(v.name())).collect())
             .unwrap_or_default();
         let named = !variant_names.is_empty() && variant_names.iter().all(Option::is_some);
+        let material_count = doc.materials().len();
         let set_count = parts.iter().map(|p| p.set as usize + 1).max().unwrap_or(1);
         // For each set: the choices, each a material per part of the set (and accessories).
         type Choice = Vec<(Option<Option<usize>>, Option<usize>)>; // (glTF material, accessory model)
@@ -1470,15 +1482,29 @@ impl Cx<'_> {
                     None => (None, None),
                 }
             };
+            // A part without geometry of its own for this choice: the material the
+            // exporter recorded (`3dmm_costume_materials`).
+            let recorded = |pi: usize, c: usize| -> Option<Option<usize>> {
+                info[parts[pi].node]
+                    .extras
+                    .get(keys::COSTUME_MATERIALS)?
+                    .as_array()?
+                    .get(c)?
+                    .as_u64()
+                    .and_then(|m| usize::try_from(m).ok())
+                    .filter(|&m| m < material_count)
+                    .map(Some)
+            };
             let build = |variant: Option<usize>, c: usize| -> Choice {
                 members
                     .iter()
                     .map(|&pi| {
-                        if parts[pi].costumes.is_empty() {
+                        let (m, a) = if parts[pi].costumes.is_empty() {
                             (material_in(pi, variant), None)
                         } else {
                             accessory(pi, c)
-                        }
+                        };
+                        (m.or_else(|| recorded(pi, c)), a)
                     })
                     .collect()
             };
@@ -1519,21 +1545,15 @@ impl Cx<'_> {
                     continue;
                 };
                 let mut cparts = Vec::new();
-                for &(mat, acc) in choice {
-                    let material = match mat {
-                        Some(m) => self.material(&mut mats, &mut textures, m)?,
-                        None => None,
-                    };
+                for (k, &(mat, acc)) in choice.iter().enumerate() {
+                    // Every slot needs an MTRL (`CMTL::Pbmtl`): a part with nothing of
+                    // its own wears its default choice's, else glTF's default material.
+                    let mat = mat.or_else(|| choices[s][0][k].0).unwrap_or(None);
+                    let material = self.material(&mut mats, &mut textures, mat)?;
                     cparts.push(NewCostumePart {
-                        material,
-                        accessory: acc.map(|_| 0),
+                        material: Some(material),
+                        accessory: acc,
                     });
-                    if let Some(a) = acc {
-                        cparts
-                            .last_mut()
-                            .unwrap_or_else(|| unreachable!())
-                            .accessory = Some(a);
-                    }
                 }
                 lists[s].push(costumes.len() as u32);
                 costumes.push(NewCostume {
@@ -1845,7 +1865,7 @@ impl Cx<'_> {
         t: &mut MaterialTable,
         textures: &mut Vec<Vec<u8>>,
         m: Option<usize>,
-    ) -> Result<Option<usize>> {
+    ) -> Result<usize> {
         if let Some(&r) = t.index.get(&m) {
             return Ok(r);
         }
@@ -1855,10 +1875,8 @@ impl Cx<'_> {
             .as_ref()
             .map(|m| extras_of(m.extras()))
             .unwrap_or_default();
-        if extras.get(keys::DEFAULT_MATERIAL).and_then(Value::as_bool) == Some(true) {
-            t.index.insert(m, None);
-            return Ok(None);
-        }
+        // `3dmm_default_material` (BRender's default, no `MTRL`) is written as a plain
+        // `MTRL` of its colour: retail reads an `MTRL` in every `CMTL` slot.
         let mut record = MaterialRecord {
             order: mm_core::ByteOrder::Little,
             color: 0,
@@ -1981,8 +1999,8 @@ impl Cx<'_> {
                 t.list.len() - 1
             }
         };
-        t.index.insert(m, Some(i));
-        Ok(Some(i))
+        t.index.insert(m, i);
+        Ok(i)
     }
 
     /// Decode, tint, scale and quantise an image into `TMAP` bytes.
@@ -2070,7 +2088,7 @@ type Trs3 = ([f64; 3], [f64; 4], [f64; 3]);
 #[derive(Default)]
 struct MaterialTable {
     list: Vec<NewMaterial>,
-    index: HashMap<Option<usize>, Option<usize>>,
+    index: HashMap<Option<usize>, usize>,
     textures: HashMap<(usize, [u32; 4], bool, u32), usize>,
 }
 

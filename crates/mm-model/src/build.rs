@@ -148,7 +148,29 @@ impl NewTemplate {
                 }
             }
         }
+        for s in 0..set_count {
+            if !self.part_sets.iter().any(|&p| p as usize == s) {
+                return bad(format!("body part set {s} has no parts"));
+            }
+        }
         for (i, c) in self.costumes.iter().enumerate() {
+            // `BODY::SetPartSetCmtl` takes slot k for the k-th part of the set and
+            // `CMTL::Pbmtl` reads its MTRL unchecked: every slot needs one.
+            let members = self
+                .part_sets
+                .iter()
+                .filter(|&&p| i64::from(p) == i64::from(c.part_set))
+                .count();
+            if c.parts.len() != members {
+                return bad(format!(
+                    "costume {i} has {} slots for the {members} parts of set {}",
+                    c.parts.len(),
+                    c.part_set
+                ));
+            }
+            if let Some(k) = c.parts.iter().position(|p| p.material.is_none()) {
+                return bad(format!("costume {i}: slot {k} has no material"));
+            }
             for p in &c.parts {
                 if p.material.is_some_and(|m| m >= self.materials.len())
                     || p.accessory.is_some_and(|m| m >= self.accessories.len())
@@ -291,5 +313,80 @@ impl NewTemplate {
             doc.adopt_child(id, glxf, 0)?;
         }
         Ok(tmpl)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tmpl::CelPart;
+
+    /// Two parts in set 0, one costume.
+    fn template() -> NewTemplate {
+        let part = NewCostumePart {
+            material: Some(0),
+            accessory: None,
+        };
+        NewTemplate {
+            name: "t".into(),
+            parents: vec![-1, 0],
+            part_sets: vec![0, 0],
+            models: vec![Model::prepared(&[], &[]).unwrap()],
+            materials: vec![NewMaterial {
+                record: MaterialRecord::default(),
+                texture: None,
+                transform: None,
+            }],
+            costumes: vec![NewCostume {
+                part_set: 0,
+                parts: vec![part, part],
+            }],
+            costume_lists: vec![vec![0]],
+            actions: vec![NewAction {
+                name: "a".into(),
+                flags: 0,
+                cels: vec![Cel {
+                    sound: 0,
+                    distance: 0,
+                    parts: vec![
+                        CelPart {
+                            model: 0,
+                            matrix: 0
+                        };
+                        2
+                    ],
+                }],
+                matrices: vec![FixedMat34::IDENTITY],
+            }],
+            ..NewTemplate::default()
+        }
+    }
+
+    #[test]
+    fn every_costume_slot_needs_a_material() {
+        template().validate().unwrap();
+        // A slot without an MTRL: retail's CMTL::Pbmtl dereferences it.
+        let mut t = template();
+        t.costumes[0].parts[1].material = None;
+        assert!(
+            t.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("slot 1 has no material")
+        );
+        // Fewer slots than parts in the set.
+        let mut t = template();
+        t.costumes[0].parts.pop();
+        assert!(
+            t.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("1 slots for the 2 parts")
+        );
+        // A set without parts.
+        let mut t = template();
+        t.part_sets = vec![0, 2];
+        t.costume_lists = vec![vec![0], vec![], vec![]];
+        assert!(t.validate().is_err());
     }
 }
