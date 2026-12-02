@@ -541,8 +541,16 @@ fn light_types_and_floor_node() {
     assert_eq!(r.floor, 0.0);
     let types: Vec<i32> = r.background.lights.iter().map(|l| l.light_type).collect();
     assert_eq!(types, [0, 0, 1]);
-    assert!(r.warnings.iter().any(|w| w.contains("spot")), "{:?}", r.warnings);
-    assert!(r.warnings.iter().any(|w| w.contains("aspect")), "{:?}", r.warnings);
+    assert!(
+        r.warnings.iter().any(|w| w.contains("spot")),
+        "{:?}",
+        r.warnings
+    );
+    assert!(
+        r.warnings.iter().any(|w| w.contains("aspect")),
+        "{:?}",
+        r.warnings
+    );
     // No cameras and no --auto-cameras: refused with advice.
     let mut v: serde_json::Value = serde_json::from_slice(&gltf).unwrap();
     v["nodes"][1].as_object_mut().unwrap().remove("camera");
