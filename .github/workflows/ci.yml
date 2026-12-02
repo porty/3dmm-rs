@@ -48,8 +48,8 @@ jobs:
         run: >
           cargo clippy --locked --target wasm32-unknown-unknown
           -p mm-core -p mm-chunky -p mm-math -p mm-image -p mm-bkgd -p mm-model
-          -p mm-content -p mm-render -p mm-movie -p mm-edit -p mm-audio -p mm-gui -p mm-web
-          -p gui-demo -p movie-player -p actor-viewer -p bkgd-viewer -p movie-editor -- -D warnings
+          -p mm-content -p mm-render -p mm-movie -p mm-edit -p mm-gltf -p mm-audio -p mm-gui
+          -p mm-web -p gui-demo -p movie-player -p actor-viewer -p bkgd-viewer -p movie-editor -- -D warnings
 
   test:
     name: test (${{ matrix.name }})
@@ -125,7 +125,7 @@ jobs:
       CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --dir=/ --env MM_CONTENT_DIR --env MM_MOVIES_DIR
       LIBS: >-
         -p mm-core -p mm-chunky -p mm-math -p mm-image -p mm-bkgd -p mm-model
-        -p mm-content -p mm-render -p mm-movie -p mm-edit
+        -p mm-content -p mm-render -p mm-movie -p mm-edit -p mm-gltf
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,6 +192,7 @@ jobs:
           - { crate: mm-audio, target: wave_decode, max_len: 65536 }
           - { crate: mm-audio, target: mids_parse, max_len: 4096 }
           - { crate: mm-audio, target: soundfont, max_len: 65536 }
+          - { crate: mm-gltf, target: gltf_import, max_len: 1048576 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -208,6 +209,15 @@ jobs:
           workspaces: crates/${{ matrix.crate }}/fuzz
       # Each fuzz crate commits its Cargo.lock; cargo-fuzz has no --locked, so the step
       # after checks that the build did not change it.
+      # A fuzz crate may commit seed inputs (fuzz/seeds/<target>/): a structured format
+      # such as glTF is out of reach from an empty corpus.
+      - name: Seed corpus
+        working-directory: crates/${{ matrix.crate }}/fuzz
+        run: |
+          if [ -d "seeds/${{ matrix.target }}" ]; then
+            mkdir -p "corpus/${{ matrix.target }}"
+            cp "seeds/${{ matrix.target }}"/* "corpus/${{ matrix.target }}/"
+          fi
       - name: Fuzz for 60 s
         working-directory: crates/${{ matrix.crate }}
         run: >
