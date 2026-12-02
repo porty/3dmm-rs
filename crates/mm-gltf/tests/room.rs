@@ -950,3 +950,21 @@ fn raster_budget_counts_lights() {
     let e = import_room(&lit_scene(&parts, grey(), [0.0, 1.6, 5.0], 60), None, &opts).unwrap_err();
     assert!(e.to_string().contains("raster budget"), "{e}");
 }
+
+/// An image naming a buffer view that does not exist is an error, not a panic inside the
+/// `gltf` crate (found by the `room_import` fuzz target once it saw full-size textures).
+#[test]
+fn image_with_a_missing_buffer_view_is_an_error() {
+    let mut v: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/room_import/lights.gltf"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    v["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = json!({"index": 0});
+    v["textures"] = json!([{"source": 0}]);
+    v["images"] = json!([{"bufferView": 99, "mimeType": "image/png"}]);
+    let bytes = serde_json::to_vec(&v).unwrap();
+    assert!(import_room(&bytes, None, &sky_opts()).is_err());
+}

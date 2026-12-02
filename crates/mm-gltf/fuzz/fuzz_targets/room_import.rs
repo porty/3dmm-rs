@@ -1,7 +1,7 @@
 //! The room importer on arbitrary bytes (`.glb` or `.gltf` JSON, no external files), with
 //! small budgets (no supersampling, at most three views' worth of rasterising, 1 M
-//! texels of textures); whatever it accepts must write as a background that loads back, every view
-//! decoding to a 544 × 306 picture and depth buffer. (Stored uncompressed: KCD2 under
+//! texels of textures); whatever it accepts must write as a background that loads back,
+//! every view decoding to a 544 × 306 picture and depth buffer. (Stored uncompressed: KCD2 under
 //! ASan takes seconds per view, and the codec has fuzz targets of its own.)
 #![no_main]
 use libfuzzer_sys::fuzz_target;

@@ -527,17 +527,21 @@ fn read_scene(
                                 }
                                 // Images are decoded once per source (many image
                                 // entries may name one buffer view or file).
-                                let image = info.texture().source();
-                                let key = match image.source() {
-                                    gltf::image::Source::View { view, .. } => {
-                                        format!("view {}", view.index())
-                                    }
-                                    gltf::image::Source::Uri { uri, .. } => format!("uri {uri}"),
+                                // (From the JSON: the crate's `Image::source`
+                                // trusts the buffer view index.)
+                                let image = info.texture().source().index();
+                                let key = match doc.as_json().images.get(image) {
+                                    Some(ij) => match (&ij.buffer_view, &ij.uri) {
+                                        (Some(v), _) => format!("view {}", v.value()),
+                                        (None, Some(uri)) => format!("uri {uri}"),
+                                        (None, None) => format!("image {image}"),
+                                    },
+                                    None => format!("image {image}"),
                                 };
                                 match tex_index.get(&key) {
                                     Some(&k) => Some(k),
                                     None => {
-                                        let rgba = cx.image_rgba(image.index())?;
+                                        let rgba = cx.image_rgba(image)?;
                                         let n = u64::from(rgba.width()) * u64::from(rgba.height());
                                         texels = texels.saturating_add(n);
                                         if texels > opts.max_texels {

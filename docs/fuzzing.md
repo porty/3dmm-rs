@@ -89,6 +89,13 @@ peak RSS 405 MB, no crashes, leaks or timeouts. Its first runs showed slow input
 not the importer, which takes about 0.1 s on them under ASan, but KCD2-packing smooth
 544×306 pictures; the target stores them unpacked (the codec has its own targets).
 
+After the phase 4b reviews it runs with full-size textures (1024 px) under a 1 M texel
+budget, so its malloc limit sees texture memory (200 image entries aliasing one buffer
+view had reached 3.2 GB). Its first run that way found a panic in the `gltf` crate:
+`Image::source` trusts the buffer view index, so the importer now reads images from the
+JSON (`image_with_a_missing_buffer_view_is_an_error`). Then 300 s: 279,551 runs at about
+930 exec/s, peak RSS 411 MB, no crashes, leaks or timeouts.
+
 `gltf_import` was run on 2026-12-02 for 600 s (nightly-2026-11-28, ASan), seeded with
 the two committed seeds: 1,348,943 runs at about 2,240 exec/s, peak RSS 635 MB, and a
 corpus of 6,084 inputs. Its first runs found four panics inside the `gltf` crate (1.4.1),
