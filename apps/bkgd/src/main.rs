@@ -1,5 +1,6 @@
-//! `mmbkgd` — list, render and export 3D Movie Maker backgrounds, and decode any image
-//! chunk (MBMP, MASK, TMAP, ZBMP, GLCR) to PNG.
+//! `mmbkgd` — list, render and export 3D Movie Maker backgrounds, decode any image chunk
+//! (MBMP, MASK, TMAP, ZBMP, GLCR) to PNG, and import glTF rooms into content packs as
+//! backgrounds (`mmbkgd import`, see `docs/import.md`).
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -125,6 +126,68 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = PaletteKind::Studio)]
         palette: PaletteKind,
     },
+    /// Import a glTF 2.0 room (.glb, or .gltf with its files) into a content pack as a
+    /// background: each camera becomes a view, rendered with its depth buffer; replaces
+    /// the background of that name
+    Import(ImportArgs),
+    /// List a content pack's backgrounds, or remove one
+    Pack {
+        /// The pack's directory
+        dir: PathBuf,
+        /// Remove the background of this name
+        #[arg(long)]
+        remove: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct ImportArgs {
+    /// The .glb or .gltf file
+    input: PathBuf,
+    /// The pack's directory (its name is the product's short name; made if missing)
+    #[arg(long, value_name = "DIR")]
+    pack: PathBuf,
+    /// Background name (default: the file's name); " Background" is appended as on the
+    /// shipped ones
+    #[arg(long)]
+    name: Option<String>,
+    /// Supersampling per axis for anti-aliasing (1-8)
+    #[arg(long, default_value_t = 3)]
+    ss: u32,
+    /// Dither the pictures when reducing them to the palette
+    #[arg(long)]
+    dither: bool,
+    /// Place this many cameras around the room when the file has none
+    #[arg(long, value_name = "N")]
+    auto_cameras: Option<usize>,
+    /// The floor's height in glTF metres (default: a node named floor/ground, else the
+    /// largest upward-facing surface)
+    #[arg(long)]
+    floor: Option<f64>,
+    /// 3DMM units per glTF metre (default 10, the actor importer's)
+    #[arg(long)]
+    scale: Option<f64>,
+    /// Colour where nothing is drawn, as RRGGBB
+    #[arg(long, default_value = "000000")]
+    sky: String,
+    /// The darkest a lit surface gets, as a fraction of its lit colour (0-1)
+    #[arg(long, default_value_t = 0.25)]
+    ambient: f64,
+    /// Largest texture side; bigger ones are scaled down
+    #[arg(long, default_value_t = 1024)]
+    max_texture: u32,
+    /// Scene index (default: the file's default scene)
+    #[arg(long)]
+    scene: Option<usize>,
+    /// The pack's product sid (new packs; default from its name, 100-899)
+    #[arg(long)]
+    sid: Option<i32>,
+    /// The pack's long product name (new packs; default: the short name)
+    #[arg(long)]
+    long_name: Option<String>,
+    /// Also write each view's picture, depth buffer and thumbnail as PNGs here
+    #[arg(long, value_name = "DIR")]
+    preview: Option<PathBuf>,
 }
 
 fn main() -> ExitCode {
@@ -233,6 +296,8 @@ fn sanitize(name: &str) -> String {
 
 fn run(cli: Cli) -> Res<()> {
     match cli.cmd {
+        Cmd::Import(args) => return import(&args),
+        Cmd::Pack { dir, remove } => return pack_cmd(&dir, remove.as_deref()),
         Cmd::List { file } => {
             let f = open(&bkgd_path(&file.file)?)?;
             out!("{:>10}  {:>4}  NAME", "CNO", "CAMS");
@@ -422,4 +487,147 @@ fn write_chunk(out: &Path, chunk: &ImageChunk, pal: &Palette) -> Res<bool> {
     };
     save_rgba(out, &img)?;
     Ok(true)
+}
+
+fn parse_rgb(s: &str) -> Res<[u8; 3]> {
+    let s = s.trim_start_matches('#');
+    let v = (s.len() == 6)
+        .then(|| u32::from_str_radix(s, 16).ok())
+        .flatten()
+        .ok_or_else(|| format!("{s:?}: expected a colour as RRGGBB"))?;
+    Ok([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+/// `mmbkgd import`.
+fn import(a: &ImportArgs) -> Res<()> {
+    let data = std::fs::read(&a.input).map_err(|e| format!("{}: {e}", a.input.display()))?;
+    let base = a.input.parent().map(Path::to_path_buf).unwrap_or_default();
+    let resolve = move |uri: &str| mm_gltf::import::read_relative(&base, uri);
+    let opts = mm_gltf::RoomOptions {
+        name: a.name.clone(),
+        scale: a.scale,
+        ss: a.ss,
+        dither: a.dither,
+        auto_cameras: a.auto_cameras,
+        floor: a.floor,
+        scene: a.scene,
+        max_texture: a.max_texture,
+        sky: parse_rgb(&a.sky)?,
+        ambient: a.ambient,
+        ..mm_gltf::RoomOptions::default()
+    };
+    let mut room = mm_gltf::import_room(&data, Some(&resolve), &opts)
+        .map_err(|e| format!("{}: {e}", a.input.display()))?;
+    if a.name.is_none()
+        && room.background.name == mm_gltf::room::DEFAULT_NAME
+        && let Some(stem) = a.input.file_stem()
+    {
+        room.background.name = mm_gltf::room::background_name(&stem.to_string_lossy());
+    }
+    for w in &room.warnings {
+        eprintln!("mmbkgd: warning: {w}");
+    }
+    let mut pack = mm_gltf::Pack::open_or_create(&a.pack, a.long_name.as_deref(), a.sid)
+        .map_err(|e| e.to_string())?;
+    let replaced = pack
+        .backgrounds()
+        .iter()
+        .any(|b| b.name.eq_ignore_ascii_case(&room.background.name));
+    let cno = pack.add_background(&room).map_err(|e| e.to_string())?;
+    pack.save().map_err(|e| e.to_string())?;
+    out!(
+        "{} {:?} as BKGD {} in {} (product \"{}\", sid {})",
+        if replaced { "replaced" } else { "added" },
+        room.background.name,
+        cno,
+        pack.content_path().display(),
+        pack.title(),
+        pack.sid()
+    );
+    out!(
+        "  floor at {:.3} m, {} light(s), {} palette colours",
+        room.floor,
+        room.background.lights.len(),
+        room.background
+            .palette
+            .as_ref()
+            .map_or(0, |p| p.entries.len())
+    );
+    for (i, (v, name)) in room
+        .background
+        .views
+        .iter()
+        .zip(&room.view_names)
+        .enumerate()
+    {
+        let c = &v.camera;
+        let p = c.position();
+        out!(
+            "  view {i} {name:?}: at ({:.1}, {:.1}, {:.1}), fov {:.1}°, {} placement points",
+            p.x,
+            p.y,
+            p.z,
+            c.fov.to_degrees(),
+            1 + c.extra_places.len()
+        );
+    }
+    if let Some(dir) = &a.preview {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let pal = room.palette();
+        for (i, v) in room.background.views.iter().enumerate() {
+            let view = View {
+                picture: v.picture.clone(),
+                depth: v.depth.clone(),
+            };
+            save_view(&dir.join(format!("view{i:02}.png")), &view, &pal, false)?;
+            save_view(
+                &dir.join(format!("view{i:02}-depth.png")),
+                &view,
+                &pal,
+                true,
+            )?;
+            save_rgba(
+                &dir.join(format!("view{i:02}-thumb.png")),
+                &room.thumbnails[i].to_rgba_image(&Palette::studio()),
+            )?;
+        }
+        out!("  previews in {}", dir.display());
+    }
+    Ok(())
+}
+
+/// `mmbkgd pack`.
+fn pack_cmd(dir: &Path, remove: Option<&str>) -> Res<()> {
+    if !dir.join("products.tsv").is_file() {
+        return Err(format!(
+            "{}: not a content pack (no products.tsv)",
+            dir.display()
+        ));
+    }
+    let mut pack = mm_gltf::Pack::open_or_create(dir, None, None).map_err(|e| e.to_string())?;
+    if let Some(name) = remove {
+        let full = mm_gltf::room::background_name(name);
+        let gone = pack.remove_background(name).map_err(|e| e.to_string())?
+            || pack.remove_background(&full).map_err(|e| e.to_string())?;
+        if !gone {
+            return Err(format!("no background {name:?} in the pack"));
+        }
+        pack.save().map_err(|e| e.to_string())?;
+        out!("removed {name:?}");
+    }
+    out!(
+        "product \"{}\" sid {} in {}",
+        pack.title(),
+        pack.sid(),
+        pack.dir().display()
+    );
+    for b in pack.backgrounds() {
+        out!(
+            "  {:<10} {:>3} views  {}",
+            b.cno.to_string(),
+            b.views,
+            b.name
+        );
+    }
+    Ok(())
 }

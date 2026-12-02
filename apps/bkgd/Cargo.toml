@@ -16,6 +16,7 @@ mm-core = { path = "../../crates/mm-core" }
 mm-chunky = { path = "../../crates/mm-chunky" }
 mm-image = { path = "../../crates/mm-image", features = ["png"] }
 mm-bkgd = { path = "../../crates/mm-bkgd" }
+mm-gltf = { path = "../../crates/mm-gltf" }
 clap = { version = "4", features = ["derive"] }
 
 [lints]
