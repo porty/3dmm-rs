@@ -218,10 +218,12 @@ jobs:
             mkdir -p "corpus/${{ matrix.target }}"
             cp "seeds/${{ matrix.target }}"/* "corpus/${{ matrix.target }}/"
           fi
+      # cargo-fuzz installed through cargo-binstall is a musl build, whose default target is
+      # musl (no ASan, no std installed): name the host target.
       - name: Fuzz for 60 s
         working-directory: crates/${{ matrix.crate }}
         run: >
-          cargo "+$NIGHTLY" fuzz run ${{ matrix.target }} --
+          cargo "+$NIGHTLY" fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} --
           -max_total_time=60 -timeout=20 -max_len=${{ matrix.max_len }}
           -malloc_limit_mb=1024 -print_final_stats=1
       - name: Cargo.lock unchanged
