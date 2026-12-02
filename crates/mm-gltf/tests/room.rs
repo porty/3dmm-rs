@@ -518,3 +518,46 @@ fn actor_behind_the_cube_is_occluded() {
     }
     eprintln!("robot behind the cube: {hidden} pixels hidden, {shown} shown");
 }
+
+/// The fuzz seed with every light type: a spot and a point light become point lights
+/// (BRender type 0; `BKGD::_SetupLights` sets no cone), the directional one a direct light;
+/// the "Floor" node, which also holds an upright triangle 2 m tall, puts the floor at its
+/// largest upward surface (y = 0), not its top.
+#[test]
+fn light_types_and_floor_node() {
+    let gltf = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/room_import/lights.gltf"),
+    )
+    .unwrap();
+    let r = import_room(
+        &gltf,
+        None,
+        &RoomOptions {
+            ss: 1,
+            ..RoomOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.floor, 0.0);
+    let types: Vec<i32> = r.background.lights.iter().map(|l| l.light_type).collect();
+    assert_eq!(types, [0, 0, 1]);
+    assert!(r.warnings.iter().any(|w| w.contains("spot")), "{:?}", r.warnings);
+    assert!(r.warnings.iter().any(|w| w.contains("aspect")), "{:?}", r.warnings);
+    // No cameras and no --auto-cameras: refused with advice.
+    let mut v: serde_json::Value = serde_json::from_slice(&gltf).unwrap();
+    v["nodes"][1].as_object_mut().unwrap().remove("camera");
+    let bytes = serde_json::to_vec(&v).unwrap();
+    let e = import_room(&bytes, None, &RoomOptions::default()).unwrap_err();
+    assert!(e.to_string().contains("--auto-cameras"), "{e}");
+    let r = import_room(
+        &bytes,
+        None,
+        &RoomOptions {
+            ss: 1,
+            auto_cameras: Some(3),
+            ..RoomOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(r.background.views.len(), 3);
+}

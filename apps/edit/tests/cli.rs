@@ -1030,7 +1030,8 @@ fn content_pack_actor_records_its_product() {
 fn imported_room_hosts_a_movie() {
     let Some(c) = content() else { return };
     let dir = tempfile::tempdir().unwrap();
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mm-gltf/tests/fixtures");
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mm-gltf/tests/fixtures");
     let pack_dir = dir.path().join("Rooms");
     let mut pack = mm_gltf::Pack::open_or_create(&pack_dir, Some("Room Pack"), Some(346)).unwrap();
     let room = std::fs::read(fixtures.join("room.glb")).unwrap();
@@ -1057,7 +1058,15 @@ fn imported_room_hosts_a_movie() {
     };
     let out = dir.path().join("room.3mm");
     ok(with()
-        .args(["new", "--title", "Room", "--bkgd", "Test Room Background", "--cam", "1"])
+        .args([
+            "new",
+            "--title",
+            "Room",
+            "--bkgd",
+            "Test Room Background",
+            "--cam",
+            "1",
+        ])
         .arg(&out));
     // Behind the cube (it spans -5..5 in x and z), seen from the "Front" camera too.
     ok(with()

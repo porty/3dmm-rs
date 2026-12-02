@@ -16,10 +16,18 @@ mm-gltf = { path = ".." }
 mm-model = { path = "../../mm-model" }
 mm-chunky = { path = "../../mm-chunky" }
 mm-core = { path = "../../mm-core" }
+mm-bkgd = { path = "../../mm-bkgd" }
 
 [[bin]]
 name = "gltf_import"
 path = "fuzz_targets/gltf_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "room_import"
+path = "fuzz_targets/room_import.rs"
 test = false
 doc = false
 bench = false

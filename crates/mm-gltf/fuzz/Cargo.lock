@@ -267,6 +267,7 @@ version = "0.1.0"
 dependencies = [
  "gltf",
  "image",
+ "mm-bkgd",
  "mm-chunky",
  "mm-content",
  "mm-core",
@@ -282,6 +283,7 @@ name = "mm-gltf-fuzz"
 version = "0.0.0"
 dependencies = [
  "libfuzzer-sys",
+ "mm-bkgd",
  "mm-chunky",
  "mm-core",
  "mm-gltf",

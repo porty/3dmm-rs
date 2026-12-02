@@ -21,8 +21,8 @@
 //! * the **lights** (`GLLT`) come from `KHR_lights_punctual`, or a two-light rig like the
 //!   shipped ones;
 //! * the **floor** is y = 0, where 3DMM places actors and drags them: a node named
-//!   `floor` or `ground`, else the largest horizontal upward-facing surface, is moved
-//!   there. Each view gets two actor **placement points** on visible floor in front of it.
+//!   `floor` or `ground` (its largest upward-facing horizontal surface), else the
+//!   scene's largest upward-facing horizontal surface, is moved there. Each view gets two actor **placement points** on visible floor in front of it.
 //!
 //! See `docs/import.md` ("Rooms").
 
@@ -91,8 +91,8 @@ pub struct RoomOptions {
     /// The darkest a lit surface gets, as a fraction of its colour at the ramp level
     /// (the bottom shade of a palette ramp is a dark version of its colour, not black).
     pub ambient: f64,
-    /// Pixels the rasteriser may test in all (all views, supersampled): a bound for
-    /// hostile files.
+    /// Pixels the rasteriser may test in all (all views, supersampled; each view's
+    /// buffers count in full): a bound for hostile files.
     pub max_raster: u64,
 }
 
@@ -417,39 +417,40 @@ fn read_scene(
             l.contains("floor") || l.contains("ground")
         })
     });
+    // The largest upward-facing horizontal area of some triangles, by height (1 cm steps).
+    let largest_up = |node: Option<usize>| -> Option<f64> {
+        let mut area: HashMap<i64, f64> = HashMap::new();
+        for r in raw.iter().filter(|r| node.is_none_or(|i| r.node == i)) {
+            let c = cross(sub(r.p[1], r.p[0]), sub(r.p[2], r.p[0]));
+            let len = dot(c, c).sqrt();
+            if len > 0.0 && c[1] / len > 0.95 {
+                let y = (r.p.iter().map(|q| q[1]).sum::<f64>() / 3.0 * 100.0).round();
+                *area.entry(y as i64).or_default() += len / 2.0;
+            }
+        }
+        area.into_iter()
+            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+            .map(|(y, _)| y as f64 / 100.0)
+    };
+    let highest = |node: usize| {
+        raw.iter()
+            .filter(|r| r.node == node)
+            .flat_map(|r| r.p.iter().map(|q| q[1]))
+            .reduce(f64::max)
+    };
     let floor_m = match opts.floor {
         Some(f) if f.is_finite() => f,
         Some(_) => return Err(bad("the floor height must be finite")),
-        None => match named_floor.and_then(|i| {
-            raw.iter()
-                .filter(|r| r.node == i)
-                .flat_map(|r| r.p.iter().map(|q| q[1]))
-                .reduce(f64::max)
-        }) {
-            Some(y) => y,
-            None => {
-                // The largest upward horizontal area, by height (1 cm steps).
-                let mut area: HashMap<i64, f64> = HashMap::new();
-                for r in &raw {
-                    let c = cross(sub(r.p[1], r.p[0]), sub(r.p[2], r.p[0]));
-                    let len = dot(c, c).sqrt();
-                    if len > 0.0 && c[1] / len > 0.95 {
-                        let y = (r.p.iter().map(|q| q[1]).sum::<f64>() / 3.0 * 100.0).round();
-                        *area.entry(y as i64).or_default() += len / 2.0;
-                    }
-                }
-                match area
-                    .into_iter()
-                    .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
-                {
-                    Some((y, _)) => y as f64 / 100.0,
-                    None => raw
-                        .iter()
-                        .flat_map(|r| r.p.iter().map(|q| q[1]))
-                        .fold(f64::INFINITY, f64::min),
-                }
-            }
-        },
+        // A floor node's top (its largest upward surface, else its highest point), else
+        // the scene's largest upward surface, else its lowest point.
+        None => named_floor
+            .and_then(|i| largest_up(Some(i)).or_else(|| highest(i)))
+            .or_else(|| largest_up(None))
+            .unwrap_or_else(|| {
+                raw.iter()
+                    .flat_map(|r| r.p.iter().map(|q| q[1]))
+                    .fold(f64::INFINITY, f64::min)
+            }),
     };
     let floor = floor_m * scale;
     let to_room = |q: [f64; 3]| [q[0] * scale, q[1] * scale - floor, q[2] * scale];
@@ -1370,6 +1371,10 @@ pub fn import_room(
     let mut colour = Vec::with_capacity(records.len());
     let mut depths = Vec::with_capacity(records.len());
     for r in &records {
+        // Each view costs its buffers whatever is in it (the colour pass, the depth pass).
+        budget = budget
+            .checked_sub(((w * ss) * (h * ss) + w * h) as u64)
+            .ok_or_else(|| Error::too_large("the scene is too much to draw (raster budget)"))?;
         let cam = ViewCam::from_record(r);
         let big = render_colour(&scene.tris, &sh, &cam, w * ss, h * ss, sky, &mut budget)?;
         colour.push(downsample(&big, w * ss, h * ss, w, h));
