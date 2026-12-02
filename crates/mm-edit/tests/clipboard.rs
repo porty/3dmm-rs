@@ -499,3 +499,393 @@ fn sample_scenes_and_actors_into_a_new_movie() {
     eprintln!("pasted {scenes} sample scenes and {actors} actors into new movies");
     assert!(scenes > 0);
 }
+
+/// [`tone`] at another pitch.
+fn tone_at(pitch: f64) -> Vec<u8> {
+    tone()
+        .iter()
+        .enumerate()
+        .map(|(i, &b)| {
+            if i < 44 {
+                b
+            } else {
+                (128.0 + 60.0 * (i as f64 * pitch).sin()) as u8
+            }
+        })
+        .collect()
+}
+
+/// Import a tone named `name` (a pitch of its own) into the movie; returns its tag.
+fn import(env: &ActorEnv<'_>, ed: &mut Editor, name: &str, pitch: f64) -> mm_core::Tag {
+    let data = tone_at(pitch);
+    let mut cmd = SoundCommand::new(
+        Some(env),
+        0,
+        1,
+        SoundOp::Import {
+            name: name.into(),
+            sty: SoundType::Effect,
+            file: data.into(),
+            pcm: false,
+        },
+    );
+    ed.run(&mut cmd).unwrap();
+    cmd.tag.unwrap()
+}
+
+/// Give actor `arid` the user sound `tag` at `frame`.
+fn actor_sound(env: &ActorEnv<'_>, ed: &mut Editor, arid: i32, frame: i32, tag: mm_core::Tag) {
+    ed.run(&mut SoundCommand::new(
+        Some(env),
+        0,
+        frame,
+        SoundOp::Add {
+            target: SoundTarget::Actor {
+                arid,
+                motion_match: false,
+            },
+            sound: tag,
+            looping: false,
+            queue: false,
+            volume: None,
+            sty: None,
+        },
+    ))
+    .unwrap();
+}
+
+/// The names of the user sounds actor `arid` of `scene` plays, as saved and reopened.
+fn sound_names(b: &[u8], scene: usize, arid: i32) -> Vec<String> {
+    let mut doc = MovieDoc::open(b.to_vec()).unwrap();
+    let s = doc.open_scene(scene).unwrap().clone();
+    let a = &s.actors[s.actor_index(arid).unwrap()].actor;
+    a.events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ActorEventKind::Sound(s) if s.tag.sid == mm_core::SID_USE_CRF => {
+                Some(doc.user_sound(s.tag.cno).unwrap().info.name.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// An actor with two different user sounds keeps both when pasted: each gets a chid of
+/// its own in the scene (not both the lowest free one), into another movie and into its
+/// own, and they are still both there once saved and reopened.
+#[test]
+fn pasted_actor_keeps_two_sounds() {
+    let Some(lib) = library() else { return };
+    let env = ActorEnv::new(&lib).unwrap();
+    let mut a = new_movie(&lib, "Two sounds", 0);
+    let w = walker(&lib, &env, &mut a);
+    let one = import(&env, &mut a, "One", 0.2);
+    let two = import(&env, &mut a, "Two", 0.35);
+    actor_sound(&env, &mut a, w, 2, one);
+    actor_sound(&env, &mut a, w, 4, two);
+    let a = Editor::new(MovieDoc::open(bytes(a.doc())).unwrap());
+    assert_eq!(sound_names(&bytes(a.doc()), 0, w), ["One", "Two"]);
+    let clip = a.doc().copy_actor(&env, 0, 1, w, true, false).unwrap();
+
+    let mut b = new_movie(&lib, "To", 1);
+    let mut cmd = PasteCommand::new(Some(&env), 0, 1, clip.clone());
+    run(&lib, &mut b, &mut cmd, "paste actor with two sounds");
+    let Some(Pasted::Actor(p)) = cmd.pasted else {
+        panic!()
+    };
+    let chids: Vec<u32> = actor(&b, 0, p)
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            ActorEventKind::Sound(s) => Some(s.chid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(chids.len(), 2);
+    assert_ne!(chids[0], chids[1]);
+    assert_eq!(sound_names(&bytes(b.doc()), 0, p), ["One", "Two"]);
+
+    // Into its own movie, whose scene uses both already: their chids there.
+    let mut a = a;
+    let mut cmd = PasteCommand::new(Some(&env), 0, 3, clip);
+    run(&lib, &mut a, &mut cmd, "paste it back");
+    let Some(Pasted::Actor(p)) = cmd.pasted else {
+        panic!()
+    };
+    assert_eq!(sound_names(&bytes(a.doc()), 0, p), ["One", "Two"]);
+}
+
+/// A path clip with fewer than two points is refused, not a panic.
+#[test]
+fn short_paths_are_refused() {
+    let Some(lib) = library() else { return };
+    let env = ActorEnv::new(&lib).unwrap();
+    let mut ed = new_movie(&lib, "Paths", 0);
+    let w = walker(&lib, &env, &mut ed);
+    let point = actor(&ed, 0, w).route[0];
+    for route in [vec![], vec![point]] {
+        let mut cmd = PasteCommand::new(Some(&env), 0, 2, Clip::Path(route));
+        cmd.onto = Some(w);
+        let e = ed.run(&mut cmd).unwrap_err().to_string();
+        assert!(e.contains("nothing to paste"), "{e}");
+    }
+}
+
+/// SPACE.3MM's scene 3 has music of a deleted sound (an `MSND` without data). The scene
+/// still cuts, and pastes into another movie with that `MSND` as it is; an actor given
+/// that sound pastes without its events, with a warning (`ercSocNoSndOnPaste`), and
+/// with the rest of them.
+#[test]
+fn deleted_sounds_do_not_block_the_clipboard() {
+    let Some(lib) = library() else { return };
+    let Some(dir) = common::env_dir("MM_MOVIES_DIR") else {
+        eprintln!("MM_MOVIES_DIR not set (absolute); skipping");
+        return;
+    };
+    let env = ActorEnv::new(&lib).unwrap();
+    let space = std::fs::read(dir.join("SPACE.3MM")).unwrap();
+    let mut src = Editor::new(MovieDoc::open(space).unwrap());
+    let deleted: Vec<_> = src
+        .doc()
+        .sounds()
+        .iter()
+        .filter(|s| s.info.data.is_none())
+        .map(|s| s.id.number)
+        .collect();
+    assert!(!deleted.is_empty(), "SPACE.3MM has a deleted sound");
+    let mut cut = CutCommand::new(Some(&env), 3, 0, CutWhat::Scene);
+    run(&lib, &mut src, &mut cut, "cut scene 3");
+    let Some(Clip::Scene(c)) = &cut.clip else {
+        panic!()
+    };
+    let gone: Vec<_> = c
+        .carry
+        .sounds
+        .iter()
+        .filter(|s| s.data.is_none())
+        .map(|s| s.info.name.clone())
+        .collect();
+    assert_eq!(gone, ["Conquest.mid"]);
+
+    let mut b = new_movie(&lib, "To", 1);
+    let mut cmd = PasteCommand::new(Some(&env), 1, 0, cut.clip.clone().unwrap());
+    run(&lib, &mut b, &mut cmd, "paste scene with a deleted sound");
+    assert!(cmd.warnings.is_empty());
+    let saved = MovieDoc::open(bytes(b.doc())).unwrap();
+    let s = saved
+        .sounds()
+        .iter()
+        .find(|s| s.info.name == "Conquest.mid")
+        .expect("the deleted sound came along");
+    assert!(s.info.data.is_none());
+
+    // The balloon of scene 3 with two sounds of the movie, one of them deleted since it
+    // was copied (as a deleted effect can't be made here, the clip says so).
+    src.undo();
+    let balloon = 21;
+    let mut ids = Vec::new();
+    for (name, frame, pitch) in [("Kept", 5, 0.2), ("Deleted", 9, 0.35)] {
+        let mut cmd = SoundCommand::new(
+            Some(&env),
+            3,
+            1,
+            SoundOp::Import {
+                name: name.into(),
+                sty: SoundType::Effect,
+                file: tone_at(pitch).into(),
+                pcm: false,
+            },
+        );
+        src.run(&mut cmd).unwrap();
+        let tag = cmd.tag.unwrap();
+        src.run(&mut SoundCommand::new(
+            Some(&env),
+            3,
+            frame,
+            SoundOp::Add {
+                target: SoundTarget::Actor {
+                    arid: balloon,
+                    motion_match: false,
+                },
+                sound: tag,
+                looping: false,
+                queue: false,
+                volume: None,
+                sty: None,
+            },
+        ))
+        .unwrap();
+        ids.push(tag.cno);
+    }
+    let mut cut = CutCommand::new(
+        Some(&env),
+        3,
+        1,
+        CutWhat::Actor {
+            arid: balloon,
+            all: true,
+        },
+    );
+    src.run(&mut cut).unwrap();
+    let mut clip = cut.clip.unwrap();
+    let Clip::Actor(ac) = &mut clip else { panic!() };
+    let d = ac
+        .carry
+        .sounds
+        .iter_mut()
+        .find(|s| s.cno == ids[1])
+        .unwrap();
+    d.data = None;
+    d.info.invalid = true;
+    let ac = ac.clone();
+    let sounds = |a: &ActorFile, cno| {
+        a.events
+            .iter()
+            .filter(|e| matches!(&e.kind, ActorEventKind::Sound(s) if s.tag.cno == cno && s.tag.sid == mm_core::SID_USE_CRF))
+            .count()
+    };
+    assert_eq!(sounds(&ac.actor, ids[1]), 1);
+    let user_events = ac
+        .actor
+        .events
+        .iter()
+        .filter(
+            |e| matches!(&e.kind, ActorEventKind::Sound(s) if s.tag.sid == mm_core::SID_USE_CRF),
+        )
+        .count();
+    let mut cmd = PasteCommand::new(Some(&env), 0, 1, clip.clone());
+    run(&lib, &mut b, &mut cmd, "paste actor with a deleted sound");
+    assert_eq!(cmd.warnings.len(), 1, "{:?}", cmd.warnings);
+    assert!(
+        cmd.warnings[0].contains("\"Deleted\""),
+        "{:?}",
+        cmd.warnings
+    );
+    let Some(Pasted::Actor(p)) = cmd.pasted else {
+        panic!()
+    };
+    let pasted = actor(&b, 0, p);
+    let user_pasted = pasted
+        .events
+        .iter()
+        .filter(
+            |e| matches!(&e.kind, ActorEventKind::Sound(s) if s.tag.sid == mm_core::SID_USE_CRF),
+        )
+        .count();
+    assert_eq!(user_pasted, user_events - 1, "the rest of its sounds");
+    assert!(!b.doc().sounds().iter().any(|s| s.info.name == "Deleted"));
+    assert_eq!(sound_names(&bytes(b.doc()), 0, p), ["Kept"]);
+}
+
+/// Pasted into the movie it came from after undoing and redoing other edits: what is at
+/// the clip's sound and template numbers, and the arids of its scene's cast, are used
+/// only while they are still what the clip had.
+#[test]
+fn same_movie_paste_after_undo_checks_content() {
+    let Some(lib) = library() else { return };
+    let env = ActorEnv::new(&lib).unwrap();
+    let mut ed = new_movie(&lib, "Undo", 0);
+    let w = walker(&lib, &env, &mut ed);
+
+    // A sound: copied with the actor, the import undone, another sound imported at the
+    // same chunk number.
+    let steps = ed.undo_count();
+    let one = import(&env, &mut ed, "One", 0.2);
+    actor_sound(&env, &mut ed, w, 2, one);
+    let clip = ed.doc().copy_actor(&env, 0, 1, w, true, false).unwrap();
+    while ed.undo_count() > steps {
+        assert!(ed.undo());
+    }
+    let other = import(&env, &mut ed, "Other", 0.35);
+    assert_eq!(other.cno, one.cno, "the same chunk number again");
+    let mut cmd = PasteCommand::new(Some(&env), 0, 3, clip);
+    run(&lib, &mut ed, &mut cmd, "paste after undo");
+    let Some(Pasted::Actor(p)) = cmd.pasted else {
+        panic!()
+    };
+    assert_eq!(sound_names(&bytes(ed.doc()), 0, p), ["One"]);
+
+    // A 3-D text template: the text actor undone, another text made at its number.
+    let font = lib.entries_of(EntryKind::Font).next().unwrap().tag;
+    let add_text = |ed: &mut Editor, text: &str| {
+        let mut cmd = ActorCommand::new(
+            &env,
+            0,
+            2,
+            ActorOp::AddText {
+                text: TextTemplate {
+                    text: text.into(),
+                    shape: 1,
+                    font,
+                },
+                material: None,
+                place: Place::default(),
+            },
+        );
+        ed.run(&mut cmd).unwrap();
+        cmd.arid.unwrap()
+    };
+    let t = add_text(&mut ed, "Hello");
+    let tmpl = actor(&ed, 0, t).template;
+    let clip = ed.doc().copy_actor(&env, 0, 2, t, true, false).unwrap();
+    assert!(ed.undo());
+    let u = add_text(&mut ed, "Bye");
+    assert_eq!(
+        actor(&ed, 0, u).template,
+        tmpl,
+        "the same template number again"
+    );
+    let mut cmd = PasteCommand::new(Some(&env), 0, 2, clip);
+    run(&lib, &mut ed, &mut cmd, "paste text after undo");
+    let Some(Pasted::Actor(p)) = cmd.pasted else {
+        panic!()
+    };
+    let pt = actor(&ed, 0, p).template;
+    assert_ne!(pt, tmpl);
+    assert_eq!(
+        ed.doc().text_template_info(&env, &pt).unwrap().text,
+        "Hello"
+    );
+
+    // A scene: copied with an actor, the actor undone, another actor (another template)
+    // added with its arid.
+    let mut ed = new_movie(&lib, "Undo scene", 0);
+    let actors: Vec<_> = lib
+        .entries_of(EntryKind::Actor)
+        .take(2)
+        .map(|e| e.tag)
+        .collect();
+    let add = |ed: &mut Editor, template| {
+        let mut cmd = ActorCommand::new(
+            &env,
+            0,
+            1,
+            ActorOp::Add {
+                template,
+                place: Place::At { x: 0, z: 0 },
+            },
+        );
+        ed.run(&mut cmd).unwrap();
+        cmd.arid.unwrap()
+    };
+    let x = add(&mut ed, actors[0]);
+    let clip = ed.doc().copy_scene(Some(&env), 0).unwrap();
+    // Pasted now, the scene is a duplicate with the same cast.
+    let mut cmd = PasteCommand::new(Some(&env), 1, 0, clip.clone());
+    ed.run(&mut cmd).unwrap();
+    assert_eq!(ed.doc().scene_arids(1).unwrap(), [x]);
+    assert!(ed.undo());
+    assert!(ed.undo());
+    let y = add(&mut ed, actors[1]);
+    assert_eq!(x, y, "the same arid again");
+    let mut cmd = PasteCommand::new(Some(&env), 1, 0, clip);
+    run(&lib, &mut ed, &mut cmd, "paste scene after undo");
+    let arids = ed.doc().scene_arids(1).unwrap();
+    assert_eq!(arids.len(), 1);
+    assert_ne!(arids[0], y);
+    assert_eq!(
+        ed.doc().roll_call_entry(arids[0]).unwrap().template,
+        actors[0]
+    );
+    assert_eq!(ed.doc().roll_call_entry(y).unwrap().template, actors[1]);
+}

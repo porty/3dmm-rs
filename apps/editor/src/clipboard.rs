@@ -117,6 +117,7 @@ impl Studio {
         match self.project.editor.run(&mut cmd) {
             Ok(e) => {
                 let pasted = cmd.pasted;
+                let warnings = std::mem::take(&mut cmd.warnings);
                 drop(cmd);
                 self.changed(e);
                 match pasted {
@@ -141,6 +142,9 @@ impl Studio {
                         self.status = format!("Pasted the scene as scene {}", i + 1);
                     }
                     None => {}
+                }
+                if let Some(w) = warnings.first() {
+                    self.status = format!("{} ({w})", self.status);
                 }
             }
             Err(e) => self.status = format!("Paste: {e}"),

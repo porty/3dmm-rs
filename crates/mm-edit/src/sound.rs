@@ -36,10 +36,11 @@ pub struct ImportedSound {
     /// Chid under `MVIE` (`_ChidMvieNewSnd`).
     pub(crate) chid: u32,
     pub(crate) msnd: ChunkId,
-    /// The data chunk: `WAVE`, or `MIDS` for a MIDI import.
-    pub(crate) wave: ChunkId,
+    /// The data chunk: `WAVE`, or `MIDS` for a MIDI import; `None` for a deleted
+    /// sound pasted with a scene (an `MSND` with no child).
+    pub(crate) wave: Option<ChunkId>,
     pub(crate) info: SoundInfo,
-    /// The data chunk's data (a RIFF WAVE file, or a midi stream).
+    /// The data chunk's data (a RIFF WAVE file, or a midi stream); empty without one.
     pub(crate) data: Arc<[u8]>,
 }
 
@@ -50,8 +51,10 @@ impl ImportedSound {
             self.msnd,
             ChunkData::Raw(encode::sound_header(&self.info, fmt).to_vec()),
         )?;
-        doc.insert(self.wave, ChunkData::Raw(self.data.to_vec()))?;
-        doc.adopt_child(self.msnd, self.wave, 0)?;
+        if let Some(wave) = self.wave {
+            doc.insert(wave, ChunkData::Raw(self.data.to_vec()))?;
+            doc.adopt_child(self.msnd, wave, 0)?;
+        }
         doc.set_name(self.msnd, &self.info.name)?;
         doc.adopt_child(mvie, self.msnd, self.chid)?;
         Ok(())
@@ -325,18 +328,18 @@ impl MovieDoc {
             kind: Some(kind),
             duration_ms: Some(duration),
         };
-        self.add_user_sound(info, data_tag, data)
+        self.add_user_sound(info, Some((data_tag, data)))
     }
 
     /// Store a sound as a new user sound of the movie: the `MSND` gets the lowest free
     /// chunk number, its data chunk (`data_tag`, chid 0) too, and the lowest free `MSND`
     /// chid under `MVIE` (`_ChidMvieNewSnd`); they are written when the movie is saved.
-    /// `info.data` is set to the data chunk.
+    /// `info.data` is set to the data chunk. Without `data` (a deleted sound) the `MSND`
+    /// has no child.
     pub(crate) fn add_user_sound(
         &mut self,
         mut info: SoundInfo,
-        data_tag: mm_core::ChunkTag,
-        data: Arc<[u8]>,
+        data: Option<(mm_core::ChunkTag, Arc<[u8]>)>,
     ) -> Result<Tag> {
         let free = |tag: mm_core::ChunkTag, taken: &dyn Fn(ChunkId) -> bool| {
             (0..=u32::MAX)
@@ -345,8 +348,16 @@ impl MovieDoc {
                 .ok_or_else(|| Error::too_large(format!("no free {tag} number")))
         };
         let msnd = free(tags::MSND, &|id| self.imports.iter().any(|s| s.msnd == id))?;
-        let wave = free(data_tag, &|id| self.imports.iter().any(|s| s.wave == id))?;
-        info.data = Some(wave);
+        let (wave, data) = match data {
+            Some((tag, data)) => (
+                Some(free(tag, &|id| {
+                    self.imports.iter().any(|s| s.wave == Some(id))
+                })?),
+                data,
+            ),
+            None => (None, Arc::from(&[][..])),
+        };
+        info.data = wave;
         let used: Vec<u32> = self.sounds.iter().map(|s| s.chid).collect();
         let mvie_msnd_chids: Vec<u32> = self
             .chunks

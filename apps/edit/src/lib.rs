@@ -1553,6 +1553,10 @@ impl Session {
         cmd.onto = to.onto;
         cmd.place = place;
         self.editor()?.run(&mut cmd)?;
+        for w in std::mem::take(&mut cmd.warnings) {
+            eprintln!("mmedit: warning: {w}");
+            self.warnings.push(w);
+        }
         Ok(match cmd.pasted.expect("ran") {
             Pasted::Actor(a) => format!("actor {a}"),
             Pasted::Path(a) => format!("path onto actor {a}"),

@@ -43,9 +43,9 @@ pub struct CarriedSound {
     /// Its `MSND` number in the movie it came from.
     pub cno: ChunkNumber,
     pub info: SoundInfo,
-    /// The data chunk's tag (`WAVE` or `MIDS`) and data.
-    pub data_tag: ChunkTag,
-    pub data: Arc<[u8]>,
+    /// The data chunk's tag (`WAVE` or `MIDS`) and data; `None` for a deleted sound
+    /// (an `MSND` without data).
+    pub data: Option<(ChunkTag, Arc<[u8]>)>,
 }
 
 /// What a clip needs from the movie it came from.
@@ -155,23 +155,12 @@ impl Carry {
             let s = doc.user_sound(tag.cno).ok_or_else(|| {
                 Error::not_found(format!("the movie has no sound MSND {}", tag.cno.0))
             })?;
-            let (data_tag, data): (ChunkTag, Arc<[u8]>) =
-                if let Some(i) = doc.imported_sound(tag.cno) {
-                    (i.wave.tag, i.data.clone())
-                } else {
-                    let id = s.info.data.ok_or_else(|| {
-                        Error::unsupported(format!(
-                            "sound \"{}\" has no data (a deleted sound) and can't be pasted",
-                            s.info.name
-                        ))
-                    })?;
-                    (id.tag, doc.chunks.data(id)?.into_owned().into())
-                };
+            // A deleted sound comes along without data: a pasted scene keeps it as it
+            // is, a pasted actor drops its events (`ACTR::FPaste`, `ercSocNoSndOnPaste`).
             self.sounds.push(CarriedSound {
                 cno: tag.cno,
                 info: s.info.clone(),
-                data_tag,
-                data,
+                data: doc.user_sound_data(tag.cno)?,
             });
             return Ok(());
         }
@@ -269,24 +258,90 @@ impl MovieDoc {
         self.dirty = true;
     }
 
+    /// The data chunk's tag and data of user sound `cno` (`None`: a deleted sound).
+    fn user_sound_data(&self, cno: ChunkNumber) -> Result<Option<(ChunkTag, Arc<[u8]>)>> {
+        if let Some(i) = self.imported_sound(cno) {
+            return Ok(i.wave.map(|w| (w.tag, i.data.clone())));
+        }
+        let s = self
+            .user_sound(cno)
+            .ok_or_else(|| Error::not_found(format!("the movie has no sound MSND {}", cno.0)))?;
+        Ok(match s.info.data {
+            Some(id) => Some((id.tag, self.chunks.data(id)?.into_owned().into())),
+            None => None,
+        })
+    }
+
+    /// Whether this movie (the one `carry` came from) still has the carried sound at
+    /// its chunk number: the same name, type, volume and data (an undo and another
+    /// import may have put a different sound there).
+    fn has_carried_sound(&self, carry: &Carry, s: &CarriedSound) -> bool {
+        carry.movie == self.identity
+            && self.user_sound(s.cno).is_some_and(|u| {
+                u.info.name == s.info.name
+                    && u.info.sty == s.info.sty
+                    && u.info.default_volume == s.info.default_volume
+                    && u.info.invalid == s.info.invalid
+            })
+            && self.user_sound_data(s.cno).ok().flatten() == s.data
+    }
+
+    /// Whether this movie (the one `carry` came from) still has the carried 3-D text
+    /// template `cno`: the same text, shape and font (reading it needs the content).
+    fn has_carried_text(
+        &self,
+        env: Option<&ActorEnv<'_>>,
+        carry: &Carry,
+        cno: ChunkNumber,
+        t: &crate::TextTemplate,
+    ) -> bool {
+        carry.movie == self.identity
+            && self.has_template(ChunkId::new(tags::TMPL, cno))
+            && env.is_some_and(|env| {
+                self.text_template_info(env, &Tag::new(SID_USE_CRF, tags::TMPL, cno))
+                    .is_ok_and(|have| have == *t)
+            })
+    }
+
+    /// Where the template `tag` of a clip's actor will be once its carry is brought in:
+    /// `None` for a 3-D text template brought as a new one.
+    fn carried_template(
+        &self,
+        env: Option<&ActorEnv<'_>>,
+        carry: &Carry,
+        tag: &Tag,
+    ) -> Option<Tag> {
+        if tag.sid != SID_USE_CRF || tag.ctg != tags::TMPL {
+            return Some(*tag);
+        }
+        match carry.text.iter().find(|(c, _)| *c == tag.cno) {
+            Some((c, t)) if !self.has_carried_text(env, carry, *c, t) => None,
+            _ => Some(*tag),
+        }
+    }
+
     /// Bring what a clip carries into this movie: the source titles, and (unless the
-    /// clip came from this movie and they are still in it) its sounds and 3-D text
-    /// templates as new ones.
-    fn bring(&mut self, carry: &Carry) -> Result<Remap> {
-        let same = carry.movie == self.identity;
+    /// clip came from this movie and they are still in it, unchanged) its sounds and
+    /// 3-D text templates as new ones. Deleted sounds come only with `dataless`.
+    fn bring(
+        &mut self,
+        env: Option<&ActorEnv<'_>>,
+        carry: &Carry,
+        dataless: bool,
+    ) -> Result<Remap> {
         let mut remap = Remap::default();
         for (sid, title) in &carry.sources {
             self.ensure_source_titled(*sid, title);
         }
         for s in &carry.sounds {
-            if same && self.user_sound(s.cno).is_some() {
+            if (s.data.is_none() && !dataless) || self.has_carried_sound(carry, s) {
                 continue;
             }
-            let t = self.add_user_sound(s.info.clone(), s.data_tag, s.data.clone())?;
+            let t = self.add_user_sound(s.info.clone(), s.data.clone())?;
             remap.sounds.insert(s.cno, t);
         }
         for (cno, t) in &carry.text {
-            if same && self.has_template(ChunkId::new(tags::TMPL, *cno)) {
+            if self.has_carried_text(env, carry, *cno, t) {
                 continue;
             }
             let tag = self.add_text_template(t)?;
@@ -395,7 +450,9 @@ impl MovieDoc {
     /// Paste `clip` into scene `scene` at `frame`: an actor enters there at `place`
     /// (the place tool then moves it), a path goes onto actor `onto` from the frame,
     /// a text box is shown from the frame at the Studio's place for new boxes; a scene
-    /// is inserted at position `scene` (`frame` is not used).
+    /// is inserted at position `scene` (`frame` is not used). What was left out (an
+    /// actor's events of deleted sounds) is added to `warnings`.
+    #[allow(clippy::too_many_arguments)]
     pub fn paste(
         &mut self,
         env: Option<&ActorEnv<'_>>,
@@ -404,17 +461,20 @@ impl MovieDoc {
         clip: &Clip,
         onto: Option<i32>,
         place: Place,
+        warnings: &mut Vec<String>,
     ) -> Result<Pasted> {
         let need_env = || Error::invalid("pasting actors needs the content (--content DIR)");
         match clip {
-            Clip::Actor(c) => self.paste_actor(env.ok_or_else(need_env)?, scene, frame, c, place),
+            Clip::Actor(c) => {
+                self.paste_actor(env.ok_or_else(need_env)?, scene, frame, c, place, warnings)
+            }
             Clip::Path(route) => {
                 let arid =
                     onto.ok_or_else(|| Error::invalid("select an actor to paste a path onto"))?;
                 self.paste_path(env.ok_or_else(need_env)?, scene, frame, arid, route)
             }
             Clip::TextBox(b) => self.paste_text_box(scene, frame, b),
-            Clip::Scene(c) => self.paste_scene(scene, c),
+            Clip::Scene(c) => self.paste_scene(env, scene, c),
         }
     }
 
@@ -430,7 +490,8 @@ impl MovieDoc {
     }
 
     /// `ACLP::FPaste`: `FDup` the clipboard actor, `MVIE::FPasteActr` it (a new arid,
-    /// `ACTR::FPaste` at the placement point, `SCEN::FAddActrCore`) and name it.
+    /// `ACTR::FPaste` at the placement point, `SCEN::FAddActrCore`) and name it. The
+    /// events of a deleted sound are left out (`ercSocNoSndOnPaste`, a warning).
     fn paste_actor(
         &mut self,
         env: &ActorEnv<'_>,
@@ -438,6 +499,7 @@ impl MovieDoc {
         frame: i32,
         clip: &ActorClip,
         place: Place,
+        warnings: &mut Vec<String>,
     ) -> Result<Pasted> {
         self.check_scene_frame(scene, frame)?;
         let arid = self.arid_lim;
@@ -454,8 +516,21 @@ impl MovieDoc {
             .ok_or_else(|| Error::invalid("the scene has no background"))?;
         let camera = s.camera_at(frame);
         let placement = env.placement(&bkgd, camera, place)?;
-        let remap = self.bring(&clip.carry)?;
         let mut af = clip.actor.clone();
+        for d in clip.carry.sounds.iter().filter(|d| d.data.is_none()) {
+            let before = af.events.len();
+            af.events.retain(|e| {
+                !matches!(&e.kind, ActorEventKind::Sound(s)
+                    if s.tag.sid == SID_USE_CRF && s.tag.ctg == tags::MSND && s.tag.cno == d.cno)
+            });
+            if af.events.len() != before {
+                warnings.push(format!(
+                    "sound \"{}\" has no data (a deleted sound): not pasted with the actor",
+                    d.info.name
+                ));
+            }
+        }
+        let remap = self.bring(Some(env), &clip.carry, false)?;
         remap.actor(&mut af);
         let template = af.template;
         let body = env.body(self, &template)?;
@@ -472,28 +547,36 @@ impl MovieDoc {
         };
         store(&mut ap, &mut doc, &mut sink);
         let s = self.open_scene(scene)?;
-        // MVIE::FChidFromUserSndCno: this scene's chid for each user sound.
+        // MVIE::FChidFromUserSndCno: this scene's chid for each user sound, the one its
+        // events use already or the lowest neither they nor this actor's other sounds
+        // use.
+        let used = s.user_sounds();
         let mut chids: HashMap<ChunkNumber, u32> = HashMap::new();
         for e in &mut doc.actor.events {
             if let ActorEventKind::Sound(snd) = &mut e.kind
                 && snd.tag.sid == SID_USE_CRF
             {
-                let chid = match chids.get(&snd.tag.cno) {
+                let cno = snd.tag.cno;
+                let chid = match chids.get(&cno) {
                     Some(c) => *c,
                     None => {
-                        let used = s.user_sounds();
-                        let c = s.user_sound_chid(&snd.tag);
-                        let c = if used.iter().any(|(u, n)| *u == c && *n != snd.tag.cno) {
-                            (0..=u32::MAX)
-                                .find(|c| {
-                                    !used.iter().any(|(u, _)| u == c)
-                                        && !chids.values().any(|v| v == c)
-                                })
-                                .unwrap_or(0)
-                        } else {
-                            c
+                        let other = |c: u32| {
+                            used.iter().any(|&(u, n)| u == c && n != cno)
+                                || chids.values().any(|&v| v == c)
                         };
-                        chids.insert(snd.tag.cno, c);
+                        let c = used
+                            .iter()
+                            .find(|&&(_, n)| n == cno)
+                            .map(|&(c, _)| c)
+                            .filter(|&c| !other(c))
+                            .or_else(|| {
+                                (0..=u32::MAX).find(|&c| {
+                                    !used.iter().any(|&(u, _)| u == c)
+                                        && !chids.values().any(|&v| v == c)
+                                })
+                            })
+                            .ok_or_else(|| Error::too_large("no free sound chid"))?;
+                        chids.insert(cno, c);
                         c
                     }
                 };
@@ -546,7 +629,11 @@ impl MovieDoc {
         let mut ap = play_at(env, snapshot, &s.actors[i], i, frame, &mut sink)?;
         // Within the world, as recording keeps paths.
         let here = ap.route_position();
-        let r0 = route[0].xyz;
+        let Some(r0) = route.first().map(|r| r.xyz).filter(|_| route.len() >= 2) else {
+            return Err(Error::invalid(
+                "nothing to paste: the copied path has fewer than two points",
+            ));
+        };
         let max = i64::from(crate::path::WORLD_MAX);
         let off = route.iter().any(|r| {
             [
@@ -615,24 +702,40 @@ impl MovieDoc {
     /// the roll call, as a duplicate). From another (`MVIE::FSetCmvi`), its actors'
     /// arids move up by this movie's `_aridLim` and the roll call gets their entries
     /// (`_FAddMvieToRollCall`), and the sounds and 3-D text come along.
-    fn paste_scene(&mut self, at: usize, clip: &SceneClip) -> Result<Pasted> {
+    fn paste_scene(
+        &mut self,
+        env: Option<&ActorEnv<'_>>,
+        at: usize,
+        clip: &SceneClip,
+    ) -> Result<Pasted> {
         if at > self.scenes.len() {
             return Err(Error::invalid(format!(
                 "scene position {at} is past the end ({} scenes)",
                 self.scenes.len()
             )));
         }
-        let s = self.scene_for_paste(clip)?;
+        let s = self.scene_for_paste(env, clip)?;
         self.insert_scene(at, s)?;
         Ok(Pasted::Scene(at))
     }
 
     /// The movie-level half of pasting a scene: what it carries, its cast in the roll
     /// call (not counted yet: inserting the scene counts them), and the scene with its
-    /// arids and tags as they are in this movie.
-    pub(crate) fn scene_for_paste(&mut self, clip: &SceneClip) -> Result<SceneDoc> {
+    /// arids and tags as they are in this movie. Into the movie it came from, its actors
+    /// keep their arids while the roll call still has them as they were (the same
+    /// template), or has no such actor; otherwise they get new ones as from another.
+    pub(crate) fn scene_for_paste(
+        &mut self,
+        env: Option<&ActorEnv<'_>>,
+        clip: &SceneClip,
+    ) -> Result<SceneDoc> {
         let mut s = clip.scene.clone();
-        let same = clip.carry.movie == self.identity;
+        let same = clip.carry.movie == self.identity
+            && clip.cast.iter().all(|c| {
+                self.roll_call_entry(c.arid).is_none_or(|e| {
+                    self.carried_template(env, &clip.carry, &c.template) == Some(e.template)
+                })
+            });
         let offset = if same { 0 } else { self.arid_lim };
         if !same
             && s.actors
@@ -641,7 +744,7 @@ impl MovieDoc {
         {
             return Err(Error::too_large("no free actor ids for the scene's actors"));
         }
-        let remap = self.bring(&clip.carry)?;
+        let remap = self.bring(env, &clip.carry, true)?;
         for a in &mut s.actors {
             remap.actor(&mut a.actor);
             a.actor.arid += offset;
@@ -711,6 +814,8 @@ pub struct PasteCommand<'e, 'l> {
     pub place: Place,
     /// What the last run made.
     pub pasted: Option<Pasted>,
+    /// What the last run left out (an actor's events of deleted sounds).
+    pub warnings: Vec<String>,
 }
 
 impl<'e, 'l> PasteCommand<'e, 'l> {
@@ -723,6 +828,7 @@ impl<'e, 'l> PasteCommand<'e, 'l> {
             onto: None,
             place: Place::default(),
             pasted: None,
+            warnings: Vec::new(),
         }
     }
 }
@@ -736,6 +842,7 @@ impl Command for PasteCommand<'_, '_> {
     }
 
     fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect> {
+        self.warnings.clear();
         if let Clip::Scene(c) = &self.clip {
             let at = self.scene;
             if at > ed.doc().scene_count() {
@@ -744,7 +851,7 @@ impl Command for PasteCommand<'_, '_> {
                     ed.doc().scene_count()
                 )));
             }
-            let scene = ed.touch_movie().scene_for_paste(c)?;
+            let scene = ed.touch_movie().scene_for_paste(self.env, c)?;
             ed.insert_scene(at, scene)?;
             self.pasted = Some(Pasted::Scene(at));
             *ed.cursor = Cursor {
@@ -756,7 +863,13 @@ impl Command for PasteCommand<'_, '_> {
         ed.touch_movie();
         let doc = ed.touch_scene(self.scene)?;
         let p = doc.paste(
-            self.env, self.scene, self.frame, &self.clip, self.onto, self.place,
+            self.env,
+            self.scene,
+            self.frame,
+            &self.clip,
+            self.onto,
+            self.place,
+            &mut self.warnings,
         )?;
         self.pasted = Some(p);
         *ed.cursor = Cursor {

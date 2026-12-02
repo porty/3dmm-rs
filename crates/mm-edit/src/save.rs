@@ -273,7 +273,8 @@ impl MovieDoc {
         // (`MSND::FWriteWave`, then `FAdoptChild` under `MVIE`), before any scene.
         for s in &self.imports {
             s.write(&mut w.doc, self.mvie, w.fmt)?;
-            w.created.extend([s.msnd, s.wave]);
+            w.created.push(s.msnd);
+            w.created.extend(s.wave);
         }
         // So were 3-D text templates (`TDT::FWrite` from `MVIE::FInsTdt` and
         // `FChangeActrTdt`), as loners the actors' `ACTR`s adopt.
