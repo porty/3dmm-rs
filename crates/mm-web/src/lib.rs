@@ -6,6 +6,10 @@
 //! of a content folder, or a folder picked with the browser's folder chooser. Movies found
 //! in a zip or folder are listed, as are the site's sample movies.
 //!
+//! Content packs (`mmactor import`, `docs/import.md`) can be added on top, from a `.zip`
+//! or a folder holding the pack's `.3cn`, `.3th` and `products.tsv`; they are kept in the
+//! browser's IndexedDB ([`encode_pack`]) and added to every library loaded afterwards.
+//!
 //! The site's data lives under `data/` next to the apps (`globalThis.MM_DATA_URL` overrides
 //! it), one folder per data set with a `files.tsv` manifest: `content/`, `samples/`,
 //! `soundfont/`. See `docs/web.md`.
@@ -142,6 +146,118 @@ pub fn split_movies(files: Vec<(String, Vec<u8>)>) -> (Vec<(String, Vec<u8>)>, V
     (content, movies)
 }
 
+/// `(path, bytes)` pairs.
+pub type Files = Vec<(String, Vec<u8>)>;
+
+/// The IndexedDB key prefix of stored content packs.
+pub const PACK_KEY_PREFIX: &str = "pack:";
+
+/// Largest stored pack.
+pub const MAX_PACK_BYTES: usize = 256 << 20;
+
+/// A content pack's files as one product directory: `(name, files)` with every path
+/// `name/<file>`. Accepts the files of a zip or picked folder holding a pack (any wrapper
+/// folders) or loose `.3cn`/`.3th`/`products.tsv` files; the name is the folder's, else
+/// the registration's short name, else the `.3cn`'s. Movies and other files are dropped.
+pub fn pack_files(files: Vec<(String, Vec<u8>)>) -> Result<(String, Files), String> {
+    let mut kept: Vec<(Vec<String>, Vec<u8>)> = Vec::new();
+    for (path, bytes) in files {
+        let Some(parts) = mm_content::memory::components(&path) else {
+            continue;
+        };
+        if parts.is_empty()
+            || !is_content_file(&path)
+            || parts.iter().any(|p| p.eq_ignore_ascii_case("__MACOSX"))
+        {
+            continue;
+        }
+        kept.push((parts.iter().map(|p| (*p).to_string()).collect(), bytes));
+    }
+    if !kept.iter().any(|(p, _)| {
+        p.last()
+            .is_some_and(|f| f.to_ascii_lowercase().ends_with(".3cn"))
+    }) {
+        return Err("no .3cn content file".into());
+    }
+    // Strip folders every file shares, keeping the innermost as the product's name.
+    let mut dir = None;
+    while kept.iter().all(|(p, _)| p.len() > 1) && kept.iter().all(|(p, _)| p[0] == kept[0].0[0]) {
+        dir = Some(kept[0].0[0].clone());
+        for (p, _) in &mut kept {
+            p.remove(0);
+        }
+    }
+    if kept.iter().any(|(p, _)| p.len() > 1) {
+        return Err("a pack is one folder of .3cn, .3th and products.tsv files".into());
+    }
+    let name = dir
+        .or_else(|| {
+            let tsv = kept
+                .iter()
+                .find(|(p, _)| p[0].eq_ignore_ascii_case("products.tsv"))?;
+            let table =
+                mm_content::SourceTable::parse_tsv(&String::from_utf8_lossy(&tsv.1)).ok()?;
+            table.iter().next().map(|s| s.short.clone())
+        })
+        .or_else(|| {
+            kept.iter().find_map(|(p, _)| {
+                p[0].rsplit_once('.')
+                    .filter(|(_, e)| e.eq_ignore_ascii_case("3cn"))
+                    .map(|(n, _)| n.to_string())
+            })
+        })
+        .unwrap_or_else(|| "Pack".into());
+    let files = kept
+        .into_iter()
+        .map(|(p, b)| (format!("{name}/{}", p[0]), b))
+        .collect();
+    Ok((name, files))
+}
+
+const PACK_MAGIC: &[u8; 8] = b"3DMMPAK1";
+
+/// A pack's files as one blob for the browser's store.
+pub fn encode_pack(files: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = PACK_MAGIC.to_vec();
+    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    for (name, bytes) in files {
+        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+/// [`encode_pack`]'s files back.
+pub fn decode_pack(blob: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let bad = || "not a stored content pack".to_string();
+    let rest = blob.strip_prefix(PACK_MAGIC.as_slice()).ok_or_else(bad)?;
+    let mut at = 0usize;
+    let mut take = |n: usize| -> Result<&[u8], String> {
+        let end = at
+            .checked_add(n)
+            .filter(|&e| e <= rest.len())
+            .ok_or_else(bad)?;
+        let s = &rest[at..end];
+        at = end;
+        Ok(s)
+    };
+    let u32_at = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize;
+    let count = u32_at(take(4)?);
+    if count > mm_content::memory::MAX_FILES {
+        return Err(bad());
+    }
+    let mut files = Vec::with_capacity(count);
+    for _ in 0..count {
+        let n = u32_at(take(4)?);
+        let name = String::from_utf8(take(n)?.to_vec()).map_err(|_| bad())?;
+        let n = u32_at(take(4)?);
+        files.push((name, take(n)?.to_vec()));
+    }
+    Ok(files)
+}
+
 /// `n` bytes in MB with one decimal.
 pub fn mb(n: f64) -> String {
     format!("{:.1} MB", n / 1e6)
@@ -171,6 +287,49 @@ mod tests {
         assert_ne!(m.version, other.version);
         assert!(Manifest::parse("a\t1\tnothex").is_err());
         assert!(Manifest::parse(&format!("a\t1\t{h}\tx")).is_err());
+    }
+
+    #[test]
+    fn packs() {
+        let f = |p: &str| (p.to_string(), p.as_bytes().to_vec());
+        // A zip of the pack folder (wrappers and junk dropped).
+        let (name, files) = pack_files(vec![
+            f("dl/Robots/Robots.3cn"),
+            f("dl/Robots/Robots.3th"),
+            f("dl/Robots/products.tsv"),
+            f("dl/Robots/readme.txt"),
+            f("__MACOSX/dl/Robots/._Robots.3cn"),
+        ])
+        .unwrap();
+        assert_eq!(name, "Robots");
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "Robots/Robots.3cn",
+                "Robots/Robots.3th",
+                "Robots/products.tsv"
+            ]
+        );
+        assert_eq!(files[0].1, b"dl/Robots/Robots.3cn");
+        // Loose files: named by the registration.
+        let (name, files) = pack_files(vec![
+            f("Robots.3cn"),
+            (
+                "products.tsv".into(),
+                b"345\tRobot Pack/RoboShort\n".to_vec(),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(name, "RoboShort");
+        assert_eq!(files[0].0, "RoboShort/Robots.3cn");
+        assert_eq!(pack_files(vec![f("x.3cn")]).unwrap().0, "x");
+        assert!(pack_files(vec![f("a.3th")]).is_err());
+        assert!(pack_files(vec![f("a/x.3cn"), f("b/y.3cn")]).is_err());
+        let blob = encode_pack(&files);
+        assert_eq!(decode_pack(&blob).unwrap(), files);
+        assert!(decode_pack(&blob[..blob.len() - 1]).is_err());
+        assert!(decode_pack(b"nope").is_err());
     }
 
     #[test]

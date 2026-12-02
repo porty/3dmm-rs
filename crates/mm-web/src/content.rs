@@ -9,7 +9,10 @@ use mm_gui::web::{self, Expect, Progress};
 use mm_gui::widgets::{button, caption, heading};
 use mm_gui::{El, Theme, col, row};
 
-use crate::{Manifest, ManifestFile, mb, split_movies, wanted};
+use crate::{
+    MAX_PACK_BYTES, Manifest, ManifestFile, PACK_KEY_PREFIX, decode_pack, encode_pack, mb,
+    pack_files, split_movies, wanted,
+};
 
 /// Where the site's data sets are: `globalThis.MM_DATA_URL` (the page can set it), else
 /// `../data/` beside the app's folder.
@@ -154,11 +157,21 @@ struct Busy {
 /// Accessor from the app's state to its [`Content`].
 pub type Get<S> = fn(&mut S) -> &mut Content;
 
+/// A content pack added in this browser (kept in IndexedDB).
+struct WebPack {
+    key: String,
+    name: String,
+    files: Vec<(String, Vec<u8>)>,
+}
+
 /// The content library of a browser tab and the movies known to it.
 #[derive(Default)]
 pub struct Content {
-    /// The library, once loaded.
+    /// The library, once loaded (the loaded content with the content packs added).
     pub lib: Option<Arc<Library>>,
+    /// The loaded content without the packs.
+    base: Option<Arc<Library>>,
+    packs: Vec<WebPack>,
     /// Where it came from, for the status line.
     pub source: String,
     /// Movies found in the picked zip or folder, then the site's samples.
@@ -213,10 +226,154 @@ impl Content {
         if !self.error.is_empty() {
             return self.error.clone();
         }
+        let packs = match self.packs.len() {
+            0 => String::new(),
+            _ => format!(
+                "; content packs: {}",
+                self.packs
+                    .iter()
+                    .map(|p| p.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
         match &self.lib {
-            Some(_) => format!("Content: {}", self.source),
-            None => "No content loaded yet".into(),
+            Some(_) => format!("Content: {}{packs}", self.source),
+            None => format!("No content loaded yet{packs}"),
         }
+    }
+
+    /// `lib` = the loaded content with every pack added.
+    fn apply_packs(&mut self) {
+        let Some(base) = &self.base else {
+            return;
+        };
+        if self.packs.is_empty() {
+            self.lib = Some(base.clone());
+        } else {
+            let mut lib = (**base).clone();
+            for p in &self.packs {
+                match Library::from_files(p.files.clone()) {
+                    Ok(l) => {
+                        lib.merge(l);
+                    }
+                    Err(e) => self.error = format!("Content pack {}: {e}", p.name),
+                }
+            }
+            self.lib = Some(Arc::new(lib));
+        }
+        self.generation += 1;
+    }
+
+    fn add_pack<S: 'static>(&mut self, get: Get<S>, files: Vec<(String, Vec<u8>)>, from: &str) {
+        let (name, files) = match pack_files(files) {
+            Ok(v) => v,
+            Err(e) => {
+                self.error = format!("{from}: {e}");
+                return;
+            }
+        };
+        match Library::from_files(files.clone()) {
+            Ok(l) if l.templates().next().is_some() => {}
+            Ok(_) => {
+                self.error = format!("{from}: no actors or props in it");
+                return;
+            }
+            Err(e) => {
+                self.error = format!("{from}: {e}");
+                return;
+            }
+        }
+        let key = format!("{PACK_KEY_PREFIX}{}", name.to_lowercase());
+        let blob = encode_pack(&files);
+        let label = name.clone();
+        web::spawn::<S, _, _>(async move {
+            let r = web::store_put(&key, &blob, &label).await;
+            move |s: &mut S| {
+                if let Err(e) = r {
+                    get(s).error =
+                        format!("Content pack {label}: added, but not kept for next time: {e}");
+                }
+            }
+        });
+        let key = format!("{PACK_KEY_PREFIX}{}", name.to_lowercase());
+        self.packs.retain(|p| p.key != key);
+        self.packs.push(WebPack { key, name, files });
+        self.error.clear();
+        self.apply_packs();
+    }
+
+    /// Add a content pack from a picked `.zip` (kept in the browser for next time).
+    pub fn open_pack_zip<S: 'static>(&mut self, get: Get<S>, r: OpenedResult) {
+        let f = match r {
+            Ok(Some(f)) => f,
+            Ok(None) => return,
+            Err(e) => {
+                self.error = format!("Pack: {e}");
+                return;
+            }
+        };
+        if f.bytes.len() > MAX_PACK_BYTES {
+            self.error = format!("{}: larger than {}", f.name, mb(MAX_PACK_BYTES as f64));
+            return;
+        }
+        let name = f.name.clone();
+        let r = ZipFiles::new(f.bytes, wanted)
+            .map_err(|e| e.to_string())
+            .and_then(|mut zip| {
+                let mut files = Vec::new();
+                while let Some(step) = zip.step(usize::MAX) {
+                    match step.map_err(|e| e.to_string())? {
+                        Step::Partial => {}
+                        Step::File(n, b) => files.push((n, b)),
+                    }
+                }
+                Ok(files)
+            });
+        match r {
+            Ok(files) => self.add_pack(get, files, &name),
+            Err(e) => self.error = format!("{name}: {e}"),
+        }
+    }
+
+    /// Add a content pack from a picked folder (its `.3cn`, `.3th` and `products.tsv`).
+    pub fn open_pack_folder<S: 'static>(&mut self, get: Get<S>) {
+        if self.busy.is_some() {
+            return;
+        }
+        web::spawn::<S, _, _>(async move {
+            let r = async {
+                let limits = web::FolderLimits::default();
+                let Some(picked) = web::pick_folder_files(wanted, limits).await? else {
+                    return Ok(None);
+                };
+                web::read_picked(picked, MAX_PACK_BYTES as u64, |_, _| {})
+                    .await
+                    .map(Some)
+            }
+            .await;
+            move |s: &mut S| match r {
+                Ok(Some(files)) => get(s).add_pack(get, files, "Pack folder"),
+                Ok(None) => {}
+                Err(e) => get(s).error = format!("Pack folder: {e}"),
+            }
+        });
+    }
+
+    /// Forget every content pack added in this browser.
+    pub fn forget_packs<S: 'static>(&mut self, get: Get<S>) {
+        for p in self.packs.drain(..) {
+            let key = p.key;
+            web::spawn::<S, _, _>(async move {
+                let r = web::store_delete(&key).await;
+                move |s: &mut S| {
+                    if let Err(e) = r {
+                        get(s).error = format!("Content packs: {e}");
+                    }
+                }
+            });
+        }
+        self.apply_packs();
     }
 
     /// Start up: list the site's sample movies, and load the original content right away
@@ -257,9 +414,29 @@ impl Content {
             .await
             .unwrap_or(false);
             let asked = web::query("content").is_some_and(|v| v == "original");
+            let mut stored = Vec::new();
+            if let Ok(list) = web::store_list(PACK_KEY_PREFIX).await {
+                for info in list {
+                    if let Ok(Some(r)) = web::store_get(&info.key, MAX_PACK_BYTES * 2).await
+                        && let Ok(files) = decode_pack(&r.bytes)
+                    {
+                        stored.push(WebPack {
+                            key: info.key,
+                            name: r.name,
+                            files,
+                        });
+                    }
+                }
+            }
             move |s: &mut S| {
                 let c = get(s);
                 c.cached = cached;
+                for p in stored {
+                    if !c.packs.iter().any(|q| q.key == p.key) {
+                        c.packs.push(p);
+                    }
+                }
+                c.apply_packs();
                 match samples {
                     Ok(v) => c.samples = v,
                     Err(e) => c.error = format!("Sample movies: {e}"),
@@ -297,7 +474,8 @@ impl Content {
         match r {
             Ok(Some(l)) => {
                 self.original = original;
-                self.lib = Some(Arc::new(l.lib));
+                self.base = Some(Arc::new(l.lib));
+                self.apply_packs();
                 self.source = l.source;
                 self.found = l
                     .movies
@@ -318,7 +496,7 @@ impl Content {
     /// Download the original content the site bundles (cached after the first time).
     /// Nothing happens when it is loaded already, or while another load runs.
     pub fn load_original<S: 'static>(&mut self, get: Get<S>) {
-        if self.original && self.lib.is_some() {
+        if self.original && self.base.is_some() {
             return;
         }
         let what = if self.cached {
@@ -478,12 +656,38 @@ impl Content {
                 "Folder…",
                 move |s: &mut S| get(s).open_folder(get),
             ));
+        let mut packs = row()
+            .w_full()
+            .gap(6.0)
+            .child(open_file_button(
+                theme,
+                "content-pack-zip",
+                "Pack…",
+                FileRequest::new("Add a content pack (.zip of a pack folder)")
+                    .filter("Zip archives", &["zip"]),
+                move |s: &mut S, r| get(s).open_pack_zip(get, r),
+            ))
+            .child(button(
+                theme,
+                "content-pack-folder",
+                "Pack folder…",
+                move |s: &mut S| get(s).open_pack_folder(get),
+            ));
+        if !self.packs.is_empty() {
+            packs = packs.child(button(
+                theme,
+                "content-pack-forget",
+                "Forget packs",
+                move |s: &mut S| get(s).forget_packs(get),
+            ));
+        }
         col()
             .w_full()
             .gap(6.0)
             .child(heading(theme, "Content"))
             .child(original)
             .child(own)
+            .child(packs)
             .child(caption(theme, self.status()).wrap())
     }
 }
