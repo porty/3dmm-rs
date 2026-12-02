@@ -569,3 +569,44 @@ fn light_types_and_floor_node() {
     .unwrap();
     assert_eq!(r.background.views.len(), 3);
 }
+
+/// Re-importing a room replaces it in place (same number, no leftover chunks), and rooms
+/// and templates share the pack's blocks without colliding.
+#[test]
+fn reimport_replaces_in_place() {
+    let dir = std::env::temp_dir().join(format!("mm-room-pack-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let pack_dir = dir.join("Rooms");
+    let r = imported();
+    let glb = std::fs::read(fixture_path("robot.glb")).unwrap();
+    let robot = import(&glb, None, &ImportOptions::default()).unwrap();
+    let mut pack = mm_gltf::Pack::open_or_create(&pack_dir, None, Some(348)).unwrap();
+    let a = pack.add_background(&r).unwrap();
+    let t = pack.add(&robot.template, robot.kind).unwrap();
+    assert_ne!(a.0 & !0xFFF, t.0 & !0xFFF, "separate blocks");
+    pack.save().unwrap();
+    let sizes = |d: &std::path::Path| {
+        ["Rooms.3cn", "Rooms.3th"].map(|f| std::fs::metadata(d.join(f)).unwrap().len())
+    };
+    let before = sizes(&pack_dir);
+    let mut pack = mm_gltf::Pack::open_or_create(&pack_dir, None, None).unwrap();
+    assert_eq!(pack.add_background(&r).unwrap(), a);
+    pack.save().unwrap();
+    assert_eq!(sizes(&pack_dir), before);
+    let bs = pack.backgrounds();
+    assert_eq!(bs.len(), 1);
+    assert_eq!(
+        (bs[0].name.as_str(), bs[0].views),
+        ("Test Room Background", 2)
+    );
+    assert!(pack.remove_background("test room background").unwrap());
+    assert!(pack.backgrounds().is_empty());
+    assert_eq!(pack.entries().len(), 1);
+    pack.save().unwrap();
+    // The thumbnails went with it: only the robot's TMTH → GOKD → MBMP are left.
+    let th = mm_chunky::ChunkyFile::open(pack_dir.join("Rooms.3th")).unwrap();
+    let tags: Vec<String> = th.chunks().iter().map(|c| c.id.tag.to_string()).collect();
+    assert_eq!(tags.len(), 3, "{tags:?}");
+    assert!(!tags.iter().any(|t| t == "BKTH" || t == "CATH"), "{tags:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
