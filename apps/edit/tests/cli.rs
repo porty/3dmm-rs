@@ -1024,6 +1024,65 @@ fn content_pack_actor_records_its_product() {
     assert!(said.contains("\"Robot Pack/Robots\" (sid 345)"), "{said}");
 }
 
+/// A room imported with `mmbkgd import` (docs/import.md) is a background like the shipped
+/// ones: a new movie in it, the robot behind its cube, and `check` passes.
+#[test]
+fn imported_room_hosts_a_movie() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mm-gltf/tests/fixtures");
+    let pack_dir = dir.path().join("Rooms");
+    let mut pack = mm_gltf::Pack::open_or_create(&pack_dir, Some("Room Pack"), Some(346)).unwrap();
+    let room = std::fs::read(fixtures.join("room.glb")).unwrap();
+    let room = mm_gltf::import_room(
+        &room,
+        None,
+        &mm_gltf::RoomOptions {
+            name: Some("Test Room".into()),
+            ss: 1,
+            ..mm_gltf::RoomOptions::default()
+        },
+    )
+    .unwrap();
+    pack.add_background(&room).unwrap();
+    let robot = std::fs::read(fixtures.join("robot.glb")).unwrap();
+    let robot = mm_gltf::import(&robot, None, &mm_gltf::ImportOptions::default()).unwrap();
+    pack.add(&robot.template, robot.kind).unwrap();
+    pack.save().unwrap();
+
+    let with = || {
+        let mut cmd = bin();
+        cmd.args(["--content", &c, "--content"]).arg(&pack_dir);
+        cmd
+    };
+    let out = dir.path().join("room.3mm");
+    ok(with()
+        .args(["new", "--title", "Room", "--bkgd", "Test Room Background", "--cam", "1"])
+        .arg(&out));
+    // Behind the cube (it spans -5..5 in x and z), seen from the "Front" camera too.
+    ok(with()
+        .arg("actor")
+        .arg(&out)
+        .args(["add", "0", "Robot", "--at", "0,-15"]));
+    ok(with().arg("scene").arg(&out).args(["cam", "0", "0"]));
+    let m = parse(&out);
+    assert!(
+        m.sources.contains(&(346, "Room Pack/Rooms".to_string())),
+        "{:?}",
+        m.sources
+    );
+    let check = ok(with().arg("check").arg(&out));
+    assert!(check.contains(" 0 warnings"), "{check}");
+    // Without the pack the background's product is named.
+    let o = bin()
+        .env_remove("MM_EXTRA_CONTENT")
+        .args(["--content", &c, "check"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+}
+
 #[test]
 fn renamed_and_unregistered_packs() {
     let Some(c) = content() else { return };
