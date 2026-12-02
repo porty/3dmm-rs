@@ -439,26 +439,37 @@ fn read_scene(
     }
 
     // The floor (metres).
-    let named_floor = order.iter().copied().find(|&i| {
-        nodes[i].name().is_some_and(|nm| {
-            let l = nm.to_ascii_lowercase();
-            l.contains("floor") || l.contains("ground")
+    // Nodes named as the floor: a word of the name (split at anything but letters and
+    // digits) starting with "floor" or "ground" ("Floor.001", "GroundPlane"; not
+    // "Background wall").
+    let named_floors: Vec<usize> = order
+        .iter()
+        .copied()
+        .filter(|&i| {
+            nodes[i].name().is_some_and(|nm| {
+                nm.to_ascii_lowercase()
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|w| w.starts_with("floor") || w.starts_with("ground"))
+            })
         })
-    });
-    // The largest upward-facing horizontal area of some triangles, by height (1 cm steps).
+        .collect();
+    // The largest upward-facing horizontal area of some triangles, by height (1 cm bands):
+    // the band's area-weighted mean height.
     let largest_up = |node: Option<usize>| -> Option<f64> {
-        let mut area: HashMap<i64, f64> = HashMap::new();
+        let mut area: HashMap<i64, (f64, f64)> = HashMap::new();
         for r in raw.iter().filter(|r| node.is_none_or(|i| r.node == i)) {
             let c = cross(sub(r.p[1], r.p[0]), sub(r.p[2], r.p[0]));
             let len = dot(c, c).sqrt();
             if len > 0.0 && c[1] / len > 0.95 {
-                let y = (r.p.iter().map(|q| q[1]).sum::<f64>() / 3.0 * 100.0).round();
-                *area.entry(y as i64).or_default() += len / 2.0;
+                let y = r.p.iter().map(|q| q[1]).sum::<f64>() / 3.0;
+                let e = area.entry((y * 100.0).round() as i64).or_default();
+                e.0 += len / 2.0;
+                e.1 += len / 2.0 * y;
             }
         }
         area.into_iter()
-            .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
-            .map(|(y, _)| y as f64 / 100.0)
+            .max_by(|a, b| a.1.0.total_cmp(&b.1.0).then(b.0.cmp(&a.0)))
+            .map(|(_, (a, ay))| ay / a)
     };
     let highest = |node: usize| {
         raw.iter()
@@ -469,10 +480,13 @@ fn read_scene(
     let floor_m = match opts.floor {
         Some(f) if f.is_finite() => f,
         Some(_) => return Err(bad("the floor height must be finite")),
-        // A floor node's top (its largest upward surface, else its highest point), else
-        // the scene's largest upward surface, else its lowest point.
-        None => named_floor
-            .and_then(|i| largest_up(Some(i)).or_else(|| highest(i)))
+        // A floor node's top (the first with upward-facing area: its largest upward
+        // surface; else the first one's highest point), else the scene's largest upward
+        // surface, else its lowest point.
+        None => named_floors
+            .iter()
+            .find_map(|&i| largest_up(Some(i)))
+            .or_else(|| named_floors.first().and_then(|&i| highest(i)))
             .or_else(|| largest_up(None))
             .unwrap_or_else(|| {
                 raw.iter()
@@ -1092,7 +1106,10 @@ fn render_depth(
 
 /// Actor placement points: floor (y = 0) visible in the view, near the bottom middle
 /// (where the shipped ones are, around (272, 270)), then one to the side.
-fn placement_points(rec: &CameraRecord, depth: &Zbmp) -> Vec<[f64; 3]> {
+///
+/// Returns the points and whether a fallback was needed (too little visible floor: a
+/// point ahead of the camera or beside the first, checked against what hides it).
+fn placement_points(rec: &CameraRecord, depth: &Zbmp) -> (Vec<[f64; 3]>, bool) {
     let cam = mm_render::Camera::from_record(rec);
     let (w, h) = VIEW_SIZE;
     let visible_floor = |x: u32, y: u32| -> Option<[f64; 3]> {
@@ -1117,6 +1134,23 @@ fn placement_points(rec: &CameraRecord, depth: &Zbmp) -> Vec<[f64; 3]> {
             .step_by(5)
             .find_map(|y| visible_floor(x, y))
     };
+    // A point of the floor plane the view shows (on screen, nothing in front of it).
+    let visible = |p: [f64; 3]| -> bool {
+        let wp = Vec3::new(p[0] as f32, p[1] as f32, p[2] as f32);
+        let Some((x, y, _)) = cam.project(wp, w, h) else {
+            return false;
+        };
+        if !(0.0..w as f32).contains(&x) || !(0.0..h as f32).contains(&y) {
+            return false;
+        }
+        let d = -cam.world_to_view().transform_point(wp).z;
+        let (Some(word), Some(stored)) =
+            (cam.zbuffer_of_distance(d), depth.get(x as u32, y as u32))
+        else {
+            return false;
+        };
+        stored == Zbmp::EMPTY || word <= stored.saturating_add(1)
+    };
     let mut out = Vec::new();
     if let Some(p) = column(272) {
         out.push(p);
@@ -1129,8 +1163,11 @@ fn placement_points(rec: &CameraRecord, depth: &Zbmp) -> Vec<[f64; 3]> {
             out.push(p);
         }
     }
+    let mut fallback = false;
     if out.is_empty() {
-        // No floor in view: straight ahead of the camera, on the floor plane.
+        // No floor in the scanned columns: ahead of the camera on the floor plane, the
+        // first distance at which nothing hides it, else 30 units.
+        fallback = true;
         let pos = rec.position();
         let f = rec.forward();
         let flat = Vec3::new(f.x, 0.0, f.z).normalized();
@@ -1139,14 +1176,35 @@ fn placement_points(rec: &CameraRecord, depth: &Zbmp) -> Vec<[f64; 3]> {
         } else {
             flat
         };
-        let p = pos + flat * 30.0;
-        out.push([f64::from(p.x), 0.0, f64::from(p.z)]);
+        let at = |k: f32| {
+            let p = pos + flat * k;
+            [f64::from(p.x), 0.0, f64::from(p.z)]
+        };
+        let p = [30.0, 20.0, 45.0, 15.0, 60.0, 10.0, 90.0, 120.0]
+            .into_iter()
+            .map(at)
+            .find(|&p| visible(p))
+            .unwrap_or_else(|| at(30.0));
+        out.push(p);
     }
     if out.len() < 2 {
+        fallback = true;
         let p = out[0];
-        out.push([p[0] + 5.0, 0.0, p[2]]);
+        let q = [
+            (5.0, 0.0),
+            (-5.0, 0.0),
+            (0.0, -5.0),
+            (0.0, 5.0),
+            (10.0, 0.0),
+            (-10.0, 0.0),
+        ]
+        .into_iter()
+        .map(|(dx, dz)| [p[0] + dx, 0.0, p[2] + dz])
+        .find(|&q| visible(q))
+        .unwrap_or([p[0] + 5.0, 0.0, p[2]]);
+        out.push(q);
     }
-    out
+    (out, fallback)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1451,7 +1509,13 @@ pub fn import_room(
     }
     // Placement points, now that the depth is known.
     for ((r, c), z) in records.iter_mut().zip(&scene.cams).zip(&depths) {
-        let places = placement_points(r, z);
+        let (places, fallback) = placement_points(r, z);
+        if fallback {
+            warnings.push(format!(
+                "view {:?}: too little floor (y = 0) in view to place actors; the placement points are guesses (check --floor)",
+                c.name
+            ));
+        }
         *r = CameraRecord::from_fields(c.to_world, HITHER, YON, c.fov, &places)
             .ok_or_else(|| bad("a placement point is out of range"))?;
     }

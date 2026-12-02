@@ -674,34 +674,52 @@ fn texture_memory_is_bounded() {
     assert!(e.to_string().contains("texels"), "{e}");
 }
 
+type TriM = ([[f32; 3]; 3], usize);
+
 /// A small scene: triangles (metres) with a material index each, the materials' JSON, and
 /// one camera at `cam` looking down −Z.
-fn scene(tris: &[([[f32; 3]; 3], usize)], materials: serde_json::Value, cam: [f32; 3]) -> Vec<u8> {
+fn scene(tris: &[TriM], materials: serde_json::Value, cam: [f32; 3]) -> Vec<u8> {
+    named_scene(&[("Room", tris.to_vec())], materials, cam)
+}
+
+/// [`scene`] with a node per named part.
+fn named_scene(
+    parts: &[(&str, Vec<TriM>)],
+    materials: serde_json::Value,
+    cam: [f32; 3],
+) -> Vec<u8> {
     let mut b = GlbBuilder::default();
     let nmat = materials.as_array().map_or(0, Vec::len);
-    let mut prims = Vec::new();
-    for m in 0..nmat {
-        let p: Vec<[f32; 3]> = tris.iter().filter(|t| t.1 == m).flat_map(|t| t.0).collect();
-        if p.is_empty() {
-            continue;
+    let mut meshes = Vec::new();
+    let mut nodes = Vec::new();
+    for (name, tris) in parts {
+        let mut prims = Vec::new();
+        for m in 0..nmat {
+            let p: Vec<[f32; 3]> = tris.iter().filter(|t| t.1 == m).flat_map(|t| t.0).collect();
+            if p.is_empty() {
+                continue;
+            }
+            let pa = b.floats(&p, Some(ARRAY_BUFFER), true);
+            prims.push(json!({"attributes": {"POSITION": pa}, "material": m}));
         }
-        let pa = b.floats(&p, Some(ARRAY_BUFFER), true);
-        prims.push(json!({"attributes": {"POSITION": pa}, "material": m}));
+        nodes.push(json!({"name": name, "mesh": meshes.len()}));
+        meshes.push(json!({"primitives": prims}));
     }
+    nodes.push(json!({"name": "Cam", "camera": 0, "translation": cam}));
     let doc = json!({
         "asset": {"version": "2.0"},
         "scene": 0,
-        "scenes": [{"nodes": [0, 1]}],
-        "nodes": [{"name": "Room", "mesh": 0}, {"name": "Cam", "camera": 0, "translation": cam}],
+        "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}],
+        "nodes": nodes,
         "cameras": [{"type": "perspective", "perspective": {"yfov": 0.8, "znear": 0.01}}],
-        "meshes": [{"primitives": prims}],
+        "meshes": meshes,
         "materials": materials,
     });
     b.finish(doc).unwrap()
 }
 
 /// Two triangles: an upward floor square `±s` at height `y`.
-fn floor_quad(s: f32, y: f32, mat: usize) -> [([[f32; 3]; 3], usize); 2] {
+fn floor_quad(s: f32, y: f32, mat: usize) -> [TriM; 2] {
     [
         ([[-s, y, s], [s, y, s], [s, y, -s]], mat),
         ([[-s, y, s], [s, y, -s], [-s, y, -s]], mat),
@@ -709,7 +727,7 @@ fn floor_quad(s: f32, y: f32, mat: usize) -> [([[f32; 3]; 3], usize); 2] {
 }
 
 /// A wall facing +Z at `z`, `±s` wide, from `y0` to `y1`.
-fn wall_quad(s: f32, y0: f32, y1: f32, z: f32, mat: usize) -> [([[f32; 3]; 3], usize); 2] {
+fn wall_quad(s: f32, y0: f32, y1: f32, z: f32, mat: usize) -> [TriM; 2] {
     [
         ([[-s, y0, z], [s, y0, z], [s, y1, z]], mat),
         ([[-s, y0, z], [s, y1, z], [-s, y1, z]], mat),
@@ -796,4 +814,92 @@ fn too_many_materials_are_refused() {
     let mats = serde_json::Value::Array(vec![json!({}); n]);
     let e = import_room(&scene(&tris, mats, [0.0, 1.6, 5.0]), None, &sky_opts()).unwrap_err();
     assert!(e.to_string().contains("materials"), "{e}");
+}
+
+fn grey() -> serde_json::Value {
+    json!([{"pbrMetallicRoughness": {"baseColorFactor": [0.5, 0.5, 0.5, 1.0]}}])
+}
+
+/// The floor is found at its exact height (the area-weighted mean of the winning 1 cm
+/// band, not the band's centre), so the placement points are on floor the view shows.
+#[test]
+fn floor_height_is_exact() {
+    let tris = floor_quad(4.0, 1.2345, 0).to_vec();
+    let r = import_room(&scene(&tris, grey(), [0.0, 2.8, 5.0]), None, &sky_opts()).unwrap();
+    assert!((r.floor - 1.2345).abs() < 1e-6, "{}", r.floor);
+    assert!(
+        !r.warnings.iter().any(|w| w.contains("placement")),
+        "{:?}",
+        r.warnings
+    );
+}
+
+/// Floor nodes are named by a word starting with "floor" or "ground", and one with
+/// upward-facing area wins: "Background wall" is not a floor, "Floor.001" is.
+#[test]
+fn floor_node_names() {
+    let wall = |z| wall_quad(4.0, 0.0, 3.0, z, 0).to_vec();
+    // Old rule: "Background wall" matched "ground" and put the floor at its top (3 m).
+    let r = import_room(
+        &named_scene(
+            &[
+                ("Background wall", wall(-4.0)),
+                ("Tiles", floor_quad(4.0, 0.0, 0).to_vec()),
+            ],
+            grey(),
+            [0.0, 1.6, 5.0],
+        ),
+        None,
+        &sky_opts(),
+    )
+    .unwrap();
+    assert_eq!(r.floor, 0.0);
+    // "Ground" without upward area loses to "Floor.001" with some.
+    let r = import_room(
+        &named_scene(
+            &[
+                ("Ground", wall(-4.0)),
+                ("Floor.001", floor_quad(1.0, 0.5, 0).to_vec()),
+                ("Big", floor_quad(4.0, 0.0, 0).to_vec()),
+            ],
+            grey(),
+            [0.0, 1.6, 5.0],
+        ),
+        None,
+        &sky_opts(),
+    )
+    .unwrap();
+    assert!((r.floor - 0.5).abs() < 1e-6, "{}", r.floor);
+}
+
+/// A view that shows no floor gets placement points that something does not hide where
+/// possible, and a warning.
+#[test]
+fn placement_fallback_warns_and_avoids_occluders() {
+    let mut tris = floor_quad(8.0, 0.0, 0).to_vec();
+    // A wall 1.5 m ahead hiding the whole floor in view; another floor beyond it.
+    tris.extend(wall_quad(20.0, -1.0, 20.0, 3.5, 0));
+    let r = import_room(&scene(&tris, grey(), [0.0, 1.6, 5.0]), None, &sky_opts()).unwrap();
+    assert!(
+        r.warnings.iter().any(|w| w.contains("placement")),
+        "{:?}",
+        r.warnings
+    );
+    // Floor visible only off to the side: the fallback searches for a seen spot.
+    let mut tris = floor_quad(8.0, 0.0, 0).to_vec();
+    tris.extend(wall_quad(0.3, 0.0, 0.2, 4.5, 0));
+    let r = import_room(&scene(&tris, grey(), [0.0, 0.3, 5.0]), None, &sky_opts()).unwrap();
+    let cam = camera(&r, 0);
+    let depth = &r.background.views[0].depth;
+    for p in r.background.views[0].camera.placement_points() {
+        let wp = Vec3::new(p.x.to_f32(), p.y.to_f32(), p.z.to_f32());
+        let (x, y, _) = cam.project(wp, VIEW_SIZE.0, VIEW_SIZE.1).expect("in front");
+        let d = -cam.world_to_view().transform_point(wp).z;
+        let word = cam.zbuffer_of_distance(d).unwrap();
+        let stored = depth.get(x as u32, y as u32).expect("on screen");
+        assert!(
+            stored == Zbmp::EMPTY || word <= stored + 1,
+            "{p:?} is hidden"
+        );
+    }
 }
