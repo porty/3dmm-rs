@@ -22,7 +22,8 @@
 //!   shipped ones;
 //! * the **floor** is y = 0, where 3DMM places actors and drags them: a node named
 //!   `floor` or `ground` (its largest upward-facing horizontal surface), else the
-//!   scene's largest upward-facing horizontal surface, is moved there. Each view gets two actor **placement points** on visible floor in front of it.
+//!   scene's largest upward-facing horizontal surface, is moved there. Each view gets
+//!   two actor **placement points** on visible floor in front of it.
 //!
 //! See `docs/import.md` ("Rooms").
 

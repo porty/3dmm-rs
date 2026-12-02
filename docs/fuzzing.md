@@ -31,6 +31,7 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
 | mm-audio | `soundfont` | `soundfont::validate`, then, if it accepts, rustysynth's reader and a few rendered notes under `-malloc_limit_mb` (an allocation the size of a corrupt length would crash) |
 | mm-gltf | `gltf_import` | a `.glb`/`.gltf` imported as a template (textures at most 64 px); whatever is accepted must write as a `TMPL` tree, load back and pose for every action |
+| mm-gltf | `room_import` | a `.glb`/`.gltf` imported as a room (no supersampling, 64 px textures, a raster budget of 1.2 M pixels, `--auto-cameras 1`); whatever is accepted must write as a `BKGD` that loads back with every 544×306 view decoding |
 
 A fuzz project may commit seeds in `fuzz/seeds/<target>/` (small files that are not
 content, e.g. mm-gltf's `robot.glb` fixture and a minimal `.gltf`); CI copies them into
@@ -81,6 +82,12 @@ other crashes, leaks, timeouts or oversized allocations.
 The slow targets do real work on every input: `background_file` decodes 3 MB backgrounds,
 and `movie` plays and renders frames. CI runs every target for 60 s, weekly or on demand
 (see [platforms.md](platforms.md#ci)).
+
+`room_import` was run on 2026-12-03 for 300 s (nightly-2026-11-28, ASan), seeded with
+the room fixture and a `.gltf` with every light type: 274,562 runs at about 910 exec/s,
+peak RSS 405 MB, no crashes, leaks or timeouts. Its first runs showed slow inputs (10–15 s):
+not the importer, which takes about 0.1 s on them under ASan, but KCD2-packing smooth
+544×306 pictures; the target stores them unpacked (the codec has its own targets).
 
 `gltf_import` was run on 2026-12-02 for 600 s (nightly-2026-11-28, ASan), seeded with
 the two committed seeds: 1,348,943 runs at about 2,240 exec/s, peak RSS 635 MB, and a

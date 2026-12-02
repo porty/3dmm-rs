@@ -39,8 +39,8 @@ All fixed-point values are BRender `br_scalar`s in 16.16 (`BRS`). Angles are `br
 | 0 | i16 | bo |
 | 2 | i16 | osk |
 | 4 | u8 | `bIndexBase`: first palette index the GLCR replaces (10 in all shipped data) |
-| 5 | u8 | `bPad` (garbage: 0x5C in shipped data) |
-| 6 | i16 | `swPad` (garbage) |
+| 5 | u8 | `bPad` (garbage: 0x5C in all shipped data) |
+| 6 | i16 | `swPad` (garbage: 0x77F8 in all shipped data) |
 
 ### `BDS` default sound (exactly 28 bytes)
 
@@ -72,7 +72,7 @@ total), all with intensity 1.0.
 | 4 | BRS | `zrHither` (near plane; 1.0 in all but one shipped view, which uses ≈0.1) |
 | 8 | BRS | `zrYon` (far plane; 5000.0) |
 | 12 | BRA | `aFov`: BRender `field_of_view` (16°–89° in shipped data) |
-| 14 | i16 | `swPad` (garbage) |
+| 14 | i16 | `swPad` (garbage: 0x4E5F in all shipped views) |
 | 16 | 3 × BRS | `apos`: default actor placement point |
 | 28 | `br_matrix34` | `bmat34Cam`: camera model-to-world matrix |
 | 76 | n × 3 × BRS | `rgapos`: further placement points |
@@ -92,7 +92,10 @@ It then:
 - loads the placement points. `GetActorPlacePoint` hands out `apos`, then each `rgapos` in
   turn, then wraps around.
 
-Of the 188 shipped CAM chunks, 184 have one extra placement point and 4 have two.
+Of the 188 shipped CAM chunks, 184 have one extra placement point and 4 have two. Every
+shipped placement point is on the floor plane y = 0, which is where the editor drags
+actors. The first one projects near the bottom middle of the picture (x ≈ 272, y ≈
+250–300 of 306); the second is to one side.
 
 ## Pictures and depth
 
@@ -103,6 +106,13 @@ reference point is the bottom-right corner. `BWLD::FSetBackground` draws it with
 top-left. In the "half" display modes the picture is drawn full size and reduced, and the
 ZBMP is squeezed column- and/or row-wise.
 
+The pictures use only indices 10..=245, the range the GLCR covers (see below). Each depth
+word is BRender's Z-buffer value `floor(32768·(A − B/d))` for the distance `d` along the
+view axis, with `A` and `B` from the camera's hither and yon planes, and 0xFFFF where the
+pre-render drew nothing; `crates/mm-bkgd/tests/real_data.rs` checks all 20,236 distinct
+shipped words against it. In `bkgds.3cn` the `MBMP`, `ZBMP` and `GLLT` are KCD2-packed;
+the `BKGD`, `CAM`, `BDS` and `GLCR` are stored raw.
+
 ## Palette
 
 The screen palette while a background is shown is the studio palette (`SOCPAL.BMP`,
@@ -111,12 +121,30 @@ The screen palette while a background is shown is the studio palette (`SOCPAL.BM
 Indices 10..=155 are the range shared with actors, props, materials and thumbnails. They
 match the studio palette in every background except index 12. The per-background colours
 are in 156..=245. See [images.md](images.md#where-the-palette-comes-from) for the evidence.
+Some shipped GLCR entries have a nonzero fourth (unused) byte, e.g. 0x77 in
+MY-Street's entry 190: stale bytes of the tool that wrote them, kept by our decoder so the
+chunk writes back unchanged.
+
+## Thumbnails (`bkgds.3th`)
+
+The scene browser and the camera strip read these (`BCL::_FAddGokdToThd`):
+
+```
+BKTH cno  (loner)   TFC {bo, osk, ctg 'BKGD', cno}: the background
+ ├── GOKD chid 0     the first view's GOKD (shared with CATH chid 0)
+ ├── CATH chid i     TFC {bo, osk, ctg 'CAM ', chid i}: view i
+ │    └── GOKD chid 0     52 bytes, the same in every actor, prop and view thumbnail
+ │         └── MBMP chid 0x10000   128×72, indices 10..=155 only
+ └── …
+```
 
 ## Tools
 
 - `mmbkgd list | info NAME | render NAME [--cam N] [--depth] -o out.png | export-all -o dir |
   palette [NAME] -o swatch.png`. `NAME` is a case-insensitive substring of the chunk name,
   or a chunk number. The file defaults to `$MM_CONTENT_DIR/bkgds.3cn`.
+- `mmbkgd import ROOM.glb --pack DIR` makes a background from a glTF scene and
+  `mmbkgd pack DIR [--remove NAME]` lists or removes them ([import.md](../import.md#rooms)).
 - `bkgd-viewer`: a GUI with all backgrounds in a sidebar, camera stepping (◀ ▶ /
   Left/Right), a depth toggle (D) and a palette swatch (P).
 
@@ -124,8 +152,21 @@ are in 156..=245. See [images.md](images.md#where-the-palette-comes-from) for th
 
 *`bkgd-viewer --snap docs/img/bkgd-viewer.png --size 1400x760 --scale 1 --scene interior`*
 
+## Writing
+
+`mm_bkgd::build` writes backgrounds: a `NewBackground` holds every record in decoded form
+(header, default sound, lights, palette, and per view its `CAM` record, `MBMP` and
+`ZBMP`), and `NewBackground::write` lays out the chunk graph above (children take the
+next free numbers of their tags, `CAM` chids are contiguous). `CameraRecord::from_fields` builds
+a `CAM` from BRender's fields (camera matrix, hither, yon, vertical field of view,
+placement points), rounding to the nearest 16.16 and `br_angle`; new records get the
+shipped padding bytes. The room importer ([import.md](../import.md#rooms)) uses it.
+
 ## Verification
 
 `crates/mm-bkgd/tests/real_data.rs` loads all 12 backgrounds. Every BKGD, BDS, GLLT and
 CAM record re-serializes byte-exactly. All 188 views decode, and each picture's size
-matches its depth buffer.
+matches its depth buffer. `backgrounds_rebuild_byte_for_byte` decodes each background
+into a `NewBackground` and writes it again: all 612 chunks are identical to the shipped
+ones (each `CAM` rebuilt from its float fields, each `MBMP` re-encoded from its pixels,
+each `ZBMP` from its words), packed as shipped.

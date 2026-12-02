@@ -116,6 +116,13 @@ A headless Chromium check (a local build) added `Robots.zip` in the actor viewer
 loading the original content. The robot was listed and drawn, then listed again in a new
 tab (from IndexedDB) and in the editor's panel.
 
+Packs carry imported rooms too ([import.md](import.md#rooms)). A second check (2026-12-03,
+local build) added a `Rooms.zip` holding the imported `room.glb` and the robot: the
+editor's **+ Scene** browser listed *Test Room* after the 12 shipped backgrounds, with
+both camera thumbnails, and made a scene in its second view; the player opened a movie
+made in it with `mmedit` (the robot walking behind the cube) and drew the robot hidden
+behind the cube.
+
 ## Sound
 
 Browsers keep an `AudioContext` suspended until the page has had a user gesture.

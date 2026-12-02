@@ -1,6 +1,7 @@
-# Importing actors and props (glTF → content pack)
+# Importing actors, props and rooms (glTF → content pack)
 
-Status: phase 4a done (2026-12-02). `mmactor import` turns a glTF 2.0 file (`.glb`, or
+Status: phase 4a (actors and props) done 2026-12-02; phase 4b (rooms as backgrounds, see
+[Rooms](#rooms)) done 2026-12-03. `mmactor import` turns a glTF 2.0 file (`.glb`, or
 `.gltf` with its files), for example Blender's export, into an actor or prop template in a
 *content pack*. A content pack is an add-on product directory laid out like retail's.
 Our actor browser, editor, players and web apps load packs. Retail 3D Movie Maker should
@@ -365,9 +366,201 @@ The likely risks:
 - An animation becomes one action. 3DMM's per-action flags (e.g. moving only while the
   path moves) come from `3dmm_flags` or the defaults above.
 
+## Rooms
+
+`mmbkgd import` turns a glTF scene (a room modelled in Blender and exported as `.glb`)
+into a **background** (`BKGD`) in a content pack. Each camera in the file becomes one of
+its camera views. The scene browser lists it, the editor switches between its views,
+actors stand in it and are hidden behind its objects, and the players play movies made
+in it. Code: `crates/mm-gltf/src/room.rs` (`import_room`), `pack.rs`
+(`Pack::add_background`), the background writer `crates/mm-bkgd/src/build.rs`
+(`NewBackground`), `apps/bkgd` (`mmbkgd import`, `mmbkgd pack`).
+
+![The robot behind the imported room's cube](img/imported-room.png)
+
+*`crates/mm-gltf/tests/fixtures/room.glb` imported, the robot added behind the cube with
+`mmedit`, as `mmmovie render` draws it (camera "Front"). The cube's depth in the room's
+`ZBMP` hides the robot's lower body.*
+
+### Worked example
+
+```sh
+R=crates/mm-gltf/tests/fixtures/room.glb      # made by crates/mm-gltf/tests/room.rs
+mmbkgd import $R --pack Rooms --name "Test Room" --long-name "Room Pack" --sid 346 --preview prev
+#  added "Test Room Background" as BKGD 0x55A00000 in Rooms/Rooms.3cn (product "Room Pack/Rooms", sid 346)
+#    floor at 0.000 m, 1 light(s), 236 palette colours
+#    view 0 "Front": at (0.0, 16.0, 36.0), fov 45.8°, 2 placement points
+#    view 1 "Corner": at (32.0, 22.0, 32.0), fov 45.8°, 2 placement points
+mmactor import crates/mm-gltf/tests/fixtures/robot.glb --pack Rooms   # actors can share the pack
+
+C="--content $MM_CONTENT_DIR --content Rooms"
+mmedit $C new room.3mm --title Room --bkgd "Test Room Background" --cam 0
+mmedit $C actor room.3mm add 0 Robot --at 0,-15        # behind the cube
+mmedit $C check room.3mm                               # 1 pictures, 0 warnings
+mmmovie $C render room.3mm -o out                      # docs/img/imported-room.png
+mmbkgd pack Rooms                                      # list; --remove NAME removes
+```
+
+The import takes 0.15 s (release build, two views, 3× supersampling). `--preview DIR`
+writes each view's picture, depth buffer and thumbnail as PNGs.
+
+### `mmbkgd import`
+
+`mmbkgd import FILE --pack DIR [options]` adds the room, or replaces the background of
+the same name in place (it keeps its chunk number, so movies made with it see the new
+one). It lives in `mmbkgd`, beside the tools that read backgrounds, rather than as a
+third `--kind` of `mmactor import`: a room shares nothing with a template but the glTF
+reader and the pack. Options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--name` | the file's name | background name; " Background" is appended as on every shipped one, and the browser shows the part before it |
+| `--ss N` | 3 | supersampling per axis (1–8) for anti-aliasing |
+| `--dither` | off | Floyd–Steinberg dithering into the palette |
+| `--auto-cameras N` | — | a file without cameras is refused; with this, N cameras are placed in a ring at eye height looking at the middle of the room |
+| `--floor M` | found | the floor's height in glTF metres |
+| `--scale U` | 10 | 3DMM units per metre (the actor importer's, so imported actors fit) |
+| `--sky RRGGBB` | 000000 | colour where no geometry is |
+| `--ambient F` | 0.25 | how dark a fully unlit surface gets, relative to its lit colour |
+| `--max-texture N` | 1024 | larger textures are scaled down |
+| `--scene N`, `--sid`, `--long-name` | | as for `mmactor import` |
+| `--preview DIR` | | also write PNGs of every view, depth buffer and thumbnail |
+
+### Mapping
+
+- **Cameras → `CAM`.** Every perspective camera node of the scene is a view, named after
+  the node (shown by `--preview` and the import summary; retail stores no view names).
+  - The matrix is the node's world transform made rigid (Gram–Schmidt, scale dropped;
+    glTF and BRender both look down −Z with +Y up), translated so the floor is y = 0,
+    in 16.16.
+  - `aFov` is the glTF `yfov`. BRender's `field_of_view` is the vertical angle: the
+    shipped views and `BWLD::SetCamera` use it with `aspect = 544/306`. A camera whose
+    `aspectRatio` is not 16:9 keeps its vertical angle and gets a warning.
+  - Hither 1 and yon 5000, as in all but one shipped view. They fix `A` and `B` of the
+    depth formula below. A glTF `znear`/`zfar` is not used: actors are clipped with the
+    background's planes, so they must stay retail's.
+  - Orthographic cameras are skipped with a warning.
+- **Pictures → `MBMP`.** Each view is rendered by our own rasteriser at 544×306 (the
+  size of every shipped picture, `kdxpWorkspace × kdypWorkspace`), `--ss`² samples per
+  pixel, box-filtered, in linear light. The `MBMP` has the shipped rectangle
+  `(-544, -306, 0, 0)` and fill 0, and is KCD2-packed as in `bkgds.3cn`.
+  - Materials: base colour factor and texture (bilinear, repeating), alpha mask and
+    blend as cut-outs, double-sided, `KHR_materials_unlit`, emissive factor.
+- **Palette → `GLCR`.** The pictures use indices 10–245, as all shipped ones do.
+  - 10–155 are the studio's shared colours. They stay as `SOCPAL` has them, so actors,
+    props and thumbnails keep their colours in the room.
+  - The 90 colours of 156–245 are the background's own: median cut over a 5-bit
+    histogram of all its views, weighted by how badly the shared colours serve each
+    bin, then eight rounds of k-means with the shared colours fixed.
+  - The `GLCR` holds 236 entries from `bIndexBase` 10, like every shipped one.
+- **Depth → `ZBMP`.** The same triangles are drawn by `mm-render`, our BRender
+  renderer, with the view's camera as `Camera::from_record` makes it from the stored
+  `CAM`. Each pixel gets `floor(32768·(A − B/d))` (`A`, `B` from hither and yon, `d` the
+  distance along the view axis), and 0xFFFF where nothing is. That is exactly what an
+  actor's pixel is compared with, so occlusion is right to the pixel.
+- **Lights → `GLLT`.** `KHR_lights_punctual` directional lights become direct lights
+  (`BR_LIGHT_DIRECT`), point lights point lights. Spot lights become point lights with a
+  warning: `BKGD::_SetupLights` sets no cone angles, so a spot would light nothing.
+  Every light is white with `rIntensity` 1.0, as every shipped one is (`_SetupLights`
+  makes them `kbrcLight`; glTF colours and intensities are dropped with a warning).
+  Without lights, two direct lights are placed relative to the first camera, from the
+  upper right front and upper left front, like the shipped backgrounds' pairs.
+  - What the lights change in retail: only actors with solid-colour materials, which
+    BRender shades along their palette ramps. Textured actors are unlit (their shade
+    table rows are identity). The room render uses the same lights with the same
+    Lambert terms, and maps the light level at which a ramp shows its "true" colour (two
+    thirds up the ramp) to the material's own colour, so solid actors and the room look
+    alike under the lights.
+- **Floor and placement.** 3DMM places and drags actors on y = 0. The floor is
+  `--floor` if given, else the largest upward-facing horizontal surface of a node named
+  `floor` or `ground`, else of the whole scene (by 1 cm height bands); the scene is
+  moved so it is at y = 0. Each view gets two placement points (`apos` and one `rgapos`, as 184 of the
+  188 shipped views have): visible floor near the bottom middle of the picture, where
+  the shipped first points are, then to one side. A point counts as visible when the
+  `ZBMP` shows the floor there, not something in front of it.
+- **Thumbnails → `.3th`.** A `BKTH` (`TFC` → the `BKGD`) with a `CATH` per view (`TFC` →
+  `CAM` chid *i*) → `GOKD` (the 52 shipped bytes) → 128×72 `MBMP` at chid 0x10000, in
+  the shared colours 10–155. The `BKTH`'s own `GOKD` (chid 0) is the first view's, as in
+  `bkgds.3th`. The editor's scene browser and camera strip read these.
+- **Numbering.** A background takes a pack block like a template (`BKGD` and `BKTH` at
+  the block's first number, its `CAM`/`MBMP`/`ZBMP`/`GLLT`/`GLCR` in the block, the
+  view thumbnails at first number + *i*), so rooms and templates share one pack without
+  collisions (256 of them together).
+- **Budgets** for hostile files, as for actors: 512 MB input, 64 cameras, 64 lights,
+  2 M triangles, the texture limits, `--ss` at most 8, and a raster budget of 4·10⁹
+  pixel tests (each view's buffers count in full).
+
+### Tests
+
+A retail background is pre-rendered pictures without geometry, so it cannot be
+exported to glTF and imported back. The checks are instead:
+
+- **Writer, byte for byte** (`crates/mm-bkgd/tests/real_data.rs`,
+  `backgrounds_rebuild_byte_for_byte`). All 12 shipped backgrounds are decoded into
+  `NewBackground`s and written again: 612 of 612 chunks (`BKGD`, `BDS`, `GLLT`, `GLCR`, 188 `CAM`
+  rebuilt from their float fields with `CameraRecord::from_fields`, 188 `MBMP`
+  re-encoded from their pixels, 188 `ZBMP` from their words) are identical, packed or not
+  as shipped.
+- **The depth formula on the shipped data** (`shipped_depth_words_follow_the_formula`):
+  for 506,126 (view, word) pairs, 20,236 distinct words, the word at the middle of its
+  depth bucket maps back to itself.
+- **A known room** (`crates/mm-gltf/tests/room.rs`, fixture `room.glb`, 8,144 bytes,
+  regenerated with `MM_REGEN_FIXTURES=1`): an 8×3×8 m room, checkered textured floor,
+  a red 1 m cube, two pillars, cameras "Front" and "Corner", one directional light.
+  - The views, palette (studio colours at 10–155), index range, lights, planes, field
+    of view and placement points on the floor.
+  - Camera mapping and depth: the cameras are where the file put them, and 13 known
+    surface points (cube faces, walls, floor) project to pixels whose `ZBMP` word is
+    within 1 of the depth of the ray through that pixel to that surface.
+  - An actor-renderer quad laid on the cube's front face has the `ZBMP`'s depth at all
+    7,454 pixels it covers, 0 words off.
+  - The robot 1.5 m behind the cube, drawn over the view by the actor renderer: 1,530
+    pixels are hidden by the room exactly where the room is nearer, 2,563 show, none
+    hidden above the cube.
+  - The lights seed (spot, point, directional; a floor node with an upright triangle):
+    light types, the floor height, the no-camera error and `--auto-cameras 3`.
+  - Re-import keeps the number and the file sizes; removing takes the thumbnails too.
+- **End to end** (`apps/edit/tests/cli.rs`, `imported_room_hosts_a_movie`): a new movie
+  in the imported room, the robot behind the cube, `check` passing, and the product
+  named when the pack is missing.
+- **Scene browser** (`apps/editor/src/browse.rs`, `imported_room_in_the_browser`): the
+  room is listed under its short name with a thumbnail and two camera thumbnails.
+- **Web** (headless Chromium, local build): the pack zip added in the editor lists the
+  room in the scene browser, a scene is made in it, and the player plays a movie made in
+  it with the robot behind the cube ([web.md](web.md#content-packs)).
+- **Fuzzing** (`room_import`, seeded with `room.glb` and a lights `.gltf`): every
+  accepted file must write as a `BKGD` that loads back with every view decoding. 300 s
+  locally: 274,562 runs, no crashes, slowest input under 1 s.
+
+### Retail compatibility
+
+**Verified** against the shipped files and the source: the chunk graph `BKGD::_FInit`
+and `FSetCamera` read; every record and image chunk, which our writer reproduces byte for
+byte for all 12 shipped backgrounds; the padding bytes of the shipped records
+(`BKGDF` 0x5C/0x77F8, `CAM` 0x4E5F), which new backgrounds copy; the 544×306 size, the
+picture rectangle, KCD2 packing; the palette layout; the depth formula (on every shipped
+word); the `BKTH`/`CATH`/`GOKD`/`MBMP` thumbnail tree (`bkgds.3th`).
+
+**Assumed, not tried in retail** (no retail installation; see above): that retail lists
+the pack's backgrounds and opens movies made in them. Retail looks backgrounds up through
+the same product numbering as templates, so the risks are those of actor packs.
+
+### Limitations
+
+- No default sound (`BDS`): `--sound` would need the pack to carry an `MSND` with its
+  own numbering and browser entry; left for later.
+- glTF light colours, intensities, ranges and spot cones are dropped (retail's lights are
+  white, unattenuated, without cones). No shadows.
+- Only base colour, alpha, emissive and unlit are used from materials (no metallic,
+  roughness or normal maps), and lighting is Lambert only.
+- The thumbnails use the studio's 146 shared colours, as retail's do, so they are
+  less faithful than the views.
+- A view's picture is 544×306 whatever the output: higher-resolution video export
+  upscales it.
+
 ## Next steps
 
-- Backgrounds and rooms (`BKGD`, cameras, pre-rendered views and Z buffers) from glTF.
+- A default sound for imported rooms (`--sound`), and per-view lighting.
 - Import from Unreal Engine (FBX or glTF from its exporter).
 - Skinning beyond the dominant joint: blending at joints by extra bridging parts, or
   baking per-cel models (costly in `BMDL`s).
