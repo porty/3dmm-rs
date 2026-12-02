@@ -137,6 +137,13 @@ so it checks these before allocating:
 - at most 256 costume choices per body part set (`3dmm_costume`, variant names) and 256
   material variants.
 
+**16.16 range.** Models, matrices and BRender's arithmetic are 16.16 fixed point, so
+nothing may lie 32,768 units or more from its origin. A body part whose geometry reaches
+that far from its own origin is refused (`Model::prepared` refuses such vertices too,
+rather than saturating them), as is a part moved that far by a cel's matrix. An action
+whose posed parts reach beyond the range (their bounding boxes in template space) imports
+with a warning. Import with a smaller `--scale` or `--height` in either case.
+
 ### Extras: `3dmm_*`
 
 Our exporter (`mmactor export --template`) writes flat `extras` keys. They make

@@ -331,6 +331,53 @@ fn root_motion_needs_net_progress() {
     assert!(a.max(b) > 1.0, "sway lost: {p:?}");
 }
 
+/// A body part (a triangle `size` m wide) `offset` m from the root part.
+fn far_part(size: f32, offset: f32) -> mm_gltf::Imported {
+    let bin = f32s(&[0.0, 0.0, 0.0, size, 0.0, 0.0, 0.0, size, 0.0]);
+    let doc = json!({
+        "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "Root", "mesh": 0, "children": [1]},
+                  {"name": "Far", "mesh": 0, "translation": [0, offset, 0]}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+            "min": [0, 0, 0], "max": [size, size, 0]}],
+    });
+    import(&gltf(doc, &bin, &[(0, 36)]), None, &opts()).unwrap()
+}
+
+/// Finding 7: model coordinates beyond 16.16 are refused instead of saturating, and
+/// posed parts that reach beyond it are warned about.
+#[test]
+fn out_of_range_geometry_is_reported() {
+    // 4,000 m is 40,000 units at the default scale.
+    let bin = f32s(&[0.0, 0.0, 0.0, 4000.0, 0.0, 0.0, 0.0, 4000.0, 0.0]);
+    let doc = json!({
+        "scene": 0, "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "Huge", "mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+            "min": [0, 0, 0], "max": [4000, 4000, 0]}],
+    });
+    let e = import(&gltf(doc, &bin, &[(0, 36)]), None, &opts())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("16.16") && e.contains("--scale"), "{e}");
+
+    // Each model fits, but posed 30,000 units up a 3,000-unit one reaches 33,000.
+    let near = far_part(1.0, 3000.0);
+    assert!(
+        near.warnings.iter().all(|w| !w.contains("16.16")),
+        "{:?}",
+        near.warnings
+    );
+    let far = far_part(300.0, 3000.0);
+    assert!(
+        far.warnings.iter().any(|w| w.contains("16.16")),
+        "{:?}",
+        far.warnings
+    );
+}
+
 #[test]
 fn fuzz_seeds_are_current() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/gltf_import");

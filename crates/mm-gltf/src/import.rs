@@ -672,6 +672,17 @@ impl Geo {
     /// The model, with positions scaled by `s` and transformed by `xf` (normals by its
     /// normal matrix).
     fn model(&self, s: f64) -> Result<Model> {
+        let reach = self
+            .positions
+            .iter()
+            .map(|p| p.iter().map(|v| (v * s).powi(2)).sum::<f64>().sqrt())
+            .fold(0.0, f64::max);
+        if reach.is_nan() || reach >= mm_model::bmdl::MAX_EXTENT {
+            return Err(Error::too_large(format!(
+                "a body part reaches {reach:.0} units from its origin; 3D Movie Maker's 16.16 models hold less than {} (import with a smaller --scale or --height)",
+                mm_model::bmdl::MAX_EXTENT
+            )));
+        }
         let vs: Vec<PreparedVertex> = (0..self.positions.len())
             .map(|i| PreparedVertex {
                 position: self.positions[i].map(|v| (v * s) as f32),
@@ -1462,7 +1473,40 @@ impl Cx<'_> {
             let mut matrices: Vec<FixedMat34> = Vec::new();
             let mut mindex: HashMap<FixedMat34, i16> = HashMap::new();
             let mut cels = Vec::with_capacity(cels_n);
+            // How far posed parts reach (template space, per axis): BRender transforms
+            // their bounds in 16.16 too.
+            let mut posed_reach = 0.0f64;
             for k in 0..cels_n {
+                let mut world: Vec<Xf> = Vec::with_capacity(parts.len());
+                for (pi, p) in parts.iter().enumerate() {
+                    let w = match p.parent {
+                        Some(q) if q < pi => local[k][pi].then(&world[q]),
+                        _ => local[k][pi],
+                    };
+                    world.push(w);
+                    let shown = p
+                        .costumes
+                        .iter()
+                        .filter_map(|c| c.2)
+                        .chain(p.model)
+                        .chain(p.variants.iter().filter_map(|v| v.1));
+                    for mi in shown {
+                        let m = &models[mi];
+                        if m.faces.is_empty() {
+                            continue;
+                        }
+                        let (lo, hi) = (m.bounds_min, m.bounds_max);
+                        for c in 0..8 {
+                            let v: [f64; 3] = std::array::from_fn(|a| {
+                                f64::from(if c >> a & 1 == 0 { lo[a] } else { hi[a] }) / 65536.0
+                            });
+                            for j in 0..3 {
+                                let x = w.m[3][j] + (0..3).map(|i| v[i] * w.m[i][j]).sum::<f64>();
+                                posed_reach = posed_reach.max(x.abs());
+                            }
+                        }
+                    }
+                }
                 let mut cps = Vec::with_capacity(parts.len());
                 for (pi, p) in parts.iter().enumerate() {
                     let fm = local[k][pi].to_fixed().ok_or_else(|| {
@@ -1505,6 +1549,13 @@ impl Cx<'_> {
                     distance: dwr[k],
                     parts: cps,
                 });
+            }
+            if posed_reach.is_nan() || posed_reach >= mm_model::bmdl::MAX_EXTENT {
+                self.warn(format!(
+                    "{}: posed parts reach {posed_reach:.0} units, beyond 3D Movie Maker's 16.16 range (±{}); they may draw wrong (import with a smaller --scale or --height)",
+                    s.name,
+                    mm_model::bmdl::MAX_EXTENT
+                ));
             }
             actions.push(NewAction {
                 name: s.name.clone(),

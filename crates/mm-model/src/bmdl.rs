@@ -305,6 +305,10 @@ impl Model {
     }
 }
 
+/// How far from the origin (in model units) a [`Model::prepared`] vertex may be: the 16.16
+/// range.
+pub const MAX_EXTENT: f64 = 32768.0;
+
 /// 16.16 fixed point, rounded and saturated.
 fn to_fixed(v: f64) -> i32 {
     (v * 65536.0)
@@ -336,8 +340,10 @@ impl Model {
     ///
     /// Triangles wind counter-clockwise seen from the front (glTF's and BRender's
     /// convention). A model with no faces is written unprepared (`rRadius = 0`), like the
-    /// shipped empty placeholder models. Fails when the counts exceed `MODLF`'s shorts or
-    /// an index is out of range.
+    /// shipped empty placeholder models. Fails when the counts exceed `MODLF`'s shorts, an
+    /// index is out of range, or a vertex is too far for 16.16 ([`MAX_EXTENT`] from the
+    /// origin, so that its coordinates, the bounds, the radius and the face planes all fit)
+    /// or has texture coordinates beyond it.
     pub fn prepared(vertices: &[PreparedVertex], triangles: &[[u16; 3]]) -> Result<Model> {
         if vertices.len() > i16::MAX as usize || triangles.len() > i16::MAX as usize {
             return Err(Error::too_large(format!(
@@ -346,6 +352,25 @@ impl Model {
                 triangles.len(),
                 i16::MAX
             )));
+        }
+        for (i, v) in vertices.iter().enumerate() {
+            let r = v
+                .position
+                .iter()
+                .map(|&x| f64::from(x).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            if r.is_nan() || r >= MAX_EXTENT {
+                return Err(Error::too_large(format!(
+                    "vertex {i} is {r:.0} units from the model's origin; 16.16 models hold less than {MAX_EXTENT}"
+                )));
+            }
+            if !v.uv.iter().all(|u| f64::from(u.abs()) < MAX_EXTENT) {
+                return Err(Error::too_large(format!(
+                    "vertex {i} has texture coordinates {:?}, beyond 16.16's ±{MAX_EXTENT}",
+                    v.uv
+                )));
+            }
         }
         let verts: Vec<Vertex> = vertices
             .iter()
@@ -405,5 +430,31 @@ impl Model {
             m.radius = to_fixed(f64::from(m.radius_f32())).max(1);
         }
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod prepared_tests {
+    use super::*;
+
+    fn tri(scale: f32) -> Result<Model> {
+        let v = |p: [f32; 3]| PreparedVertex {
+            position: p.map(|x| x * scale),
+            normal: [0.0, 0.0, 1.0],
+            uv: [0.0, 0.0],
+        };
+        Model::prepared(
+            &[v([0.0, 0.0, 0.0]), v([1.0, 0.0, 0.0]), v([0.0, 1.0, 0.0])],
+            &[[0, 1, 2]],
+        )
+    }
+
+    /// Coordinates beyond 16.16 are refused, not saturated.
+    #[test]
+    fn out_of_range_vertices_are_refused() {
+        assert!(tri(30000.0).is_ok());
+        let e = tri(40000.0).unwrap_err().to_string();
+        assert!(e.contains("16.16"), "{e}");
+        assert!(tri(f32::NAN).is_err());
     }
 }
