@@ -102,7 +102,9 @@ Imported actors and props come as content packs ([import.md](import.md)): a fold
 a `.3cn`, a `.3th` and `products.tsv`. The content panel (player, editor, actor viewer)
 adds one with **Pack…** (a `.zip` of the folder, any wrapper folders skipped) or
 **Pack folder…**. `mm_web::pack_files` keeps only the content files. The pack is named
-after its folder, else its registration's short name, else its `.3cn`. It is stored in
+after its registration's short name (the product directory's name in a retail install),
+else its folder, else its `.3cn`; the library reads the registration from the pack's
+`products.tsv`, whatever the folder was called. It is stored in
 IndexedDB (`3dmm-rs`/`store`, key `pack:<name>`, one blob of at most 256 MB,
 `encode_pack`). Every library loaded afterwards gets the stored packs added
 (`Library::add_files`), at start-up too, so a pack added in the actor viewer is in the

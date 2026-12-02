@@ -145,9 +145,13 @@ installing add-ons, where they become part of sid 2).
   exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened
   directory (`sid<TAB>Long/Short` per line, `#` comments; the 3dmm-research SDL port's
   format, so an installation's registry can be copied). `open_dir_with` takes an explicit
-  table. Each product directory gets the sid whose long or short name matches its name; a
-  directory opened directly that nothing names is taken to be 3D Movie Maker (sid 2);
-  other unnamed directories get local sids from 1000 up that no movie uses.
+  table. Each product directory's registration comes first from its own `products.tsv`
+  (a content pack's): the entry naming the directory, or its only entry whatever the
+  directory is called, so a renamed pack, or packs side by side in a tree, keep theirs.
+  Otherwise it is the registration whose long or short name matches the directory's
+  name. A directory opened directly that nothing names is taken to be 3D Movie Maker
+  (sid 2); other unnamed directories get local sids that no movie uses. A registration
+  whose sid is already taken keeps its title under a local sid.
   `SourceOverlay::bind(lib, sid, title)` is `TAGM::FAddStnSource`: it binds a movie's
   source-list entry to the directory with that name, unless the sid is already known. The
   overlay belongs to the movie (`Crf::sources`, `Movie::sources`); the `Library` is never

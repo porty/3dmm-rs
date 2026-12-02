@@ -1023,3 +1023,58 @@ fn content_pack_actor_records_its_product() {
     );
     assert!(said.contains("\"Robot Pack/Robots\" (sid 345)"), "{said}");
 }
+
+#[test]
+fn renamed_and_unregistered_packs() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let glb = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mm-gltf/tests/fixtures/robot.glb"),
+    )
+    .unwrap();
+    let robot = mm_gltf::import(&glb, None, &mm_gltf::ImportOptions::default()).unwrap();
+    let made = dir.path().join("Robots");
+    let mut pack = mm_gltf::Pack::open_or_create(&made, Some("Robot Pack"), Some(345)).unwrap();
+    pack.add(&robot.template, robot.kind).unwrap();
+    pack.save().unwrap();
+    // Renamed: the pack's own products.tsv still registers it.
+    let renamed = dir.path().join("my robots");
+    std::fs::rename(&made, &renamed).unwrap();
+    let out = dir.path().join("robot.3mm");
+    ok(bin()
+        .args([
+            "--content",
+            &c,
+            "new",
+            "--title",
+            "Robot",
+            "--bkgd",
+            "MY-Street Background",
+            "--cam",
+            "1",
+        ])
+        .arg(&out));
+    ok(bin()
+        .args(["--content", &c, "--content"])
+        .arg(&renamed)
+        .arg("actor")
+        .arg(&out)
+        .args(["add", "0", "Robot"]));
+    assert!(
+        parse(&out)
+            .sources
+            .contains(&(345, "Robot Pack/Robots".to_string()))
+    );
+    // Without its products.tsv the product has no registration: refused, since the movie
+    // could not find the actor again.
+    std::fs::remove_file(renamed.join("products.tsv")).unwrap();
+    let err = fails(
+        bin()
+            .args(["--content", &c, "--content"])
+            .arg(&renamed)
+            .arg("actor")
+            .arg(&out)
+            .args(["add", "0", "Robot"]),
+    );
+    assert!(err.contains("has no registration"), "{err}");
+}

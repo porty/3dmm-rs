@@ -533,14 +533,36 @@ impl MovieDoc {
         if sid == mm_core::SID_USE_CRF || self.sources.iter().any(|(s, _)| *s == sid) {
             return;
         }
-        let title = lib
-            .and_then(|l| l.product(sid))
-            .and_then(|p| p.registered_title().map(str::to_string))
-            .or_else(|| SourceTable::builtin().get(sid).map(|s| s.title()));
-        if let Some(title) = title {
+        if let Some(title) = Self::source_title(lib, sid) {
             self.sources.push((sid, title));
             self.dirty = true;
         }
+    }
+
+    fn source_title(lib: Option<&mm_content::Library>, sid: i32) -> Option<String> {
+        lib.and_then(|l| l.product(sid))
+            .and_then(|p| p.registered_title().map(str::to_string))
+            .or_else(|| SourceTable::builtin().get(sid).map(|s| s.title()))
+    }
+
+    /// Fail when content of product `sid` could not be found again by a saved movie: the
+    /// movie's source list doesn't name it and the product has no registered title (a
+    /// directory without a `products.tsv`, under a sid local to this library). Its tags
+    /// would be written with a sid nothing binds.
+    pub fn check_source(&self, lib: &mm_content::Library, sid: i32) -> Result<()> {
+        if sid == mm_core::SID_USE_CRF
+            || self.sources.iter().any(|(s, _)| *s == sid)
+            || Self::source_title(Some(lib), sid).is_some()
+        {
+            return Ok(());
+        }
+        let what = lib.product(sid).map_or_else(
+            || format!("sid {sid}"),
+            |p| format!("\"{}\" (sid {sid})", p.name),
+        );
+        Err(Error::invalid(format!(
+            "product {what} has no registration, so a saved movie could not find its content again: give its directory a products.tsv (`sid<TAB>Long name/Short name`; content packs have one)"
+        )))
     }
 
     /// `MVIE::FInsScenCore`: insert a scene at position `at` (later scenes move down) and

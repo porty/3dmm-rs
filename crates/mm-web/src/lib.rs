@@ -190,15 +190,21 @@ pub fn pack_files(files: Vec<(String, Vec<u8>)>) -> Result<(String, Files), Stri
     if kept.iter().any(|(p, _)| p.len() > 1) {
         return Err("a pack is one folder of .3cn, .3th and products.tsv files".into());
     }
-    let name = dir
-        .or_else(|| {
-            let tsv = kept
-                .iter()
-                .find(|(p, _)| p[0].eq_ignore_ascii_case("products.tsv"))?;
-            let table =
-                mm_content::SourceTable::parse_tsv(&String::from_utf8_lossy(&tsv.1)).ok()?;
-            table.iter().next().map(|s| s.short.clone())
-        })
+    // The registration's short name first: it is the product directory's name in a
+    // retail install (`TAGM::_FBuildFniHD`), whatever the zip's folder is called.
+    let registered = kept
+        .iter()
+        .find(|(p, _)| p[0].eq_ignore_ascii_case("products.tsv"))
+        .and_then(|tsv| mm_content::SourceTable::parse_tsv(&String::from_utf8_lossy(&tsv.1)).ok())
+        .and_then(|table| {
+            let mut it = table.iter();
+            match (it.next(), it.next()) {
+                (Some(only), None) => Some(only.short.clone()),
+                _ => None,
+            }
+        });
+    let name = registered
+        .or(dir)
         .or_else(|| {
             kept.iter().find_map(|(p, _)| {
                 p[0].rsplit_once('.')
@@ -324,6 +330,19 @@ mod tests {
         assert_eq!(name, "RoboShort");
         assert_eq!(files[0].0, "RoboShort/Robots.3cn");
         assert_eq!(pack_files(vec![f("x.3cn")]).unwrap().0, "x");
+        // A renamed folder: the registration names the pack.
+        let (name, files) = pack_files(vec![
+            f("Robots (1)/Robots.3cn"),
+            (
+                "Robots (1)/products.tsv".into(),
+                b"# pack\n345\tRobot Pack/Robots\n".to_vec(),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(name, "Robots");
+        assert_eq!(files[0].0, "Robots/Robots.3cn");
+        let lib = mm_content::Library::from_files(files.clone()).unwrap();
+        assert_eq!(lib.products()[0].sid, 345);
         assert!(pack_files(vec![f("a.3th")]).is_err());
         assert!(pack_files(vec![f("a/x.3cn"), f("b/y.3cn")]).is_err());
         let blob = encode_pack(&files);

@@ -400,6 +400,39 @@ struct Index {
     errors: Vec<String>,
 }
 
+/// A product directory found in a tree, before it has a sid.
+struct Found {
+    /// Product name (the directory's, or `3D Movie Maker`).
+    name: String,
+    /// The directory's own name.
+    dir_name: String,
+    source: Arc<dyn ContentSource>,
+    /// The directory's own `products.tsv`.
+    manifest: Option<String>,
+}
+
+/// `dir`'s own `products.tsv` (any case), if it has one.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn own_manifest_file(dir: &std::path::Path) -> Result<Option<String>> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(None);
+    };
+    for e in rd.flatten() {
+        if e.file_name()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("products.tsv")
+        {
+            let path = e.path();
+            if path.is_file() {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|err| Error::invalid(format!("{}: {err}", path.display())))?;
+                return Ok(Some(text));
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// The content library.
 ///
 /// Cloning is cheap and shares the products' files (each is still read once), so a
@@ -495,14 +528,21 @@ impl Library {
         let root = path.as_ref();
         let dirs = find_product_dirs(root)?;
         let direct = dirs.len() == 1 && dirs[0].1 == root;
-        let products = dirs.into_iter().map(|(name, dir)| {
+        let mut products = Vec::with_capacity(dirs.len());
+        for (name, dir) in dirs {
             let dir_name = dir
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
+            let manifest = own_manifest_file(&dir)?;
             let source: Arc<dyn ContentSource> = Arc::new(DirSource::new(dir));
-            (name, dir_name, source)
-        });
+            products.push(Found {
+                name,
+                dir_name,
+                source,
+                manifest,
+            });
+        }
         Self::assemble(products, direct, table)
     }
 
@@ -529,49 +569,76 @@ impl Library {
         table: &SourceTable,
     ) -> Result<Self> {
         let (groups, direct) = memory::group_products(files)?;
-        let products = groups.into_iter().map(|g| {
-            let source: Arc<dyn ContentSource> = Arc::new(g.source);
-            (g.name, g.dir_name, source)
+        let products = groups.into_iter().map(|g| Found {
+            name: g.name,
+            dir_name: g.dir_name,
+            source: Arc::new(g.source),
+            manifest: g.manifest,
         });
         Self::assemble(products, direct, table)
     }
 
-    /// Give each product directory its sid (see [`open_dir_with`](Self::open_dir_with)):
-    /// `(product name, directory name, source)` in search order; `direct` when the tree
-    /// is a single product directory.
+    /// Give each product directory its sid (see [`open_dir_with`](Self::open_dir_with)),
+    /// in search order; `direct` when the tree is a single product directory.
+    ///
+    /// A directory's registration is, first, its own `products.tsv` (a content pack's):
+    /// the entry naming the directory, or its only entry whatever the directory is called
+    /// (a renamed pack, or packs side by side in a tree). Then the tree's registrations by
+    /// directory name. A registration whose sid another product already has keeps its
+    /// title under a local sid, so movies still bind it by name.
     fn assemble(
-        products: impl IntoIterator<Item = (String, String, Arc<dyn ContentSource>)>,
+        products: impl IntoIterator<Item = Found>,
         direct: bool,
         table: &SourceTable,
     ) -> Result<Self> {
         let mut lib = Library::new();
-        let mut next_local = SID_UNREGISTERED_BASE;
-        for (name, dir_name, source) in products {
-            let registered = table
-                .sid_of_dir(&dir_name)
-                .filter(|&sid| lib.product_index(sid, None).is_none());
-            let sid = match registered {
-                Some(sid) => sid,
+        for f in products {
+            let own = match &f.manifest {
+                Some(text) => Some(
+                    SourceTable::parse_tsv(text)
+                        .map_err(|e| Error::invalid(format!("{}/products.tsv: {e}", f.dir_name)))?,
+                ),
+                None => None,
+            };
+            let registration: Option<Source> = own
+                .as_ref()
+                .and_then(|t| {
+                    let mut it = t.iter();
+                    t.iter()
+                        .find(|s| s.matches_dir(&f.dir_name))
+                        .or_else(|| match (it.next(), it.next()) {
+                            (Some(only), None) => Some(only),
+                            _ => None,
+                        })
+                        .cloned()
+                })
+                .or_else(|| {
+                    table
+                        .sid_of_dir(&f.dir_name)
+                        .and_then(|sid| table.get(sid))
+                        .cloned()
+                });
+            let sid = match &registration {
+                Some(r) if lib.product_index(r.sid, None).is_none() => r.sid,
                 None if direct => SID_3DMM,
-                None => {
-                    while lib.product_index(next_local, None).is_some() {
-                        next_local += 1;
-                    }
-                    next_local
-                }
+                _ => lib.next_local_sid(),
             };
-            let name = match table.get(sid) {
-                Some(s) if registered.is_some() => s.long.clone(),
-                _ => name,
-            };
-            lib.push_product(sid, name, dir_name, source)?;
-            if registered.is_some()
-                && let Some(p) = lib.products.last_mut()
-            {
-                p.registration = table.get(sid).map(Source::title);
+            let name = registration.as_ref().map_or(f.name, |r| r.long.clone());
+            lib.push_product(sid, name, f.dir_name, f.source)?;
+            if let Some(p) = lib.products.last_mut() {
+                p.registration = registration.as_ref().map(Source::title);
             }
         }
         Ok(lib)
+    }
+
+    /// The first local sid ([`SID_UNREGISTERED_BASE`] up) no product has.
+    fn next_local_sid(&self) -> i32 {
+        let mut sid = SID_UNREGISTERED_BASE;
+        while self.product_index(sid, None).is_some() {
+            sid += 1;
+        }
+        sid
     }
 
     fn product_index(&self, sid: i32, overlay: Option<&SourceOverlay>) -> Option<usize> {
@@ -664,11 +731,7 @@ impl Library {
             }
             let unregistered_3dmm = p.sid == SID_3DMM && p.registration.is_none();
             if unregistered_3dmm || self.product_index(p.sid, None).is_some() {
-                let mut sid = SID_UNREGISTERED_BASE;
-                while self.product_index(sid, None).is_some() {
-                    sid += 1;
-                }
-                p.sid = sid;
+                p.sid = self.next_local_sid();
                 if unregistered_3dmm {
                     p.name = p.dir_name.clone();
                 }

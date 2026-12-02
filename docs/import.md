@@ -215,14 +215,18 @@ missing product.
 
 - **Command line.** `--content DIR` can be repeated in every app, and `MM_EXTRA_CONTENT`
   holds a list of extra product directories, separated as `PATH` is. Each directory is
-  added as a product (`Library::open_dirs`, `add_env_extras`, `add_dir`). A pack's
-  `products.tsv` gives its sid and registered title.
+  added as a product (`Library::open_dirs`, `add_env_extras`, `add_dir`). A pack's own
+  `products.tsv` gives its sid and registered title, whatever its folder is called and
+  also inside a `Microsoft Kids` tree opened as a whole.
   - If the sid is already taken in the library, the pack gets a local sid (1000 and up)
     and keeps its registration, so movies still bind it by name.
   - `SourceOverlay::bind` does this, as `TAGM::FAddStnSource` does.
 - **Movie sources.** Adding an actor from a pack records the product's sid and title in
   the movie's source list (`GST` `kchidGstSource`), as retail does through
-  `TAGM::FMergeGstSource`; `mm_edit::ops::ensure_source_in` writes the entry.
+  `TAGM::FMergeGstSource`; `mm_edit::ops::ensure_source_in` writes the entry. An actor
+  from a product without a registration (a folder without `products.tsv`, under a
+  local sid) is refused (`MovieDoc::check_source`): the saved movie could not find it
+  again.
 - **Missing packs.** When a movie needs a product the library lacks,
   `Movie::require_products` names the product, and so does a failed lookup through
   `SourceOverlay::missing_message`. Retail asks for the product's CD by its long name

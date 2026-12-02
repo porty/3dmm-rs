@@ -623,6 +623,7 @@ impl MovieDoc {
         place: Place,
         sink: &mut EditSink,
     ) -> Result<()> {
+        self.check_source(env.library(), template.sid)?;
         let body = env.body(self, &template)?;
         let s = self.open_scene(scene)?;
         let bkgd = s

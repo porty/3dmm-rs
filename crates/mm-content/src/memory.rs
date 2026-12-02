@@ -227,12 +227,17 @@ pub struct ProductFiles {
     pub dir_name: String,
     /// Its content files.
     pub source: OnceSource,
+    /// The directory's own `products.tsv` (a content pack's registration), if any.
+    pub manifest: Option<String>,
 }
 
 fn product(name: String, dir_name: String, dir: Dir) -> ProductFiles {
     let mut source = OnceSource::new(dir_name.clone());
+    let mut manifest = None;
     for (n, bytes) in dir.files {
-        if is_content_file(&n) && !n.eq_ignore_ascii_case("products.tsv") {
+        if n.eq_ignore_ascii_case("products.tsv") {
+            manifest = Some(String::from_utf8_lossy(&bytes).into_owned());
+        } else if is_content_file(&n) {
             source.insert(n, bytes);
         }
     }
@@ -240,6 +245,7 @@ fn product(name: String, dir_name: String, dir: Dir) -> ProductFiles {
         name,
         dir_name,
         source,
+        manifest,
     }
 }
 

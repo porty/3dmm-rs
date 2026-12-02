@@ -533,6 +533,7 @@ impl MovieDoc {
         let remap = self.bring(Some(env), &clip.carry, false)?;
         remap.actor(&mut af);
         let template = af.template;
+        self.check_source(env.library(), template.sid)?;
         let body = env.body(self, &template)?;
         let mut sink = EditSink::default();
         let index = self.open_scene(scene)?.actors.len();
