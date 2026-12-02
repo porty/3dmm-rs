@@ -235,17 +235,19 @@ fn room_imports_as_a_background() {
     assert_eq!(b.lights[0].light_type, 1);
     let d = b.lights[0].direction();
     assert!(d.y < -0.8 && d.x > 0.0 && d.z < 0.0, "{d:?}");
-    // The palette: 236 colours from index 10, the shared ones the studio's.
+    // The palette: 236 colours from index 10, the shared ones as every shipped GLCR has
+    // them: the studio's, except (239, 239, 239) at index 12 (SOCPAL: (254, 255, 255)).
     let table = b.palette.as_ref().expect("GLCR");
     assert_eq!(table.entries.len(), 236);
     assert_eq!(b.header.index_base, 10);
     let studio = mm_image::Palette::studio();
     for i in 10..=155u8 {
-        assert_eq!(
-            table.colors()[usize::from(i) - 10],
-            studio.get(i),
-            "index {i}"
-        );
+        let want = if i == 12 {
+            [239, 239, 239]
+        } else {
+            studio.get(i)
+        };
+        assert_eq!(table.colors()[usize::from(i) - 10], want, "index {i}");
     }
     for (i, v) in b.views.iter().enumerate() {
         assert_eq!((v.picture.width(), v.picture.height()), VIEW_SIZE);

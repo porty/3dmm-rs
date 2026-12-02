@@ -1534,15 +1534,13 @@ pub fn import_room(
         .iter()
         .map(|v| v.iter().map(|&c| to_srgb(c)).collect())
         .collect();
-    let fixed: Vec<[f64; 3]> = (FIRST_INDEX..=quant::SHARED_MAX)
-        .map(|i| studio.get(i).map(f64::from))
-        .collect();
+    // The shared colours as every shipped background has them (the studio's, but index
+    // 12 is (239, 239, 239) in all 12 shipped GLCRs).
+    let shared = bkgd_build::shipped_shared_colours();
+    let fixed: Vec<[f64; 3]> = shared.iter().map(|c| c.map(f64::from)).collect();
     let all: Vec<[u8; 3]> = srgb.iter().flatten().copied().collect();
     let own = own_colours(&all, &fixed);
-    let table_rgb: Vec<[u8; 3]> = (FIRST_INDEX..=quant::SHARED_MAX)
-        .map(|i| studio.get(i))
-        .chain(own)
-        .collect();
+    let table_rgb: Vec<[u8; 3]> = shared.into_iter().chain(own).collect();
     let table = ColorTable::from_rgb(&table_rgb);
     let screen = studio.with_overlay(usize::from(FIRST_INDEX), &table);
     let mut near = Nearest::new(&screen);

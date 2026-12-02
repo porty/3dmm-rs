@@ -272,3 +272,27 @@ fn shipped_depth_words_follow_the_formula() {
         words.len()
     );
 }
+
+/// Every shipped GLCR agrees on the shared range 10..=155: the studio palette except
+/// index 12, which is (239, 239, 239) in all of them (`build::shipped_shared_colours`).
+#[test]
+fn shipped_palettes_share_indices_10_to_155() {
+    let files = files();
+    if files.is_empty() {
+        eprintln!("skipping: set MM_CONTENT_DIR to run");
+        return;
+    }
+    let want = mm_bkgd::build::shipped_shared_colours();
+    let mut n = 0;
+    for path in &files {
+        let f = ChunkyFile::open(path).unwrap();
+        for b in Background::load_all(&f).unwrap() {
+            let p = b.palette.as_ref().expect("a GLCR");
+            assert_eq!(b.header.index_base, 10);
+            let got: Vec<[u8; 3]> = p.colors()[..146].to_vec();
+            assert_eq!(got, want, "{}", b.name);
+            n += 1;
+        }
+    }
+    assert_eq!(n, 12);
+}

@@ -33,6 +33,27 @@ use crate::{Background, tags};
 pub const SHIPPED_BKGD_PAD: (u8, u16) = (0x5C, 0x77F8);
 /// `swPad` of every shipped `CAM` record.
 pub const SHIPPED_CAM_PAD: u16 = 0x4E5F;
+/// The colour every shipped `GLCR` gives palette index 12, where the studio palette
+/// (`SOCPAL`) has (254, 255, 255); the shipped backgrounds agree with `SOCPAL` on the rest
+/// of the shared range 10..=155 (`tests/real_data.rs`). A background's `GLCR` replaces the
+/// screen palette, so actors drawn with index 12 show this grey in every shipped scene.
+pub const SHIPPED_INDEX_12: [u8; 3] = [239, 239, 239];
+
+/// The shared colours (indices 10..=155) as every shipped background's `GLCR` has them:
+/// the studio palette with [`SHIPPED_INDEX_12`].
+pub fn shipped_shared_colours() -> Vec<[u8; 3]> {
+    let studio = mm_image::Palette::studio();
+    (10u8..=155)
+        .map(|i| {
+            if i == 12 {
+                SHIPPED_INDEX_12
+            } else {
+                studio.get(i)
+            }
+        })
+        .collect()
+}
+
 /// The Windows osk (`kboCur`/`koskCur` of the shipped data).
 pub const OSK_WIN: u16 = 0x0303;
 

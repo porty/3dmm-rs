@@ -452,8 +452,11 @@ reader and the pack. Options:
   - Materials: base colour factor and texture (bilinear, repeating), alpha mask and
     blend as cut-outs, double-sided, `KHR_materials_unlit`, emissive factor.
 - **Palette → `GLCR`.** The pictures use indices 10–245, as all shipped ones do.
-  - 10–155 are the studio's shared colours. They stay as `SOCPAL` has them, so actors,
-    props and thumbnails keep their colours in the room.
+  - 10–155 are the shared colours, as all 12 shipped `GLCR`s have them: `SOCPAL`'s,
+    except index 12, which is (239, 239, 239) in every shipped background where `SOCPAL`
+    has (254, 255, 255) (`mm_bkgd::build::shipped_shared_colours`, checked by
+    `shipped_palettes_share_indices_10_to_155`). Actors, props and thumbnails keep their
+    colours in the room exactly as in a shipped one.
   - The 90 colours of 156–245 are the background's own: median cut over a 5-bit
     histogram of all its views, weighted by how badly the shared colours serve each
     bin, then eight rounds of k-means with the shared colours fixed.
@@ -462,7 +465,14 @@ reader and the pack. Options:
   renderer, with the view's camera as `Camera::from_record` makes it from the stored
   `CAM`. Each pixel gets `floor(32768·(A − B/d))` (`A`, `B` from hither and yon, `d` the
   distance along the view axis), and 0xFFFF where nothing is. That is exactly what an
-  actor's pixel is compared with, so occlusion is right to the pixel.
+  actor's pixel is compared with, so an actor is hidden exactly where the `ZBMP` says
+  the room is nearer.
+  - The meshes are built once (one per material) and drawn for every view.
+  - The picture and the depth buffer cover the same pixels: the colour pass clips at
+    the planes `mm-render` clips at (BRender's z′ = 0, about 2 units, and yon), and a
+    cut-out material whose colour alone is below its cutoff (glass) writes no depth.
+    They can differ only at anti-aliased edges (`--ss` > 1) and at the edges of
+    textured cut-outs (bilinear in the picture, nearest texel in the depth).
 - **Lights → `GLLT`.** `KHR_lights_punctual` directional lights become direct lights
   (`BR_LIGHT_DIRECT`), point lights point lights. Spot lights become point lights with a
   warning: `BKGD::_SetupLights` sets no cone angles, so a spot would light nothing.
@@ -477,12 +487,16 @@ reader and the pack. Options:
     thirds up the ramp) to the material's own colour, so solid actors and the room look
     alike under the lights.
 - **Floor and placement.** 3DMM places and drags actors on y = 0. The floor is
-  `--floor` if given, else the largest upward-facing horizontal surface of a node named
-  `floor` or `ground`, else of the whole scene (by 1 cm height bands); the scene is
-  moved so it is at y = 0. Each view gets two placement points (`apos` and one `rgapos`, as 184 of the
+  `--floor` if given, else the largest upward-facing horizontal surface of the first
+  floor node that has one (a node with a word of its name starting with `floor` or
+  `ground`, such as `Floor.001` or `GroundPlane`, not `Background wall`), else of the
+  whole scene. Surfaces are grouped in 1 cm height bands, and the floor is the winning
+  band's area-weighted mean height. The scene is moved so it is at y = 0. Each view gets two placement points (`apos` and one `rgapos`, as 184 of the
   188 shipped views have): visible floor near the bottom middle of the picture, where
   the shipped first points are, then to one side. A point counts as visible when the
-  `ZBMP` shows the floor there, not something in front of it.
+  `ZBMP` shows the floor there, not something in front of it. When the scan finds too
+  little floor, points ahead of the camera or beside the first are tried for one that
+  nothing hides, and the import warns that they are guesses.
 - **Thumbnails → `.3th`.** A `BKTH` (`TFC` → the `BKGD`) with a `CATH` per view (`TFC` →
   `CAM` chid *i*) → `GOKD` (the 52 shipped bytes) → 128×72 `MBMP` at chid 0x10000, in
   the shared colours 10–155. The `BKTH`'s own `GOKD` (chid 0) is the first view's, as in
@@ -491,9 +505,14 @@ reader and the pack. Options:
   the block's first number, its `CAM`/`MBMP`/`ZBMP`/`GLLT`/`GLCR` in the block, the
   view thumbnails at first number + *i*), so rooms and templates share one pack without
   collisions (256 of them together).
-- **Budgets** for hostile files, as for actors: 512 MB input, 64 cameras, 64 lights,
-  2 M triangles, the texture limits, `--ss` at most 8, and a raster budget of 4·10⁹
-  pixel tests (each view's buffers count in full).
+- **Budgets** for hostile files: 512 MB input, 64 cameras, 64 lights, 4,096 materials,
+  2 M triangles, `--ss` at most 8.
+  - Textures: each image source (buffer view or file) is decoded once and scaled to
+    `--max-texture`, and all of them together hold at most 16 M texels (4 bytes each,
+    `RoomOptions::max_texels`).
+  - Rasterising: a budget of 2·10⁹ units (`RoomOptions::max_raster`). A pixel tested
+    costs 1, a pixel shaded 1 per light, and each view's buffers count in full. A
+    23 KB file of 300 full-screen layers and 64 lights is refused after about 9 s.
 
 ### Tests
 
@@ -525,6 +544,15 @@ exported to glTF and imported back. The checks are instead:
   - The lights seed (spot, point, directional; a floor node with an upright triangle):
     light types, the floor height, the no-camera error and `--auto-cameras 3`.
   - Re-import keeps the number and the file sizes; removing takes the thumbnails too.
+  - Hostile and awkward files: 200 image entries aliasing one buffer view are one
+    texture, distinct big images stop at the texel budget
+    (`texture_memory_is_bounded`); more than 4,096 materials are refused; glass panes
+    write no depth (`invisible_glass_writes_no_depth`); a wall nearer than the hither
+    clip and a floor past yon leave no pixel with colour but no depth
+    (`colour_and_depth_clip_alike`, 74,228 such pixels before the fix); the floor
+    height is exact (`floor_height_is_exact`); floor names match by word
+    (`floor_node_names`); placement fallbacks warn and avoid occluders; the raster
+    budget counts lights (`raster_budget_counts_lights`).
 - **End to end** (`apps/edit/tests/cli.rs`, `imported_room_hosts_a_movie`): a new movie
   in the imported room, the robot behind the cube, `check` passing, and the product
   named when the pack is missing.
