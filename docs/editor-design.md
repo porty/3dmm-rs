@@ -4,7 +4,9 @@ Status: design. M0 (encoders and fixed point), M1 (`mm-edit`: `MovieDoc`, retail
 saving, semantic diff), M2 (commands and undo, scene operations, thumbnails, `mmedit`),
 M3 (actor editing), M4 (paths), M5 (sounds), M6 (text boxes), M7a–M7c (the editor app with
 its actor, path, text and sound tools) and M8 (the editor in the browser) are done (§11; see
-[edit.md](edit.md)); the rest is not implemented yet.
+[edit.md](edit.md)); the rest is not implemented yet. Phase 4a (actors and props imported
+from glTF into content packs, placed and played like the shipped ones, the movie naming
+the pack) is done ([import.md](import.md)).
 
 Phase 3 is a minimal movie editor whose saved `.3mm` files open, play and keep editing in the
 retail 3D Movie Maker 1.0. The **hard rule**, the same one the 3DMMForever fork keeps

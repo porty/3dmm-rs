@@ -96,6 +96,24 @@ that is running or done is not repeated), opens the sample and plays it;
 `?content=original` loads the content at start. Picking a movie supersedes a download for
 an earlier pick still running.
 
+### Content packs
+
+Imported actors and props come as content packs ([import.md](import.md)): a folder with
+a `.3cn`, a `.3th` and `products.tsv`. The content panel (player, editor, actor viewer)
+adds one with **Pack…** (a `.zip` of the folder, any wrapper folders skipped) or
+**Pack folder…**. `mm_web::pack_files` keeps only the content files. The pack is named
+after its folder, else its registration's short name, else its `.3cn`. It is stored in
+IndexedDB (`3dmm-rs`/`store`, key `pack:<name>`, one blob of at most 256 MB,
+`encode_pack`). Every library loaded afterwards gets the stored packs added
+(`Library::add_files`), at start-up too, so a pack added in the actor viewer is in the
+editor and the player on the next visit. Adding a pack of the same name replaces it, and
+**Forget packs** deletes them all. Movies that use a pack's actors name the pack when it
+is missing (see [import.md](import.md#in-our-apps)).
+
+A headless Chromium check (a local build) added `Robots.zip` in the actor viewer after
+loading the original content. The robot was listed and drawn, then listed again in a new
+tab (from IndexedDB) and in the editor's panel.
+
 ## Sound
 
 Browsers keep an `AudioContext` suspended until the page has had a user gesture.

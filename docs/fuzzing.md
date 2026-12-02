@@ -30,8 +30,11 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-audio | `wave_decode` | RIFF WAVE decoding (PCM, float, MS/IMA ADPCM): samples finite and in [-1, 1] |
 | mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
 | mm-audio | `soundfont` | `soundfont::validate`, then, if it accepts, rustysynth's reader and a few rendered notes under `-malloc_limit_mb` (an allocation the size of a corrupt length would crash) |
+| mm-gltf | `gltf_import` | a `.glb`/`.gltf` imported as a template (textures at most 64 px); whatever is accepted must write as a `TMPL` tree, load back and pose for every action |
 
-Seeds make a large difference for the file-level targets. Good seeds are the sample movies
+A fuzz project may commit seeds in `fuzz/seeds/<target>/` (small files that are not
+content, e.g. mm-gltf's `robot.glb` fixture and a minimal `.gltf`); CI copies them into
+the corpus before running. Seeds make a large difference for the file-level targets. Good seeds are the sample movies
 (for `chunky_file` and `movie`) and single templates or backgrounds cut out of the content
 files: one chunky file per `TMPL`/`BKGD` subtree, and raw chunk payloads for the `records`
 targets.
@@ -78,3 +81,16 @@ other crashes, leaks, timeouts or oversized allocations.
 The slow targets do real work on every input: `background_file` decodes 3 MB backgrounds,
 and `movie` plays and renders frames. CI runs every target for 60 s, weekly or on demand
 (see [platforms.md](platforms.md#ci)).
+
+`gltf_import` was run on 2026-12-02 for 600 s (nightly-2026-11-28, ASan), seeded with
+the two committed seeds: 1,348,943 runs at about 2,240 exec/s, peak RSS 635 MB, and a
+corpus of 6,084 inputs. Its first runs found four panics inside the `gltf` crate (1.4.1),
+which the importer now avoids by checking first and parsing without the crate's own
+validation:
+- an unchecked accessor index in its POSITION validation;
+- unvalidated animation channel targets;
+- unvalidated variant mapping materials;
+- an overflow in its GLB header length check.
+
+It also found an overflow in our cel count, which is now capped. After the fixes there
+were no crashes, leaks or timeouts.

@@ -15,7 +15,10 @@ none of the original content is checked in here.
 - `mm-image` — GLCR palettes, MBMP masked bitmaps, TMAP textures, ZBMP depth buffers (+ PNG).
 - `mm-bkgd` — backgrounds: BKGD, CAM, GLLT lights, palettes and pre-rendered views.
 - `mm-model` — models, materials, actor/prop templates, actions, bodies and 3-D fonts.
-- `mm-content` — the content library: lazily opened products, indexes, TAG resolution.
+- `mm-content` — the content library: lazily opened products, indexes, TAG resolution,
+  add-on products and content packs.
+- `mm-gltf` — actors and props to and from glTF 2.0: export, import (Blender's .glb) and
+  content packs (add-on product directories laid out as retail's) that our apps load.
 - `mm-render` — deterministic CPU renderer reproducing BRender: 8-bit faithful or truecolor.
 - `mm-movie` — `.3mm` movies: decoding, frame-exact playback engine, frame renderer.
 - `mm-edit` — movie editing: the working document, scene commands with multi-level undo,
@@ -32,7 +35,8 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
 
 - `mmchunk` (`apps/chunky`) — inspect, extract and rebuild chunky files.
 - `mmbkgd` (`apps/bkgd`) — list, render and export backgrounds and image chunks.
-- `mmactor` (`apps/actors`) — list, inspect, pose, render and export actors/props (OBJ, glTF).
+- `mmactor` (`apps/actors`) — list, inspect, pose, render and export actors/props (OBJ, glTF);
+  import glTF actors and props into a content pack (see [`docs/import.md`](docs/import.md)).
 - `mmscene` (`apps/scene-render`) — render actors over a background view to PNG frames.
 - `mmmovie` (`apps/movie`) — inspect and dump movies, render them to PNG frames, video
   (ffmpeg; presets up to 4K with smooth motion, see [`docs/export.md`](docs/export.md))
@@ -59,6 +63,17 @@ supersampling and edge-aware background upscaling, and keeps every 4th frame exa
 
 ![6 fps and smooth motion](docs/img/smooth-compare.png)
 
+## Your own actors
+
+`mmactor import robot.glb --pack Robots` turns a glTF 2.0 file (for example from Blender)
+into an actor or prop in a *content pack*, an add-on product directory: parts from the
+node tree, animations as actions, material variants as costumes, colours in 3DMM's
+palette. Add the pack with `--content Robots` (repeatable) or `MM_EXTRA_CONTENT`, in the
+editor's content panel, or in the web apps' (kept in the browser). Movies name the pack
+they use. See [`docs/import.md`](docs/import.md).
+
+![An imported robot in MY-Street](docs/img/import-robot.png)
+
 ## Try it in your browser
 
 **<https://porty.github.io/3dmm-rs/>**: the movie player (with the CD's 16 sample movies,
@@ -70,7 +85,8 @@ loads from the site (or from your own zip or folder) and is cached for next time
 ## Try it
 
 The tools read the original content (`*.3cn`, `*.3th`, `*.chk`) from `MM_CONTENT_DIR` (or
-`--content DIR`); a copy is in `../3DMM-McZees-Cut/content-files`, sample movies in
+`--content DIR`; repeat `--content`, or list directories in `MM_EXTRA_CONTENT`, to add
+content packs and add-on products); a copy is in `../3DMM-McZees-Cut/content-files`, sample movies in
 `../3DMM-McZees-Cut/test-movies`.
 
 ```sh

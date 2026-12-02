@@ -104,6 +104,26 @@ the named parent chunk.
 The thumbnail CNO usually equals the content CNO (`TMTH 0x2010` → `TMPL 0x2010`), but only
 the TFC is authoritative.
 
+Every shipped actor and prop thumbnail has the same 52-byte `GOKD` (a browser frame
+without its own picture, cursor `0xC361`; `mm_gltf::pack::THUMB_GOKD`) and a 72×72 opaque
+`MBMP`. `tmpls.3cn` has creator `CHMR`, `actor.3th` `CHMP`.
+
+## Content packs
+
+A content pack (`mmactor import`, [import.md](../import.md#content-packs)) is an add-on
+product directory: `<short>.3cn` with the templates, `<short>.3th` with a `TMTH`/`PRTH`
+→ `GOKD` → `MBMP` per template, and `products.tsv` with its registration. Its product
+directory is named after its short name, as `TAGM::_FBuildFniHD` expects.
+
+A product's content files share one pool of chunk numbers (`CRM::PcrfFindChunk` takes the
+first file that has a `(ctg, cno)`). The browsers read `GOKD`s by number from one `CRM`
+over every product's `.3th` files that hold the wanted item tag (`BCL::_FBuildThd`). So a
+pack numbers every chunk of its template `k` in the block
+`0x4000_0000 | (sid & 0x3FF) << 20 | (k & 0xFF) << 12`. The shipped numbers are below
+`0x10000`. The same blocks
+make a pack safe to copy into the `3D Movie Maker` folder itself (McZee's Cut's way of
+installing add-ons, where they become part of sid 2).
+
 ## `mm-content`
 
 * `ContentSource` is a trait (`describe`, `list`, `read`) with three implementations:
@@ -132,6 +152,21 @@ the TFC is authoritative.
   source-list entry to the directory with that name, unless the sid is already known. The
   overlay belongs to the movie (`Crf::sources`, `Movie::sources`); the `Library` is never
   changed, so movies loaded from one shared library cannot affect each other.
+* `Library::open_dirs` opens several directories: the first as above, each further one
+  (a content pack or an add-on product directory) added with `add_dir`. Packs named in
+  `MM_EXTRA_CONTENT` (a `PATH`-style list) are added by `from_env`, `open_dirs` and
+  `add_env_extras`. `add_files` does the same for a pack held in memory (the web apps,
+  the editor's *Add content pack…*). `merge` adds another library's products:
+  - a product already present (the same directory name and sid) is skipped;
+  - a product whose sid is taken gets a local sid from 1000 up, and keeps its
+    registration so movies still bind it by name;
+  - a directory taken for 3D Movie Maker only because it was opened directly (sid 2, no
+    registration) gets a local sid too.
+
+  Products are cheap to clone: they share their sources and opened files (`Arc`).
+* `SourceOverlay` records the movie's sources that no directory matches (`missing`).
+  `missing_message(sid)` names such a product, and `mm_movie::Movie::require_products`
+  fails with it before playback.
 * Files are listed once and opened lazily on first use (`OnceLock`). Lookups by file name
   are case-insensitive, so the uppercase CD layout (`TMPLS.3CN`) works. Content files are
   searched in case-insensitive name order.

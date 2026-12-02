@@ -224,6 +224,30 @@ by the material browser. Templates with `ftmplOnlyCustomCostumes` (all actors) r
 `BMDL` chid c is the glyph for character code c. `tdfs.3cn` holds 5 fonts with 224 glyph
 models each.
 
+## Writing templates (`mm_model::write`, `mm_model::build`)
+
+`write` encodes every record above as the original's chunk compiler (`CHCM`) and
+`TMPL::_FWriteTmplf` write it: little endian, `koskSbWin` (`0x0303`), with groups laid out
+as Kauai's `GL`/`GG` write them. `build::NewTemplate` is a template built from scratch,
+written as a `TMPL` subtree laid out like the shipped ones. Materials and textures shared
+by several costume pieces are written once (chunky files are DAGs, and `CRF` caches chunks
+by id). Chunk numbers are the lowest free ones of each tag (`CFL::_GetUniqueCno`), except
+the `TMPL`'s, which the caller chooses.
+
+`Model::prepared` writes a pre-prepared model (`BR_MODF_PREPREPARED`, as 1,746 shipped
+models are). It takes vertices with their own normals, computes face planes from the
+16.16 vertices, and adds bounds and radius. BRender uses such a model as it is: no
+welding and no smoothing groups, so the normals given are the ones lit. A model with no
+faces is written unprepared, like the shipped empty placeholders. The glTF importer
+([import.md](../import.md)) writes only prepared models, so it controls the lighting
+normals.
+
+`GLXF` matrices are not all TRS. Squash and stretch scales after rotating, which is a
+shear in the part's frame. The exporter splits such a matrix into two glTF nodes (a
+rotation, then scale, rotation and translation, by a singular value decomposition:
+`mm_gltf::xf::Xf::split_shear`). The importer multiplies them back. 20,246 of the 294,528
+matrices in `tmpls.3cn` need the split.
+
 ## Verification
 
 `crates/mm-model/tests/real_data.rs` (run with `MM_CONTENT_DIR`) decodes every chunk of
@@ -233,6 +257,10 @@ MTRL, 760 CMTL, 66 each of GLPI, GLBS and GGCM, 2,281 TXXF and 5 TDF. It loads a
 and prop templates. It poses every one of the 29,244 cels with the default costume and with
 every costume variant, 115,463 poses in all, and every pose succeeds with finite matrices.
 No action has a `GLMS`, so no cel plays a motion-match sound.
+
+`every_template_chunk_reencodes` re-encodes every `BMDL`, `GGCL`, `GLXF`, `GLPI`, `GLBS`,
+`GGCM`, `MTRL` and `ACTN` in the content with `mm_model::write`: 13,774 of 13,774 come
+out byte for byte, and each parses back to the same value.
 
 ## Corrections to `3DMMVibes/docs/actors-and-props.md`
 

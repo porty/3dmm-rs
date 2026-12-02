@@ -21,6 +21,9 @@ Engine:
 - [Movie editing](edit.md) — `mm-edit` (milestone M1): the `MovieDoc` working document, saving
   in retail's order and layout, the semantic diff (`mmmovie diff`), and how saves are checked
   against retail's.
+- [Importing actors and props](import.md) — phase 4a: glTF 2.0 (Blender) to a template in a
+  content pack (an add-on product): the mapping, packs and their numbering, installing in
+  retail, loading in our apps and on the web, the round-trip oracle, limitations.
 
 Project:
 
