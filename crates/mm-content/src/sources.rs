@@ -62,8 +62,9 @@ impl Source {
 pub const SID_3DMM: i32 = 2;
 
 /// First sid handed to product directories that no registration names. Such sids are
-/// local to this library: no movie refers to them.
-pub const SID_UNREGISTERED_BASE: i32 = 1000;
+/// local to this library: no movie refers to them. Above every sid a content pack can be
+/// registered with (`1..=1023`), so a local sid never shadows a pack's.
+pub const SID_UNREGISTERED_BASE: i32 = 1024;
 
 /// Registrations known without an installation's registry:
 ///

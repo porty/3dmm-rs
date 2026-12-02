@@ -91,3 +91,27 @@ fn colliding_registration_keeps_its_title() {
         "{t:?}"
     );
 }
+
+/// Two packs with the same sid: a movie made with either binds its own by title, not the
+/// one that kept the sid. Local sids stay above every sid a pack can have.
+#[test]
+fn colliding_sid_binds_by_title() {
+    let root = tmp("collide-bind");
+    pack(&root.join("A"), 345, "Robot Pack/Robots");
+    pack(&root.join("B"), 345, "Other Pack/Other");
+    let mut lib = Library::open_dir(root.join("A")).unwrap();
+    lib.add_dir(root.join("B")).unwrap();
+    let b_sid = lib.products()[1].sid;
+    assert!(b_sid > 1023, "local sid {b_sid}");
+    // A movie made with B (sid 345 there) binds B.
+    let mut ov = mm_content::SourceOverlay::new();
+    assert_eq!(ov.bind(&lib, 345, "Other Pack/Other"), Some(1));
+    assert_eq!(lib.product_in(345, Some(&ov)).unwrap().sid, b_sid);
+    // One made with A binds A; the library itself is unchanged.
+    let mut ov = mm_content::SourceOverlay::new();
+    assert_eq!(ov.bind(&lib, 345, "Robot Pack/Robots"), Some(0));
+    assert_eq!(lib.product(345).unwrap().sid, 345);
+    // A title nothing matches keeps the sid's product (a renamed registration).
+    let mut ov = mm_content::SourceOverlay::new();
+    assert_eq!(ov.bind(&lib, 345, "Gone/Gone"), Some(0));
+}

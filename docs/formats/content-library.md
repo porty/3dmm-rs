@@ -153,7 +153,10 @@ installing add-ons, where they become part of sid 2).
   (sid 2); other unnamed directories get local sids that no movie uses. A registration
   whose sid is already taken keeps its title under a local sid.
   `SourceOverlay::bind(lib, sid, title)` is `TAGM::FAddStnSource`: it binds a movie's
-  source-list entry to the directory with that name, unless the sid is already known. The
+  source-list entry to the directory with that name, unless the sid is already known.
+  Unlike retail, a known sid whose product is not the title's (its directory, name or
+  registration) is rebound when another product is: two packs may share a sid, and the
+  movie's title says which one it was made with. Sid 2 is never rebound. The
   overlay belongs to the movie (`Crf::sources`, `Movie::sources`); the `Library` is never
   changed, so movies loaded from one shared library cannot affect each other.
 * `Library::open_dirs` opens several directories: the first as above, each further one
@@ -162,7 +165,7 @@ installing add-ons, where they become part of sid 2).
   `add_env_extras`. `add_files` does the same for a pack held in memory (the web apps,
   the editor's *Add content pack…*). `merge` adds another library's products:
   - a product already present (the same directory name and sid) is skipped;
-  - a product whose sid is taken gets a local sid from 1000 up, and keeps its
+  - a product whose sid is taken gets a local sid from 1024 up (above every sid a pack can have), and keeps its
     registration so movies still bind it by name;
   - a directory taken for 3D Movie Maker only because it was opened directly (sid 2, no
     registration) gets a local sid too.

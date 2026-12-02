@@ -229,16 +229,32 @@ impl SourceOverlay {
     /// Bind `sid` to the product of `lib` whose directory is the title's long or short
     /// name, unless `sid` already names a product (of the library or of this overlay).
     /// Returns the sid's product index when `sid` is (now) known.
+    ///
+    /// Unlike `TAGM::FAddStnSource`, a sid the library has is rebound when that product
+    /// is not the title's and another product is: add-on sids are per installation, and
+    /// two packs may share one, so the title decides. 3D Movie Maker's fixed sid 2 is
+    /// never rebound.
     pub fn bind(&mut self, lib: &Library, sid: i32, title: &str) -> Option<usize> {
-        if let Some(i) = lib.product_index(sid, Some(self)) {
-            return Some(i);
-        }
         let src = Source::new(sid, title);
-        let found = lib
-            .products
-            .iter()
-            .position(|p| src.matches_dir(&p.dir_name) || src.matches_dir(&p.name));
-        let Some(i) = found else {
+        let is_title = |p: &Product| {
+            src.matches_dir(&p.dir_name)
+                || src.matches_dir(&p.name)
+                || p.registration.as_deref().is_some_and(|r| {
+                    let r = Source::new(sid, r);
+                    src.matches_dir(&r.long) || src.matches_dir(&r.short)
+                })
+        };
+        let found = || lib.products.iter().position(is_title);
+        if let Some(i) = lib.product_index(sid, Some(self)) {
+            if sid == SID_3DMM || title.trim().is_empty() || is_title(&lib.products[i]) {
+                return Some(i);
+            }
+            let Some(j) = found() else { return Some(i) };
+            self.aliases.retain(|&(s, _)| s != sid);
+            self.aliases.push((sid, j));
+            return Some(j);
+        }
+        let Some(i) = found() else {
             if !self.missing.iter().any(|(s, _)| *s == sid) {
                 self.missing.push((sid, src.title()));
             }
@@ -641,11 +657,11 @@ impl Library {
         sid
     }
 
+    /// The overlay first: it may rebind a sid the library has ([`SourceOverlay::bind`]).
     fn product_index(&self, sid: i32, overlay: Option<&SourceOverlay>) -> Option<usize> {
-        self.products
-            .iter()
-            .position(|p| p.sid == sid)
-            .or_else(|| overlay?.get(sid))
+        overlay
+            .and_then(|o| o.get(sid))
+            .or_else(|| self.products.iter().position(|p| p.sid == sid))
     }
 
     /// [`open_dir`](Self::open_dir) on `$MM_CONTENT_DIR`, then

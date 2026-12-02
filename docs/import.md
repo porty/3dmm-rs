@@ -230,9 +230,13 @@ missing product.
   added as a product (`Library::open_dirs`, `add_env_extras`, `add_dir`). A pack's own
   `products.tsv` gives its sid and registered title, whatever its folder is called and
   also inside a `Microsoft Kids` tree opened as a whole.
-  - If the sid is already taken in the library, the pack gets a local sid (1000 and up)
-    and keeps its registration, so movies still bind it by name.
-  - `SourceOverlay::bind` does this, as `TAGM::FAddStnSource` does.
+  - If the sid is already taken in the library, the pack gets a local sid (1024 and up,
+    out of the 1–1023 a pack can have) and keeps its registration, so movies still bind
+    it by name.
+  - `SourceOverlay::bind` does this, as `TAGM::FAddStnSource` does. Unlike retail, it
+    also rebinds a sid the library has when that product is not the movie's title and
+    another product is, so a movie made with either of two packs sharing a sid gets its
+    own.
 - **Movie sources.** Adding an actor from a pack records the product's sid and title in
   the movie's source list (`GST` `kchidGstSource`), as retail does through
   `TAGM::FMergeGstSource`; `mm_edit::ops::ensure_source_in` writes the entry. An actor
