@@ -160,6 +160,9 @@ impl Session {
         audio: Option<AudioSpec>,
     ) -> Result<Session, String> {
         let movie = Arc::new(Movie::load_bytes(lib, bytes).map_err(|e| format!("{name}: {e}"))?);
+        movie
+            .require_products(lib)
+            .map_err(|e| format!("{name}: {e}"))?;
         // Timeline: one pose-less pass, collecting the sound cues on the way.
         let mut pics = Vec::new();
         let mut sounds = TimelineBuilder::default();

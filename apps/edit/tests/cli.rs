@@ -944,3 +944,82 @@ fn paste_options_after_what_is_copied() {
     let check = ok(bin().args(["--content", &c, "check"]).arg(&new));
     assert!(check.contains(" 0 warnings"), "{check}");
 }
+
+#[test]
+fn content_pack_actor_records_its_product() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    // An imported actor in a pack (`mmactor import`; docs/import.md).
+    let glb = std::fs::read(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mm-gltf/tests/fixtures/robot.glb"),
+    )
+    .unwrap();
+    let robot = mm_gltf::import(&glb, None, &mm_gltf::ImportOptions::default()).unwrap();
+    let pack_dir = dir.path().join("Robots");
+    let mut pack = mm_gltf::Pack::open_or_create(&pack_dir, Some("Robot Pack"), Some(345)).unwrap();
+    pack.add(&robot.template, robot.kind).unwrap();
+    pack.save().unwrap();
+
+    let out = dir.path().join("robot.3mm");
+    ok(bin()
+        .args([
+            "--content",
+            &c,
+            "new",
+            "--title",
+            "Robot",
+            "--bkgd",
+            "MY-Street Background",
+            "--cam",
+            "1",
+        ])
+        .arg(&out));
+    let with = || {
+        let mut cmd = bin();
+        cmd.args(["--content", &c, "--content"]).arg(&pack_dir);
+        cmd
+    };
+    ok(with().arg("actor").arg(&out).args(["add", "0", "Robot"]));
+    ok(with()
+        .arg("actor")
+        .arg(&out)
+        .args(["action", "0", "0", "Walk"]));
+    ok(with().arg("actor").arg(&out).args([
+        "path",
+        "record",
+        "0",
+        "0",
+        "--relative",
+        "--to",
+        "25,0",
+    ]));
+    // The movie's source list names the pack, as retail's TAGM::FMergeGstSource does.
+    let m = parse(&out);
+    assert!(
+        m.sources.contains(&(345, "Robot Pack/Robots".to_string())),
+        "{:?}",
+        m.sources
+    );
+    let check = ok(with().arg("check").arg(&out));
+    assert!(check.contains("16 pictures, 0 warnings"), "{check}");
+    // MM_EXTRA_CONTENT works like --content.
+    let check = ok(bin()
+        .env("MM_EXTRA_CONTENT", &pack_dir)
+        .args(["--content", &c, "check"])
+        .arg(&out));
+    assert!(check.contains("0 warnings"), "{check}");
+    // Without the pack the product is named.
+    let o = bin()
+        .env_remove("MM_EXTRA_CONTENT")
+        .args(["--content", &c, "check"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(said.contains("\"Robot Pack/Robots\" (sid 345)"), "{said}");
+}

@@ -25,10 +25,10 @@ fn plays_clean(lib: &Library, bytes: Vec<u8>) -> usize {
 #[test]
 fn args() {
     let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
-    let a = parse_args(&v("m.3mm --seek 2:5 --content /c"));
+    let a = parse_args(&v("m.3mm --seek 2:5 --content /c --content /pack"));
     assert_eq!(a.movie, Some(PathBuf::from("m.3mm")));
     assert_eq!(a.seek, Some((2, 5)));
-    assert_eq!(a.content, Some(PathBuf::from("/c")));
+    assert_eq!(a.content, [PathBuf::from("/c"), PathBuf::from("/pack")]);
     assert!(a.errors.is_empty());
     assert_eq!(parse_args(&v("--seek x --bogus")).errors.len(), 2);
     assert_eq!(degrees(90.0), 16384);

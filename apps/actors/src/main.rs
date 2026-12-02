@@ -1,5 +1,6 @@
 //! `mmactor` — list, inspect, pose and export 3D Movie Maker actors and
-//! props as OBJ or binary glTF, or render a quick check image.
+//! props as OBJ or binary glTF, render a quick check image, and import glTF
+//! actors and props into content packs (`docs/import.md`).
 
 mod export;
 mod raster;
@@ -32,13 +33,13 @@ macro_rules! out {
 #[command(
     name = "mmactor",
     version,
-    about = "3D Movie Maker actors and props: list, inspect, export"
+    about = "3D Movie Maker actors and props: list, inspect, export, import from glTF"
 )]
 struct Cli {
     /// Content directory (a product directory, `3D Movie Maker`'s parent or a
-    /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR.
+    /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
     #[arg(long, global = true, value_name = "DIR")]
-    content: Option<PathBuf>,
+    content: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -75,13 +76,70 @@ enum Cmd {
         /// Template name or TMPL chunk number
         name: String,
     },
-    /// Export a posed template as .obj (+ .mtl, textures) or .glb
+    /// Export a posed template as .obj (+ .mtl, textures) or .glb, or with --template
+    /// the whole template (body part tree, every action, costumes) as .glb
     Export {
         #[command(flatten)]
         pose: PoseArgs,
         /// Output file (.obj or .glb)
         #[arg(short, long)]
         output: PathBuf,
+        /// The whole template as an animated, re-importable .glb (ignores the pose)
+        #[arg(long)]
+        template: bool,
+    },
+    /// Import a glTF 2.0 actor or prop (.glb, or .gltf with its files) into a content
+    /// pack, adding or replacing the template of that name
+    Import {
+        /// The .glb or .gltf file
+        input: PathBuf,
+        /// The pack's directory (its name is the product's short name; made if missing)
+        #[arg(long, value_name = "DIR")]
+        pack: PathBuf,
+        /// Template name (default: the file's 3dmm_name, else the file name)
+        #[arg(long)]
+        name: Option<String>,
+        /// Actor or prop (default: the file's 3dmm_kind, else actor)
+        #[arg(long, value_enum)]
+        kind: Option<KindArg>,
+        /// The pack's product sid (new packs; default from its name, 100-899)
+        #[arg(long)]
+        sid: Option<i32>,
+        /// The pack's long product name (new packs; default: the short name)
+        #[arg(long)]
+        long_name: Option<String>,
+        /// 3DMM units per glTF metre (default: the file's, else 10; actors are 15-19 tall)
+        #[arg(long)]
+        scale: Option<f64>,
+        /// Scale so the first pose is this many units tall (overrides --scale)
+        #[arg(long)]
+        height: Option<f64>,
+        /// Distance per cel for every animation (makes them walk-like)
+        #[arg(long)]
+        step: Option<f64>,
+        /// Cels per second when sampling animations
+        #[arg(long, default_value_t = 6.0)]
+        fps: f64,
+        /// Dither textures when reducing them to the palette
+        #[arg(long)]
+        dither: bool,
+        /// Largest texture side; bigger ones are scaled down
+        #[arg(long, default_value_t = 512)]
+        max_texture: u32,
+        /// Scene index (default: the file's default scene)
+        #[arg(long)]
+        scene: Option<usize>,
+    },
+    /// List a content pack's templates, remove one, or write its registry snippet
+    Pack {
+        /// The pack's directory
+        dir: PathBuf,
+        /// Remove the template of this name
+        #[arg(long)]
+        remove: Option<String>,
+        /// Write a .reg file registering the pack with retail 3D Movie Maker
+        #[arg(long, value_name = "FILE")]
+        reg: Option<PathBuf>,
     },
     /// Render a posed template to a PNG (front, side, top, 3/4 orthographic)
     Render {
@@ -102,6 +160,12 @@ enum Cmd {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum KindArg {
+    Actor,
+    Prop,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
@@ -113,10 +177,11 @@ fn main() -> ExitCode {
     }
 }
 
-fn open_library(dir: Option<PathBuf>) -> Res<Library> {
-    match dir {
-        Some(d) => Library::open_dir(&d).map_err(|e| e.to_string()),
-        None => Library::from_env().map_err(|e| format!("{e} (use --content DIR)")),
+fn open_library(dirs: &[PathBuf]) -> Res<Library> {
+    if dirs.is_empty() {
+        Library::from_env().map_err(|e| format!("{e} (use --content DIR)"))
+    } else {
+        Library::open_dirs(dirs).map_err(|e| e.to_string())
     }
 }
 
@@ -140,8 +205,43 @@ fn kind_name(k: EntryKind) -> &'static str {
 }
 
 fn run(cli: Cli) -> Res<()> {
-    let lib = open_library(cli.content)?;
-    match cli.cmd {
+    let cmd = match cli.cmd {
+        Cmd::Import {
+            input,
+            pack,
+            name,
+            kind,
+            sid,
+            long_name,
+            scale,
+            height,
+            step,
+            fps,
+            dither,
+            max_texture,
+            scene,
+        } => {
+            let opts = mm_gltf::ImportOptions {
+                name,
+                kind: kind.map(|k| match k {
+                    KindArg::Actor => mm_gltf::Kind::Actor,
+                    KindArg::Prop => mm_gltf::Kind::Prop,
+                }),
+                scale,
+                height,
+                fps,
+                step,
+                dither,
+                max_texture,
+                scene,
+            };
+            return import_into_pack(&input, &pack, opts, sid, long_name.as_deref());
+        }
+        Cmd::Pack { dir, remove, reg } => return pack_cmd(&dir, remove.as_deref(), reg.as_deref()),
+        cmd => cmd,
+    };
+    let lib = open_library(&cli.content)?;
+    match cmd {
         Cmd::List { all } => {
             out!(
                 "{:<6} {:<10} {:<22} {:>5} {:>7} {:>8} {:>5}",
@@ -256,7 +356,22 @@ fn run(cli: Cli) -> Res<()> {
                 );
             }
         }
-        Cmd::Export { pose, output } => {
+        Cmd::Export {
+            pose,
+            output,
+            template: true,
+        } => {
+            let (_, r, t) = load(&lib, &pose.name)?;
+            let glb = mm_gltf::export_template(&t, &r.file).map_err(|e| e.to_string())?;
+            std::fs::write(&output, glb).map_err(|e| format!("{}: {e}", output.display()))?;
+            out!(
+                "wrote {} ({} body parts, {} actions)",
+                output.display(),
+                t.part_count(),
+                t.actions.len()
+            );
+        }
+        Cmd::Export { pose, output, .. } => {
             let (e, r, t) = load(&lib, &pose.name)?;
             let mut body = posed_body(&t, &pose)?;
             let parts: Vec<_> = body.parts(&t).map_err(|e| e.to_string())?.collect();
@@ -287,6 +402,8 @@ fn run(cli: Cli) -> Res<()> {
                 sc.materials.len()
             );
         }
+        // Handled before the library is opened.
+        Cmd::Import { .. } | Cmd::Pack { .. } => {}
         Cmd::Render {
             pose,
             output,
@@ -311,6 +428,118 @@ fn run(cli: Cli) -> Res<()> {
             }
             out!("wrote {}", output.display());
         }
+    }
+    Ok(())
+}
+
+/// `mmactor import`: a glTF file into a pack.
+fn import_into_pack(
+    input: &std::path::Path,
+    pack_dir: &std::path::Path,
+    opts: mm_gltf::ImportOptions,
+    sid: Option<i32>,
+    long_name: Option<&str>,
+) -> Res<()> {
+    let data = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
+    let base = input
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_default();
+    let resolve = move |uri: &str| -> mm_core::Result<Vec<u8>> {
+        let p = base.join(uri);
+        std::fs::read(&p).map_err(|e| mm_core::Error::not_found(format!("{}: {e}", p.display())))
+    };
+    let named = opts.name.is_some();
+    let mut imp = mm_gltf::import(&data, Some(&resolve), &opts)
+        .map_err(|e| format!("{}: {e}", input.display()))?;
+    // Nothing in the file names it: use the file's name.
+    if !named
+        && imp.template.name == mm_gltf::import::DEFAULT_NAME
+        && let Some(stem) = input.file_stem()
+    {
+        imp.template.name = stem.to_string_lossy().into_owned();
+    }
+    for w in &imp.warnings {
+        eprintln!("mmactor: warning: {w}");
+    }
+    let mut pack =
+        mm_gltf::Pack::open_or_create(pack_dir, long_name, sid).map_err(|e| e.to_string())?;
+    let replaced = pack
+        .entries()
+        .iter()
+        .any(|e| e.name.eq_ignore_ascii_case(&imp.template.name));
+    let cno = pack
+        .add(&imp.template, imp.kind)
+        .map_err(|e| e.to_string())?;
+    pack.save().map_err(|e| e.to_string())?;
+    let t = &imp.template;
+    out!(
+        "{} {} {:?} as TMPL {} in {} (product \"{}\", sid {})",
+        if replaced { "replaced" } else { "added" },
+        imp.kind.name(),
+        t.name,
+        cno,
+        pack.content_path().display(),
+        pack.title(),
+        pack.sid()
+    );
+    out!(
+        "  {} body parts, {} models, {} materials, {} textures, {} costumes",
+        t.parents.len(),
+        t.models.len() + t.accessories.len(),
+        t.materials.len(),
+        t.textures.len(),
+        t.costumes.len()
+    );
+    for a in &t.actions {
+        let dist: f64 = a.cels.iter().map(|c| f64::from(c.distance) / 65536.0).sum();
+        out!(
+            "  action {:?}: {} cels{}",
+            a.name,
+            a.cels.len(),
+            if a.flags & mm_model::tmpl::FACTN_STATIC != 0 {
+                "  stationary".to_string()
+            } else {
+                format!("  moves {dist:.1} units")
+            }
+        );
+    }
+    Ok(())
+}
+
+/// `mmactor pack`.
+fn pack_cmd(dir: &std::path::Path, remove: Option<&str>, reg: Option<&std::path::Path>) -> Res<()> {
+    if !dir.join("products.tsv").is_file() {
+        return Err(format!(
+            "{}: not a content pack (no products.tsv)",
+            dir.display()
+        ));
+    }
+    let mut pack = mm_gltf::Pack::open_or_create(dir, None, None).map_err(|e| e.to_string())?;
+    if let Some(name) = remove {
+        if !pack.remove(name).map_err(|e| e.to_string())? {
+            return Err(format!("no template {name:?} in the pack"));
+        }
+        pack.save().map_err(|e| e.to_string())?;
+        out!("removed {name:?}");
+    }
+    if let Some(path) = reg {
+        std::fs::write(path, pack.reg_snippet()).map_err(|e| format!("{}: {e}", path.display()))?;
+        out!("wrote {}", path.display());
+    }
+    out!(
+        "product \"{}\" sid {} in {}",
+        pack.title(),
+        pack.sid(),
+        pack.dir().display()
+    );
+    for e in pack.entries() {
+        out!(
+            "  {:<6} {:<10} {}",
+            e.kind.name(),
+            e.cno.to_string(),
+            e.name
+        );
     }
     Ok(())
 }

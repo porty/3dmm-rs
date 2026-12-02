@@ -37,9 +37,9 @@ use mm_edit_cli::{
 struct Cli {
     /// Content directory (a product directory, `3D Movie Maker`'s parent or a
     /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR. Needed for backgrounds,
-    /// thumbnails and `check`.
+    /// thumbnails and `check`. Repeat to add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
     #[arg(long, global = true, value_name = "DIR")]
-    content: Option<PathBuf>,
+    content: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -175,15 +175,11 @@ enum Cmd {
     },
 }
 
-fn library(dir: Option<&Path>) -> Result<Option<Arc<Library>>> {
-    let lib = match dir {
-        Some(d) => Library::open_dir(d)?,
-        None => match std::env::var_os("MM_CONTENT_DIR") {
-            Some(d) => Library::open_dir(d)?,
-            None => return Ok(None),
-        },
-    };
-    Ok(Some(Arc::new(lib)))
+fn library(dirs: &[PathBuf]) -> Result<Option<Arc<Library>>> {
+    if dirs.is_empty() && std::env::var_os("MM_CONTENT_DIR").is_none() {
+        return Ok(None);
+    }
+    Ok(Some(Arc::new(Library::open_dirs(dirs)?)))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -191,7 +187,7 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let lib = library(cli.content.as_deref())?;
+    let lib = library(&cli.content)?;
     let mut s = Session::new(lib.clone());
     match cli.cmd {
         Cmd::New {

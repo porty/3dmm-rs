@@ -252,7 +252,8 @@ fn find_movies() -> Vec<MovieEntry> {
 #[derive(Default)]
 struct Args {
     movie: Option<PathBuf>,
-    content: Option<PathBuf>,
+    /// `--content DIR`, repeatable: the content, then content packs.
+    content: Vec<PathBuf>,
     seek: Option<(usize, i32)>,
     seek_time: Option<f64>,
     paused: bool,
@@ -280,7 +281,7 @@ fn parse_args(argv: &[String]) -> Args {
             v
         };
         match arg.as_str() {
-            "--content" => a.content = value("--content").map(PathBuf::from),
+            "--content" => a.content.extend(value("--content").map(PathBuf::from)),
             "--seek" => {
                 if let Some(v) = value("--seek") {
                     match v
@@ -951,13 +952,14 @@ impl Player {
 /// The content library: `--content DIR`, else `MM_CONTENT_DIR`. Returns an error message
 /// instead when there is none.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_library(dir: Option<&std::path::Path>) -> (Option<Library>, String) {
-    let r = match dir {
-        Some(d) => Library::open_dir(d).map_err(|e| format!("{}: {e}", d.display())),
-        None => Library::from_env().map_err(|e| {
+fn load_library(dirs: &[PathBuf]) -> (Option<Library>, String) {
+    let r = Library::open_dirs(dirs).map_err(|e| {
+        if dirs.is_empty() {
             format!("No content library (set MM_CONTENT_DIR or pass --content DIR): {e}")
-        }),
-    };
+        } else {
+            e.to_string()
+        }
+    });
     match r {
         Ok(l) => (Some(l), String::new()),
         Err(e) => (None, e),
@@ -965,7 +967,7 @@ fn load_library(dir: Option<&std::path::Path>) -> (Option<Library>, String) {
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_library(_dir: Option<&std::path::Path>) -> (Option<Library>, String) {
+fn load_library(_dirs: &[PathBuf]) -> (Option<Library>, String) {
     (None, "Load the content (left), then choose a movie".into())
 }
 
@@ -976,7 +978,7 @@ impl App for Player {
 
     fn init() -> Self {
         let args = parse_args(mm_gui::rune::extra_args());
-        let (lib, mut status) = load_library(args.content.as_deref());
+        let (lib, mut status) = load_library(&args.content);
         if status.is_empty() {
             status = "Open a movie".into();
         }

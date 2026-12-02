@@ -139,7 +139,8 @@ enum Pending {
 #[derive(Default, Debug)]
 struct Args {
     movie: Option<PathBuf>,
-    content: Option<PathBuf>,
+    /// `--content DIR`, repeatable: the content, then content packs.
+    content: Vec<PathBuf>,
     seek: Option<(usize, i32)>,
     no_audio: bool,
     errors: Vec<String>,
@@ -151,7 +152,7 @@ fn parse_args(argv: &[String]) -> Args {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--content" => match it.next() {
-                Some(v) => a.content = Some(PathBuf::from(v)),
+                Some(v) => a.content.push(PathBuf::from(v)),
                 None => a.errors.push("--content needs a folder".into()),
             },
             "--seek" => match it.next().and_then(|v| {
@@ -171,17 +172,18 @@ fn parse_args(argv: &[String]) -> Args {
 
 /// The content library: `--content DIR`, else `MM_CONTENT_DIR`.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_library(dir: Option<&std::path::Path>) -> Result<Library, String> {
-    match dir {
-        Some(d) => Library::open_dir(d).map_err(|e| format!("{}: {e}", d.display())),
-        None => Library::from_env().map_err(|e| {
+fn load_library(dirs: &[PathBuf]) -> Result<Library, String> {
+    Library::open_dirs(dirs).map_err(|e| {
+        if dirs.is_empty() {
             format!("No content library (set MM_CONTENT_DIR or pass --content DIR): {e}")
-        }),
-    }
+        } else {
+            e.to_string()
+        }
+    })
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_library(_dir: Option<&std::path::Path>) -> Result<Library, String> {
+fn load_library(_dirs: &[PathBuf]) -> Result<Library, String> {
     Err("Load the content (left) to edit".into())
 }
 
@@ -385,7 +387,6 @@ impl Studio {
 
     /// Take over a (new) content library. It is kept for the life of the app: the actor
     /// operations borrow it.
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     fn set_library(&mut self, lib: std::sync::Arc<Library>) {
         let lib: &'static Library = Box::leak(Box::new(lib));
         self.lib = Some(lib);
@@ -395,6 +396,40 @@ impl Studio {
         self.shown = None;
         self.presented = None;
         self.stale_all();
+    }
+
+    /// Add a content pack's folder to the library (`Library::add_files`): its actors and
+    /// props join the browser; movies record its product (`TAGM::FMergeGstSource`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn add_content_pack(&mut self, r: mm_gui::files::FolderResult) {
+        let files = match r {
+            Ok(Some(files)) => files,
+            Ok(None) => return,
+            Err(e) => {
+                self.status = format!("Content pack: {e}");
+                return;
+            }
+        };
+        let Some(lib) = self.lib else {
+            self.status = "Content pack: load the content first".into();
+            return;
+        };
+        let name = files
+            .first()
+            .and_then(|(p, _)| p.split(['/', '\\']).next())
+            .unwrap_or("folder")
+            .to_string();
+        let mut grown = lib.clone();
+        let before = grown.templates().count();
+        match grown.add_files(files) {
+            Ok(0) => self.status = format!("Content pack {name}: nothing new"),
+            Ok(_) => {
+                let added = grown.templates().count().saturating_sub(before);
+                self.set_library(std::sync::Arc::new(grown));
+                self.status = format!("Content pack {name}: {added} actors and props added");
+            }
+            Err(e) => self.status = format!("Content pack {name}: {e}"),
+        }
     }
 
     fn cursor(&self) -> Cursor {
@@ -1405,7 +1440,7 @@ impl App for Studio {
 
     fn init() -> Self {
         let args = parse_args(mm_gui::rune::extra_args());
-        let (lib, mut status) = match load_library(args.content.as_deref()) {
+        let (lib, mut status) = match load_library(&args.content) {
             Ok(l) => (
                 Some(l),
                 "New movie: add a scene (Scenes ▸ + Scene)".to_string(),
@@ -2039,6 +2074,16 @@ impl Studio {
                 .content
                 .view::<Studio>(theme, |s| &mut s.web.content),
         );
+        // On the desktop: add a content pack (`mmactor import`) to the library.
+        #[cfg(not(target_arch = "wasm32"))]
+        let strip = strip.child(mm_gui::files::open_folder_button(
+            theme,
+            "content-pack",
+            "Add content pack…",
+            "Add a content pack (a folder made by mmactor import)",
+            mm_content::memory::is_content_file,
+            |s: &mut Studio, r| s.add_content_pack(r),
+        ));
         strip
             .child(heading(theme, "Scenes"))
             .child(tools)

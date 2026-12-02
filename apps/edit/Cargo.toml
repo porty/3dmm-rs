@@ -27,6 +27,7 @@ serde_json = "1"
 
 [dev-dependencies]
 tempfile = "3"
+mm-gltf = { path = "../../crates/mm-gltf" }
 
 [lints]
 workspace = true

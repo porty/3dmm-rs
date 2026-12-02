@@ -18,6 +18,7 @@ mm-image = { path = "../../crates/mm-image", features = ["png"] }
 mm-model = { path = "../../crates/mm-model" }
 mm-content = { path = "../../crates/mm-content" }
 mm-render = { path = "../../crates/mm-render" }
+mm-gltf = { path = "../../crates/mm-gltf" }
 clap = { version = "4", features = ["derive"] }
 serde_json = "1"
 

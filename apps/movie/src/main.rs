@@ -28,9 +28,9 @@ use mm_movie_cli::{
 )]
 struct Cli {
     /// Content directory (a product directory, `3D Movie Maker`'s parent or a
-    /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR.
+    /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
     #[arg(long, global = true, value_name = "DIR")]
-    content: Option<PathBuf>,
+    content: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -191,7 +191,7 @@ fn run(cli: Cli) -> Res<()> {
     match cli.cmd {
         Cmd::Info { movie } => {
             let bytes = read_movie(&movie)?;
-            let (lib, why) = match try_library(cli.content.as_deref()) {
+            let (lib, why) = match try_library(&cli.content) {
                 Ok(l) => (Some(l), None),
                 Err(e) => (None, Some(e)),
             };
@@ -219,7 +219,7 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Render { args, output } => {
             check_settings(&args, None)?;
-            let lib = library(cli.content.as_deref())?;
+            let lib = library(&cli.content)?;
             let movie = load_movie(&lib, &args.movie)?;
             output::render_cmd(movie, &args, &output)
         }
@@ -262,7 +262,7 @@ fn run(cli: Cli) -> Res<()> {
                 ctrl_c: true,
             };
             check_settings(&args, preset)?;
-            let lib = library(cli.content.as_deref())?;
+            let lib = library(&cli.content)?;
             let movie = load_movie(&lib, &args.movie)?;
             let mut printer = output::progress_printer("video", "frames");
             media::video_cmd(movie, &args, &output, &v, &mut |p| {
@@ -280,7 +280,7 @@ fn run(cli: Cli) -> Res<()> {
             let mut diffs =
                 mm_edit::semantic_diff(&a, &b).map_err(|e| format!("not a movie: {e}"))?;
             if play {
-                let lib = library(cli.content.as_deref())?;
+                let lib = library(&cli.content)?;
                 let (a, b) = (load_movie(&lib, &left)?, load_movie(&lib, &right)?);
                 diffs.extend(mm_edit::playback_diff(a, b));
             }
@@ -300,7 +300,7 @@ fn run(cli: Cli) -> Res<()> {
             output,
             soundfont,
         } => {
-            let lib = library(cli.content.as_deref())?;
+            let lib = library(&cli.content)?;
             let movie = load_movie(&lib, &args.movie)?;
             audio::audio_cmd(movie, &args, &output, soundfont.as_deref())
         }
@@ -320,23 +320,22 @@ fn read_movie(path: &Path) -> Res<Vec<u8>> {
 }
 
 /// The content library, or why there is none.
-fn try_library(dir: Option<&Path>) -> Res<Library> {
-    match dir {
-        Some(d) => Library::open_dir(d).map_err(|e| format!("{}: {e}", d.display())),
-        None => match std::env::var_os("MM_CONTENT_DIR") {
-            Some(_) => Library::from_env().map_err(|e| e.to_string()),
-            None => Err("no content directory (use --content DIR or set MM_CONTENT_DIR)".into()),
-        },
+fn try_library(dirs: &[PathBuf]) -> Res<Library> {
+    if dirs.is_empty() && std::env::var_os("MM_CONTENT_DIR").is_none() {
+        return Err("no content directory (use --content DIR or set MM_CONTENT_DIR)".into());
     }
+    Library::open_dirs(dirs).map_err(|e| e.to_string())
 }
 
-fn library(dir: Option<&Path>) -> Res<Library> {
-    try_library(dir).map_err(|e| format!("content needed: {e}"))
+fn library(dirs: &[PathBuf]) -> Res<Library> {
+    try_library(dirs).map_err(|e| format!("content needed: {e}"))
 }
 
 fn load_movie(lib: &Library, path: &Path) -> Res<Arc<Movie>> {
     let bytes = read_movie(path)?;
     let m = Movie::load_bytes(lib, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    m.require_products(lib)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     for w in &m.data.warnings {
         eprintln!("mmmovie: decode warning: {w}");
     }
