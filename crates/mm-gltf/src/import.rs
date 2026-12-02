@@ -135,8 +135,8 @@ pub struct Imported {
 pub type Resolver<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>>;
 
 /// Limits on what a file may make us do (checked before allocating).
-const MAX_INPUT: usize = 512 << 20;
-const MAX_NODES: usize = 65_536;
+pub(crate) const MAX_INPUT: usize = 512 << 20;
+pub(crate) const MAX_NODES: usize = 65_536;
 const MAX_ELEMENTS: usize = 4 << 20;
 /// Most accessor components decoded in all (each accessor once: they are cached).
 const MAX_TOTAL_ELEMENTS: usize = 24 << 20;
@@ -212,7 +212,7 @@ pub fn import(
 /// fuzzing; the `gltf` crate panics on them later): `gltf-json` 1.4's primitive hook
 /// indexes the accessors by `POSITION` unchecked, animation channel targets (node, path)
 /// and `KHR_materials_variants` mapping materials are not validated at all.
-fn parse(data: &[u8]) -> Result<Gltf> {
+pub(crate) fn parse(data: &[u8]) -> Result<Gltf> {
     use gltf::json::validation::{Checked, Validate};
     let (json, blob) = match data.starts_with(b"glTF") {
         true => split_glb(data)?,
@@ -314,7 +314,7 @@ fn split_glb(data: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
     Ok((json.ok_or_else(|| bad("GLB without a JSON chunk"))?, bin))
 }
 
-fn load_buffers(g: &Gltf, resolve: Option<Resolver<'_>>) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn load_buffers(g: &Gltf, resolve: Option<Resolver<'_>>) -> Result<Vec<Vec<u8>>> {
     let mut out = Vec::new();
     for b in g.document.buffers() {
         let data = match b.source() {
@@ -494,7 +494,7 @@ fn read_strided(
 /// Every element of an accessor as `f64`s, `comps` per element (sparse substitution
 /// included). Integers are converted as stored, or normalised when the accessor says so.
 /// The buffers, and every accessor decoded so far (by index) within one budget.
-struct Buffers {
+pub(crate) struct Buffers {
     data: Vec<Vec<u8>>,
     cache: std::cell::RefCell<HashMap<usize, Rc<Decoded>>>,
     decoded: std::cell::Cell<usize>,
@@ -507,7 +507,7 @@ struct Decoded {
 }
 
 impl Buffers {
-    fn new(data: Vec<Vec<u8>>) -> Buffers {
+    pub(crate) fn new(data: Vec<Vec<u8>>) -> Buffers {
         Buffers {
             data,
             cache: Default::default(),
@@ -623,15 +623,15 @@ fn accessor_scalars(buffers: &Buffers, a: &gltf::Accessor<'_>) -> Result<Rc<Deco
 
 /// Triangles with one material (and its variant mappings), in some node's space.
 #[derive(Debug, Clone, Default)]
-struct Geo {
-    positions: Vec<[f64; 3]>,
-    normals: Vec<[f64; 3]>,
-    uvs: Vec<[f64; 2]>,
-    tris: Vec<[u32; 3]>,
+pub(crate) struct Geo {
+    pub(crate) positions: Vec<[f64; 3]>,
+    pub(crate) normals: Vec<[f64; 3]>,
+    pub(crate) uvs: Vec<[f64; 2]>,
+    pub(crate) tris: Vec<[u32; 3]>,
     /// Each vertex's index in its primitive's accessors (skin weights are looked up by
     /// it; coincident vertices may have different weights).
     orig: Vec<u32>,
-    material: Option<usize>,
+    pub(crate) material: Option<usize>,
     /// `(variant, material)` pairs, sorted.
     mappings: Vec<(usize, Option<usize>)>,
 }
@@ -816,14 +816,14 @@ impl Sampler {
     }
 }
 
-struct Cx<'a> {
+pub(crate) struct Cx<'a> {
     g: &'a Gltf,
     buffers: Buffers,
     /// Vertices of geometry made so far ([`MAX_TOTAL_VERTICES`]).
     vertices: usize,
     resolve: Option<Resolver<'a>>,
     opts: &'a ImportOptions,
-    warnings: Vec<String>,
+    pub(crate) warnings: Vec<String>,
     palette: Palette,
 }
 
@@ -844,8 +844,26 @@ fn ext_i64(m: &serde_json::Map<String, Value>, k: &str) -> Option<i64> {
     })
 }
 
-impl Cx<'_> {
-    fn warn(&mut self, m: impl Into<String>) {
+impl<'a> Cx<'a> {
+    /// A context for reading `g` (the room importer's way in).
+    pub(crate) fn new(
+        g: &'a Gltf,
+        buffers: Buffers,
+        resolve: Option<Resolver<'a>>,
+        opts: &'a ImportOptions,
+    ) -> Cx<'a> {
+        Cx {
+            g,
+            buffers,
+            vertices: 0,
+            resolve,
+            opts,
+            warnings: Vec::new(),
+            palette: Palette::studio(),
+        }
+    }
+
+    pub(crate) fn warn(&mut self, m: impl Into<String>) {
         let m = m.into();
         if !self.warnings.contains(&m) && self.warnings.len() < 64 {
             self.warnings.push(m);
@@ -1790,7 +1808,11 @@ impl Cx<'_> {
     }
 
     /// One primitive as a [`Geo`] in its node's space (`None` for points and lines).
-    fn primitive(&mut self, p: &gltf::Primitive<'_>, variant_count: usize) -> Result<Option<Geo>> {
+    pub(crate) fn primitive(
+        &mut self,
+        p: &gltf::Primitive<'_>,
+        variant_count: usize,
+    ) -> Result<Option<Geo>> {
         let mode = p.mode();
         if !matches!(
             mode,
@@ -2211,6 +2233,32 @@ impl Cx<'_> {
         alpha: bool,
         cutoff: f32,
     ) -> Result<Vec<u8>> {
+        let rgba = self.image_rgba(image)?;
+        let tint = factor[..3].iter().any(|&f| (f - 1.0).abs() > 1e-6);
+        let cut = (cutoff.clamp(0.0, 1.0) * 255.0).round() as u16;
+        let px: Vec<[u8; 4]> = rgba
+            .pixels()
+            .map(|p| {
+                let mut c = p.0;
+                if tint {
+                    for k in 0..3 {
+                        c[k] = quant::linear_to_srgb(quant::srgb_to_linear(c[k]) * factor[k]);
+                    }
+                }
+                let a = (f32::from(c[3]) * factor[3].clamp(0.0, 1.0)).round() as u16;
+                c[3] = if !alpha || a >= cut.max(1) { 255 } else { 0 };
+                c
+            })
+            .collect();
+        let mut q = Quantizer::new(&self.palette);
+        let pixels = q.quantize(&self.palette, &px, rgba.width() as usize, self.opts.dither);
+        let indexed = mm_image::IndexedImage::from_pixels(rgba.width(), rgba.height(), pixels)?;
+        Ok(mm_image::Tmap::from_image(&indexed)?.to_bytes())
+    }
+
+    /// Image `image` decoded to sRGB RGBA, within the size limits and scaled down to
+    /// `max_texture` (with a warning).
+    pub(crate) fn image_rgba(&mut self, image: usize) -> Result<image::RgbaImage> {
         let doc = &self.g.document;
         let json = doc.as_json();
         let ij = json.images.get(image).ok_or_else(|| bad("missing image"))?;
@@ -2259,26 +2307,7 @@ impl Cx<'_> {
             ));
             rgba = image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle);
         }
-        let tint = factor[..3].iter().any(|&f| (f - 1.0).abs() > 1e-6);
-        let cut = (cutoff.clamp(0.0, 1.0) * 255.0).round() as u16;
-        let px: Vec<[u8; 4]> = rgba
-            .pixels()
-            .map(|p| {
-                let mut c = p.0;
-                if tint {
-                    for k in 0..3 {
-                        c[k] = quant::linear_to_srgb(quant::srgb_to_linear(c[k]) * factor[k]);
-                    }
-                }
-                let a = (f32::from(c[3]) * factor[3].clamp(0.0, 1.0)).round() as u16;
-                c[3] = if !alpha || a >= cut.max(1) { 255 } else { 0 };
-                c
-            })
-            .collect();
-        let mut q = Quantizer::new(&self.palette);
-        let pixels = q.quantize(&self.palette, &px, rgba.width() as usize, self.opts.dither);
-        let indexed = mm_image::IndexedImage::from_pixels(rgba.width(), rgba.height(), pixels)?;
-        Ok(mm_image::Tmap::from_image(&indexed)?.to_bytes())
+        Ok(rgba)
     }
 }
 

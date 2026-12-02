@@ -40,6 +40,10 @@ const TMTH: ChunkTag = ChunkTag::new(b"TMTH");
 const PRTH: ChunkTag = ChunkTag::new(b"PRTH");
 const GOKD: ChunkTag = ChunkTag::new(b"GOKD");
 const MBMP: ChunkTag = ChunkTag::new(b"MBMP");
+const BKGD: ChunkTag = ChunkTag::new(b"BKGD");
+const BKTH: ChunkTag = ChunkTag::new(b"BKTH");
+const CATH: ChunkTag = ChunkTag::new(b"CATH");
+const CAM: ChunkTag = ChunkTag::new(b"CAM ");
 
 /// The `GOKD` of every shipped actor and prop thumbnail (`actor.3th`, `prop.3th`): a
 /// browser frame with no own picture, cursor `0xC361`.
@@ -91,6 +95,14 @@ pub struct PackEntry {
     pub cno: ChunkNumber,
     pub name: String,
     pub kind: Kind,
+}
+
+/// One background (room) in a pack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackBackground {
+    pub cno: ChunkNumber,
+    pub name: String,
+    pub views: usize,
 }
 
 /// An open content pack.
@@ -187,9 +199,9 @@ impl Pack {
             }
             pack.sid = r.sid;
             pack.long = r.long.clone();
-        } else if let Some(e) = pack.entries().first() {
+        } else if let Some(&first) = pack.used_blocks().first() {
             // No registration: the templates' numbers say which sid they were made with.
-            let numbered = ((e.cno.0 >> 20) & 0x3FF) as i32;
+            let numbered = ((first >> 20) & 0x3FF) as i32;
             if sid.is_some_and(|s| s != numbered) {
                 return Err(refuse(&format!("sid {numbered}")));
             }
@@ -253,6 +265,163 @@ impl Pack {
         out
     }
 
+    /// The backgrounds (rooms), by number.
+    pub fn backgrounds(&self) -> Vec<PackBackground> {
+        let file = |id: ChunkId| -> usize {
+            let Some(c) = self.content.get(id) else {
+                return 0;
+            };
+            let mut n = 0u32;
+            while c.kids.iter().any(|k| k.id.tag == CAM && k.chid.0 == n) {
+                n += 1;
+            }
+            n as usize
+        };
+        let mut out: Vec<PackBackground> = self
+            .content
+            .chunks_with_tag(BKGD)
+            .map(|(id, c)| PackBackground {
+                cno: id.number,
+                name: c.name().unwrap_or_default().to_string(),
+                views: file(id),
+            })
+            .collect();
+        out.sort_by_key(|e| e.cno.0);
+        out
+    }
+
+    /// The first numbers of the blocks in use (templates and backgrounds share them).
+    fn used_blocks(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self
+            .entries()
+            .iter()
+            .map(|e| e.cno.0)
+            .chain(self.backgrounds().iter().map(|b| b.cno.0))
+            .collect();
+        v.sort_unstable();
+        v
+    }
+
+    /// A free block's first number.
+    fn free_block(&self) -> Result<ChunkNumber> {
+        let used = self.used_blocks();
+        let k = (0..MAX_TEMPLATES)
+            .find(|&k| !used.contains(&template_block(self.sid, k)))
+            .ok_or_else(|| {
+                Error::too_large(format!(
+                    "a pack holds at most {MAX_TEMPLATES} templates and backgrounds"
+                ))
+            })?;
+        Ok(ChunkNumber(template_block(self.sid, k)))
+    }
+
+    /// Add a background (an imported room), replacing one with the same name
+    /// (case-insensitively; it keeps its number, so movies that use it see the new one).
+    /// Its chunks are numbered in a block of their own, like a template's; its browser
+    /// entries are a `BKTH` with a `CATH` per view, as `bkgds.3th` has them.
+    pub fn add_background(&mut self, room: &crate::room::ImportedRoom) -> Result<ChunkNumber> {
+        let b = &room.background;
+        if room.thumbnails.len() != b.views.len() {
+            return Err(Error::invalid("a thumbnail per view is needed"));
+        }
+        if b.views.len() > 0x1000 {
+            return Err(Error::too_large("more than 4096 views"));
+        }
+        let old = self
+            .backgrounds()
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case(&b.name));
+        let cno = match &old {
+            Some(e) => e.cno,
+            None => self.free_block()?,
+        };
+        if let Some(e) = &old {
+            self.remove_background_cno(e.cno)?;
+        }
+        let id = b.write(
+            &mut self.content,
+            cno,
+            mm_bkgd::WriteOptions { compress: true },
+        )?;
+        renumber(&mut self.content, id, cno.0)?;
+        self.write_background_thumbs(cno, &room.thumbnails)?;
+        Ok(cno)
+    }
+
+    /// Remove a background by name. Returns whether it was there.
+    pub fn remove_background(&mut self, name: &str) -> Result<bool> {
+        match self
+            .backgrounds()
+            .into_iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name))
+        {
+            Some(e) => {
+                self.remove_background_cno(e.cno)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    fn remove_background_cno(&mut self, cno: ChunkNumber) -> Result<()> {
+        self.content.delete(ChunkId::new(BKGD, cno))?;
+        let th = ChunkId::new(BKTH, cno);
+        if self.thumbs.contains(th) {
+            self.thumbs.delete(th)?;
+        }
+        Ok(())
+    }
+
+    /// `BKTH cno` (TFC → the `BKGD`) with, per view `i`, `CATH cno+i` (TFC → `CAM` chid
+    /// `i`) → `GOKD cno+i` → `MBMP cno+i` (the 128 × 72 picture). The `BKTH`'s own `GOKD`
+    /// (chid 0) is the first view's, as in `bkgds.3th`.
+    fn write_background_thumbs(&mut self, cno: ChunkNumber, thumbs: &[IndexedImage]) -> Result<()> {
+        let tfc = |ctg: ChunkTag, n: u32| {
+            let mut v = Vec::with_capacity(12);
+            v.extend_from_slice(&1u16.to_le_bytes());
+            v.extend_from_slice(&0x0303u16.to_le_bytes());
+            v.extend_from_slice(&ctg.0.to_le_bytes());
+            v.extend_from_slice(&n.to_le_bytes());
+            v
+        };
+        let bkth = ChunkId::new(BKTH, cno);
+        self.thumbs.insert(bkth, ChunkData::Raw(tfc(BKGD, cno.0)))?;
+        self.thumbs.set_loner(bkth, true)?;
+        for (i, img) in thumbs.iter().enumerate() {
+            let n = ChunkNumber(cno.0 + i as u32);
+            let cath = ChunkId::new(CATH, n);
+            let gokd = ChunkId::new(GOKD, n);
+            let mbmp = ChunkId::new(MBMP, n);
+            for id in [cath, gokd, mbmp] {
+                if self.thumbs.contains(id) {
+                    return Err(Error::invalid(format!("{id} is taken in the thumbnails")));
+                }
+            }
+            self.thumbs
+                .insert(cath, ChunkData::Raw(tfc(CAM, i as u32)))?;
+            self.thumbs.adopt_child(bkth, cath, i as u32)?;
+            self.thumbs
+                .insert(gokd, ChunkData::Raw(THUMB_GOKD.to_vec()))?;
+            self.thumbs.adopt_child(cath, gokd, 0)?;
+            if i == 0 {
+                self.thumbs.adopt_child(bkth, gokd, 0)?;
+            }
+            let pic = Mbmp::from_image(
+                img,
+                EncodeOptions {
+                    order: mm_core::ByteOrder::Little,
+                    ..EncodeOptions::default()
+                },
+            )?;
+            self.thumbs.insert(
+                mbmp,
+                ChunkData::Compress(pic.to_bytes(), mm_chunky::codec::Format::Kcd2),
+            )?;
+            self.thumbs.adopt_child(gokd, mbmp, THUMB_CHID)?;
+        }
+        Ok(())
+    }
+
     /// Add a template, replacing one with the same name (case-insensitively; it keeps its
     /// number, so movies that use it see the new one). Renders its thumbnail.
     pub fn add(&mut self, t: &NewTemplate, kind: Kind) -> Result<ChunkNumber> {
@@ -262,15 +431,7 @@ impl Pack {
             .find(|e| e.name.eq_ignore_ascii_case(&t.name));
         let cno = match &old {
             Some(e) => e.cno,
-            None => {
-                let used: Vec<u32> = self.entries().iter().map(|e| e.cno.0).collect();
-                let k = (0..MAX_TEMPLATES)
-                    .find(|&k| !used.contains(&template_block(self.sid, k)))
-                    .ok_or_else(|| {
-                        Error::too_large(format!("a pack holds at most {MAX_TEMPLATES} templates"))
-                    })?;
-                ChunkNumber(template_block(self.sid, k))
-            }
+            None => self.free_block()?,
         };
         if let Some(e) = &old {
             self.remove_cno(e.cno)?;

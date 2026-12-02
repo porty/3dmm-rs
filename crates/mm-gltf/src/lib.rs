@@ -20,11 +20,13 @@ pub mod import;
 pub mod pack;
 pub mod quant;
 pub mod render;
+pub mod room;
 pub mod xf;
 
 pub use export::export_template;
 pub use import::{ImportOptions, Imported, Kind, import};
 pub use pack::Pack;
+pub use room::{ImportedRoom, RoomOptions, import_room};
 
 /// 3D Movie Maker plays one cel per frame at 6 frames a second.
 pub const CELS_PER_SECOND: f64 = 6.0;

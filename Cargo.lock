@@ -2049,6 +2049,7 @@ dependencies = [
  "mm-bkgd",
  "mm-chunky",
  "mm-core",
+ "mm-gltf",
  "mm-image",
 ]
 
@@ -2128,6 +2129,7 @@ version = "0.1.0"
 dependencies = [
  "gltf",
  "image",
+ "mm-bkgd",
  "mm-chunky",
  "mm-content",
  "mm-core",
