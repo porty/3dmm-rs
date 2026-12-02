@@ -685,7 +685,7 @@ impl MovieDoc {
                 self.arid_lim = self.arid_lim.max(arid.saturating_add(1));
             }
         }
-        self.ensure_source(template.sid);
+        self.ensure_source_in(Some(env.library()), template.sid);
         self.dirty = true;
         Ok(())
     }

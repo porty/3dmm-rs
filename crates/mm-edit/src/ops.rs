@@ -523,11 +523,22 @@ impl MovieDoc {
     /// Make sure the source list names product `sid` (design §7): add its
     /// `"Long/Short"` title from the built-in registrations if it is missing.
     pub fn ensure_source(&mut self, sid: i32) {
+        self.ensure_source_in(None, sid);
+    }
+
+    /// [`ensure_source`](Self::ensure_source), preferring the title `lib`'s product with
+    /// that sid was registered under (a content pack's `products.tsv`), as
+    /// `TAGM::FMergeGstSource` records the installed product's registry title.
+    pub fn ensure_source_in(&mut self, lib: Option<&mm_content::Library>, sid: i32) {
         if sid == mm_core::SID_USE_CRF || self.sources.iter().any(|(s, _)| *s == sid) {
             return;
         }
-        if let Some(src) = SourceTable::builtin().get(sid) {
-            self.sources.push((sid, src.title()));
+        let title = lib
+            .and_then(|l| l.product(sid))
+            .and_then(|p| p.registered_title().map(str::to_string))
+            .or_else(|| SourceTable::builtin().get(sid).map(|s| s.title()));
+        if let Some(title) = title {
+            self.sources.push((sid, title));
             self.dirty = true;
         }
     }

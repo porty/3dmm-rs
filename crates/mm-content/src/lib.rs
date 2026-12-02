@@ -106,13 +106,17 @@ impl FileKind {
 /// [`mm_core::Tag`].
 pub use mm_core::Tag;
 
+/// One file of a product, opened once. Clones of the library share the cell (and the
+/// source), so a file is read once however many clones open it.
+#[derive(Clone)]
 struct FileSlot {
     name: String,
     kind: FileKind,
-    cell: OnceLock<std::result::Result<Arc<ChunkyFile>, String>>,
+    cell: Arc<OnceLock<std::result::Result<Arc<ChunkyFile>, String>>>,
 }
 
 /// One product (content source).
+#[derive(Clone)]
 pub struct Product {
     /// Source id used in tags.
     pub sid: i32,
@@ -120,7 +124,9 @@ pub struct Product {
     pub name: String,
     /// The directory name matched against registrations ([`SourceOverlay::bind`]).
     dir_name: String,
-    source: Box<dyn ContentSource>,
+    /// The registration that gave the sid (`"Long/Short"`), if one did.
+    registration: Option<String>,
+    source: Arc<dyn ContentSource>,
     files: Vec<FileSlot>,
 }
 
@@ -139,6 +145,18 @@ impl std::fmt::Debug for Product {
 }
 
 impl Product {
+    /// The registry title (`"Long/Short"`, `kszProductsKey`) the product's sid came from:
+    /// what a movie that uses its content records in its source list
+    /// (`TAGM::FMergeGstSource`). `None` for directories no registration names.
+    pub fn registered_title(&self) -> Option<&str> {
+        self.registration.as_deref()
+    }
+
+    /// The directory name (matched against registrations).
+    pub fn dir_name(&self) -> &str {
+        &self.dir_name
+    }
+
     /// The source's description.
     pub fn describe(&self) -> String {
         self.source.describe()
@@ -198,6 +216,8 @@ impl Product {
 pub struct SourceOverlay {
     /// `(sid, product index)`.
     aliases: Vec<(i32, usize)>,
+    /// `(sid, title)` of registrations no product matched.
+    missing: Vec<(i32, String)>,
 }
 
 impl SourceOverlay {
@@ -214,12 +234,35 @@ impl SourceOverlay {
             return Some(i);
         }
         let src = Source::new(sid, title);
-        let i = lib
+        let found = lib
             .products
             .iter()
-            .position(|p| src.matches_dir(&p.dir_name) || src.matches_dir(&p.name))?;
+            .position(|p| src.matches_dir(&p.dir_name) || src.matches_dir(&p.name));
+        let Some(i) = found else {
+            if !self.missing.iter().any(|(s, _)| *s == sid) {
+                self.missing.push((sid, src.title()));
+            }
+            return None;
+        };
         self.aliases.push((sid, i));
         Some(i)
+    }
+
+    /// The products bound sources named that the library does not have: `(sid,
+    /// "Long/Short")`.
+    pub fn missing(&self) -> &[(i32, String)] {
+        &self.missing
+    }
+
+    /// A message for content of product `sid` that is not in the library, naming the
+    /// product when the referencing file's source list does.
+    pub fn missing_message(&self, sid: i32) -> String {
+        match self.missing.iter().find(|(s, _)| *s == sid) {
+            Some((_, title)) => format!(
+                "needs product \"{title}\" (sid {sid}), which is not in the library: add its content pack (--content DIR or MM_EXTRA_CONTENT)"
+            ),
+            None => format!("needs product sid {sid}, which is not in the library"),
+        }
     }
 
     /// An overlay with every `(sid, title)` of a source list bound (see [`bind`](Self::bind)).
@@ -351,14 +394,17 @@ pub struct Entry {
     pub name: String,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Index {
     entries: Vec<Entry>,
     errors: Vec<String>,
 }
 
 /// The content library.
-#[derive(Debug, Default)]
+///
+/// Cloning is cheap and shares the products' files (each is still read once), so a
+/// clone can be extended ([`merge`](Self::merge)) while the original stays in use.
+#[derive(Debug, Default, Clone)]
 pub struct Library {
     products: Vec<Product>,
     index: OnceLock<Index>,
@@ -379,7 +425,7 @@ impl Library {
         source: impl ContentSource + 'static,
     ) -> Result<&mut Self> {
         let name = name.into();
-        self.push_product(sid, name.clone(), name, Box::new(source))?;
+        self.push_product(sid, name.clone(), name, Arc::new(source))?;
         Ok(self)
     }
 
@@ -388,7 +434,7 @@ impl Library {
         sid: i32,
         name: String,
         dir_name: String,
-        source: Box<dyn ContentSource>,
+        source: Arc<dyn ContentSource>,
     ) -> Result<()> {
         if self.products.iter().any(|p| p.sid == sid) {
             return Err(Error::invalid(format!("sid {sid} already added")));
@@ -401,13 +447,14 @@ impl Library {
             .map(|name| FileSlot {
                 kind: FileKind::of(&name),
                 name,
-                cell: OnceLock::new(),
+                cell: Arc::new(OnceLock::new()),
             })
             .collect();
         self.products.push(Product {
             sid,
             name,
             dir_name,
+            registration: None,
             source,
             files,
         });
@@ -453,7 +500,7 @@ impl Library {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let source: Box<dyn ContentSource> = Box::new(DirSource::new(dir));
+            let source: Arc<dyn ContentSource> = Arc::new(DirSource::new(dir));
             (name, dir_name, source)
         });
         Self::assemble(products, direct, table)
@@ -483,7 +530,7 @@ impl Library {
     ) -> Result<Self> {
         let (groups, direct) = memory::group_products(files)?;
         let products = groups.into_iter().map(|g| {
-            let source: Box<dyn ContentSource> = Box::new(g.source);
+            let source: Arc<dyn ContentSource> = Arc::new(g.source);
             (g.name, g.dir_name, source)
         });
         Self::assemble(products, direct, table)
@@ -493,7 +540,7 @@ impl Library {
     /// `(product name, directory name, source)` in search order; `direct` when the tree
     /// is a single product directory.
     fn assemble(
-        products: impl IntoIterator<Item = (String, String, Box<dyn ContentSource>)>,
+        products: impl IntoIterator<Item = (String, String, Arc<dyn ContentSource>)>,
         direct: bool,
         table: &SourceTable,
     ) -> Result<Self> {
@@ -518,6 +565,11 @@ impl Library {
                 _ => name,
             };
             lib.push_product(sid, name, dir_name, source)?;
+            if registered.is_some()
+                && let Some(p) = lib.products.last_mut()
+            {
+                p.registration = table.get(sid).map(Source::title);
+            }
         }
         Ok(lib)
     }
@@ -529,12 +581,104 @@ impl Library {
             .or_else(|| overlay?.get(sid))
     }
 
-    /// [`open_dir`](Self::open_dir) on `$MM_CONTENT_DIR`.
+    /// [`open_dir`](Self::open_dir) on `$MM_CONTENT_DIR`, then
+    /// [`add_dir`](Self::add_dir) on every directory of `$MM_EXTRA_CONTENT` (a path list,
+    /// `:`-separated, `;` on Windows), for example content packs.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn from_env() -> Result<Self> {
         let dir = std::env::var_os("MM_CONTENT_DIR")
             .ok_or_else(|| Error::not_found("MM_CONTENT_DIR is not set"))?;
-        Self::open_dir(dir)
+        let mut lib = Self::open_dir(dir)?;
+        lib.add_env_extras()?;
+        Ok(lib)
+    }
+
+    /// The library our command-line apps open: the first of `dirs` (or `$MM_CONTENT_DIR`
+    /// when there are none) with the others added ([`add_dir`](Self::add_dir), e.g.
+    /// content packs given with repeated `--content`), then `$MM_EXTRA_CONTENT`'s.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn open_dirs<P: AsRef<std::path::Path>>(dirs: &[P]) -> Result<Self> {
+        let Some((first, rest)) = dirs.split_first() else {
+            return Self::from_env();
+        };
+        let mut lib = Self::open_dir(first)
+            .map_err(|e| Error::invalid(format!("{}: {e}", first.as_ref().display())))?;
+        for d in rest {
+            lib.add_dir(d)
+                .map_err(|e| Error::invalid(format!("{}: {e}", d.as_ref().display())))?;
+        }
+        lib.add_env_extras()?;
+        Ok(lib)
+    }
+
+    /// [`add_dir`](Self::add_dir) on every directory of `$MM_EXTRA_CONTENT`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn add_env_extras(&mut self) -> Result<()> {
+        if let Some(list) = std::env::var_os("MM_EXTRA_CONTENT") {
+            for dir in std::env::split_paths(&list).filter(|p| !p.as_os_str().is_empty()) {
+                self.add_dir(&dir).map_err(|e| {
+                    Error::invalid(format!("MM_EXTRA_CONTENT: {}: {e}", dir.display()))
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Add more products from a directory (a content pack, an add-on's directory, or a
+    /// whole `Microsoft Kids` tree), found and registered as [`open_dir`](Self::open_dir)
+    /// does. See [`merge`](Self::merge). Returns how many products were added.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn add_dir(&mut self, path: impl AsRef<std::path::Path>) -> Result<usize> {
+        let other = Self::open_dir(path)?;
+        Ok(self.merge(other))
+    }
+
+    /// Add more products from files held in memory, as [`from_files`](Self::from_files)
+    /// reads them (a content pack's `.3cn`, `.3th` and `products.tsv`, or a zip of one).
+    /// See [`merge`](Self::merge). Returns how many products were added.
+    pub fn add_files(
+        &mut self,
+        files: impl IntoIterator<Item = (String, Vec<u8>)>,
+    ) -> Result<usize> {
+        let other = Self::from_files(files)?;
+        Ok(self.merge(other))
+    }
+
+    /// Append `other`'s products, after this library's (they are searched later).
+    ///
+    /// A product whose directory is already here (same directory name and sid) is
+    /// skipped. One whose sid is taken keeps working under a local sid
+    /// ([`SID_UNREGISTERED_BASE`] up), with its registration kept so movies still bind it
+    /// by name ([`SourceOverlay::bind`]). A directory taken for 3D Movie Maker only because
+    /// it was opened directly (sid 2, no registration) gets a local sid too.
+    pub fn merge(&mut self, other: Library) -> usize {
+        let mut added = 0;
+        for mut p in other.products {
+            let same = self.products.iter().any(|q| {
+                q.sid == p.sid
+                    && q.dir_name.eq_ignore_ascii_case(&p.dir_name)
+                    && q.describe() == p.describe()
+            });
+            if same {
+                continue;
+            }
+            let unregistered_3dmm = p.sid == SID_3DMM && p.registration.is_none();
+            if unregistered_3dmm || self.product_index(p.sid, None).is_some() {
+                let mut sid = SID_UNREGISTERED_BASE;
+                while self.product_index(sid, None).is_some() {
+                    sid += 1;
+                }
+                p.sid = sid;
+                if unregistered_3dmm {
+                    p.name = p.dir_name.clone();
+                }
+            }
+            self.products.push(p);
+            added += 1;
+        }
+        self.index = OnceLock::new();
+        self.thumbs = OnceLock::new();
+        added
     }
 
     /// The products, in the order added.

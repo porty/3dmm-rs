@@ -228,6 +228,54 @@ impl Movie {
         &self.data.title
     }
 
+    /// Products the movie's backgrounds and actors come from that the library does not
+    /// have: `(sid, "Long/Short")`, the title from the movie's source list when it names
+    /// the sid (`TAGM::FMergeGstSource`).
+    pub fn missing_products(&self, lib: &Library) -> Vec<(i32, Option<String>)> {
+        let mut out: Vec<(i32, Option<String>)> = Vec::new();
+        let used = self.data.scenes.iter().flat_map(|s| {
+            s.background()
+                .into_iter()
+                .chain(s.actors.iter().map(|a| a.template))
+        });
+        for tag in used {
+            if tag.sid == SID_USE_CRF
+                || lib.product_in(tag.sid, Some(&self.sources)).is_some()
+                || out.iter().any(|(s, _)| *s == tag.sid)
+            {
+                continue;
+            }
+            let title = self
+                .sources
+                .missing()
+                .iter()
+                .find(|(s, _)| *s == tag.sid)
+                .map(|(_, t)| t.clone());
+            out.push((tag.sid, title));
+        }
+        out
+    }
+
+    /// Fail, naming them, if products the movie uses are not in the library (3D Movie
+    /// Maker will not open such a movie either).
+    pub fn require_products(&self, lib: &Library) -> Result<()> {
+        let missing = self.missing_products(lib);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<String> = missing
+            .iter()
+            .map(|(sid, t)| match t {
+                Some(t) => format!("\"{t}\" (sid {sid})"),
+                None => format!("sid {sid} (not named by the movie)"),
+            })
+            .collect();
+        Err(Error::not_found(format!(
+            "the movie needs content from {} not in the library: add the content pack (--content DIR or MM_EXTRA_CONTENT)",
+            names.join(", ")
+        )))
+    }
+
     /// The sound a sound event plays (`None` if unresolved).
     pub fn sound(&self, scene: usize, chid: u32, tag: &Tag) -> Option<&Arc<ResolvedSound>> {
         self.sounds.get(&SoundKey {
@@ -383,7 +431,7 @@ fn resolve_sound(
         *tag
     };
     let r = lib.resolve_in(&tag, crf).and_then(|r| {
-        let r = r.ok_or_else(|| Error::not_found("not in the library"))?;
+        let r = r.ok_or_else(|| not_found(lib, crf, &tag))?;
         let c = r
             .chunk()
             .ok_or_else(|| Error::not_found("chunk vanished"))?
@@ -415,12 +463,19 @@ fn source_of(r: &mm_content::ChunkRef) -> Source {
 }
 
 fn resolve_in(lib: &Library, crf: &Crf, tag: &Tag) -> Result<mm_content::ChunkRef> {
-    lib.resolve_in(tag, crf)?.ok_or_else(|| {
-        Error::not_found(if tag.sid == SID_USE_CRF {
-            "not in the movie"
-        } else {
-            "not in the library"
-        })
+    lib.resolve_in(tag, crf)?
+        .ok_or_else(|| not_found(lib, crf, tag))
+}
+
+/// Why `tag` did not resolve: missing from the movie, from its product, or the product
+/// (named from the movie's source list, `TAGM::FMergeGstSource`) is not in the library.
+fn not_found(lib: &Library, crf: &Crf, tag: &Tag) -> Error {
+    Error::not_found(if tag.sid == SID_USE_CRF {
+        "not in the movie".to_string()
+    } else if lib.product_in(tag.sid, Some(&crf.sources)).is_none() {
+        crf.sources.missing_message(tag.sid)
+    } else {
+        "not in the library".to_string()
     })
 }
 
