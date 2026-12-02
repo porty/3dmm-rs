@@ -179,3 +179,84 @@ fn existing_pack_keeps_its_registration() {
     assert_eq!(p.sid(), 345);
     assert_eq!(p.entries()[0].cno.0, template_block(345, 0));
 }
+
+fn room(name: &str) -> mm_gltf::ImportedRoom {
+    let glb =
+        std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/room.glb"))
+            .expect("fixture");
+    mm_gltf::import_room(
+        &glb,
+        None,
+        &mm_gltf::RoomOptions {
+            name: Some(name.into()),
+            ss: 1,
+            ..mm_gltf::RoomOptions::default()
+        },
+    )
+    .expect("room")
+}
+
+/// A pack whose directory was renamed (a browser download's "Robots (1)") keeps its files
+/// and registration: adding to it opens `Robots.3cn`/`.3th` rather than starting empty
+/// `Robots (1).3cn`/`.3th` numbered over the existing chunks, and `products.tsv` keeps
+/// "Robot Pack/Robots".
+#[test]
+fn renamed_pack_keeps_its_files_and_numbers() {
+    let root = fresh("renamed");
+    let dir = root.join("Robots");
+    let actor = import(&robot(), None, &ImportOptions::default()).expect("import");
+    let mut pack = Pack::open_or_create(&dir, Some("Robot Pack"), Some(345)).expect("pack");
+    let a = pack.add(&actor.template, actor.kind).expect("add");
+    let b = pack.add_background(&room("Kitchen")).expect("room");
+    pack.save().expect("save");
+    let renamed = root.join("Robots (1)");
+    std::fs::rename(&dir, &renamed).expect("rename");
+
+    let mut pack = Pack::open_or_create(&renamed, None, None).expect("reopen");
+    assert_eq!(pack.title(), "Robot Pack/Robots");
+    assert_eq!(pack.entries().len(), 1);
+    assert_eq!(pack.backgrounds().len(), 1);
+    let c = pack.add_background(&room("Hall")).expect("another room");
+    assert!(![a.0, b.0].contains(&c.0), "{c} reuses a block");
+    pack.save().expect("save");
+    let mut names: Vec<String> = std::fs::read_dir(&renamed)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Robots.3cn", "Robots.3th", "products.tsv"]);
+    let tsv = std::fs::read_to_string(renamed.join("products.tsv")).unwrap();
+    assert!(tsv.contains("345\tRobot Pack/Robots\n"), "{tsv}");
+    // The library reads all three, with distinct numbers.
+    let lib = Library::open_dir(&renamed).expect("library");
+    assert_eq!(lib.entries_of(EntryKind::Background).count(), 2);
+    assert_eq!(lib.entries_of(EntryKind::Actor).count(), 1);
+}
+
+/// Other content and browser files in the directory share the product's numbers: a new
+/// block avoids theirs.
+#[test]
+fn other_files_numbers_are_taken() {
+    let root = fresh("foreign");
+    let dir = root.join("Mixed");
+    let actor = import(&robot(), None, &ImportOptions::default()).expect("import");
+    // Another file of the product, numbered in block 0 of sid 346.
+    let mut other = Pack::open_or_create(root.join("Other"), Some("Mixed"), Some(346)).unwrap();
+    other.add(&actor.template, actor.kind).unwrap();
+    other.save().unwrap();
+    // The pack's own (empty) files, then the other file copied in beside them.
+    Pack::open_or_create(&dir, Some("Mixed"), Some(346))
+        .unwrap()
+        .save()
+        .unwrap();
+    std::fs::copy(other.content_path(), dir.join("Extra.3cn")).unwrap();
+    std::fs::copy(other.thumbs_path(), dir.join("Extra.3th")).unwrap();
+    let mut pack = Pack::open_or_create(&dir, None, None).expect("pack");
+    assert!(
+        pack.entries().is_empty(),
+        "Extra.3cn is not the pack's own file"
+    );
+    let c = pack.add_background(&room("Kitchen")).expect("room");
+    assert_ne!(c.0, template_block(346, 0));
+    assert_eq!(c.0, template_block(346, 1));
+}

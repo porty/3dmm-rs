@@ -112,8 +112,50 @@ pub struct Pack {
     sid: i32,
     long: String,
     short: String,
+    /// The file name stem of the `.3cn`/`.3th` (the registered short name, or the name
+    /// the existing files have).
+    stem: String,
     content: ChunkyDoc,
     thumbs: ChunkyDoc,
+    /// Blocks used by the directory's other `.3cn`/`.3th` files (one product's files share
+    /// a pool of numbers).
+    foreign: std::collections::BTreeSet<u32>,
+}
+
+/// The block a chunk number is in.
+fn block_of(n: u32) -> u32 {
+    n & !0xFFF
+}
+
+/// The directory's file with this name and extension, matched case-insensitively.
+fn find_file(dir: &Path, stem: &str, ext: &str) -> Option<PathBuf> {
+    let want = format!("{stem}.{ext}");
+    std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.is_file()
+                && p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(&want))
+        })
+}
+
+/// The directory's files with an extension (case-insensitive).
+fn files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .is_some_and(|x| x.to_string_lossy().eq_ignore_ascii_case(ext))
+        })
+        .collect();
+    v.sort();
+    v
 }
 
 /// A short name that works as a directory and file name everywhere 3DMM runs
@@ -139,7 +181,11 @@ impl Pack {
     ///
     /// An existing pack keeps its registration (its `products.tsv`: the entry naming the
     /// directory, else its only entry, as the library reads it): its templates are
-    /// numbered from its sid, and movies bind it by its title. A `sid` or `long` that
+    /// numbered from its sid, and movies bind it by its title. It also keeps its short
+    /// name and files when its directory was renamed: the registered short name's
+    /// `.3cn`/`.3th` are opened (else the directory name's, else the directory's only
+    /// `.3cn`). Numbers used by the directory's other `.3cn`/`.3th` files are never
+    /// handed out (a product's files share one pool of numbers). A `sid` or `long` that
     /// differs from it is refused, as is a `sid` other than the one the pack's templates
     /// are numbered from when it has no registration.
     pub fn open_or_create(
@@ -153,22 +199,8 @@ impl Pack {
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or_else(|| Error::invalid(format!("{}: not a directory name", dir.display())))?;
         check_short(&short)?;
-        let mut pack = Pack {
-            sid: sid.unwrap_or_else(|| default_sid(&short)),
-            long: long.unwrap_or(&short).to_string(),
-            short,
-            content: ChunkyDoc::new(CREATOR),
-            thumbs: ChunkyDoc::new(CREATOR),
-            dir,
-        };
-        let (cp, tp) = (pack.content_path(), pack.thumbs_path());
-        if cp.is_file() {
-            pack.content = ChunkyDoc::open(&cp)?;
-        }
-        if tp.is_file() {
-            pack.thumbs = ChunkyDoc::open(&tp)?;
-        }
-        let tsv = pack.dir.join("products.tsv");
+        // The registration first: it names the files.
+        let tsv = dir.join("products.tsv");
         let mut registered: Option<mm_content::Source> = None;
         if tsv.is_file() {
             let text = std::fs::read_to_string(&tsv)
@@ -177,12 +209,60 @@ impl Pack {
             let mut it = table.iter();
             registered = table
                 .iter()
-                .find(|s| s.matches_dir(&pack.short))
+                .find(|s| s.matches_dir(&short))
                 .or_else(|| match (it.next(), it.next()) {
                     (Some(only), None) => Some(only),
                     _ => None,
                 })
                 .cloned();
+        }
+        // A renamed pack directory keeps its registered short name, and its files keep
+        // theirs: open the files that exist (the registered name's, else the directory's,
+        // else the directory's only .3cn), so nothing is forked or renumbered.
+        let short = match &registered {
+            Some(r) if check_short(&r.short).is_ok() => r.short.clone(),
+            _ => short,
+        };
+        let dir_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cns = files_with_ext(&dir, "3cn");
+        let content_file = find_file(&dir, &short, "3cn")
+            .or_else(|| find_file(&dir, &dir_name, "3cn"))
+            .or_else(|| (cns.len() == 1).then(|| cns[0].clone()));
+        let stem = content_file
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map_or_else(|| short.clone(), |s| s.to_string_lossy().into_owned());
+        let thumbs_file = find_file(&dir, &stem, "3th");
+        let mut pack = Pack {
+            sid: sid.unwrap_or_else(|| default_sid(&short)),
+            long: long.unwrap_or(&short).to_string(),
+            short,
+            stem,
+            content: ChunkyDoc::new(CREATOR),
+            thumbs: ChunkyDoc::new(CREATOR),
+            foreign: Default::default(),
+            dir,
+        };
+        if let Some(cp) = &content_file {
+            pack.content = ChunkyDoc::open(cp)?;
+        }
+        if let Some(tp) = &thumbs_file {
+            pack.thumbs = ChunkyDoc::open(tp)?;
+        }
+        // Every other content and browser file of the directory: its numbers are taken.
+        for p in files_with_ext(&pack.dir, "3cn")
+            .into_iter()
+            .chain(files_with_ext(&pack.dir, "3th"))
+        {
+            if Some(&p) == content_file.as_ref() || Some(&p) == thumbs_file.as_ref() {
+                continue;
+            }
+            let f = ChunkyFile::open(&p)?;
+            pack.foreign
+                .extend(f.chunks().iter().map(|c| block_of(c.id.number.0)));
         }
         let refuse = |what: &str| {
             Error::invalid(format!(
@@ -234,11 +314,13 @@ impl Pack {
     }
 
     pub fn content_path(&self) -> PathBuf {
-        self.dir.join(format!("{}.3cn", self.short))
+        find_file(&self.dir, &self.stem, "3cn")
+            .unwrap_or_else(|| self.dir.join(format!("{}.3cn", self.stem)))
     }
 
     pub fn thumbs_path(&self) -> PathBuf {
-        self.dir.join(format!("{}.3th", self.short))
+        find_file(&self.dir, &self.stem, "3th")
+            .unwrap_or_else(|| self.dir.join(format!("{}.3th", self.stem)))
     }
 
     /// The templates, by number.
@@ -302,9 +384,14 @@ impl Pack {
         v
     }
 
-    /// A free block's first number.
+    /// A free block's first number: no chunk of the pack's files, nor of the directory's
+    /// other content and browser files, is numbered in it.
     fn free_block(&self) -> Result<ChunkNumber> {
-        let used = self.used_blocks();
+        let mut used: std::collections::BTreeSet<u32> = self.foreign.clone();
+        used.extend(self.used_blocks().into_iter().map(block_of));
+        for doc in [&self.content, &self.thumbs] {
+            used.extend(doc.ids().map(|id| block_of(id.number.0)));
+        }
         let k = (0..MAX_TEMPLATES)
             .find(|&k| !used.contains(&template_block(self.sid, k)))
             .ok_or_else(|| {

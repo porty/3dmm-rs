@@ -203,6 +203,11 @@ Robots/              the product directory; its name is the short name
   - This allows 1,023 sids, 256 templates per pack, and 4,096 chunks per tag per template.
   - The blocks also keep a pack safe when it is copied into the `3D Movie Maker` folder
     itself (below).
+- **Renamed packs.** A pack directory renamed after it was made (a browser saves a
+  second download as `Robots (1)`) keeps its registered short name, its
+  `Robots.3cn`/`.3th` and its `products.tsv`: `Pack::open_or_create` opens the
+  registered name's files, and new blocks avoid every number used by any `.3cn` or
+  `.3th` in the directory.
 - **`mmactor pack DIR`** lists the templates. `--remove NAME` removes one, and
   `--reg FILE` writes the registry snippet.
 
