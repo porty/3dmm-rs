@@ -378,6 +378,41 @@ fn out_of_range_geometry_is_reported() {
     );
 }
 
+/// Finding 8: a `.gltf`'s URIs only reach files in its own directory.
+#[test]
+fn uris_stay_in_their_directory() {
+    use mm_gltf::import::read_relative;
+    let root = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("hostile-uri");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(root.join("model/sub")).unwrap();
+    std::fs::write(root.join("secret.bin"), b"secret").unwrap();
+    std::fs::write(root.join("model/sub/ok.bin"), b"ok").unwrap();
+    let base = root.join("model");
+    assert_eq!(read_relative(&base, "sub/ok.bin").unwrap(), b"ok");
+    assert_eq!(read_relative(&base, "./sub/ok.bin").unwrap(), b"ok");
+    let secret = root.join("secret.bin");
+    for uri in [
+        "../secret.bin",
+        "sub/../../secret.bin",
+        secret.to_str().unwrap(),
+        "/etc/passwd",
+        "..\\secret.bin",
+        "C:/Windows/win.ini",
+        "",
+    ] {
+        let e = read_relative(&base, uri).unwrap_err().to_string();
+        assert!(e.contains("its own directory"), "{uri}: {e}");
+    }
+    // Through the importer: a buffer naming a file outside.
+    let doc = json!({"asset": {"version": "2.0"},
+        "buffers": [{"byteLength": 6, "uri": "..%2Fsecret.bin"}]});
+    let resolve = |uri: &str| read_relative(&base, uri);
+    let e = import(&serde_json::to_vec(&doc).unwrap(), Some(&resolve), &opts())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("its own directory"), "{e}");
+}
+
 #[test]
 fn fuzz_seeds_are_current() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/gltf_import");

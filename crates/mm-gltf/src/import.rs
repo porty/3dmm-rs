@@ -161,6 +161,27 @@ fn bad(m: impl Into<String>) -> Error {
     Error::invalid(m.into())
 }
 
+/// Read a file a `.gltf` names by (percent-decoded) relative URI, from `base` (the
+/// `.gltf`'s directory). Only paths inside `base` are read: an absolute path, a drive or
+/// UNC prefix, or a `..` component is refused, so a file cannot make us read others.
+pub fn read_relative(base: &std::path::Path, uri: &str) -> Result<Vec<u8>> {
+    use std::path::Component;
+    let rel = std::path::Path::new(uri);
+    // `\` separates too on Windows; refuse it everywhere so files behave the same.
+    let escapes = uri.contains('\\')
+        || uri.contains(':')
+        || rel
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir));
+    if uri.is_empty() || escapes {
+        return Err(bad(format!(
+            "{uri:?}: a glTF may only name files in its own directory (no absolute paths or '..')"
+        )));
+    }
+    let p = base.join(rel);
+    std::fs::read(&p).map_err(|e| Error::not_found(format!("{}: {e}", p.display())))
+}
+
 /// Import a glTF (`.glb` bytes, or `.gltf` JSON with `resolve` for its other files).
 pub fn import(
     data: &[u8],

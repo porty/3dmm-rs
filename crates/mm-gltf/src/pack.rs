@@ -123,7 +123,13 @@ fn check_short(s: &str) -> Result<()> {
 impl Pack {
     /// Open the pack in `dir`, or start a new one. The directory's name is the short
     /// name; `long` (default: the short name) and `sid` (default [`default_sid`]) only
-    /// apply to a new pack or change an existing one's registration.
+    /// apply to a new pack.
+    ///
+    /// An existing pack keeps its registration (its `products.tsv`: the entry naming the
+    /// directory, else its only entry, as the library reads it): its templates are
+    /// numbered from its sid, and movies bind it by its title. A `sid` or `long` that
+    /// differs from it is refused, as is a `sid` other than the one the pack's templates
+    /// are numbered from when it has no registration.
     pub fn open_or_create(
         dir: impl AsRef<Path>,
         long: Option<&str>,
@@ -143,19 +149,51 @@ impl Pack {
             thumbs: ChunkyDoc::new(CREATOR),
             dir,
         };
+        let (cp, tp) = (pack.content_path(), pack.thumbs_path());
+        if cp.is_file() {
+            pack.content = ChunkyDoc::open(&cp)?;
+        }
+        if tp.is_file() {
+            pack.thumbs = ChunkyDoc::open(&tp)?;
+        }
         let tsv = pack.dir.join("products.tsv");
+        let mut registered: Option<mm_content::Source> = None;
         if tsv.is_file() {
             let text = std::fs::read_to_string(&tsv)
                 .map_err(|e| Error::invalid(format!("{}: {e}", tsv.display())))?;
             let table = mm_content::SourceTable::parse_tsv(&text)?;
-            if let Some(s) = table.iter().find(|s| s.matches_dir(&pack.short)) {
-                if sid.is_none() {
-                    pack.sid = s.sid;
-                }
-                if long.is_none() {
-                    pack.long = s.long.clone();
-                }
+            let mut it = table.iter();
+            registered = table
+                .iter()
+                .find(|s| s.matches_dir(&pack.short))
+                .or_else(|| match (it.next(), it.next()) {
+                    (Some(only), None) => Some(only),
+                    _ => None,
+                })
+                .cloned();
+        }
+        let refuse = |what: &str| {
+            Error::invalid(format!(
+                "{}: an existing pack keeps its {what} (its templates are numbered from its sid, and movies bind it by its title); import into a new pack directory instead",
+                pack.dir.display()
+            ))
+        };
+        if let Some(r) = &registered {
+            if sid.is_some_and(|s| s != r.sid) {
+                return Err(refuse(&format!("sid {}", r.sid)));
             }
+            if long.is_some_and(|l| l != r.long) {
+                return Err(refuse(&format!("long name {:?}", r.long)));
+            }
+            pack.sid = r.sid;
+            pack.long = r.long.clone();
+        } else if let Some(e) = pack.entries().first() {
+            // No registration: the templates' numbers say which sid they were made with.
+            let numbered = ((e.cno.0 >> 20) & 0x3FF) as i32;
+            if sid.is_some_and(|s| s != numbered) {
+                return Err(refuse(&format!("sid {numbered}")));
+            }
+            pack.sid = numbered;
         }
         if !(1..=MAX_SID).contains(&pack.sid) {
             return Err(Error::invalid(format!(
@@ -166,13 +204,6 @@ impl Pack {
             return Err(Error::invalid(
                 "a pack's long name must be non-empty and have no '/'",
             ));
-        }
-        let (cp, tp) = (pack.content_path(), pack.thumbs_path());
-        if cp.is_file() {
-            pack.content = ChunkyDoc::open(&cp)?;
-        }
-        if tp.is_file() {
-            pack.thumbs = ChunkyDoc::open(&tp)?;
         }
         Ok(pack)
     }

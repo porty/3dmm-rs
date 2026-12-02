@@ -144,3 +144,38 @@ fn pack_is_an_add_on_product() {
         1
     );
 }
+
+/// An existing pack keeps its registration: a different `--sid` or `--long-name` would
+/// leave its templates in two numbering blocks (and movies looking for the old title).
+#[test]
+fn existing_pack_keeps_its_registration() {
+    let root = fresh("rereg");
+    let dir = root.join("Robots");
+    let actor = import(&robot(), None, &ImportOptions::default()).expect("import");
+    let mut pack = Pack::open_or_create(&dir, Some("Robot Pack"), Some(345)).expect("pack");
+    pack.add(&actor.template, actor.kind).expect("add");
+    pack.save().expect("save");
+
+    for (long, sid) in [(None, Some(346)), (Some("Other Pack"), None)] {
+        let Err(e) = Pack::open_or_create(&dir, long, sid) else {
+            panic!("{long:?} {sid:?} accepted");
+        };
+        assert!(e.to_string().contains("existing pack keeps its"), "{e}");
+    }
+    // The same values, or none, reopen it.
+    let p = Pack::open_or_create(&dir, Some("Robot Pack"), Some(345)).expect("same");
+    assert_eq!((p.sid(), p.title()), (345, "Robot Pack/Robots".to_string()));
+    assert_eq!(
+        Pack::open_or_create(&dir, None, None)
+            .expect("reopen")
+            .sid(),
+        345
+    );
+
+    // Without its products.tsv, the templates' numbers say which sid it has.
+    std::fs::remove_file(dir.join("products.tsv")).expect("rm");
+    assert!(Pack::open_or_create(&dir, None, Some(346)).is_err());
+    let p = Pack::open_or_create(&dir, None, None).expect("reopen");
+    assert_eq!(p.sid(), 345);
+    assert_eq!(p.entries()[0].cno.0, template_block(345, 0));
+}

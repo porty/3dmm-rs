@@ -57,10 +57,15 @@ mmactor import <in.glb|in.gltf> --pack <DIR> [--name NAME] [--kind actor|prop]
                [--fps F] [--dither] [--max-texture PX] [--scene I]
 ```
 
+- **A `.gltf`'s other files** (buffers, images) are read from its own directory only
+  (`mm_gltf::import::read_relative`): URIs with `..`, an absolute path or a drive are
+  refused, so an imported file cannot read anything else.
 - **`--pack DIR`** is the product directory. It is created if missing, and its folder
   name is the product's short name.
 - **`--sid N`** (1–1023) and **`--long-name`** apply only to a new pack. They are kept
-  in its `products.tsv`. Without `--sid`, the sid is a hash of the short name in 100–899.
+  in its `products.tsv`. An existing pack keeps its registration: giving it a different
+  sid or long name is refused (its templates are numbered from its sid, and movies bind
+  it by its title), so start a new pack directory instead. Without `--sid`, the sid is a hash of the short name in 100–899.
   Retail's own sids are 0–2, and known add-ons use 3–12.
 - **Re-importing.** Importing a template with a name the pack already has replaces it
   and keeps its numbers, so movies that use it keep working. Any other name is added.

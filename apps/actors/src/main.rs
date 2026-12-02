@@ -445,10 +445,9 @@ fn import_into_pack(
         .parent()
         .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
-    let resolve = move |uri: &str| -> mm_core::Result<Vec<u8>> {
-        let p = base.join(uri);
-        std::fs::read(&p).map_err(|e| mm_core::Error::not_found(format!("{}: {e}", p.display())))
-    };
+    let resolve = move |uri: &str| mm_gltf::import::read_relative(&base, uri);
+    let mut pack =
+        mm_gltf::Pack::open_or_create(pack_dir, long_name, sid).map_err(|e| e.to_string())?;
     let named = opts.name.is_some();
     let mut imp = mm_gltf::import(&data, Some(&resolve), &opts)
         .map_err(|e| format!("{}: {e}", input.display()))?;
@@ -462,8 +461,6 @@ fn import_into_pack(
     for w in &imp.warnings {
         eprintln!("mmactor: warning: {w}");
     }
-    let mut pack =
-        mm_gltf::Pack::open_or_create(pack_dir, long_name, sid).map_err(|e| e.to_string())?;
     let replaced = pack
         .entries()
         .iter()
