@@ -13,6 +13,8 @@
 //! * [`mesh::Mesh`] / [`Model::prepare`] — BRender's model preparation: face planes and
 //!   smoothing-group vertex normals (`BrModelUpdate`), for renderers and exporters.
 //! * [`tdf::Font`] — `TDF ` 3-D fonts.
+//! * [`write`] — encoders for all of the above; [`NewTemplate`] writes a whole template
+//!   built from scratch (the glTF importer in `mm-gltf` uses it).
 //!
 //! Every decoder is bounds checked and never panics on malformed input.
 //! See `docs/formats/models.md`.
@@ -21,6 +23,7 @@
 
 pub mod bmdl;
 pub mod body;
+pub mod build;
 pub mod math;
 pub mod mesh;
 pub mod mtrl;
@@ -28,9 +31,11 @@ pub mod tdf;
 pub mod template;
 pub mod tmpl;
 pub mod util;
+pub mod write;
 
-pub use bmdl::{Face, Model, Vertex};
+pub use bmdl::{Face, Model, PreparedVertex, Vertex};
 pub use body::{Body, BodyPart, Outfit, PartMaterial, PartModel, PartSetMaterial};
+pub use build::{NewAction, NewCostume, NewCostumePart, NewMaterial, NewTemplate, WriteOptions};
 pub use math::{Mat34, Vec3};
 pub use mesh::{Mesh, MeshFace, MeshVertex, Triangle};
 pub use mtrl::{CostumePart, CustomMaterial, Material, MaterialRecord, TextureTransform};

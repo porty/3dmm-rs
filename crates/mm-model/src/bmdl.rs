@@ -304,3 +304,106 @@ impl Model {
             .collect()
     }
 }
+
+/// 16.16 fixed point, rounded and saturated.
+fn to_fixed(v: f64) -> i32 {
+    (v * 65536.0)
+        .round()
+        .clamp(i32::MIN as f64, i32::MAX as f64) as i32
+}
+
+/// A unit-range value as a 1.15 `br_fraction`, rounded and saturated.
+fn to_fraction(v: f32) -> i16 {
+    (f64::from(v) * 32767.0).round().clamp(-32767.0, 32767.0) as i16
+}
+
+/// One vertex of [`Model::prepared`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PreparedVertex {
+    /// Position in model space.
+    pub position: [f32; 3],
+    /// Unit normal.
+    pub normal: [f32; 3],
+    /// Texture coordinates (`(0, 0)` is the top left of the texture).
+    pub uv: [f32; 2],
+}
+
+impl Model {
+    /// A pre-prepared model (`BR_MODF_PREPREPARED`, as 1,746 of the shipped models are):
+    /// the vertices with their own normals, the faces with planes computed from the
+    /// (16.16) vertices, bounds and radius. BRender then uses it as is: no welding, no
+    /// smoothing groups, so the normals given are the ones lit.
+    ///
+    /// Triangles wind counter-clockwise seen from the front (glTF's and BRender's
+    /// convention). A model with no faces is written unprepared (`rRadius = 0`), like the
+    /// shipped empty placeholder models. Fails when the counts exceed `MODLF`'s shorts or
+    /// an index is out of range.
+    pub fn prepared(vertices: &[PreparedVertex], triangles: &[[u16; 3]]) -> Result<Model> {
+        if vertices.len() > i16::MAX as usize || triangles.len() > i16::MAX as usize {
+            return Err(Error::too_large(format!(
+                "model of {} vertices and {} faces (at most {} each)",
+                vertices.len(),
+                triangles.len(),
+                i16::MAX
+            )));
+        }
+        let verts: Vec<Vertex> = vertices
+            .iter()
+            .map(|v| Vertex {
+                position: v.position.map(|x| to_fixed(f64::from(x))),
+                map: v.uv.map(|x| to_fixed(f64::from(x))),
+                normal: v.normal.map(to_fraction),
+                ..Vertex::default()
+            })
+            .collect();
+        let mut faces = Vec::with_capacity(triangles.len());
+        for t in triangles {
+            if let Some(&bad) = t.iter().find(|&&i| i as usize >= verts.len()) {
+                return Err(Error::invalid(format!(
+                    "triangle uses vertex {bad} of {}",
+                    verts.len()
+                )));
+            }
+            let [a, b, c] = t.map(|i| verts[i as usize].position.map(|x| f64::from(x) / 65536.0));
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let n = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            // PlaneEqn: a zero-area face gets (0, 0, 1).
+            let n = if l > 0.0 && l.is_finite() {
+                n.map(|x| x / l)
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let d = n[0] * a[0] + n[1] * a[1] + n[2] * a[2];
+            faces.push(Face {
+                vertices: *t,
+                smoothing: 1,
+                normal: n.map(|x| to_fraction(x as f32)),
+                d: to_fixed(d),
+                ..Face::default()
+            });
+        }
+        let mut m = Model {
+            order: ByteOrder::Little,
+            osk: crate::write::OSK_WIN,
+            vertices: verts,
+            faces,
+            ..Model::default()
+        };
+        if !m.faces.is_empty()
+            && let Some((lo, hi)) = m.computed_bounds()
+        {
+            m.bounds_min = lo.map(|x| to_fixed(f64::from(x)));
+            m.bounds_max = hi.map(|x| to_fixed(f64::from(x)));
+            // BrModelUpdate's radius: the farthest vertex from the origin, at least one
+            // fixed-point unit so that the model counts as prepared.
+            m.radius = to_fixed(f64::from(m.radius_f32())).max(1);
+        }
+        Ok(m)
+    }
+}

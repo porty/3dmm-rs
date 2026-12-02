@@ -229,3 +229,62 @@ fn persistent_body_matches_fresh_pose_and_plays_every_cel() {
     eprintln!("{templates} templates; {kept} part-cels keep a model from an earlier cel");
     assert!(templates > 60);
 }
+
+/// Every model, material, cel, matrix, part and costume chunk below the shipped templates
+/// re-encodes (`mm_model::write`) byte for byte (13,774 chunks).
+#[test]
+fn every_template_chunk_reencodes() {
+    use mm_model::{MaterialRecord, write};
+    let files = content_files();
+    if files.is_empty() {
+        return;
+    }
+    let (mut same, mut total) = (0usize, 0usize);
+    for path in &files {
+        let f = ChunkyFile::open(path).expect("open");
+        for c in f.chunks() {
+            let d = f.data(c).unwrap();
+            let t = c.id.tag;
+            let re = if t == tag(b"BMDL") {
+                let m = Model::parse(&d).unwrap();
+                let b = write::model(&m).unwrap();
+                assert_eq!(Model::parse(&b).unwrap(), m, "{}", c.id);
+                b
+            } else if t == tag(b"GGCL") {
+                let v = tmpl::parse_cels(&d).unwrap();
+                let b = write::cels(&v).unwrap();
+                assert_eq!(tmpl::parse_cels(&b).unwrap(), v, "{}", c.id);
+                b
+            } else if t == tag(b"GLXF") {
+                let v = tmpl::parse_matrices(&d).unwrap();
+                let b = write::matrices(&v).unwrap();
+                assert_eq!(tmpl::parse_matrices(&b).unwrap(), v, "{}", c.id);
+                b
+            } else if t == tag(b"GLPI") || t == tag(b"GLBS") {
+                let v = tmpl::parse_i16_list(&d, "GL").unwrap();
+                let b = write::i16_list(&v).unwrap();
+                assert_eq!(tmpl::parse_i16_list(&b, "GL").unwrap(), v, "{}", c.id);
+                b
+            } else if t == tag(b"GGCM") {
+                let v = tmpl::parse_costume_lists(&d).unwrap();
+                let b = write::costume_lists(&v).unwrap();
+                assert_eq!(tmpl::parse_costume_lists(&b).unwrap(), v, "{}", c.id);
+                b
+            } else if t == tag(b"MTRL") {
+                let v = MaterialRecord::parse(&d).unwrap();
+                let b = write::material(&v);
+                assert_eq!(MaterialRecord::parse(&b).unwrap(), v, "{}", c.id);
+                b
+            } else if t == tag(b"ACTN") {
+                let v = tmpl::parse_action_header(&d).unwrap();
+                write::action_header(v)
+            } else {
+                continue;
+            };
+            total += 1;
+            same += usize::from(re == *d);
+        }
+    }
+    eprintln!("{same} of {total} template chunks re-encode byte for byte");
+    assert_eq!(same, total);
+}
