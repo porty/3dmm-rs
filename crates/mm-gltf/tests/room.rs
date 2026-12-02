@@ -574,7 +574,7 @@ fn light_types_and_floor_node() {
 /// and templates share the pack's blocks without colliding.
 #[test]
 fn reimport_replaces_in_place() {
-    let dir = std::env::temp_dir().join(format!("mm-room-pack-{}", std::process::id()));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("room-pack-test");
     let _ = std::fs::remove_dir_all(&dir);
     let pack_dir = dir.join("Rooms");
     let r = imported();
