@@ -607,6 +607,9 @@ struct Geo {
     normals: Vec<[f64; 3]>,
     uvs: Vec<[f64; 2]>,
     tris: Vec<[u32; 3]>,
+    /// Each vertex's index in its primitive's accessors (skin weights are looked up by
+    /// it; coincident vertices may have different weights).
+    orig: Vec<u32>,
     material: Option<usize>,
     /// `(variant, material)` pairs, sorted.
     mappings: Vec<(usize, Option<usize>)>,
@@ -622,6 +625,7 @@ impl Geo {
         self.positions.extend_from_slice(&o.positions);
         self.normals.extend_from_slice(&o.normals);
         self.uvs.extend_from_slice(&o.uvs);
+        self.orig.extend_from_slice(&o.orig);
         self.tris.extend(o.tris.iter().map(|t| t.map(|v| v + base)));
     }
 
@@ -640,6 +644,7 @@ impl Geo {
                     g.positions.push(self.positions[i]);
                     g.normals.push(self.normals[i]);
                     g.uvs.push(self.uvs[i]);
+                    g.orig.push(self.orig[i]);
                     (g.positions.len() - 1) as u32
                 })
             });
@@ -1803,6 +1808,7 @@ impl Cx<'_> {
                 normals: nm.into_iter().map(normalize).collect(),
                 uvs,
                 tris,
+                orig: (0..n as u32).collect(),
                 material: material.index(),
                 mappings,
             },
@@ -1827,6 +1833,7 @@ impl Cx<'_> {
                         g.positions.push(positions[i as usize]);
                         g.normals.push(nrm);
                         g.uvs.push(uvs[i as usize]);
+                        g.orig.push(i);
                     }
                     g.tris.push([base, base + 1, base + 2]);
                 }
@@ -1874,8 +1881,7 @@ impl Cx<'_> {
                 break;
             };
             gi += 1;
-            // Weights per original vertex; geometry may have been unwelded (flat), so map
-            // by position when the counts differ.
+            // Weights per original vertex (`Geo::orig`: flat shading unwelds vertices).
             let (Some(ja), Some(wa)) = (
                 p.get(&gltf::Semantic::Joints(0)),
                 p.get(&gltf::Semantic::Weights(0)),
@@ -1895,17 +1901,12 @@ impl Cx<'_> {
                     "joints or weights of a different length than positions",
                 ));
             }
-            let lookup: HashMap<[u64; 3], usize> = pos
-                .iter()
-                .enumerate()
-                .map(|(i, p)| (p.map(f64::to_bits), i))
-                .collect();
-            let vertex_of = |q: &[f64; 3]| lookup.get(&q.map(f64::to_bits)).copied();
             let mut per_joint: BTreeMap<usize, Vec<[u32; 3]>> = BTreeMap::new();
             for t in &g.tris {
                 let mut score: BTreeMap<usize, f64> = BTreeMap::new();
                 for &v in t {
-                    if let Some(o) = vertex_of(&g.positions[v as usize]) {
+                    if let Some(&o) = g.orig.get(v as usize) {
+                        let o = o as usize;
                         for k in 0..4 {
                             let j = jv[o][k] as usize;
                             if wv[o][k] > 0.0 && j < joints.len() {

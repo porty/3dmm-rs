@@ -206,6 +206,50 @@ fn costume_choices_are_capped() {
 }
 
 /// The hostile files are fuzz seeds too (`MM_REGEN_FIXTURES=1` rewrites them).
+/// Finding 4: two triangles at the same positions, each bound to its own joint. Weights
+/// are looked up by vertex index, not by position, so each joint gets its triangle (with
+/// and without normals: flat shading unwelds the vertices).
+#[test]
+fn coincident_vertices_keep_their_weights() {
+    for normals in [true, false] {
+        let tri = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let mut bin = f32s(&[tri, tri].concat());
+        bin.extend(f32s(&[[0.0f32, 0.0, 1.0]; 6].concat()));
+        let joints: Vec<u16> = [[0u16, 0, 0, 0]; 3]
+            .into_iter()
+            .chain([[1u16, 0, 0, 0]; 3])
+            .flatten()
+            .collect();
+        bin.extend(joints.iter().flat_map(|j| j.to_le_bytes()));
+        bin.extend(f32s(&[[1.0f32, 0.0, 0.0, 0.0]; 6].concat()));
+        let mut attributes = json!({"POSITION": 0, "JOINTS_0": 2, "WEIGHTS_0": 3});
+        if normals {
+            attributes["NORMAL"] = json!(1);
+        }
+        let doc = json!({
+            "scene": 0, "scenes": [{"nodes": [0, 1, 2]}],
+            "nodes": [{"mesh": 0, "skin": 0}, {"name": "joint0"},
+                      {"name": "joint1", "translation": [2, 0, 0]}],
+            "meshes": [{"primitives": [{"attributes": attributes}]}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+                {"bufferView": 1, "componentType": 5126, "count": 6, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5123, "count": 6, "type": "VEC4"},
+                {"bufferView": 3, "componentType": 5126, "count": 6, "type": "VEC4"},
+            ],
+            "skins": [{"joints": [1, 2]}],
+        });
+        let t = import(
+            &gltf(doc, &bin, &[(0, 72), (72, 72), (144, 48), (192, 96)]),
+            None,
+            &opts(),
+        )
+        .unwrap()
+        .template;
+        assert_eq!(t.parents.len(), 2, "normals: {normals}");
+    }
+}
+
 #[test]
 fn fuzz_seeds_are_current() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/gltf_import");
