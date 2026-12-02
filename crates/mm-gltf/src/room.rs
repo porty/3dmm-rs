@@ -99,8 +99,9 @@ pub struct RoomOptions {
     /// The darkest a lit surface gets, as a fraction of its colour at the ramp level
     /// (the bottom shade of a palette ramp is a dark version of its colour, not black).
     pub ambient: f64,
-    /// Pixels the rasteriser may test in all (all views, supersampled; each view's
-    /// buffers count in full): a bound for hostile files.
+    /// Work the rasteriser may do in all (all views, supersampled): a pixel tested is 1,
+    /// a pixel shaded 1 per light, and each view's buffers count in full. A bound for
+    /// hostile files.
     pub max_raster: u64,
 }
 
@@ -118,7 +119,7 @@ impl Default for RoomOptions {
             max_texels: MAX_TEXELS,
             sky: [0, 0, 0],
             ambient: 0.25,
-            max_raster: 4_000_000_000,
+            max_raster: 2_000_000_000,
         }
     }
 }
@@ -860,6 +861,7 @@ fn render_colour(
     let mut inv = vec![0.0f64; w * h];
     let eye = cam.to_world[3];
     let (wf, hf) = (w as f64, h as f64);
+    let light_cost = sh.lights.len() as u64;
     for t in tris {
         let m = &sh.mats[t.mat];
         let fnrm = cross(sub(t.p[1], t.p[0]), sub(t.p[2], t.p[0]));
@@ -934,6 +936,7 @@ fn render_colour(
                 .ok_or_else(|| Error::too_large("the scene is too much to draw (raster budget)"))?;
             let (x0, x1, y0, y1) = (x0 as usize, x1 as usize, y0 as usize, y1 as usize);
             let inv_area = 1.0 / area;
+            let mut shaded = 0u64;
             for y in y0..=y1 {
                 let py = y as f64 + 0.5;
                 for x in x0..=x1 {
@@ -959,12 +962,17 @@ fn render_colour(
                         q0 * v0.uv[0] + q1 * v1.uv[0] + q2 * v2.uv[0],
                         q0 * v0.uv[1] + q1 * v1.uv[1] + q2 * v2.uv[1],
                     ];
+                    shaded += 1;
                     if let Some(rgb) = sh.shade(m, mix3(|c| c.p), mix3(|c| c.n), uv) {
                         col[idx] = rgb;
                         inv[idx] = iw;
                     }
                 }
             }
+            // Shading costs a light evaluation per light per pixel.
+            *budget = budget
+                .checked_sub(shaded * light_cost)
+                .ok_or_else(|| Error::too_large("the scene is too much to draw (raster budget)"))?;
         }
     }
     Ok(col)

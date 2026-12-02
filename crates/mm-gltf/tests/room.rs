@@ -679,7 +679,17 @@ type TriM = ([[f32; 3]; 3], usize);
 /// A small scene: triangles (metres) with a material index each, the materials' JSON, and
 /// one camera at `cam` looking down −Z.
 fn scene(tris: &[TriM], materials: serde_json::Value, cam: [f32; 3]) -> Vec<u8> {
-    named_scene(&[("Room", tris.to_vec())], materials, cam)
+    lit_scene(&[("Room", tris.to_vec())], materials, cam, 0)
+}
+
+/// [`named_scene`] with `lights` point lights.
+fn lit_scene(
+    parts: &[(&str, Vec<TriM>)],
+    materials: serde_json::Value,
+    cam: [f32; 3],
+    lights: usize,
+) -> Vec<u8> {
+    named_scene_with(parts, materials, cam, lights)
 }
 
 /// [`scene`] with a node per named part.
@@ -687,6 +697,15 @@ fn named_scene(
     parts: &[(&str, Vec<TriM>)],
     materials: serde_json::Value,
     cam: [f32; 3],
+) -> Vec<u8> {
+    named_scene_with(parts, materials, cam, 0)
+}
+
+fn named_scene_with(
+    parts: &[(&str, Vec<TriM>)],
+    materials: serde_json::Value,
+    cam: [f32; 3],
+    lights: usize,
 ) -> Vec<u8> {
     let mut b = GlbBuilder::default();
     let nmat = materials.as_array().map_or(0, Vec::len);
@@ -706,7 +725,11 @@ fn named_scene(
         meshes.push(json!({"primitives": prims}));
     }
     nodes.push(json!({"name": "Cam", "camera": 0, "translation": cam}));
-    let doc = json!({
+    for k in 0..lights {
+        nodes.push(json!({"translation": [k as f32 * 0.1, 2.5, 0.0],
+            "extensions": {"KHR_lights_punctual": {"light": 0}}}));
+    }
+    let mut doc = json!({
         "asset": {"version": "2.0"},
         "scene": 0,
         "scenes": [{"nodes": (0..nodes.len()).collect::<Vec<_>>()}],
@@ -715,6 +738,10 @@ fn named_scene(
         "meshes": meshes,
         "materials": materials,
     });
+    if lights > 0 {
+        doc["extensionsUsed"] = json!(["KHR_lights_punctual"]);
+        doc["extensions"] = json!({"KHR_lights_punctual": {"lights": [{"type": "point"}]}});
+    }
     b.finish(doc).unwrap()
 }
 
@@ -902,4 +929,22 @@ fn placement_fallback_warns_and_avoids_occluders() {
             "{p:?} is hidden"
         );
     }
+}
+
+/// The raster budget charges each shaded pixel once per light: a scene that fits it with
+/// one light does not with 60 (a small file with many lights and layers took minutes).
+#[test]
+fn raster_budget_counts_lights() {
+    let mut tris = floor_quad(8.0, 0.0, 0).to_vec();
+    for k in 0..10 {
+        tris.extend(wall_quad(8.0, 0.0, 6.0, -4.0 + k as f32 * 0.1, 0));
+    }
+    let parts = [("Room", tris)];
+    let opts = RoomOptions {
+        max_raster: 8_000_000,
+        ..sky_opts()
+    };
+    import_room(&lit_scene(&parts, grey(), [0.0, 1.6, 5.0], 1), None, &opts).expect("one light");
+    let e = import_room(&lit_scene(&parts, grey(), [0.0, 1.6, 5.0], 60), None, &opts).unwrap_err();
+    assert!(e.to_string().contains("raster budget"), "{e}");
 }
