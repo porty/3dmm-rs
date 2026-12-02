@@ -21,7 +21,7 @@ use clap::{Parser, Subcommand};
 use mm_content::Library;
 use mm_edit::{MovieDoc, SaveOptions, SceneCommand};
 use mm_edit_cli::{
-    ActorArg, ClipArg, Fail, Op, PasteArgs, Result, Session, SoundArg, TextArg, info_json,
+    ActorArg, Fail, Op, PasteArgs, PasteFrom, Result, Session, SoundArg, TextArg, info_json,
     info_text, play_check,
 };
 
@@ -116,7 +116,7 @@ enum Cmd {
         #[command(flatten)]
         to: PasteArgs,
         #[command(subcommand)]
-        what: ClipArg,
+        what: PasteFrom,
     },
     /// Set the title
     Title {
@@ -244,7 +244,7 @@ fn run(cli: Cli) -> Result<()> {
             what,
         } => {
             s.open(&from)?;
-            s.copy(&what, false)?;
+            s.copy(&what.into(), false)?;
             s.open(&movie)?;
             println!("{}", s.paste(&to)?);
             s.save(out.as_deref().unwrap_or(&movie), &SaveOptions::default())?;

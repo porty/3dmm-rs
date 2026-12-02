@@ -837,23 +837,90 @@ pub enum ClipArg {
     Scene { scene: usize },
 }
 
-/// Where to paste.
+/// What `mmedit paste` copies: [`ClipArg`] with the frame copied from as
+/// `--from-frame`, as `--frame` (and the other options of [`PasteArgs`]) may follow
+/// and say where to paste.
+#[derive(Subcommand, Debug, Clone)]
+pub enum PasteFrom {
+    /// An actor from a frame on: to the end of that entrance, or everything after
+    /// with --all (Shift in the Studio)
+    Actor {
+        scene: usize,
+        arid: i32,
+        /// Frame to copy from (default: the actor's first)
+        #[arg(long, allow_negative_numbers = true)]
+        from_frame: Option<i32>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Only an actor's path from a frame on (the Copy Path tool), to paste onto another
+    /// actor (--onto)
+    Path {
+        scene: usize,
+        arid: i32,
+        #[arg(long, allow_negative_numbers = true)]
+        from_frame: Option<i32>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// A text box
+    Text { scene: usize, tbox: usize },
+    /// A whole scene
+    Scene { scene: usize },
+}
+
+impl From<PasteFrom> for ClipArg {
+    fn from(p: PasteFrom) -> ClipArg {
+        match p {
+            PasteFrom::Actor {
+                scene,
+                arid,
+                from_frame,
+                all,
+            } => ClipArg::Actor {
+                scene,
+                arid,
+                frame: from_frame,
+                all,
+            },
+            PasteFrom::Path {
+                scene,
+                arid,
+                from_frame,
+                all,
+            } => ClipArg::Path {
+                scene,
+                arid,
+                frame: from_frame,
+                all,
+            },
+            PasteFrom::Text { scene, tbox } => ClipArg::Text {
+                scene,
+                tbox,
+                frame: None,
+            },
+            PasteFrom::Scene { scene } => ClipArg::Scene { scene },
+        }
+    }
+}
+
+/// Where to paste (before or after what `mmedit paste` copies).
 #[derive(clap::Args, Debug, Clone)]
 pub struct PasteArgs {
     /// The scene to paste into; for a scene, the position it goes to (default: the
     /// first scene, or after the last for a scene)
-    #[arg(long = "scene")]
+    #[arg(long = "scene", id = "to_scene", global = true)]
     pub scene: Option<usize>,
     /// The frame an actor enters at, a path or a text box starts at (default: the
     /// scene's first)
-    #[arg(long, allow_negative_numbers = true)]
+    #[arg(long, allow_negative_numbers = true, global = true)]
     pub frame: Option<i32>,
     /// The actor a path goes onto
-    #[arg(long)]
+    #[arg(long, global = true)]
     pub onto: Option<i32>,
     /// Where a pasted actor goes: X,Z on the floor (default: the camera's placement
     /// point)
-    #[arg(long, value_name = "X,Z", allow_hyphen_values = true)]
+    #[arg(long, value_name = "X,Z", allow_hyphen_values = true, global = true)]
     pub place: Option<String>,
 }
 

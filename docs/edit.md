@@ -396,14 +396,20 @@ movie; here the text, shape and font, made again as a new template), and the tit
 the products its content comes from (retail merges every opened movie's source list into
 the session's, `TAGM::FMergeGstSource`). Pasted into the movie it came from (the same
 `MovieDoc` or a copy of it, an undo snapshot), a clip uses that movie's sounds and
-templates. Anything else stored in a movie is refused (retail writes none).
+templates while they are still what it carried (the same name, type, volume and data; the
+same text, shape and font): an undo and a new import can put another sound or template at
+the same chunk number, and then the clip's comes as a new one. Anything else stored in a
+movie is refused (retail writes none). A deleted sound (an `MSND` without data) never
+blocks a copy or a cut: a pasted scene brings it as it is, a pasted actor leaves out its
+events and pastes the rest, with a warning (`ACTR::FPaste`'s `ercSocNoSndOnPaste`;
+`PasteCommand::warnings`).
 
 | Clip | Copy | Paste |
 |---|---|---|
-| `Actor` | `MovieDoc::copy_actor` = `ACLP::PaclpNew` → `ACTR::FCopy`: from the frame to the end of the subroute (Shift: the scene). The events of the subroute before the frame are gathered at the start and merged (`Actn` on the current cel; this frame's sounds and the current action's motion-matched ones; this frame's tweaks and held rotations, `BUG1950` undefined; no `Rem`); the later ones stay where they are relative to the current point, which becomes the first node with the distance left (at the node's position: `FCopy` takes the node, not the point between nodes). The name is "Copy of" and the actor's, unless it starts with "Copy of" (`idsEngineCopyOf`). | `FDup` + `MVIE::FPasteActr` → `SCEN::FPasteActrCore` → `ACTR::FPaste`: a new arid (`_aridLim`), the whole path moved so its first node is at the placement point (`_GetNewOrigin`), the lifetime from the frame, 3-D text facing the camera; user sounds get this scene's chids (`FChidFromUserSndCno`); a roll-call entry with the name. Retail then starts the place tool (`StartPlaceActor(fTrue)`): `PathOp::Place` with `MoveScope::Scene`. |
-| `Path` | `copy_actor(.., path = true)` = `ACTR::FCopyRte` (the Copy Path tool): from the current point (a node there, its distance to the next) to the end of the subroute (or of the route). | `MVIE::FPasteActrPath` → `ACTR::FPasteRte` onto the selected actor (`PasteCommand::onto`): the rest of its subroute from the frame is replaced by the copy moved to start where it is (a node inserted between two), the replaced part's events go, the actor walks on (`Step kdwrNil`) and the new end gets `Freeze 1`, `Step 0`. |
+| `Actor` | `MovieDoc::copy_actor` = `ACLP::PaclpNew` → `ACTR::FCopy`: from the frame to the end of the subroute (Shift: the scene). The events of the subroute before the frame are gathered at the start and merged (`Actn` on the current cel; this frame's sounds and the current action's motion-matched ones; this frame's tweaks and held rotations, `BUG1950` undefined; no `Rem`); the later ones stay where they are relative to the current point, which becomes the first node with the distance left (at the node's position: `FCopy` takes the node, not the point between nodes). The name is "Copy of" and the actor's, unless it starts with "Copy of" (`idsEngineCopyOf`). | `FDup` + `MVIE::FPasteActr` → `SCEN::FPasteActrCore` → `ACTR::FPaste`: a new arid (`_aridLim`), the whole path moved so its first node is at the placement point (`_GetNewOrigin`), the lifetime from the frame, 3-D text facing the camera; user sounds get this scene's chids (`FChidFromUserSndCno`: the one the scene uses for the sound, else the lowest neither the scene nor the actor's other sounds use); a roll-call entry with the name. Retail then starts the place tool (`StartPlaceActor(fTrue)`): `PathOp::Place` with `MoveScope::Scene`. |
+| `Path` | `copy_actor(.., path = true)` = `ACTR::FCopyRte` (the Copy Path tool): from the current point (a node there, its distance to the next) to the end of the subroute (or of the route). | `MVIE::FPasteActrPath` → `ACTR::FPasteRte` onto the selected actor (`PasteCommand::onto`): the rest of its subroute from the frame is replaced by the copy moved to start where it is (a node inserted between two), the replaced part's events go, the actor walks on (`Step kdwrNil`) and the new end gets `Freeze 1`, `Step 0`. A path of fewer than two points is refused (`ercSocNothingToPaste`). |
 | `TextBox` | `copy_text_box` = `TBOX::FDup`: text, rectangle, background, type (not the lifetime). | `TCLP::FPaste`: moved to the Studio's place for new boxes (`kxpDefaultTbox`, `kypDefaultTbox`) and cut to the stage, shown from the frame to the end (`SCEN::FAddTbox`). |
-| `Scene` | `copy_scene`: the scene with its thumbnail's data, the roll-call entries of its cast, the movie's `_aridLim`. Unknown children are dropped (retail would). | Inserted at a position. From the same movie it is a duplicate (the cast counted again). From another it is the scene sorter's import (`MVIE::FAddToCmvi` + `FSetCmvi`): its actors' arids move up by this movie's `_aridLim`, which grows by the other's (`_FAddMvieToRollCall`), the cast joins the roll call, and the sounds (`_FAdoptMsndInMvie`) and 3-D text come along. |
+| `Scene` | `copy_scene`: the scene with its thumbnail's data, the roll-call entries of its cast, the movie's `_aridLim`. Unknown children are dropped (retail would). | Inserted at a position. From the same movie it is a duplicate (the cast counted again), while the roll call still has its cast as they were (no entry, or one with the same template); otherwise, as from another it is the scene sorter's import (`MVIE::FAddToCmvi` + `FSetCmvi`): its actors' arids move up by this movie's `_aridLim`, which grows by the other's (`_FAddMvieToRollCall`), the cast joins the roll call, and the sounds (`_FAdoptMsndInMvie`) and 3-D text come along. |
 
 `PasteCommand` runs a paste as one undoable step (`Pasted` says what it made). The cut is
 `CutCommand`, which takes the clip when it runs: an actor as `MVU::_ClearSel` (`ACTR::FDelete`
@@ -568,10 +574,13 @@ mmedit text street.3mm format 0 0 --bold --italic --size 24 --font Arial --color
 mmedit text street.3mm align 0 0 center [--range A..B]
 mmedit text street.3mm move 0 0 20,20,300,150         # also: background 0 0 15|none,
 mmedit text street.3mm hide 0 0 20                    #   kind 0 0 story|credits, show, del
-mmedit paste to.3mm --from from.3mm actor 0 2 [--frame F] [--all] --scene 1 --frame 4 [--place X,Z]
+mmedit paste to.3mm --from from.3mm actor 0 2 [--from-frame F] [--all] --scene 1 --frame 4 [--place X,Z]
 mmedit paste to.3mm --from from.3mm path 0 2 --scene 0 --frame 3 --onto 1
 mmedit paste to.3mm --from from.3mm text 0 0 --scene 0     # also: scene 3 [--scene POS]
 ```
+
+`--scene`, `--frame`, `--onto` and `--place` say where to paste, before or after what is
+copied; the frame copied from is `--from-frame`.
 
 In a script, `copy WHAT ...` and `cut WHAT ...` (`actor`, `path`, `text`, `scene`, as for
 `paste`) fill the session's clipboard, which stays across `open` and `new`, and `paste
@@ -818,9 +827,9 @@ M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
 | Test | Checks |
 |---|---|
 | `tests/rerecord.rs` | On a recorded walk: re-recording from frame 2 with rejoin (the old start and end kept, one end node, the detour sideways, fewer nodes than old plus new, the actor walking on after the recording); re-recording from the end (`BUG1961`: the subroute ends there); a motion fill (the path unchanged) and Ctrl held three cel steps (the cel three on); the place tool's orientation (the yaw turning towards the drag, the move shortened, refused after the entry frame); chopping back in the middle of the walk (the scene, the actor's first frame and its position there) and at its end (one node). Every step undoes and redoes by bytes, keeps the invariants and plays without warnings. |
-| `tests/clipboard.rs` | In a movie: an actor copied from frame 3 and pasted at frame 5 (the name "Copy of", the same steps, as long as the rest of the walk), copied whole and pasted again ("Copy of" once), its path pasted onto the copy (the same shape from there, the end freeze), refused without an actor, a text box (at 177,78, from the frame, the text), cuts of an actor (off stage), a text box (hidden), a scene, and a scene pasted as a duplicate. Into another movie: an actor with an imported sound (the sound comes along, the event names it), a 3-D text actor (a new template with the text), a whole scene (arids above the movie's `_aridLim`, which grows, the cast in the roll call, the sound again). Every sample's first scene and its first actor pasted into a new movie (23 scenes, 17 actors on the 24 samples). Every paste and cut undoes and redoes by bytes, keeps the invariants, reopens to the same bytes and plays without warnings. |
+| `tests/clipboard.rs` | In a movie: an actor copied from frame 3 and pasted at frame 5 (the name "Copy of", the same steps, as long as the rest of the walk), copied whole and pasted again ("Copy of" once), its path pasted onto the copy (the same shape from there, the end freeze), refused without an actor, a text box (at 177,78, from the frame, the text), cuts of an actor (off stage), a text box (hidden), a scene, and a scene pasted as a duplicate. Into another movie: an actor with an imported sound (the sound comes along, the event names it), a 3-D text actor (a new template with the text), a whole scene (arids above the movie's `_aridLim`, which grows, the cast in the roll call, the sound again). Every sample's first scene and its first actor pasted into a new movie (23 scenes, 17 actors on the 24 samples). An actor with two user sounds pasted into another movie and its own (a chid each, both there once reopened); paths of fewer than two points refused; SPACE.3MM's scene 3 (music of a deleted sound) cut and pasted into another movie with that `MSND`, and an actor whose sound was deleted pasted without it (a warning) and with its other sound; pastes into the same movie after undo and a new import, 3-D text or actor at the same numbers (a new sound, template, arid). Every paste and cut undoes and redoes by bytes, keeps the invariants, reopens to the same bytes and plays without warnings. |
 | `tests/path_samples.rs` | The cut-back rebuild and the sample edits above. |
-| `apps/edit/tests/cli.rs` | A script re-recording with `--rejoin`, a motion fill, copying and pasting an actor, a path and a text box, cutting, copying a scene into a new movie, placing with `--orient` and chopping back across actors; both files play without warnings; `mmedit paste` from one file into another (the "Copy of" entry), and a path with nothing to go onto refused. |
+| `apps/edit/tests/cli.rs` | A script re-recording with `--rejoin`, a motion fill, copying and pasting an actor, a path and a text box, cutting, copying a scene into a new movie, placing with `--orient` and chopping back across actors; both files play without warnings; `mmedit paste` from one file into another (the "Copy of" entry), and a path with nothing to go onto refused; `mmedit paste` with where to paste after what is copied (`--from-frame`, `--place`, `--onto`), and SPACE.3MM's scene 3 into a new movie. |
 | `apps/editor` `tool_tests` | Ctrl+Shift re-recording, Ctrl cel cycling with the mouse still, Up raising a recording; Ctrl+C/Ctrl+V of an actor, its place drag, Copy path pasted onto it, Ctrl+X, a scene copied and pasted: each session saves the same bytes as the `mm-edit` commands. |
 
 ## Limits
@@ -837,8 +846,8 @@ M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
 - Not ported yet: sooner/later (`FSoonerLater`). The clipboard is the app's: other
   programs don't see it, and retail's clipboard formats (`ACLP`, `TCLP` are in-memory
   objects, never written) have no file form to match.
-- A clip pasted into the movie it came from uses its sounds and templates; one pasted
-  after that movie was saved and reopened brings copies (a reopened file is another
+- A clip pasted into the movie it came from uses its sounds and templates while they are
+  unchanged; one pasted after that movie was saved and reopened brings copies (a reopened file is another
   `MovieDoc`). Pasted sounds and 3-D text are written as new chunks, as imports are.
 - 3-D text: the easel's preview, its rotate button and Transmogrify (a random shape, font
   and material) are not offered; the material of a new 3-D text actor is chosen once it

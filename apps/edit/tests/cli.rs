@@ -869,3 +869,78 @@ save {b}
             .args(["path", "0", "0"]),
     );
 }
+
+/// `mmedit paste` takes where to paste after what it copies too (the documented form),
+/// with `--from-frame` for the frame copied from; SPACE.3MM's scene 3, whose music is a
+/// deleted sound, pastes from one file into another.
+#[test]
+fn paste_options_after_what_is_copied() {
+    let Some(c) = content() else { return };
+    let Some(movies) = std::env::var_os("MM_MOVIES_DIR") else {
+        eprintln!("MM_MOVIES_DIR not set; skipping");
+        return;
+    };
+    let space = Path::new(&movies).join("SPACE.3MM");
+    let dir = tempfile::tempdir().unwrap();
+    let to = dir.path().join("to.3mm");
+    std::fs::copy(&space, &to).unwrap();
+    let out = ok(bin()
+        .args(["--content", &c, "paste"])
+        .arg(&to)
+        .arg("--from")
+        .arg(&space)
+        .args(["actor", "3", "16", "--scene", "1", "--frame", "4"]));
+    assert_eq!(out.trim(), "actor 157");
+    let m = parse(&to);
+    let a = m.scenes[1]
+        .actors
+        .iter()
+        .find(|a| a.arid == 157)
+        .expect("pasted into scene 1");
+    assert_eq!(a.first_frame, 4);
+    // The frame copied from, and a place, after it.
+    ok(bin()
+        .args(["--content", &c, "paste"])
+        .arg(&to)
+        .arg("--from")
+        .arg(&space)
+        .args([
+            "actor",
+            "3",
+            "16",
+            "--from-frame",
+            "30",
+            "--scene",
+            "2",
+            "--frame",
+            "5",
+            "--place",
+            "1,-2",
+        ]));
+    let m = parse(&to);
+    assert!(m.scenes[2].actors.iter().any(|a| a.first_frame == 5));
+    // A path onto an actor, the target options after it.
+    let out = ok(bin()
+        .args(["--content", &c, "paste"])
+        .arg(&to)
+        .arg("--from")
+        .arg(&space)
+        .args([
+            "path", "3", "16", "--scene", "3", "--frame", "21", "--onto", "21",
+        ]));
+    assert_eq!(out.trim(), "path onto actor 21");
+    // A scene with a deleted sound, into a new movie.
+    let new = dir.path().join("new.3mm");
+    ok(bin().args(["new", "--title", "New"]).arg(&new));
+    let out = ok(bin()
+        .args(["--content", &c, "paste"])
+        .arg(&new)
+        .arg("--from")
+        .arg(&space)
+        .args(["scene", "3"]));
+    assert_eq!(out.trim(), "scene 0");
+    let m = parse(&new);
+    assert_eq!(m.scenes.len(), 1);
+    let check = ok(bin().args(["--content", &c, "check"]).arg(&new));
+    assert!(check.contains(" 0 warnings"), "{check}");
+}
