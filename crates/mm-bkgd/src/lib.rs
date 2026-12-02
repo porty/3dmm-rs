@@ -16,12 +16,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod build;
 pub mod records;
 
 use mm_chunky::{ChunkId, ChunkyFile};
 use mm_core::{ChildId, ChunkNumber, ChunkTag, Error, Result};
 use mm_image::{ColorTable, GrayImage, IndexedImage, Mbmp, Palette, RgbaImage, Zbmp};
 
+pub use build::{NewBackground, NewView, WriteOptions};
 pub use records::{BkgdHeader, CameraRecord, DefaultSound, Light, LightKind, Tag};
 
 /// Chunk tags used by backgrounds.
