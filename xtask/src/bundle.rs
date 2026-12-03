@@ -262,6 +262,7 @@ mod tests {
     }
 
     /// A desktop entry string value, unescaped (`\\s`, `\\n`, `\\t`, `\\r`, `\\\\`).
+    #[cfg(unix)]
     fn unescape_string(v: &str) -> String {
         let mut out = String::new();
         let mut it = v.chars();
@@ -283,6 +284,7 @@ mod tests {
     }
 
     /// The first argument of an `Exec` value, by the specification's quoting rules.
+    #[cfg(unix)]
     fn first_exec_arg(exec: &str) -> String {
         let v = unescape_string(exec);
         let mut it = v.chars();
