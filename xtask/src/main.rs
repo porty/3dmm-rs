@@ -259,12 +259,13 @@ fn dist(args: &[String]) -> Result<()> {
             exe,
         )?;
     }
-    let notices_target = if target == UNIVERSAL_MAC {
-        "aarch64-apple-darwin"
+    // A universal build links both halves' crates: list the union.
+    let notices_targets: Vec<&str> = if target == UNIVERSAL_MAC {
+        vec!["aarch64-apple-darwin", "x86_64-apple-darwin"]
     } else {
-        &target
+        vec![&target]
     };
-    let notices = notices::third_party_notices(&root, notices_target, gui, font.as_deref())?;
+    let notices = notices::third_party_notices(&root, &notices_targets, gui, font.as_deref())?;
     entries.add(
         format!("{name}/THIRD-PARTY-NOTICES.txt"),
         notices.into_bytes(),

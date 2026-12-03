@@ -144,8 +144,14 @@ Every zip has one folder `3dmm-rs-<version>-<label>/` with:
   windows-x86);
 - `PORTABLE.txt` (how to start, written per platform by `xtask/src/portable.rs`),
   `README.md`, `LICENSE`, and `THIRD-PARTY-NOTICES.txt`: every crate compiled into the
-  shipped programs (from `cargo metadata --filter-platform`, normal dependencies only),
-  its licence and the licence texts it ships, each text printed once;
+  shipped programs (from `cargo metadata --filter-platform`, normal dependencies only;
+  for the universal macOS zip, the union of both architectures), its licence, where its
+  source is (for a git dependency such as Rune, the pinned commit) and the licence texts
+  it ships, verbatim and each printed once. A crate without licence files takes those at
+  the root of the workspace it comes from (Rune's `LICENSE`), else the standard text of
+  the licence its metadata names (`xtask/licenses/`); if neither exists, packaging fails.
+  The licences of the fonts built in (Inter in mm-movie and Rune, IBM Plex Mono) and
+  Rune's own `THIRD_PARTY_NOTICES.md` follow;
 - `soundfonts/GeneralUser-GS.sf2` and its licence (in the release builds; see
   [audio.md](audio.md#the-bundled-soundfont)), plus `get-soundfont.sh` / `.ps1` to fetch
   it for builds without it.

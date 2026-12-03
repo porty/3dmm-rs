@@ -50,5 +50,5 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
   `PORTABLE.txt`). Linux:
   `.desktop` files and an optional script adding them to the application menu.
 - `PORTABLE.txt` in each zip explains how to start; `THIRD-PARTY-NOTICES.txt` lists every
-  bundled library and its licence.
+  bundled library and its licence, and the licences of the built-in fonts.
 - The GUI movie editor's program is now called `movie-editor` (was `mmeditor`).
