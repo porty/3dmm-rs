@@ -177,15 +177,42 @@ fn bad(m: impl Into<String>) -> Error {
     Error::invalid(format!("FBX: {}", m.into()))
 }
 
-/// Is this an FBX file (binary, or ASCII starting with its usual comment or records)?
+/// Top-level records of an ASCII FBX, one of which comes first after the comments.
+const ASCII_SECTIONS: [&str; 11] = [
+    "FBXHeaderExtension",
+    "FileId",
+    "CreationTime",
+    "Creator",
+    "GlobalSettings",
+    "Documents",
+    "References",
+    "Definitions",
+    "Objects",
+    "Connections",
+    "Takes",
+];
+
+/// Is this an FBX file? Binary by its magic; ASCII by its content: the first line that
+/// is not blank or a `;` comment (writers put their own comments first, not always
+/// `; FBX …`) opens one of the format's top-level sections (`FBXHeaderExtension:`,
+/// `Objects:`, …).
 pub fn is_fbx(data: &[u8]) -> bool {
     if data.starts_with(&BINARY_MAGIC[..20]) {
         return true;
     }
     let head = &data[..data.len().min(4096)];
     let text = String::from_utf8_lossy(head);
-    let t = text.trim_start_matches('\u{feff}').trim_start();
-    t.starts_with("; FBX") || t.starts_with("FBXHeaderExtension:")
+    let t = text.trim_start_matches('\u{feff}');
+    for line in t.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with(';') {
+            continue;
+        }
+        return line
+            .split_once(':')
+            .is_some_and(|(key, _)| ASCII_SECTIONS.contains(&key.trim()));
+    }
+    false
 }
 
 /// Read a binary or ASCII FBX.
@@ -204,6 +231,7 @@ struct Budget {
 }
 
 impl Budget {
+    /// A record: counted, and its node's memory charged to the decoded budget.
     fn record(&mut self) -> Result<()> {
         self.records += 1;
         if self.records > self.limits.max_records {
@@ -212,14 +240,20 @@ impl Budget {
                 self.limits.max_records
             )));
         }
-        Ok(())
+        self.bytes(std::mem::size_of::<Node>())
+    }
+
+    /// `n` property values: each takes a [`Prop`] in memory, 16 times the 2 bytes a
+    /// binary boolean takes in the file, so they count against the decoded budget.
+    fn props(&mut self, n: usize) -> Result<()> {
+        self.bytes(n.saturating_mul(std::mem::size_of::<Prop>()))
     }
 
     fn bytes(&mut self, n: usize) -> Result<()> {
         self.decoded = self.decoded.saturating_add(n);
         if self.decoded > self.limits.max_decoded {
             return Err(Error::too_large(format!(
-                "FBX: more than {} MiB of array data",
+                "FBX: more than {} MiB of decoded data",
                 self.limits.max_decoded >> 20
             )));
         }
@@ -355,6 +389,7 @@ fn read_record(
     if nprops > (props_end - props_start) as u64 / 2 + 1 {
         return Err(bad(format!("{name}: {nprops} properties in {plen} bytes")));
     }
+    b.props(usize::try_from(nprops).unwrap_or(usize::MAX))?;
     let mut props = Vec::new();
     {
         let mut pr = Reader {
@@ -622,7 +657,8 @@ fn parse_ascii(data: &[u8], limits: &Limits) -> Result<Document> {
         .and_then(|h| h.child("FBXVersion"))
         .and_then(|v| v.prop(0))
         .and_then(Prop::as_i64)
-        .and_then(|v| u32::try_from(v).ok())
+        // Out of range: refused below, not wrapped.
+        .map(|v| u32::try_from(v).unwrap_or(u32::MAX))
         .or_else(|| {
             let rest = head.trim_start().strip_prefix("; FBX ")?;
             let v: Vec<u32> = rest
@@ -631,7 +667,15 @@ fn parse_ascii(data: &[u8], limits: &Limits) -> Result<Document> {
                 .split('.')
                 .filter_map(|p| p.parse().ok())
                 .collect();
-            Some(v.first()? * 1000 + v.get(1).copied().unwrap_or(0) * 100)
+            // `; FBX 4294967295.0.0` must not overflow: such a version is refused.
+            let major = *v.first()?;
+            let minor = v.get(1).copied().unwrap_or(0);
+            Some(
+                major
+                    .checked_mul(1000)
+                    .and_then(|m| m.checked_add(minor.checked_mul(100)?))
+                    .unwrap_or(u32::MAX),
+            )
         })
         .unwrap_or(7400);
     if !(7000..8000).contains(&version) {
@@ -669,6 +713,7 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
     loop {
         match t.peek()? {
             Some(Tok::Str(_)) => {
+                b.props(1)?;
                 if let Some(Tok::Str(s)) = t.next()? {
                     b.bytes(s.len())?;
                     props.push(Prop::Str(s));
@@ -678,6 +723,7 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
                 let count: usize = w[1..]
                     .parse()
                     .map_err(|_| bad(format!("ASCII: bad array length {w:?}")))?;
+                b.props(1)?;
                 b.array(count, 8)?;
                 t.next()?;
                 if t.next()? != Some(Tok::Open) {
@@ -727,6 +773,7 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
                 });
             }
             Some(Tok::Word(_)) => {
+                b.props(1)?;
                 if let Some(Tok::Word(w)) = t.next()? {
                     props.push(ascii_value(&w));
                 }
@@ -1210,6 +1257,68 @@ mod tests {
         let text = write_ascii(&sample());
         for n in 0..text.len() {
             let _ = parse(&text.as_bytes()[..n], &Limits::default());
+        }
+    }
+
+    #[test]
+    fn scalar_properties_count_against_the_decoded_budget() {
+        // Review: a record of 1 M booleans (2 bytes each in the file) took 32 MB as
+        // `Prop`s; their memory is now charged, in binary and ASCII files alike.
+        let count = 1 << 20;
+        let doc = Document {
+            version: 7400,
+            binary: true,
+            roots: vec![Node {
+                name: "X".into(),
+                props: vec![Prop::Bool(true); count],
+                children: vec![],
+            }],
+        };
+        let bytes = write_binary(&doc, 7400, None);
+        let mut ascii = String::from("; FBX 7.4.0 project file\nX: ");
+        for _ in 0..count {
+            ascii.push_str("1,");
+        }
+        ascii.push_str("1\n");
+        let limits = Limits {
+            max_decoded: 16 << 20,
+            ..Limits::default()
+        };
+        for data in [&bytes[..], ascii.as_bytes()] {
+            let e = parse(data, &limits).unwrap_err().to_string();
+            assert!(e.contains("decoded data"), "{e}");
+            // The default budget (768 MiB) takes it.
+            parse(data, &Limits::default()).expect("parses");
+        }
+    }
+
+    #[test]
+    fn an_ascii_version_that_overflows_is_refused() {
+        for head in [
+            "; FBX 4294967295.0.0 project file\n",
+            "; FBX 7.4294967295.0 project file\n",
+            "FBXHeaderExtension: { FBXVersion: 99999999999 }\n",
+        ] {
+            let e = parse(head.as_bytes(), &Limits::default())
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("7.x"), "{head}: {e}");
+        }
+    }
+
+    #[test]
+    fn ascii_files_are_told_by_their_content() {
+        let body = write_ascii(&sample());
+        // Another writer's comment first, a blank line, CRLF and a BOM.
+        for text in [
+            format!("; Exported by Foo\n\n{body}"),
+            format!("\u{feff}{}", body.replace('\n', "\r\n")),
+            "Objects:  {\n}\n".to_string(),
+        ] {
+            assert!(is_fbx(text.as_bytes()), "{text:.60}");
+        }
+        for text in ["; just a comment\n", "solid cube\n", "{\"asset\": 1}", "Foo: 1\n"] {
+            assert!(!is_fbx(text.as_bytes()), "{text}");
         }
     }
 }
