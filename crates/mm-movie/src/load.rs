@@ -321,7 +321,19 @@ impl Movie {
                 let b = bkgds
                     .entry(t)
                     .or_insert_with(|| match load_background(lib, &crf, &t) {
-                        Ok(b) => Some(Arc::new(b)),
+                        Ok(b) => {
+                            let missing = b.background.retail_missing();
+                            if !missing.is_empty() {
+                                warnings.push(format!(
+                                    "scene {si}: background {} ({}) has no {}: retail \
+                                     will not open this movie (import the room again)",
+                                    show_tag(&t),
+                                    b.background.name,
+                                    missing.join(", ")
+                                ));
+                            }
+                            Some(Arc::new(b))
+                        }
                         Err(e) => {
                             warnings.push(format!("scene {si}: background {}: {e}", show_tag(&t)));
                             None

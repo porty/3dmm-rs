@@ -880,7 +880,21 @@ fn paste_options_after_what_is_copied() {
         eprintln!("MM_MOVIES_DIR not set; skipping");
         return;
     };
-    let space = Path::new(&movies).join("SPACE.3MM");
+    let Some(space) = std::fs::read_dir(&movies)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("SPACE.3MM"))
+        })
+    else {
+        eprintln!("no SPACE.3MM in MM_MOVIES_DIR; skipping");
+        return;
+    };
     let dir = tempfile::tempdir().unwrap();
     let to = dir.path().join("to.3mm");
     std::fs::copy(&space, &to).unwrap();
@@ -1082,6 +1096,26 @@ fn imported_room_hosts_a_movie() {
     );
     let check = ok(with().arg("check").arg(&out));
     assert!(check.contains(" 0 warnings"), "{check}");
+    // A room packed before every background got a BDS: retail doesn't open the movie
+    // (BKGD::FAddTagsToTagl), so `check` says so and fails.
+    let cn = pack_dir.join("Rooms.3cn");
+    let mut doc = mm_chunky::ChunkyDoc::open(&cn).unwrap();
+    let (bkgd, kids) = doc
+        .chunks_with_tag(mm_core::ChunkTag::new(b"BKGD"))
+        .map(|(id, c)| (id, c.kids.clone()))
+        .next()
+        .unwrap();
+    let bds = kids
+        .iter()
+        .find(|k| k.id.tag == mm_core::ChunkTag::new(b"BDS "))
+        .unwrap();
+    doc.delete_child(bkgd, bds.id, bds.chid).unwrap();
+    doc.save(&cn).unwrap();
+    let err = fails(with().arg("check").arg(&out));
+    assert!(
+        err.contains("has no BDS") && err.contains("import the room again"),
+        "{err}"
+    );
     // Without the pack the background's product is named.
     let o = bin()
         .env_remove("MM_EXTRA_CONTENT")

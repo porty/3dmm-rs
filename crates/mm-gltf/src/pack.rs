@@ -44,6 +44,9 @@ const BKGD: ChunkTag = ChunkTag::new(b"BKGD");
 const BKTH: ChunkTag = ChunkTag::new(b"BKTH");
 const CATH: ChunkTag = ChunkTag::new(b"CATH");
 const CAM: ChunkTag = ChunkTag::new(b"CAM ");
+const BDS: ChunkTag = ChunkTag::new(b"BDS ");
+const GLLT: ChunkTag = ChunkTag::new(b"GLLT");
+const GLCR: ChunkTag = ChunkTag::new(b"GLCR");
 
 /// The `GOKD` of every shipped actor and prop thumbnail (`actor.3th`, `prop.3th`): a
 /// browser frame with no own picture, cursor `0xC361`.
@@ -103,6 +106,10 @@ pub struct PackBackground {
     pub cno: ChunkNumber,
     pub name: String,
     pub views: usize,
+    /// The children retail asks for that it lacks (`BKGD::FAddTagsToTagl`: `BDS`, `GLLT`,
+    /// `GLCR`, `CAM 0`); a movie using it does not open in retail. Rooms imported before
+    /// every background got a `BDS` lack that one.
+    pub missing: Vec<&'static str>,
 }
 
 /// An open content pack.
@@ -366,6 +373,11 @@ impl Pack {
                 cno: id.number,
                 name: c.name().unwrap_or_default().to_string(),
                 views: file(id),
+                missing: [(BDS, "BDS"), (GLLT, "GLLT"), (GLCR, "GLCR"), (CAM, "CAM 0")]
+                    .into_iter()
+                    .filter(|(t, _)| !c.kids.iter().any(|k| k.id.tag == *t && k.chid.0 == 0))
+                    .map(|(_, n)| n)
+                    .collect(),
             })
             .collect();
         out.sort_by_key(|e| e.cno.0);

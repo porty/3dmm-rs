@@ -106,6 +106,24 @@ pub struct View {
 }
 
 impl Background {
+    /// What retail needs that this background lacks: `BKGD::FAddTagsToTagl` asks for the
+    /// `BDS`, the `GLCR` and `CAM` 0 (the `GLLT` is checked on load), and a movie using
+    /// a background without them does not open. Rooms imported before `mmbkgd` always
+    /// wrote a `BDS` lack it.
+    pub fn retail_missing(&self) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        if self.sound.is_none() {
+            v.push("BDS");
+        }
+        if self.palette.is_none() {
+            v.push("GLCR");
+        }
+        if self.cameras.is_empty() {
+            v.push("CAM 0");
+        }
+        v
+    }
+
     /// Loads background `cno` (`BKGD::_FInit` plus each camera's `CAM` record).
     pub fn load(file: &ChunkyFile, cno: impl Into<ChunkNumber>) -> Result<Self> {
         let id = ChunkId::new(tags::BKGD, cno);

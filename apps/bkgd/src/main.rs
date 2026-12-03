@@ -628,6 +628,14 @@ fn pack_cmd(dir: &Path, remove: Option<&str>) -> Res<()> {
             b.views,
             b.name
         );
+        if !b.missing.is_empty() {
+            eprintln!(
+                "mmbkgd: warning: {:?} has no {}: retail will not open a movie using it \
+                 (import the room again)",
+                b.name,
+                b.missing.join(", ")
+            );
+        }
     }
     Ok(())
 }
