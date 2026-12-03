@@ -33,7 +33,8 @@ use crate::doc::{MovieDoc, SceneDoc, SceneSlot, StartKind, Thumb, kid_of};
 pub struct SaveOptions {
     /// Remove user sounds that only the movie refers to (`MVIE::_DoSndGarbageCollection`
     /// with `fPurgeAll`), as retail does when the document is closed and the user agrees.
-    /// A plain Save keeps them.
+    /// Without it they are kept, except deleted ones (no data), which retail always
+    /// removes when it closes the document.
     pub purge_unused_sounds: bool,
 }
 
@@ -312,9 +313,7 @@ impl MovieDoc {
             }
         }
         self.collect_garbage(&mut w)?;
-        if opts.purge_unused_sounds {
-            self.purge_sounds(&mut w)?;
-        }
+        self.purge_sounds(&mut w, opts.purge_unused_sounds)?;
         let order = self.index_data_order(&w);
         w.doc.set_compact_layout(&order);
         // CFL::FSave(kctgSoc, ...) on Windows (kboCur).
@@ -528,16 +527,22 @@ impl MovieDoc {
         Ok(out)
     }
 
-    /// `MVIE::_DoSndGarbageCollection(fTrue)`: `MSND` children of `MVIE` nothing else
-    /// refers to, last chid first.
-    fn purge_sounds(&self, w: &mut Session) -> Result<()> {
+    /// `MVIE::_DoSndGarbageCollection` (MOVIE.CPP) when the document closes: user sounds no scene
+    /// uses (only the movie is their parent) go if they have no data (a deleted sound),
+    /// which retail always does, and all of them with `all` (the user said yes to
+    /// `FQueryPurgeSounds`); last chid first.
+    fn purge_sounds(&self, w: &mut Session, all: bool) -> Result<()> {
         let kids: Vec<Kid> = w
             .doc
             .get(self.mvie)
             .map(|c| c.kids.clone())
             .unwrap_or_default();
         for k in kids.iter().rev() {
-            if k.id.tag == tags::MSND && w.doc.parent_count(k.id) <= 1 {
+            if k.id.tag != tags::MSND || w.doc.parent_count(k.id) > 1 {
+                continue;
+            }
+            let has_data = w.doc.get(k.id).is_some_and(|c| !c.kids.is_empty());
+            if all || !has_data {
                 w.doc.delete_child(self.mvie, k.id, k.chid)?;
             }
         }

@@ -641,8 +641,12 @@ fn deleted_sounds_do_not_block_the_clipboard() {
         eprintln!("MM_MOVIES_DIR not set (absolute); skipping");
         return;
     };
+    let Some(space) = common::file_ci(&dir, "SPACE.3MM") else {
+        eprintln!("no SPACE.3MM in MM_MOVIES_DIR; skipping");
+        return;
+    };
     let env = ActorEnv::new(&lib).unwrap();
-    let space = std::fs::read(dir.join("SPACE.3MM")).unwrap();
+    let space = std::fs::read(space).unwrap();
     let mut src = Editor::new(MovieDoc::open(space).unwrap());
     let deleted: Vec<_> = src
         .doc()
@@ -778,6 +782,48 @@ fn deleted_sounds_do_not_block_the_clipboard() {
     let mut names = sound_names(&bytes(b.doc()), 0, p);
     names.sort();
     assert_eq!(names, ["Deleted", "Kept"]);
+}
+
+/// Retail's `MVIE::_DoSndGarbageCollection` always drops, on closing, a deleted sound
+/// (an `MSND` without data) that no scene uses any more; the save does the same. A
+/// deleted sound still in use, and an unused sound with data, stay.
+#[test]
+fn save_drops_unused_deleted_sounds() {
+    let Some(lib) = library() else { return };
+    let Some(dir) = common::env_dir("MM_MOVIES_DIR") else {
+        eprintln!("MM_MOVIES_DIR not set (absolute); skipping");
+        return;
+    };
+    let Some(space) = common::file_ci(&dir, "SPACE.3MM") else {
+        eprintln!("no SPACE.3MM in MM_MOVIES_DIR; skipping");
+        return;
+    };
+    let env = ActorEnv::new(&lib).unwrap();
+    let mut ed = Editor::new(MovieDoc::open(std::fs::read(space).unwrap()).unwrap());
+    let names = |b: &[u8]| -> Vec<(String, bool)> {
+        let mut v: Vec<_> = MovieDoc::open(b.to_vec())
+            .unwrap()
+            .sounds()
+            .iter()
+            .map(|s| (s.info.name.clone(), s.info.data.is_some()))
+            .collect();
+        v.sort();
+        v
+    };
+    let conquest = ("Conquest.mid".to_string(), false);
+    assert!(names(&bytes(ed.doc())).contains(&conquest), "in use: kept");
+
+    // An imported sound nothing uses keeps its data and stays.
+    import(&env, &mut ed, "Unused", 0.3);
+    let unused = ("Unused".to_string(), true);
+    let mut cut = CutCommand::new(Some(&env), 3, 0, CutWhat::Scene);
+    ed.run(&mut cut).unwrap();
+    let saved = bytes(ed.doc());
+    let after = names(&saved);
+    assert!(!after.contains(&conquest), "{after:?}");
+    assert!(after.contains(&unused), "{after:?}");
+    assert!(after.iter().all(|(_, data)| *data), "{after:?}");
+    plays_clean(&lib, &saved);
 }
 
 /// Pasted into the movie it came from after undoing and redoing other edits: what is at

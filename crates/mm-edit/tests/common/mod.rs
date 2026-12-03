@@ -19,6 +19,23 @@ pub fn env_dir(name: &str) -> Option<PathBuf> {
     p.is_absolute().then_some(p)
 }
 
+/// The file `name` in `dir`, matched without regard to case (copies of the sample
+/// discs differ: `SPACE.3MM`, `space.3mm`); `None` if there is none.
+pub fn file_ci(dir: &Path, name: &str) -> Option<PathBuf> {
+    let mut hits: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .collect();
+    hits.sort();
+    hits.into_iter().next()
+}
+
 fn find(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
