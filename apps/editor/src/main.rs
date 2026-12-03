@@ -1600,6 +1600,11 @@ impl App for Studio {
     }
 
     fn key(&mut self, e: &KeyEvent) -> bool {
+        // The content picker's path field has the keyboard: no shortcuts while typing.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.picker.is_some() {
+            return false;
+        }
         // Typing in a box whose field lost the keyboard (a style button took it): the
         // keys that would edit the movie instead edit the text and give the field the
         // keyboard back.

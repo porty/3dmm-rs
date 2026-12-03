@@ -616,6 +616,11 @@ impl App for Viewer {
     }
 
     fn key(&mut self, e: &KeyEvent) -> bool {
+        // The content picker's path field has the keyboard: no shortcuts while typing.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.picker.is_some() {
+            return false;
+        }
         match &e.key {
             Key::Left => self.step_cel(-1),
             Key::Right => self.step_cel(1),
