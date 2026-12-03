@@ -930,7 +930,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "wasi", ignore = "no threads: probes run one after another")]
+    #[cfg_attr(
+        target_os = "wasi",
+        ignore = "no threads: probes run one after another"
+    )]
     fn probes_have_a_time_limit() {
         fn slow(p: &Path) -> bool {
             if p.ends_with("dead-mount") {
