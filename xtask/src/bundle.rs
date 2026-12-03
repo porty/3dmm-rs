@@ -155,8 +155,9 @@ fn read_tree(entries: &mut Entries, dir: &Path, prefix: &str) -> Result<()> {
     Ok(())
 }
 
-/// A `.desktop` file for a GUI app; `@DIR@` is replaced by the zip folder's path when it
-/// is installed (`install-desktop-entries.sh`).
+/// A `.desktop` file for a GUI app. When it is installed (`install-desktop-entries.sh`),
+/// `@EXEC_DIR@` is replaced by the zip folder's path escaped for a quoted `Exec` argument
+/// and `@DIR@` by the path escaped as a string value.
 pub fn desktop_entry(exe: &str, display: &str, comment: &str) -> String {
     let (categories, mime) = match exe {
         "movie-player" => ("AudioVideo;Video;Player;", "%f"),
@@ -169,7 +170,7 @@ pub fn desktop_entry(exe: &str, display: &str, comment: &str) -> String {
          Version=1.0\n\
          Name={display}\n\
          Comment={comment}\n\
-         Exec=\"@DIR@/{exe}\" {mime}\n\
+         Exec=\"@EXEC_DIR@/{exe}\" {mime}\n\
          Path=@DIR@\n\
          Icon=3dmm-rs\n\
          Terminal=false\n\
@@ -179,7 +180,7 @@ pub fn desktop_entry(exe: &str, display: &str, comment: &str) -> String {
     .replace(" \n", "\n")
 }
 
-const INSTALL_SCRIPT: &str = r#"#!/bin/sh
+const INSTALL_SCRIPT: &str = r##"#!/bin/sh
 # Add 3dmm-rs to your desktop's application menu (optional; nothing else installs it).
 # Copies the .desktop files, pointing at this folder, to ~/.local/share/applications and
 # the icon to ~/.local/share/icons. Run it again after moving the folder; remove with
@@ -196,17 +197,27 @@ if [ "${1:-}" = "--uninstall" ]; then
     exit 0
 fi
 case "$dir" in
-    *'|'*) echo "The folder's path contains '|'; move it elsewhere first." >&2; exit 1 ;;
+    *'
+'*) echo "The folder's path contains a line break; move it elsewhere first." >&2; exit 1 ;;
 esac
+# The path as a desktop entry string (Path=): a backslash doubled. As a quoted Exec
+# argument: the string escape applied to the quoting rules (\ " ` $ after a backslash),
+# so \ is four backslashes and " is \\", and % is %%.
+path_value="$(printf '%s\n' "$dir" | sed -e 's/\\/\\\\/g')"
+exec_value="$(printf '%s\n' "$dir" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
+# Then escaped for sed's replacement text: \, & and the | delimiter.
+for_sed() { printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'; }
+path_sed="$(for_sed "$path_value")"
+exec_sed="$(for_sed "$exec_value")"
 mkdir -p "$apps" "$icons"
 cp "$here/3dmm-rs.png" "$icons/3dmm-rs.png"
 for f in "$here"/*.desktop; do
-    sed "s|@DIR@|$dir|g" "$f" > "$apps/$(basename "$f")"
+    sed -e "s|@EXEC_DIR@|$exec_sed|g" -e "s|@DIR@|$path_sed|g" "$f" > "$apps/$(basename "$f")"
     chmod 644 "$apps/$(basename "$f")"
 done
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" || true
 echo "Added the 3dmm-rs apps to the menu (pointing at $dir)."
-"#;
+"##;
 
 /// `linux/`: a `.desktop` file per GUI app, the icon and the script installing them.
 pub fn linux_desktop(entries: &mut Entries, top: &str, root: &Path) -> Result<()> {
@@ -244,8 +255,92 @@ mod tests {
     #[test]
     fn desktop_entries_are_templates() {
         let d = desktop_entry("movie-player", "3DMM Movie Player", "Play");
-        assert!(d.contains("Exec=\"@DIR@/movie-player\" %f\n"));
+        assert!(d.contains("Exec=\"@EXEC_DIR@/movie-player\" %f\n"));
+        assert!(d.contains("Path=@DIR@\n"));
         let v = desktop_entry("actor-viewer", "3DMM Actor Viewer", "Look");
-        assert!(v.contains("Exec=\"@DIR@/actor-viewer\"\n"));
+        assert!(v.contains("Exec=\"@EXEC_DIR@/actor-viewer\"\n"));
+    }
+
+    /// A desktop entry string value, unescaped (`\\s`, `\\n`, `\\t`, `\\r`, `\\\\`).
+    fn unescape_string(v: &str) -> String {
+        let mut out = String::new();
+        let mut it = v.chars();
+        while let Some(c) = it.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match it.next() {
+                Some('s') => out.push(' '),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('r') => out.push('\r'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        }
+        out
+    }
+
+    /// The first argument of an `Exec` value, by the specification's quoting rules.
+    fn first_exec_arg(exec: &str) -> String {
+        let v = unescape_string(exec);
+        let mut it = v.chars();
+        assert_eq!(it.next(), Some('"'));
+        let mut out = String::new();
+        while let Some(c) = it.next() {
+            match c {
+                '"' => return out.replace("%%", "%"),
+                '\\' => {
+                    let n = it.next().unwrap();
+                    assert!("\"`$\\".contains(n), "{n} escaped");
+                    out.push(n);
+                }
+                '`' | '$' => panic!("{c} unescaped"),
+                _ => out.push(c),
+            }
+        }
+        panic!("unterminated quote in {exec}")
+    }
+
+    /// Installing from a folder whose path has every character special to sed, to the
+    /// shell or to desktop entries: Exec and Path still name that folder.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_script_escapes_awkward_paths() {
+        let base = crate::workspace_root().join("target/tmp/desktop-install");
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join(r#"a&b\c"d$e%f|g `h' 100%%"#);
+        let linux = dir.join("linux");
+        std::fs::create_dir_all(&linux).unwrap();
+        std::fs::write(linux.join("install-desktop-entries.sh"), INSTALL_SCRIPT).unwrap();
+        std::fs::write(linux.join("3dmm-rs.png"), b"png").unwrap();
+        let entry = desktop_entry("movie-player", "3DMM Movie Player", "Play");
+        std::fs::write(linux.join("3dmm-rs-movie-player.desktop"), &entry).unwrap();
+        let data = base.join("data");
+        let st = std::process::Command::new("sh")
+            .arg(linux.join("install-desktop-entries.sh"))
+            .env("XDG_DATA_HOME", &data)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let got = std::fs::read_to_string(data.join("applications/3dmm-rs-movie-player.desktop"))
+            .unwrap();
+        let line = |k: &str| {
+            got.lines()
+                .find_map(|l| l.strip_prefix(k))
+                .unwrap()
+                .to_string()
+        };
+        let want = dir.to_str().unwrap();
+        assert_eq!(unescape_string(&line("Path=")), want);
+        let exec = line("Exec=");
+        assert!(exec.ends_with(" %f"), "{exec}");
+        let arg = first_exec_arg(exec.strip_suffix(" %f").unwrap());
+        assert_eq!(arg, format!("{want}/movie-player"));
+        // No lone % in Exec besides the field code.
+        assert!(!exec.replace("%%", "").replace(" %f", "").contains('%'));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }
