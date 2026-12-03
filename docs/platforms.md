@@ -2,7 +2,7 @@
 
 What has been checked, built and tested on which target, and how. "Locally" means on the
 development machine (Arch Linux x86_64, Rust 1.100.1). CI is `.github/workflows/ci.yml`
-(see [CI](#ci)), prepared but not yet run, because the repository has no GitHub remote yet.
+(see [CI](#ci)); releases are `.github/workflows/release.yml` (see [Releases](#releases)).
 
 ## Matrix
 
@@ -129,19 +129,89 @@ from `rust-toolchain.toml` (`.github/rustup.sh`). The workflows pass `actionlint
 
 ## Releases
 
-`cargo xtask dist [--target TRIPLE] [--label NAME] [--out DIR]` builds every app with the
-`dist` profile (release, symbols stripped) and writes `3dmm-rs-<version>-<NAME>.zip`
-(default `target/zips/`). The zip holds one folder with the executables, `README.md`,
-`LICENSE` and `PORTABLE.txt`. There is no installer: unzip and run. The zip is
-reproducible (sorted entries, fixed timestamps, Unix modes kept). The linux-x64 bundle is
-about 52 MB, mostly the three GUI apps.
+`cargo xtask dist [--target TRIPLE] [--label NAME] [--out DIR] [--soundfont SF2
+--soundfont-license TXT]` builds the apps with the `dist` profile (release, symbols
+stripped) and writes `3dmm-rs-<version>-<NAME>.zip` (default `target/zips/`). The zip is
+reproducible (sorted entries, fixed timestamps, Unix modes kept). There is no installer:
+unzip and run.
 
-`.github/workflows/release.yml` runs on `v*` tags. It builds zips for windows-x64,
-windows-arm64 (cross-compiled), macos-arm64, macos-x64 (cross-compiled), linux-x64
-(Ubuntu 22.04, for an older glibc) and linux-arm64, and attaches them with `SHA256SUMS.txt`
-to a **draft** release. The macOS builds are neither signed nor notarized, and the Windows
-builds are not Authenticode-signed. The workflow first checks that the tag is `v` plus the
-workspace version, builds without `rust-cache` (a clean target), and attests the zips'
-build provenance (`actions/attest-build-provenance`; only that job gets `id-token` and
-`attestations` write permissions): `gh attestation verify ZIP --repo OWNER/REPO`. The
-Windows executables link the C runtime statically and need no Visual C++ redistributable.
+### What's in a zip
+
+Every zip has one folder `3dmm-rs-<version>-<label>/` with:
+
+- the command-line tools `mmchunk`, `mmbkgd`, `mmactor`, `mmscene`, `mmmovie`, `mmedit`;
+- the GUI apps `movie-player`, `movie-editor`, `actor-viewer`, `bkgd-viewer` (not in
+  windows-x86);
+- `PORTABLE.txt` (how to start, written per platform by `xtask/src/portable.rs`),
+  `README.md`, `LICENSE`, and `THIRD-PARTY-NOTICES.txt`: every crate compiled into the
+  shipped programs (from `cargo metadata --filter-platform`, normal dependencies only),
+  its licence and the licence texts it ships, each text printed once;
+- `soundfonts/GeneralUser-GS.sf2` and its licence (in the release builds; see
+  [audio.md](audio.md#the-bundled-soundfont)), plus `get-soundfont.sh` / `.ps1` to fetch
+  it for builds without it.
+
+Per platform:
+
+| Zip | Built on | Contents | Notes |
+| --- | --- | --- | --- |
+| windows-x64 | `windows-latest` | `.exe`s | GUI apps: GUI subsystem (no console), icon and version info (`crates/mm-winres`, `embed-resource`). C runtime linked statically: `xtask` refuses RUSTFLAGS without `+crt-static` and checks no executable imports `VCRUNTIME*`/`api-ms-win-crt-*` |
+| windows-arm64 | `windows-latest` (cross) | same | smoke-tested on `windows-11-arm` |
+| windows-x86 | `windows-latest` | command-line tools only | Rune's win32 code doesn't build for i686 (see the matrix) |
+| macos-universal | `macos-latest` | `3DMM Movie Player.app` etc., CLIs | one zip, arm64 + x86_64 joined with `lipo` |
+| linux-x64 | `ubuntu-22.04` | executables, `linux/` | glibc 2.35+ |
+| linux-arm64 | `ubuntu-22.04-arm` | same | glibc 2.35+ |
+
+**macOS: one universal zip** rather than one per architecture. Users don't need to know
+which Mac they have (the most common download mistake), there is one artifact to test,
+and both halves are built on the one runner. The cost is size: the binaries are about
+twice as large, which the 30 MB SoundFont makes matter less. Each `.app` has an
+`Info.plist` (bundle id `io.github.porty.3dmm-rs.<exe>`, macOS 11+), `PkgInfo` and
+`icon.icns`, and is ad-hoc signed (`codesign --sign -`, verified) when built on a Mac, which
+Apple silicon needs to run it at all. They are not notarized (no Developer ID), so
+Gatekeeper asks the first time: right-click > Open, or `xattr -dr com.apple.quarantine .`.
+
+**Linux.** Built on Ubuntu 22.04, so the programs need glibc 2.35 or later (Ubuntu 22.04,
+Debian 12, Fedora 36, and newer). The command-line tools link only `libc`, `libm` and
+`libgcc_s`. The GUI apps also link `libasound.so.2` (ALSA, which PipeWire and PulseAudio
+systems provide too) and load at run time: `libwayland-client` or `libX11`, `libX11-xcb`,
+`libxcb`, `libXcursor`, `libXi`; `libxkbcommon` and `libxkbcommon-x11`; `libfontconfig`;
+and `libvulkan` (drawing on the CPU when there is no Vulkan driver). Every desktop
+distribution has these. `linux/` holds a `.desktop` file per app, the icon, and
+`install-desktop-entries.sh`, which adds them to `~/.local/share/applications` pointing at
+the folder (or removes them with `--uninstall`); nothing is installed otherwise.
+
+**No AppImage.** The zip already runs in place without installing anything, which is what
+an AppImage would add; an AppImage holds one app (we have four GUI apps and six tools),
+needs FUSE 2 on the user's system (missing by default on Ubuntu 22.04+), and would have to
+bundle the same system libraries the zip relies on. Not worth it for now.
+
+**No offline web bundle.** The web apps fetch their content and sample movies over HTTP
+and cache them in the browser, and wasm needs a web server anyway (`file://` cannot load
+it), so an offline bundle would need a local server program too; the desktop zips are the
+offline option.
+
+Icons are made from `assets/icons/icon.svg` by `scripts/make-icons.sh` (`icon.ico`,
+`icon.icns`, `icon-256.png`, all committed).
+
+### The release workflow
+
+`.github/workflows/release.yml` runs on `v*` tags, and by hand (`workflow_dispatch`, which
+builds and smoke-tests the zips as artifacts without releasing). It:
+
+1. checks that the tag is `v` plus the workspace version, on a commit of `main`;
+2. builds the six zips above without `rust-cache` (a clean target), with the SoundFont
+   downloaded at a pinned commit and checked against its SHA-256;
+3. **smoke-tests** each zip on a runner of its platform (`scripts/smoke-test-zip.sh`):
+   unzipped into an empty folder, the expected files are there, every command-line tool's
+   `--version` and `--help` work, the no-content message names `--content`, the GUI apps
+   are there (on macOS: signed, universal, with `Info.plist` and icon); and one real
+   operation: a synthetic chunky file packed with `mmchunk` and
+   read back;
+4. attests the zips' build provenance (`actions/attest-build-provenance`; only that job
+   gets `id-token` and `attestations` write permissions): `gh attestation verify ZIP
+   --repo porty/3dmm-rs`;
+5. attaches the zips and `SHA256SUMS.txt` to a **draft** release, with notes from
+   `CHANGELOG.md` (`.github/release-notes.sh`), to be reviewed and published by hand.
+
+The programs are not Authenticode-signed (Windows) or notarized (macOS); `PORTABLE.txt`
+says what to do about the warnings.

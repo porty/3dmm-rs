@@ -171,33 +171,51 @@ engine.
 ### Finding a SoundFont
 
 In order: an explicit path (`--soundfont FILE` for `mmmovie` and `movie-player`, or the
-player's "SoundFont…" button), `$MM_SOUNDFONT`, then the first General MIDI-looking `.sf2`
+player's "SoundFont…" button, which is remembered as `soundfont = FILE` in the settings
+file), `$MM_SOUNDFONT`, then the first General MIDI-looking `.sf2`
 (FluidR3_GM, GeneralUser, …) in `/usr/share/soundfonts`, `/usr/share/sounds/sf2`,
 `/usr/local/share/soundfonts`, `/opt/homebrew/share/soundfonts`, `/Library/Audio/Sounds/Banks`,
 `~/.local/share/soundfonts`, `~/Library/Audio/Sounds/Banks`, `%APPDATA%\3dmm-rs`,
-`C:\soundfonts`, and `soundfonts/` next to the executable (`mm_audio::soundfont::search_dirs`).
+`C:\soundfonts`, and `soundfonts/` next to the executable, or next to the `.app` bundle and
+in its `Contents/Resources/soundfonts` on macOS (`mm_audio::soundfont::search_dirs`).
 If there is none, MIDI is skipped and the reason is shown (player status line, `mmmovie`
 message); the waves still play. Nothing is downloaded automatically.
 
 ### Licensing
 
-No SoundFont is in the repository. Options:
+No SoundFont is in the repository. Options considered:
 
-- **GeneralUser GS** (S. Christian Collins, 31 MB): its license (v2.0) allows use in
-  software projects and redistribution; the author asks that websites not link his own
-  download files directly. `scripts/get-soundfont.sh [DIR]` (and `scripts/get-soundfont.ps1 [DIR]` for
-  PowerShell on Windows) downloads v2.0.3 from the author's GitHub repository at a pinned
-  commit and checks a pinned SHA-256, into `~/.local/share/soundfonts` (`%APPDATA%\3dmm-rs`
-  on Windows) by default. Opt-in only. Both scripts are in the portable zips, whose
-  `PORTABLE.txt` explains how to put the font in a `soundfonts` folder next to the
-  programs.
+- **GeneralUser GS** v2.0.3 (S. Christian Collins, 31 MB). Its licence (v2.0, "License of
+  the complete work"): free use for music creation, and "Please feel free to use it in
+  your software projects, and to modify the SoundFont bank or its packaging to suit your
+  needs." Websites featuring it should "not link directly to my download files. Either
+  link to my website, or provide your own local copy instead." The licence also says that
+  some samples came from banks freely available online and the author can't be 100% sure
+  where all of them originated, though none came from commercial packages; this is the
+  one caveat, noted for anyone redistributing it commercially.
 - **FluidR3_GM** (MIT): packaged by most Linux distributions (`soundfont-fluid`,
-  `fluid-soundfont-gm`) and Homebrew; found automatically once installed.
+  `fluid-soundfont-gm`) and Homebrew; found automatically once installed. 141 MB
+  uncompressed, too big to bundle.
 - **TimGM6mb** (6 MB): GPL-2.0, so fine to install locally but not to bundle with an
   MIT-licensed release without care.
 
-A release bundle could ship GeneralUser GS or FluidR3_GM next to the executable
-(`soundfonts/`), with its license file.
+`scripts/get-soundfont.sh [DIR]` (and `scripts/get-soundfont.ps1 [DIR]` for PowerShell on
+Windows) downloads GeneralUser GS v2.0.3 from the author's GitHub repository at a pinned
+commit and checks a pinned SHA-256, into `~/.local/share/soundfonts` (`%APPDATA%\3dmm-rs`
+on Windows) by default. Opt-in only. Both scripts are in the portable zips.
+
+### The bundled SoundFont
+
+The release zips bundle **GeneralUser GS** as `soundfonts/GeneralUser-GS.sf2`, with its
+licence next to it as `soundfonts/GeneralUser-GS-LICENSE.txt`, so music plays with no
+setup. The licence allows it (use in software projects, repackaging), and the release is
+our own hosted copy, as the author asks. `THIRD-PARTY-NOTICES.txt` and `PORTABLE.txt`
+name it and its author. The release workflow downloads the font and its `LICENSE.txt`
+from the author's repository at commit `97049183643d5fc5a9322a69c5b09efb667c6c3a` and
+checks both SHA-256s (`9575028c…` for the `.sf2`, `7b32efef…` for the licence) before
+`cargo xtask dist --soundfont … --soundfont-license …` adds them. Local `xtask dist` builds
+without `--soundfont` leave it out, and `PORTABLE.txt` then explains how to get one. The
+web apps serve their own copy from GitHub Pages ([web.md](web.md)).
 
 ## Real-time playback
 

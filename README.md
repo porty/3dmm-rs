@@ -6,6 +6,25 @@ rendering and playback, with small cross-platform tools built on top.
 Reference material lives in sibling directories (the original MIT source dump and forks);
 none of the original content is checked in here.
 
+## Getting started
+
+1. Download the zip for your system from the
+   [releases page](https://github.com/porty/3dmm-rs/releases): `windows-x64`,
+   `windows-arm64`, `macos-universal` (Apple silicon and Intel), `linux-x64` or
+   `linux-arm64` (`windows-x86` has the command-line tools only).
+2. Unzip it anywhere (a USB stick works too). Nothing is installed.
+3. Start **movie-player** (`3DMM Movie Player.app` on macOS). The first time, it asks you
+   to *locate your 3D Movie Maker CD, ISO or installed folder*: choose the CD drive, an
+   `.iso` image of the CD, or an installed `3D Movie Maker` folder. The choice is
+   remembered by every program in the folder.
+4. Pick one of the CD's sample movies and press Play; **movie-editor** makes your own.
+
+The original 3D Movie Maker content is not included: you need the CD (US or UK), an ISO
+of it, or an installed copy (McZee's Cut's `content-files` works too). Music plays with
+the bundled GeneralUser GS SoundFont. `PORTABLE.txt` in the zip has the details: the
+command-line tools, where content is looked for, the settings file, and per-system notes
+(unsigned programs, Linux libraries). No CD at hand? The web apps below come with content.
+
 ## Crates (`crates/`)
 
 - `mm-core` — shared basics: errors, byte-order aware reading, chunk tags, Kauai strings.
@@ -44,10 +63,10 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
 - `mmedit` (`apps/edit`) — create and edit movies from the command line or a script (new
   movie, add/delete/copy/move scenes, background, camera, transition, pause, undo), saved
   as 3DMM 1.0 saves; see [`docs/edit.md`](docs/edit.md).
-- `mmeditor` (`apps/editor`) — GUI movie editor: scenes from the background and camera
+- `movie-editor` (`apps/editor`) — GUI movie editor: scenes from the background and camera
   browsers, actors placed by clicking the floor, actions, costumes, rotation, size, undo,
   saved as 3DMM 1.0 saves; also in the browser; see
-  [`docs/edit.md`](docs/edit.md#the-editor-app-mmeditor).
+  [`docs/edit.md`](docs/edit.md#the-editor-app-movie-editor).
 - `actor-viewer` — GUI viewer for actors and props, optionally in a background.
 - `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
 - `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing,
@@ -104,13 +123,18 @@ cargo run --release --bin movie-player        # lists the movies under MM_MOVIES
 cargo run --release --bin actor-viewer
 ```
 
-MIDI music needs a General MIDI SoundFont (`.sf2`): one installed in the usual places
-(e.g. FluidR3_GM), `MM_SOUNDFONT=path`, or `scripts/get-soundfont.sh` (an opt-in download
-of GeneralUser GS); without one the music is left out and the reason shown. See
+Instead of `MM_CONTENT_DIR`, `--content` and the settings file can point at a folder or
+an `.iso`; see `PORTABLE.txt` (written by `xtask/src/portable.rs`) for the search order.
+
+MIDI music needs a General MIDI SoundFont (`.sf2`): one in a `soundfonts` folder next to
+the programs (where the release zips have GeneralUser GS), one installed in the usual
+places (e.g. FluidR3_GM), `MM_SOUNDFONT=path`, or `scripts/get-soundfont.sh` (an opt-in
+download of GeneralUser GS); without one the music is left out and the reason shown. See
 [`docs/audio.md`](docs/audio.md).
 
 `cargo xtask dist` builds a portable zip of every app for the host (or `--target`) in
-`target/zips/`; see [`docs/platforms.md`](docs/platforms.md) for the platform matrix and CI.
+`target/zips/`; see [`docs/platforms.md`](docs/platforms.md) for the platform matrix,
+what's in the zips, and CI. Changes are listed in [`CHANGELOG.md`](CHANGELOG.md).
 
 `cargo test --workspace` runs everywhere; with `MM_CONTENT_DIR` and `MM_MOVIES_DIR` set,
 the tests also check every content file and sample movie (see `docs/playback.md`).
