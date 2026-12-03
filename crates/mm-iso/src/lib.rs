@@ -11,13 +11,19 @@
 //! directories are visited at most once (no loops), and [`Limits`] caps the directory
 //! sizes, the depth, the number of entries and the size of a file read. Names are checked
 //! to be single path components (no `/`, `\`, `..`, control characters); entries with
-//! other names are left out. Nothing panics on malformed input (`fuzz/`).
+//! other names are left out. Opening has an overall work budget, shared by the Joliet tree
+//! and the primary tree it falls back to: directory bytes read in all
+//! ([`Limits::max_total_dir_bytes`], however often directories overlap) and directory
+//! records parsed, skipped ones included ([`Limits::max_records`]), so a hostile image
+//! costs at most a fraction of a second to open. Lookups ([`IsoImage::list`],
+//! [`IsoImage::find`]) use an index made during the walk. Nothing panics on malformed
+//! input (`fuzz/`).
 //!
 //! [`write::build`] makes small images (tests, fuzz seeds).
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 
 pub use mm_core::{Error, Result};
@@ -44,6 +50,11 @@ pub struct Limits {
     pub max_depth: usize,
     /// Largest file [`IsoImage::read`] returns.
     pub max_file_bytes: u64,
+    /// Most directory bytes read while opening, in all (both trees, overlaps counted
+    /// each time they are read).
+    pub max_total_dir_bytes: u64,
+    /// Most directory records parsed while opening, skipped ones included.
+    pub max_records: usize,
 }
 
 impl Default for Limits {
@@ -53,6 +64,8 @@ impl Default for Limits {
             max_entries: 100_000,
             max_depth: 16,
             max_file_bytes: 1 << 30,
+            max_total_dir_bytes: 64 << 20,
+            max_records: 1_000_000,
         }
     }
 }
@@ -91,7 +104,17 @@ pub struct IsoImage<R> {
     volume_id: String,
     joliet: bool,
     entries: Vec<Entry>,
+    /// Lower-cased (ASCII) path → index in `entries`.
+    by_path: HashMap<String, usize>,
+    /// Lower-cased (ASCII) directory path → its children's indices in `entries`, in order.
+    children: HashMap<String, Vec<usize>>,
     limits: Limits,
+}
+
+/// What is left of the work budget while opening.
+struct Budget {
+    dir_bytes: u64,
+    records: usize,
 }
 
 /// Whether `r` holds an ISO 9660 image (`CD001` at the first volume descriptor). Leaves
@@ -240,15 +263,22 @@ impl<R: Read + Seek> IsoImage<R> {
             volume_id: String::new(),
             joliet: false,
             entries: Vec::new(),
+            by_path: HashMap::new(),
+            children: HashMap::new(),
             limits,
         };
-        // Joliet first; a Joliet tree that can't be read falls back to the primary one.
+        // Joliet first; a Joliet tree that can't be read falls back to the primary one,
+        // with what is left of the budget.
+        let mut budget = Budget {
+            dir_bytes: limits.max_total_dir_bytes,
+            records: limits.max_records,
+        };
         let mut last_err = None;
         for (vol, is_joliet) in [(joliet, true), (primary, false)] {
             let Some(vol) = vol else { continue };
-            match img.walk(&vol, is_joliet) {
+            match img.walk(&vol, is_joliet, &mut budget) {
                 Ok(entries) => {
-                    img.entries = entries;
+                    img.index(entries);
                     img.joliet = is_joliet;
                     img.volume_id = vol.id;
                     return Ok(img);
@@ -299,8 +329,22 @@ impl<R: Read + Seek> IsoImage<R> {
         (start.checked_add(size)? <= self.len).then_some(start)
     }
 
+    /// Keep `entries` (sorted by path) and index them by path and by directory.
+    fn index(&mut self, entries: Vec<Entry>) {
+        self.by_path = HashMap::with_capacity(entries.len());
+        self.children = HashMap::new();
+        for (i, e) in entries.iter().enumerate() {
+            self.by_path.insert(e.path.to_ascii_lowercase(), i);
+            self.children
+                .entry(e.parent().to_ascii_lowercase())
+                .or_default()
+                .push(i);
+        }
+        self.entries = entries;
+    }
+
     /// Every entry under the volume's root, breadth first, sorted by path at the end.
-    fn walk(&mut self, vol: &Volume, joliet: bool) -> Result<Vec<Entry>> {
+    fn walk(&mut self, vol: &Volume, joliet: bool, budget: &mut Budget) -> Result<Vec<Entry>> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
         // (extent, size, path, depth)
@@ -314,6 +358,15 @@ impl<R: Read + Seek> IsoImage<R> {
                     "ISO directory /{path} is {size} bytes"
                 )));
             }
+            budget.dir_bytes = budget
+                .dir_bytes
+                .checked_sub(u64::from(size))
+                .ok_or_else(|| {
+                    Error::too_large(format!(
+                        "ISO image's directories add up to more than {} bytes",
+                        self.limits.max_total_dir_bytes
+                    ))
+                })?;
             let start = self
                 .span(extent, vol.block, u64::from(size))
                 .ok_or_else(|| {
@@ -334,6 +387,12 @@ impl<R: Read + Seek> IsoImage<R> {
                     off = sector_end;
                     continue;
                 }
+                budget.records = budget.records.checked_sub(1).ok_or_else(|| {
+                    Error::too_large(format!(
+                        "ISO image has more than {} directory records",
+                        self.limits.max_records
+                    ))
+                })?;
                 let rec = parse_record(&buf[off..sector_end]).ok_or_else(|| {
                     Error::invalid(format!("bad ISO directory record in /{path} at {off}"))
                 })?;
@@ -402,19 +461,24 @@ impl<R: Read + Seek> IsoImage<R> {
 
     /// The files and directories directly in `dir` (`""` for the root), matched without
     /// regard to ASCII case.
-    pub fn list<'a>(&'a self, dir: &'a str) -> impl Iterator<Item = &'a Entry> + 'a {
-        let dir = dir.trim_matches(['/', '\\']);
-        self.entries
+    pub fn list<'a>(&'a self, dir: &str) -> impl Iterator<Item = &'a Entry> + use<'a, R> {
+        let key = dir
+            .trim_matches(['/', '\\'])
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        self.children
+            .get(&key)
+            .map_or(&[][..], Vec::as_slice)
             .iter()
-            .filter(move |e| e.parent().eq_ignore_ascii_case(dir))
+            .map(|&i| &self.entries[i])
     }
 
     /// The entry at `path` (`/` or `\` separated), matched without regard to ASCII case.
     pub fn find(&self, path: &str) -> Option<&Entry> {
         let want = path.trim_matches(['/', '\\']).replace('\\', "/");
-        self.entries
-            .iter()
-            .find(|e| e.path.eq_ignore_ascii_case(&want))
+        self.by_path
+            .get(&want.to_ascii_lowercase())
+            .map(|&i| &self.entries[i])
     }
 
     /// Read a file's bytes (at most [`Limits::max_file_bytes`]).
@@ -589,6 +653,138 @@ mod tests {
         }
         let img = IsoImage::open(Cursor::new(iso)).unwrap();
         assert!(img.entries().len() <= 2);
+    }
+
+    /// The offsets of the root directory's records other than `.` and `..`.
+    fn root_records(b: &[u8]) -> Vec<usize> {
+        let root = 16 * 2048 + 156;
+        let start = u32::from_le_bytes(b[root + 2..root + 6].try_into().unwrap()) as usize * 2048;
+        let size = u32::from_le_bytes(b[root + 10..root + 14].try_into().unwrap()) as usize;
+        let (mut out, mut o) = (Vec::new(), start);
+        while o < start + size {
+            if b[o] == 0 {
+                o = (o / 2048 + 1) * 2048;
+                continue;
+            }
+            if b[o + 32] != 1 || b[o + 33] > 1 {
+                out.push(o);
+            }
+            o += b[o] as usize;
+        }
+        out
+    }
+
+    /// Counts the bytes read through it.
+    struct Counting(Cursor<Vec<u8>>, u64);
+    impl Read for Counting {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(b)?;
+            self.1 += n as u64;
+            Ok(n)
+        }
+    }
+    impl Seek for Counting {
+        fn seek(&mut self, p: SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(p)
+        }
+    }
+
+    #[test]
+    fn overlapping_directories_cost_at_most_the_budget() {
+        // 64 directories, each a 4 MiB directory over the same zero-filled sectors: read
+        // in full, 256 MiB for a 5 MiB image (the review's reproduction).
+        let names: Vec<String> = (0..64).map(|i| format!("D{i:04}/X")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![])).collect();
+        let mut b = write::build("X", &files, false);
+        for (i, o) in root_records(&b).into_iter().enumerate() {
+            b[o + 2..o + 6].copy_from_slice(&(128 + i as u32).to_le_bytes());
+            b[o + 10..o + 14].copy_from_slice(&(4u32 << 20).to_le_bytes());
+        }
+        b.resize(5 << 20, 0);
+        b[128 * 2048..].fill(0);
+        let t = std::time::Instant::now();
+        let r = IsoImage::open(Counting(Cursor::new(b), 0));
+        assert!(r.is_err(), "the budget runs out");
+        assert!(t.elapsed().as_secs() < 5);
+        // Within the budget it opens, and reads no more than the budget allows.
+        let names: Vec<String> = (0..8).map(|i| format!("D{i:04}/X")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![])).collect();
+        let mut b = write::build("X", &files, false);
+        for (i, o) in root_records(&b).into_iter().enumerate() {
+            b[o + 2..o + 6].copy_from_slice(&(128 + i as u32).to_le_bytes());
+            b[o + 10..o + 14].copy_from_slice(&(4u32 << 20).to_le_bytes());
+        }
+        b.resize(5 << 20, 0);
+        b[128 * 2048..].fill(0);
+        let img = IsoImage::open(Counting(Cursor::new(b), 0)).unwrap();
+        assert!(img.into_inner().1 <= Limits::default().max_total_dir_bytes + (1 << 20));
+    }
+
+    #[test]
+    fn skipped_records_count_against_the_budget() {
+        // Multi-extent records are skipped, but still parsed.
+        let names: Vec<String> = (0..300).map(|i| format!("F{i:04}")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![1])).collect();
+        let mut b = write::build("X", &files, false);
+        for o in root_records(&b) {
+            b[o + 25] |= FLAG_MULTI_EXTENT;
+        }
+        let few = Limits {
+            max_records: 100,
+            ..Limits::default()
+        };
+        assert!(IsoImage::with_limits(Cursor::new(b.clone()), few).is_err());
+        let img = IsoImage::open(Cursor::new(b)).unwrap();
+        assert!(img.entries().is_empty());
+    }
+
+    #[test]
+    fn the_budget_is_shared_with_the_fallback() {
+        // Enough for one tree but not two: a Joliet tree that fails at its end leaves
+        // the primary tree what is left.
+        let iso = write::build("V", &files(), true);
+        let img = IsoImage::open(Cursor::new(iso.clone())).unwrap();
+        assert!(img.is_joliet());
+        // Each tree has 7 directories of one 2048-byte sector.
+        let one_tree = Limits {
+            max_total_dir_bytes: 7 * 2048,
+            ..Limits::default()
+        };
+        assert!(IsoImage::with_limits(Cursor::new(iso.clone()), one_tree).is_ok());
+        // Break the Joliet tree's deepest directory: Joliet reads all 7, then fails; the
+        // primary tree then has no budget left.
+        let mut broken = iso;
+        let img = IsoImage::open(Cursor::new(broken.clone())).unwrap();
+        let deep = img.find("A/B/C").unwrap().offset as usize;
+        broken[deep + 68] = 40; // a record longer than the rest of the sector allows
+        broken[deep + 68 + 32] = 250;
+        assert!(IsoImage::with_limits(Cursor::new(broken.clone()), one_tree).is_err());
+        let two_trees = Limits {
+            max_total_dir_bytes: 14 * 2048,
+            ..Limits::default()
+        };
+        let img = IsoImage::with_limits(Cursor::new(broken), two_trees).unwrap();
+        assert!(!img.is_joliet());
+    }
+
+    #[test]
+    fn lookups_are_indexed() {
+        let names: Vec<String> = (0..20_000).map(|i| format!("D{i:05}/F.3CN")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![])).collect();
+        let img = IsoImage::open(Cursor::new(write::build("X", &files, false))).unwrap();
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for d in img.list("") {
+            n += img.list(&d.path).count();
+            assert!(
+                img.find(&format!("{}/f.3cn", d.path.to_lowercase()))
+                    .is_some()
+            );
+        }
+        assert_eq!(n, 20_000);
+        // A scan per lookup is 20 000 x 40 000 comparisons: tens of seconds unoptimized.
+        assert!(t.elapsed().as_secs() < 3, "{:?}", t.elapsed());
+        assert_eq!(img.list("d00007\\").count(), 1);
     }
 
     #[test]

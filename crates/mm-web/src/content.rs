@@ -573,8 +573,15 @@ impl Content {
                 if is_iso(&f.bytes) {
                     web::yield_now().await;
                     let size = f.bytes.len() as f64;
-                    let files =
-                        mm_content::iso::extract(f.bytes, wanted).map_err(|e| e.to_string())?;
+                    // The zip limits: total and per file (aliases of one extent count once).
+                    let l = mm_content::archive::Limits::default();
+                    let limits = mm_content::iso::ExtractLimits {
+                        entries: l.entries,
+                        total_bytes: l.total_bytes,
+                        entry_bytes: l.entry_bytes,
+                    };
+                    let files = mm_content::iso::extract(f.bytes, wanted, limits)
+                        .map_err(|e| e.to_string())?;
                     return loaded(files, format!("{} ({})", f.name, mb(size)));
                 }
                 let mut zip = ZipFiles::new(f.bytes, wanted).map_err(|e| e.to_string())?;

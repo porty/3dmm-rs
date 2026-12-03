@@ -68,7 +68,8 @@ player and actor viewer) fills an in-memory `mm_content::Library` three ways:
   here. Or an `.iso` image of the CD (recognised by its `CD001` signature, whatever its
   name): `mm_content::iso::extract` copies the content files and the sample movies out of
   it (`mm-iso`, the same reader as the desktop apps). The image is read into memory whole,
-  so it counts against the tab's limits below.
+  so it counts against the tab's limits below; the files taken out of it have the zip
+  limits (several names for one file's data count once).
 - **Folder…:** `<input type="file" webkitdirectory>` (every current desktop browser; the
   File System Access directory picker is Chromium-only and not needed for reading). Only
   wanted files (`*.3cn *.3th *.chk products.tsv *.3mm`) are read, one at a time straight

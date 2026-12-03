@@ -95,13 +95,15 @@ pub fn product_dirs<R: Read + Seek>(img: &IsoImage<R>) -> Result<(Vec<(String, S
     }
     let kids = child_named(img, "", &KIDS_DIR).unwrap_or_default();
     let mut out = Vec::new();
+    let mut first = None;
     if let Some(p) = child_named(img, &kids, &PRODUCT_3DMM)
         && has_content(img, &p)
     {
+        first = Some(p.clone());
         out.push(("3D Movie Maker".to_string(), p));
     }
     for e in img.list(&kids) {
-        if !e.is_dir || out.iter().any(|(_, p)| *p == e.path) || !has_content(img, &e.path) {
+        if !e.is_dir || first.as_ref() == Some(&e.path) || !has_content(img, &e.path) {
             continue;
         }
         out.push((e.name().to_string(), e.path.clone()));
@@ -196,16 +198,75 @@ pub fn open_image(path: &std::path::Path) -> Result<SharedImage<std::fs::File>> 
     Ok(Arc::new(Mutex::new(img)))
 }
 
+/// What [`extract`] may take out of an image: the same caps as a zip archive's
+/// (`archive::Limits`), which the web apps pass on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtractLimits {
+    /// Most wanted files.
+    pub entries: usize,
+    /// Largest total of the wanted files' bytes.
+    pub total_bytes: u64,
+    /// Largest wanted file.
+    pub entry_bytes: u64,
+}
+
+impl Default for ExtractLimits {
+    /// A browser tab's caps on wasm32 (as `archive::WASM_LIMITS`), a desktop process's
+    /// elsewhere (as `archive::NATIVE_LIMITS`).
+    fn default() -> Self {
+        if cfg!(target_arch = "wasm32") {
+            ExtractLimits {
+                entries: 20_000,
+                total_bytes: 512 << 20,
+                entry_bytes: 256 << 20,
+            }
+        } else {
+            ExtractLimits {
+                entries: 20_000,
+                total_bytes: 2 << 30,
+                entry_bytes: 1 << 30,
+            }
+        }
+    }
+}
+
 /// The files of an image held in memory that `want` accepts, as `(path, bytes)` pairs
-/// for [`Library::from_files`] (the web apps' "open an ISO").
-pub fn extract(bytes: Vec<u8>, want: impl Fn(&str) -> bool) -> Result<Vec<(String, Vec<u8>)>> {
+/// for [`Library::from_files`] (the web apps' "open an ISO"), within `limits`. Files
+/// whose data is another wanted file's (the same extent, under another name) are left
+/// out: an image can't multiply its size that way.
+pub fn extract(
+    bytes: Vec<u8>,
+    want: impl Fn(&str) -> bool,
+    limits: ExtractLimits,
+) -> Result<Vec<(String, Vec<u8>)>> {
     let mut img = IsoImage::open(std::io::Cursor::new(bytes))?;
+    let mut extents = std::collections::HashSet::new();
     let wanted: Vec<_> = img
         .entries()
         .iter()
         .filter(|e| !e.is_dir && want(&e.path))
+        .filter(|e| e.size == 0 || extents.insert(e.offset))
         .cloned()
         .collect();
+    if wanted.len() > limits.entries {
+        return Err(Error::too_large(format!(
+            "ISO image: more than {} wanted files",
+            limits.entries
+        )));
+    }
+    let mut total = 0u64;
+    for e in &wanted {
+        if u64::from(e.size) > limits.entry_bytes {
+            return Err(Error::too_large(format!("{}: {} bytes", e.path, e.size)));
+        }
+        total += u64::from(e.size);
+        if total > limits.total_bytes {
+            return Err(Error::too_large(format!(
+                "ISO image: the wanted files add up to more than {} bytes",
+                limits.total_bytes
+            )));
+        }
+    }
     let mut out = Vec::with_capacity(wanted.len());
     for e in wanted {
         let data = img.read(&e)?;
@@ -273,7 +334,84 @@ mod tests {
             ],
             false,
         );
-        let got = extract(bytes, crate::memory::is_content_file).unwrap();
+        let got = extract(
+            bytes,
+            crate::memory::is_content_file,
+            ExtractLimits::default(),
+        )
+        .unwrap();
         assert_eq!(got, [("3DMOVIE/TMPLS.3CN".to_string(), b"x".to_vec())]);
+    }
+
+    /// The offsets of the records named `F*` in the root directory.
+    fn file_records(b: &[u8]) -> Vec<usize> {
+        let root = 16 * 2048 + 156;
+        let start = u32::from_le_bytes(b[root + 2..root + 6].try_into().unwrap()) as usize * 2048;
+        let size = u32::from_le_bytes(b[root + 10..root + 14].try_into().unwrap()) as usize;
+        let (mut out, mut o) = (Vec::new(), start);
+        while o < start + size {
+            if b[o] == 0 {
+                o = (o / 2048 + 1) * 2048;
+                continue;
+            }
+            if b[o + 33] == b'F' {
+                out.push(o);
+            }
+            o += b[o] as usize;
+        }
+        out
+    }
+
+    #[test]
+    fn extraction_has_a_budget_and_skips_aliases() {
+        // 64 records naming one 1 MiB extent (the review's reproduction): 64 MiB out of a
+        // 1 MiB image before. Now the file comes out once.
+        let names: Vec<String> = (0..64).map(|i| format!("F{i:04}.3CN")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), if i == 0 { vec![42; 1 << 20] } else { vec![] }))
+            .collect();
+        let mut b = mm_iso::write::build("X", &files, false);
+        let recs = file_records(&b);
+        let extent = b[recs[0] + 2..recs[0] + 10].to_vec();
+        for o in recs {
+            b[o + 2..o + 10].copy_from_slice(&extent);
+            b[o + 10..o + 14].copy_from_slice(&(1u32 << 20).to_le_bytes());
+            b[o + 14..o + 18].copy_from_slice(&(1u32 << 20).to_be_bytes());
+        }
+        let got = extract(b.clone(), |_| true, ExtractLimits::default()).unwrap();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1.len(), 1 << 20);
+        // The caps.
+        let small = |entries, total_bytes, entry_bytes| ExtractLimits {
+            entries,
+            total_bytes,
+            entry_bytes,
+        };
+        assert!(extract(b.clone(), |_| true, small(10, 1 << 30, (1 << 20) - 1)).is_err());
+        let two = mm_iso::write::build(
+            "X",
+            &[("A.3CN", vec![1; 3000]), ("B.3CN", vec![2; 3000])],
+            false,
+        );
+        assert!(extract(two.clone(), |_| true, small(1, 1 << 30, 1 << 30)).is_err());
+        assert!(extract(two.clone(), |_| true, small(10, 5000, 1 << 30)).is_err());
+        assert_eq!(
+            extract(two, |_| true, small(10, 6000, 3000)).unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn many_directories_open_in_linear_time() {
+        // 20 000 product-like directories at the root: every lookup was a scan.
+        let names: Vec<String> = (0..20_000).map(|i| format!("D{i:05}/F.3CN")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![])).collect();
+        let img = image(&files);
+        let t = std::time::Instant::now();
+        let (dirs, _) = product_dirs(&img.lock().unwrap()).unwrap();
+        assert_eq!(dirs.len(), 20_000);
+        assert!(t.elapsed().as_secs() < 3, "{:?}", t.elapsed());
     }
 }
