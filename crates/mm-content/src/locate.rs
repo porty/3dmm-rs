@@ -69,7 +69,11 @@ pub fn config_dir() -> Option<PathBuf> {
 
 /// Whether files can be created in `dir` (tried, then removed).
 fn writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".3dmm-rs-write-test-{}", std::process::id()));
+    // A unique-enough name without `std::process::id`, which panics on WASI.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let probe = dir.join(format!(".3dmm-rs-write-test-{nanos:09}"));
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -661,7 +665,8 @@ mod tests {
         let base = std::env::var_os("CARGO_TARGET_TMPDIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp"));
-        let d = base.join(format!("locate-{name}-{}", std::process::id()));
+        // No process id: `std::process::id` panics on WASI. Each test has its own name.
+        let d = base.join(format!("locate-{name}"));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
