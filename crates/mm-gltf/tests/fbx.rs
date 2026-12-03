@@ -958,7 +958,8 @@ fn hostile_fbx_files_are_refused_cleanly() {
         .expect("material");
     f.connect(tex, mat, Some("DiffuseColor"));
     let asked = std::cell::RefCell::new(Vec::new());
-    let base = std::env::temp_dir();
+    // Not temp_dir(): it panics on WASI.
+    let base = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
     let resolve = |uri: &str| {
         asked.borrow_mut().push(uri.to_string());
         mm_gltf::import::read_relative(&base, uri)
