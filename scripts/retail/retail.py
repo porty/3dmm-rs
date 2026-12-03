@@ -10,8 +10,16 @@ wireplumber. Only the Python standard library is used.
   retail.py start [MOVIE.3mm]    start the display, the silent sound server and the game
   retail.py status               whether a movie is open and which scene and frame are shown
   retail.py save OUT.3mm         save the open movie with the Studio's Save and copy it
+                                 (fails if retail didn't change the file)
+  retail.py timing N             play scene 1 of the open movie and print when its text box
+                                 changes against the 3-D picture (text-timing.3mm)
+  retail.py theater MOVIE OUT     play it in the Theater, a picture every 2.5 s, one click
+  retail.py paste-actor X Y DX DY
+                                 the Studio's Copy Actor on (X, Y), then Paste dropped at (DX, DY)
   retail.py check MOVIE...       open each movie, play it to the end, record pictures, sound
-                                 and MIDI, and with --save have retail save it
+                                 and MIDI, and with --save have retail save it; fails unless
+                                 the last scene reached its last frame (--expect-refused: unless
+                                 retail refused to open it)
   retail.py compare MOVIE SCENE:FRAMES...
                                  compare frames shown in the Studio with mmmovie's
   retail.py shot OUT.png [X Y W H]
@@ -29,11 +37,13 @@ import argparse
 import array
 import ctypes
 import ctypes.util
+import hashlib
 import json
 import os
 import pathlib
 import shutil
 import signal
+import socket
 import struct
 import subprocess
 import sys
@@ -77,13 +87,18 @@ class Retail:
             XDG_CONFIG_HOME=str(home / ".config"),
             XDG_CACHE_HOME=str(home / ".cache"),
             PULSE_SERVER=f"unix:{self.run}/pulse.sock",
+            XAUTHORITY=str(self.run / "xauth"),
+            # No system bus: Wine's mount manager would otherwise learn the host's disks
+            # from UDisks and give them drive letters.
+            DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent",
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent",
             WINEPREFIX=str(self.prefix),
             WINEDLLOVERRIDES="winemenubuilder.exe=d;mscoree=d;mshtml=d",
             WINEDEBUG=os.environ.get("RETAIL_WINEDEBUG", "-all"),
         )
-        state = self.state()
-        if "display" in state:
-            env["DISPLAY"] = state["display"]
+        pid, display = self.ours("xvfb"), self.state().get("display", ":")
+        if pid and owns_display(int(display[1:]), pid):
+            env["DISPLAY"] = display
         return env
 
     def state(self):
@@ -96,6 +111,32 @@ class Retail:
         state = self.state()
         state.update(kw)
         self.state_file.write_text(json.dumps(state))
+
+    # --- our processes ---------------------------------------------------------------
+    # state.json names each process with its PID, its start time and the boot it was
+    # started in. A PID is used only while all three still match, so after a reboot or
+    # a PID reused by another program, nothing here signals or talks to it.
+
+    def track(self, name, pid):
+        self.save_state(**{name: [pid, start_time(pid)], "boot": boot_id()})
+
+    def ours(self, name):
+        """The PID of our process `name` if it is still that process, else None."""
+        state = self.state()
+        entry = state.get(name)
+        if not isinstance(entry, list) or state.get("boot") != boot_id():
+            return None
+        pid, start = entry
+        reap(pid)
+        return pid if start is not None and start_time(pid) == start else None
+
+    def display(self):
+        """Our display, only while our Xvfb is still the server behind it."""
+        state = self.state()
+        pid = self.ours("xvfb")
+        if not pid or "display" not in state or not owns_display(int(state["display"][1:]), pid):
+            sys.exit("our Xvfb is not running (retail.py start)")
+        return state["display"]
 
     def spawn(self, cmd, log, **kw):
         out = open(self.run / log, "wb")
@@ -112,50 +153,73 @@ class Retail:
     # --- servers ---------------------------------------------------------------------
 
     def start_servers(self):
-        state = self.state()
-        if alive(state.get("xvfb")):
+        if self.ours("xvfb"):
             return
+        self.state_file.unlink(missing_ok=True)
         self.env()
+        # Only clients holding this cookie may connect (no -ac).
+        cookie = os.urandom(16)
+        auth = self.run / "xauth"
+        auth.write_bytes(xauth_entry(cookie))
+        auth.chmod(0o600)
         fb = self.run / "fb"
         fb.mkdir(exist_ok=True)
-        r, w = os.pipe()
-        # -displayfd picks a free display number, so no other display is touched.
+        # Our own display number, well away from the desktop's, and only one nothing uses:
+        # no lock file, no socket file, no abstract socket. (-displayfd is not used: an X
+        # server treats another server's socket file as stale and replaces it.)
+        number = next((n for n in range(64, 200) if display_free(n)), None)
+        if number is None:
+            sys.exit("no free X display number between 64 and 199")
         xvfb = self.spawn(
-            ["Xvfb", "-displayfd", w, "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-fbdir", fb,
-             "-nolisten", "tcp", "-ac"], "xvfb.log", pass_fds=(w,))
-        os.close(w)
-        number = os.read(r, 16).decode().strip()
-        if not number:
+            ["Xvfb", f":{number}", "-screen", "0", f"{WIDTH}x{HEIGHT}x24", "-fbdir", fb,
+             "-nolisten", "tcp", "-auth", auth], "xvfb.log")
+        for _ in range(100):
+            if owns_display(number, xvfb.pid) or xvfb.poll() is not None:
+                break
+            time.sleep(0.05)
+        if not owns_display(number, xvfb.pid):
+            if xvfb.poll() is None:
+                xvfb.terminate()
             sys.exit("Xvfb did not start; see " + str(self.run / "xvfb.log"))
-        pids = {"xvfb": xvfb.pid, "display": f":{number}"}
-        self.save_state(**pids)
+        self.save_state(display=f":{number}")
+        self.track("xvfb", xvfb.pid)
         if shutil.which("pipewire") and shutil.which("wireplumber"):
             conf = self.run / "pipewire.conf"
             conf.write_text(PIPEWIRE_CONF.replace("@SOCKET@", f"{self.run}/pulse.sock"))
-            pids["pipewire"] = self.spawn(["pipewire", "-c", conf], "pipewire.log").pid
+            self.track("pipewire", self.spawn(["pipewire", "-c", conf], "pipewire.log").pid)
             time.sleep(0.5)
             # The "policy" profile links streams and opens no hardware.
-            pids["wireplumber"] = self.spawn(
-                ["wireplumber", "-p", "policy"], "wireplumber.log").pid
+            self.track("wireplumber", self.spawn(
+                ["wireplumber", "-p", "policy"], "wireplumber.log").pid)
             time.sleep(0.5)
         else:
             print("warning: no pipewire and wireplumber: no sound device", file=sys.stderr)
-        if shutil.which("aseqdump"):
-            # Wine offers every ALSA sequencer client as a MIDI device and 3DMM takes the first:
-            # this one, which only writes the notes down.
-            pids["aseqdump"] = self.spawn(["stdbuf", "-oL", "aseqdump"], "midi.log").pid
+        seq = pathlib.Path("/proc/asound/seq/clients").exists()
+        if seq and not (shutil.which("aseqdump") and shutil.which("aconnect")):
+            # Without the recorder Wine's MIDI mapper would pick another port of the host's
+            # sequencer, perhaps the user's synthesizer.
+            self.stop()
+            sys.exit("the host has an ALSA sequencer but no aseqdump/aconnect (alsa-utils): "
+                     "not starting, as MIDI could reach a real device")
+        if seq:
+            # The ALSA sequencer is the host's: Wine offers each of its writable ports as a
+            # MIDI device. This one only writes the notes down; the prefix's MIDI mapper is
+            # pinned to it (setup), and midi_safe() checks that Wine talks to nothing else.
+            self.track("aseqdump", self.spawn(["stdbuf", "-oL", "aseqdump"], "midi.log").pid)
             time.sleep(0.3)
-        self.save_state(**pids)
 
     def stop(self):
-        state = self.state()
         if self.prefix.exists():
             subprocess.run(["wineserver", "-k"], env=self.env(), stderr=subprocess.DEVNULL)
             subprocess.run(["wineserver", "-w"], env=self.env(), stderr=subprocess.DEVNULL,
                            timeout=30)
-        for name in ("aseqdump", "wireplumber", "pipewire", "xvfb"):
-            if alive(state.get(name)):
-                os.kill(state[name], signal.SIGTERM)
+        for name in ("game", "aseqdump", "wireplumber", "pipewire", "xvfb"):
+            pid = self.ours(name)
+            if pid:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except (ProcessLookupError, PermissionError):
+                    pass
         self.state_file.unlink(missing_ok=True)
 
     # --- installation ----------------------------------------------------------------
@@ -187,16 +251,68 @@ class Retail:
             if (self.disc / "SETUP" / name).exists():
                 shutil.copyfile(self.disc / "SETUP" / name, fonts / name.lower())
         # The disc as drive D:, and no drive letter for the rest of the machine.
-        dos = self.prefix / "dosdevices"
-        for link in dos.iterdir():
-            if link.name not in ("c:",):
-                link.unlink()
-        (dos / "d:").symlink_to("../../disc")
+        self.prune_drives()
         kids = r"C:\Program Files (x86)\Microsoft Kids"
         reg = self.prefix / "drive_c/setup.reg"
         reg.write_text(SETUP_REG.replace("@KIDS@", kids.replace("\\", "\\\\")))
         self.wine("regedit", "/S", r"C:\setup.reg")
         subprocess.run(["wineserver", "-w"], env=self.env())
+
+    def prune_drives(self):
+        """C: and the disc as D: only. Wine adds links for the host's devices when the prefix
+        is updated (com1..com32, and e:: for a block device); they go each time."""
+        dos = self.prefix / "dosdevices"
+        for link in dos.iterdir():
+            if link.name not in ("c:", "d:"):
+                link.unlink()
+        if not (dos / "d:").is_symlink():
+            (dos / "d:").symlink_to("../../disc")
+
+    def hide_unix_root(self):
+        """Takes "/" out of the file dialogs again if a prefix update brought it back."""
+        listed = "Desktop\\\\Namespace\\\\" + UNIX_FOLDER  # as system.reg writes the key
+        if listed not in (self.prefix / "system.reg").read_text(errors="replace"):
+            return
+        reg = self.prefix / "drive_c/hide.reg"
+        reg.write_text("Windows Registry Editor Version 5.00\n\n" + HIDE_UNIX_REG)
+        self.wine("regedit", "/S", r"C:\hide.reg")
+        subprocess.run(["wineserver", "-w"], env=self.env())
+
+    def midi_safe(self):
+        """Checks that Wine's ALSA sequencer client sends to nothing but our aseqdump. The
+        sequencer is the host's, so anything else could be the user's synthesizer: then the
+        game is stopped and the check fails."""
+        rec = self.ours("aseqdump")
+        clients, me = {}, None
+        try:
+            text = subprocess.run(["aconnect", "-l"], stdout=subprocess.PIPE, text=True).stdout
+        except OSError:
+            if rec:
+                self.stop()
+                sys.exit("can't list the sequencer's connections (aconnect): stopped")
+            return True
+        for line in text.splitlines():
+            if line.startswith("client "):
+                me = int(line.split()[1].rstrip(":"))
+                pid = line.split("pid=")[1].rstrip("]") if "pid=" in line else None
+                clients[me] = {"pid": int(pid) if pid else None, "to": []}
+            elif "Connecting To:" in line and me is not None:
+                for target in line.split(":", 1)[1].split(","):
+                    clients[me]["to"].append(int(target.strip().split(":")[0].split("[")[0]))
+        recorder = [c for c, v in clients.items() if v["pid"] == rec]
+        wine = [c for c, v in clients.items() if v["pid"] and self.in_prefix(v["pid"])]
+        bad = [t for c in wine for t in clients[c]["to"] if t not in recorder]
+        if bad:
+            self.stop()
+            sys.exit(f"Wine's MIDI went to sequencer client {bad[0]}, not our recorder: stopped")
+        return True
+
+    def in_prefix(self, pid):
+        try:
+            environ = pathlib.Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+        except OSError:
+            return False
+        return f"WINEPREFIX={self.prefix}".encode() in environ
 
     def install_pack(self, pack, reg):
         """What docs/import.md says to do: the pack's directory beside 3D Movie Maker's, and its
@@ -222,7 +338,9 @@ class Retail:
                 shutil.copyfile(movie, dest)
             cmd.append("C:\\m\\" + dest.name)
             self.save_state(movie=dest.name)
-        self.save_state(game=self.spawn(cmd, "game.log", cwd=self.prefix / "drive_c").pid)
+        self.prune_drives()
+        self.hide_unix_root()
+        self.track("game", self.spawn(cmd, "game.log", cwd=self.prefix / "drive_c").pid)
 
     def frame(self):
         """The screen as (width, height, rows of RGB bytes), read from Xvfb's memory."""
@@ -245,12 +363,13 @@ class Retail:
             width, height, rows = w, h, [r[x * 3:(x + w) * 3] for r in rows[y:y + h]]
         write_png(out, width, height, rows)
 
-    def windows(self):
+    def windows(self, *args):
         exe = self.prefix / "drive_c/winlist.exe"
         src = HERE / "winlist.c"
         if not exe.exists() or exe.stat().st_mtime < src.stat().st_mtime:
-            subprocess.run(["i686-w64-mingw32-gcc", "-Os", "-o", str(exe), str(src)], check=True)
-        return self.wine(r"C:\winlist.exe", "retail")
+            subprocess.run(["i686-w64-mingw32-gcc", "-Os", "-o", str(exe), str(src), "-lwinmm"],
+                           check=True)
+        return self.wine(r"C:\winlist.exe", *(args or ["retail"]))
 
     # --- reading the Studio's screen ----------------------------------------------------
 
@@ -288,7 +407,7 @@ class Retail:
         return self.status()
 
     def windows_alive(self):
-        return alive(self.state().get("game"))
+        return self.ours("game") is not None
 
     def settle(self, timeout=4):
         """The screen once the stage has stopped changing."""
@@ -367,7 +486,8 @@ class Retail:
                 "midi notes": self.midi()[midi:][:12]}
 
     def save(self):
-        """Saves the open movie with the Studio's Save; returns the saved file."""
+        """Saves the open movie with the Studio's Save. Returns the file and the SHA-256 of
+        its bytes before and after; they are the same when retail saved nothing."""
         inp = self.input()
         path = self.prefix / "drive_c/m" / self.state()["movie"]
         before = path.read_bytes()
@@ -380,7 +500,94 @@ class Retail:
             if path.read_bytes() != before:
                 time.sleep(1.0)
                 break
-        return path
+        sha = lambda b: hashlib.sha256(b).hexdigest()
+        return path, sha(before), sha(path.read_bytes())
+
+    def timing(self, frames, actor, text):
+        """When a text box changes against the 3-D picture while playing. Steps through
+        frames 1..N of scene 1 first, keeping a checksum of two stage rectangles (x, y, w, h):
+        one the actor moves through, one the text box covers. Then plays, printing what each
+        shows whenever either changes: the frame whose actor picture is on screen, the frame
+        whose text picture is, and the frame counter."""
+        inp = self.input()
+        cut = lambda f, r: zlib.crc32(b"".join(
+            x[(STAGE[0] + r[0]) * 3:(STAGE[0] + r[0] + r[2]) * 3] for x in f[2][STAGE[1] + r[1]:STAGE[1] + r[1] + r[3]]))
+        by_actor, by_text = {}, {}
+        for k in range(1, frames + 1):
+            f = self.goto(inp, 1, k)
+            by_actor.setdefault(cut(f, actor), k)
+            by_text.setdefault(cut(f, text), k)
+        inp.click(118, 423)
+        self.settle()
+        inp.click(314, 436)
+        inp.move(620, 10)
+        t0, last, rows = time.time(), None, []
+        while time.time() - t0 < frames / 6 + 2.5:
+            f = self.frame()
+            now = (by_actor.get(cut(f, actor)), by_text.get(cut(f, text)), self.status(f)["frame"])
+            if now != last:
+                rows.append({"t": round(time.time() - t0, 3), "actor of frame": now[0],
+                             "text of frame": now[1], "counter": now[2]})
+                last = now
+            time.sleep(0.01)
+        self.midi_safe()
+        return rows
+
+    def theater(self, movie, out, shots=14, click_at=5):
+        """Plays MOVIE in the Theater rather than the Studio: the map (Ctrl+M), the Theater,
+        "Yes" to see a movie, the Open dialog at C:\\m. Writes a picture every 2.5 s to
+        OUT/NN.png and clicks the middle of the picture after `click_at` of them."""
+        out = pathlib.Path(out)
+        out.mkdir(parents=True, exist_ok=True)
+        self.stop()
+        self.start(movie)
+        if self.wait_open()["state"] != "idle":
+            sys.exit("not open")
+        i = self.input()
+        i.press("ctrl+m")
+        time.sleep(4)
+        i.click(318, 277)   # THEATER on the map
+        time.sleep(20)
+        i.click(103, 112)   # "Yes", see a movie
+        time.sleep(4)
+        i.click(265, 37)    # Look in: (C:)
+        time.sleep(1)
+        i.click(130, 90)
+        time.sleep(2)
+        i.click(33, 66, times=2)  # m
+        time.sleep(2)
+        i.click(60, 66)
+        time.sleep(0.5)
+        i.type(pathlib.Path(movie).stem)
+        time.sleep(1.5)
+        i.click(372, 282)   # OK
+        i.move(620, 470)
+        for k in range(shots):
+            time.sleep(2.5)
+            self.shot(out / f"{k:02}.png")
+            if k == click_at:
+                i.click(320, 240)
+                i.move(620, 470)
+        self.midi_safe()
+        self.stop()
+
+    def paste_actor(self, x, y, drop_x, drop_y):
+        """The Studio's Copy Actor on the actor at (x, y), then Paste, dropped at (drop_x,
+        drop_y): the clipboard tools of the scissors button, as a user would."""
+        inp = self.input()
+        inp.click(448, 436)   # cut, copy and paste tools
+        time.sleep(0.5)
+        inp.click(297, 380)   # copy actor
+        time.sleep(1)
+        inp.click(x, y)
+        time.sleep(2)
+        inp.click(448, 436)
+        time.sleep(0.5)
+        inp.click(395, 380)   # paste
+        time.sleep(3)
+        inp.click(drop_x, drop_y)
+        time.sleep(3)
+        return self.status()
 
     def record(self, out):
         """Records what the game plays into the silent sound device, to OUT.wav."""
@@ -434,13 +641,14 @@ class Retail:
         return results
 
     def input(self):
-        return Input(self.state()["display"])
+        return Input(self.display(), self.run / "xauth")
 
 
 class Input:
     """Mouse and keys through the XTEST extension of our own display."""
 
-    def __init__(self, display):
+    def __init__(self, display, xauth):
+        os.environ["XAUTHORITY"] = str(xauth)
         self.x = ctypes.CDLL(ctypes.util.find_library("X11"))
         self.t = ctypes.CDLL(ctypes.util.find_library("Xtst"))
         self.x.XOpenDisplay.restype = ctypes.c_void_p
@@ -569,19 +777,61 @@ def loudness(wav):
     return [round(max(map(abs, s[k:k + 22050])) / 327.68) for k in range(0, len(s), 22050)]
 
 
-def alive(pid):
-    if not pid:
+def boot_id():
+    return pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def start_time(pid):
+    """Field 22 of /proc/PID/stat, the process's start time in clock ticks since boot."""
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    fields = stat[stat.rindex(")") + 2:].split()
+    return None if fields[0] == "Z" else int(fields[19])
+
+
+def last_frame(tools, movie):
+    """The last scene (from 1) and its last frame as the Studio counts it (from 1)."""
+    info = json.loads(subprocess.run([tools / "mmmovie", "dump", "--json", movie],
+                                     stdout=subprocess.PIPE, check=True).stdout)
+    s = info["scenes"][-1]
+    return len(info["scenes"]), s["last_frame"] - s["first_frame"] + 1
+
+
+def display_free(n):
+    if pathlib.Path(f"/tmp/.X{n}-lock").exists() or pathlib.Path(f"/tmp/.X11-unix/X{n}").exists():
         return False
+    s = socket.socket(socket.AF_UNIX)
     try:
-        # Reap our own children; a zombie is not alive.
-        os.waitpid(pid, os.WNOHANG)
-    except ChildProcessError:
-        pass
-    try:
-        os.kill(pid, 0)
+        s.connect(f"\0/tmp/.X11-unix/X{n}")
+        return False
+    except OSError:
         return True
-    except ProcessLookupError:
+    finally:
+        s.close()
+
+
+def owns_display(n, pid):
+    """Whether display n's lock file names pid (an X server writes its PID there)."""
+    try:
+        return int(pathlib.Path(f"/tmp/.X{n}-lock").read_text().strip()) == pid
+    except (OSError, ValueError):
         return False
+
+
+def reap(pid):
+    """Collects our own child if it has exited, so that it doesn't linger as a zombie."""
+    try:
+        os.waitpid(pid, os.WNOHANG)
+    except (ChildProcessError, OSError):
+        pass
+
+
+def xauth_entry(cookie):
+    """An Xauthority record for any display (FamilyWild) with an MIT-MAGIC-COOKIE-1."""
+    field = lambda b: struct.pack(">H", len(b)) + b
+    return struct.pack(">H", 0xFFFF) + field(b"") + field(b"") + field(b"MIT-MAGIC-COOKIE-1") + field(cookie)
 
 
 def write_png(path, width, height, rows):
@@ -621,6 +871,14 @@ context.objects = [
 
 # The registry part of SETUP.STF, for a 32-bit program on 64-bit Wine. The last four values
 # answer the start-up questions about MIDI, colour depth and screen size beforehand.
+# Wine's shell lists the host's whole file system as "/" in file dialogs (its Unix
+# namespace folder); without these keys the game's Open and Save dialogs show only C: and D:.
+UNIX_FOLDER = "{9D20AAE8-0625-44B0-9CA7-71889C2254D9}"
+HIDE_UNIX_REG = "".join(
+    f"[-HKEY_LOCAL_MACHINE\\SOFTWARE\\{node}Microsoft\\Windows\\CurrentVersion\\Explorer"
+    f"\\Desktop\\Namespace\\{UNIX_FOLDER}]\n\n"
+    for node in ("", "WOW6432Node\\"))
+
 SETUP_REG = """Windows Registry Editor Version 5.00
 
 [HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Microsoft Kids\\3D Movie Maker]
@@ -643,9 +901,14 @@ SETUP_REG = """Windows Registry Editor Version 5.00
 [HKEY_LOCAL_MACHINE\\SOFTWARE\\Wine\\Drives]
 "d:"="cdrom"
 
+[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Multimedia\\MIDIMap]
+"UseScheme"=dword:00000000
+"CurrentInstrument"="aseqdump - aseqdump"
+"AutoScheme"=dword:00000000
+
 [HKEY_CURRENT_USER\\SOFTWARE\\Wine\\Drivers]
 "Audio"="pulse"
-"""
+""" + "\n" + HIDE_UNIX_REG
 
 
 def main():
@@ -666,11 +929,19 @@ def main():
     p = sub.add_parser("check"); p.add_argument("movies", nargs="+"); p.add_argument("--out", default=None)
     p.add_argument("--no-play", action="store_true")
     p.add_argument("--save", action="store_true", help="also save it in retail, as OUT/NAME-retail.3mm")
+    p.add_argument("--expect-refused", action="store_true", help="pass when retail does NOT open it")
+    p.add_argument("--tools", default=str(REPO / "target/release"))
     p = sub.add_parser("compare"); p.add_argument("movie"); p.add_argument("frames", nargs="+", help="SCENE:FRAME or SCENE:A-B[/STEP], from 1")
     p.add_argument("--out", default=None); p.add_argument("--tools", default=str(REPO / "target/release"))
     p.add_argument("--content", action="append")
     p = sub.add_parser("save"); p.add_argument("out")
-    sub.add_parser("status"); sub.add_parser("windows"); sub.add_parser("stop"); sub.add_parser("env")
+    p = sub.add_parser("timing"); p.add_argument("frames", type=int)
+    p.add_argument("--actor", default="130,90,410,210", help="X,Y,W,H on the stage")
+    p.add_argument("--text", default="20,20,100,60", help="X,Y,W,H on the stage")
+    p = sub.add_parser("theater"); p.add_argument("movie"); p.add_argument("out")
+    p = sub.add_parser("paste-actor"); p.add_argument("xy", nargs=4, type=int, metavar="X Y DROPX DROPY")
+    p = sub.add_parser("windows"); p.add_argument("what", nargs="?", choices=["midi"])
+    sub.add_parser("status"); sub.add_parser("stop"); sub.add_parser("env")
     a = ap.parse_args()
     r = Retail(a.work)
     mods = [m for f, m in (("shift", "Shift_L"), ("ctrl", "Control_L")) if getattr(a, f, False)]
@@ -695,6 +966,7 @@ def main():
     elif a.cmd == "status":
         print(json.dumps(r.status()))
     elif a.cmd == "check":
+        failed = 0
         for m in a.movies:
             out = pathlib.Path(a.out or r.work / "out") / pathlib.Path(m).stem
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -702,17 +974,40 @@ def main():
             r.start(m)
             result = {"movie": pathlib.Path(m).name, "open": r.wait_open()}
             r.shot(f"{out}-open.png")
-            if result["open"]["state"] == "idle" and not a.no_play:
+            problems = []
+            if a.expect_refused:
+                if result["open"]["state"] == "idle":
+                    problems.append("opened, but should have been refused")
+            elif result["open"]["state"] != "idle":
+                problems.append(f"not open: {result['open']['state']}")
+            elif not a.no_play:
+                r.midi_safe()
                 result["play"] = r.play(out)
+                r.midi_safe()
                 if result["play"]["end"] != "exited":
                     r.shot(f"{out}-end.png")
-            if a.save and r.status()["state"] == "idle":
-                shutil.copyfile(r.save(), f"{out}-retail.3mm")
+                want = last_frame(pathlib.Path(a.tools), m)
+                result["expected end"] = want
+                reached = result["play"]["last frame by scene"]
+                got = reached.get(want[0], reached.get(str(want[0])))
+                if result["play"]["end"] != "idle":
+                    problems.append(f"play ended {result['play']['end']}")
+                if got != want[1]:
+                    problems.append(f"last scene {want[0]} reached frame {got}, not {want[1]}")
+            if a.save and not problems and r.status()["state"] == "idle":
+                path, before, after = r.save()
+                shutil.copyfile(path, f"{out}-retail.3mm")
                 r.shot(f"{out}-saved.png")
-                result["saved"] = r.status()["state"]
+                result["saved"] = {"state": r.status()["state"], "before": before, "after": after}
+                if before == after:
+                    problems.append("retail saved nothing")
+            result["problems"] = problems
+            failed += bool(problems)
             pathlib.Path(f"{out}.json").write_text(json.dumps(result, indent=1))
             print(json.dumps(result), flush=True)
         r.stop()
+        if failed:
+            sys.exit(f"{failed} of {len(a.movies)} failed")
     elif a.cmd == "compare":
         frames = []
         for f in a.frames:
@@ -728,10 +1023,22 @@ def main():
         r.compare(a.movie, frames, a.out or r.work / "out" / (pathlib.Path(a.movie).stem + "-compare"),
                   pathlib.Path(a.tools), a.content or [r.disc / "3DMOVIE"])
         r.stop()
+    elif a.cmd == "timing":
+        rect = lambda s: tuple(int(v) for v in s.split(","))
+        for row in r.timing(a.frames, rect(a.actor), rect(a.text)):
+            print(json.dumps(row))
+    elif a.cmd == "theater":
+        r.theater(a.movie, a.out)
+    elif a.cmd == "paste-actor":
+        print(json.dumps(r.paste_actor(*a.xy)))
     elif a.cmd == "save":
-        shutil.copyfile(r.save(), a.out)
+        path, before, after = r.save()
+        shutil.copyfile(path, a.out)
+        print(json.dumps({"before": before, "after": after}))
+        if before == after:
+            sys.exit("retail saved nothing")
     elif a.cmd == "windows":
-        print(r.windows())
+        print(r.windows(*([a.what] if a.what else [])))
     elif a.cmd == "env":
         for k, v in r.env().items():
             print(f"export {k}='{v}'")

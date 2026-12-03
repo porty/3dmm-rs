@@ -38,12 +38,24 @@ scene move 3 1
 scene dup 0
 save OUT
 ''',
-    # Retail's Studio covers the stage while playing, so this pause never ends there.
+    # A pause for a click in scene 1, then another background in scene 2, so that one can
+    # see whether a click ended the pause (retail's Studio covers the stage while playing).
     "pause-click": '''
 new "Click"
 scene add --bkgd "MY-Street Background" --cam 1
 scene extend 0 10
 scene pause 0 4 click
+scene add --bkgd "HH-Interior Background" --cam 2
+scene extend 1 10
+save OUT
+''',
+    # The same without the pause: the control, which goes on to scene 2.
+    "pause-none": '''
+new "No pause"
+scene add --bkgd "MY-Street Background" --cam 1
+scene extend 0 10
+scene add --bkgd "HH-Interior Background" --cam 2
+scene extend 1 10
 save OUT
 ''',
     "actors": '''

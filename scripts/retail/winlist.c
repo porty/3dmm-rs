@@ -1,7 +1,9 @@
-/* Lists the visible windows of the desktop this runs on, with their text.
- * Built by retail.py with mingw; reads the text of 3D Movie Maker's Win32 dialogs. */
+/* Lists the visible windows of the desktop this runs on, with their text, or with
+ * "midi" the MIDI output devices Wine offers. Built by retail.py with mingw. */
 #include <stdio.h>
+#include <string.h>
 #include <windows.h>
+#include <mmsystem.h>
 
 static BOOL CALLBACK window(HWND hwnd, LPARAM depth)
 {
@@ -22,6 +24,15 @@ static BOOL CALLBACK window(HWND hwnd, LPARAM depth)
 
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "midi")) {
+        UINT n = midiOutGetNumDevs(), i;
+        for (i = 0; i < n; i++) {
+            MIDIOUTCAPSA caps;
+            if (midiOutGetDevCapsA(i, &caps, sizeof caps) == MMSYSERR_NOERROR)
+                printf("%u \"%s\"\n", i, caps.szPname);
+        }
+        return 0;
+    }
     /* Join the game's virtual desktop without creating a window, so the focus stays put. */
     HDESK desk = argc > 1 ? OpenDesktopA(argv[1], 0, FALSE, GENERIC_ALL) : NULL;
     if (desk)
