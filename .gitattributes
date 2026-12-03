@@ -1,0 +1,2 @@
+# FBX files are compared byte for byte (ASCII FBX included): no line-ending conversion.
+*.fbx binary
