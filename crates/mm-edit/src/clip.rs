@@ -155,8 +155,7 @@ impl Carry {
             let s = doc.user_sound(tag.cno).ok_or_else(|| {
                 Error::not_found(format!("the movie has no sound MSND {}", tag.cno.0))
             })?;
-            // A deleted sound comes along without data: a pasted scene keeps it as it
-            // is, a pasted actor drops its events (`ACTR::FPaste`, `ercSocNoSndOnPaste`).
+            // A deleted sound comes along without data, and is pasted as it is.
             self.sounds.push(CarriedSound {
                 cno: tag.cno,
                 info: s.info.clone(),
@@ -322,19 +321,14 @@ impl MovieDoc {
 
     /// Bring what a clip carries into this movie: the source titles, and (unless the
     /// clip came from this movie and they are still in it, unchanged) its sounds and
-    /// 3-D text templates as new ones. Deleted sounds come only with `dataless`.
-    fn bring(
-        &mut self,
-        env: Option<&ActorEnv<'_>>,
-        carry: &Carry,
-        dataless: bool,
-    ) -> Result<Remap> {
+    /// 3-D text templates as new ones (deleted sounds too, without data).
+    fn bring(&mut self, env: Option<&ActorEnv<'_>>, carry: &Carry) -> Result<Remap> {
         let mut remap = Remap::default();
         for (sid, title) in &carry.sources {
             self.ensure_source_titled(*sid, title);
         }
         for s in &carry.sounds {
-            if (s.data.is_none() && !dataless) || self.has_carried_sound(carry, s) {
+            if self.has_carried_sound(carry, s) {
                 continue;
             }
             let t = self.add_user_sound(s.info.clone(), s.data.clone())?;
@@ -450,8 +444,7 @@ impl MovieDoc {
     /// Paste `clip` into scene `scene` at `frame`: an actor enters there at `place`
     /// (the place tool then moves it), a path goes onto actor `onto` from the frame,
     /// a text box is shown from the frame at the Studio's place for new boxes; a scene
-    /// is inserted at position `scene` (`frame` is not used). What was left out (an
-    /// actor's events of deleted sounds) is added to `warnings`.
+    /// is inserted at position `scene` (`frame` is not used).
     #[allow(clippy::too_many_arguments)]
     pub fn paste(
         &mut self,
@@ -461,13 +454,10 @@ impl MovieDoc {
         clip: &Clip,
         onto: Option<i32>,
         place: Place,
-        warnings: &mut Vec<String>,
     ) -> Result<Pasted> {
         let need_env = || Error::invalid("pasting actors needs the content (--content DIR)");
         match clip {
-            Clip::Actor(c) => {
-                self.paste_actor(env.ok_or_else(need_env)?, scene, frame, c, place, warnings)
-            }
+            Clip::Actor(c) => self.paste_actor(env.ok_or_else(need_env)?, scene, frame, c, place),
             Clip::Path(route) => {
                 let arid =
                     onto.ok_or_else(|| Error::invalid("select an actor to paste a path onto"))?;
@@ -490,8 +480,7 @@ impl MovieDoc {
     }
 
     /// `ACLP::FPaste`: `FDup` the clipboard actor, `MVIE::FPasteActr` it (a new arid,
-    /// `ACTR::FPaste` at the placement point, `SCEN::FAddActrCore`) and name it. The
-    /// events of a deleted sound are left out (`ercSocNoSndOnPaste`, a warning).
+    /// `ACTR::FPaste` at the placement point, `SCEN::FAddActrCore`) and name it.
     fn paste_actor(
         &mut self,
         env: &ActorEnv<'_>,
@@ -499,7 +488,6 @@ impl MovieDoc {
         frame: i32,
         clip: &ActorClip,
         place: Place,
-        warnings: &mut Vec<String>,
     ) -> Result<Pasted> {
         self.check_scene_frame(scene, frame)?;
         let arid = self.arid_lim;
@@ -517,20 +505,11 @@ impl MovieDoc {
         let camera = s.camera_at(frame);
         let placement = env.placement(&bkgd, camera, place)?;
         let mut af = clip.actor.clone();
-        for d in clip.carry.sounds.iter().filter(|d| d.data.is_none()) {
-            let before = af.events.len();
-            af.events.retain(|e| {
-                !matches!(&e.kind, ActorEventKind::Sound(s)
-                    if s.tag.sid == SID_USE_CRF && s.tag.ctg == tags::MSND && s.tag.cno == d.cno)
-            });
-            if af.events.len() != before {
-                warnings.push(format!(
-                    "sound \"{}\" has no data (a deleted sound): not pasted with the actor",
-                    d.info.name
-                ));
-            }
-        }
-        let remap = self.bring(Some(env), &clip.carry, false)?;
+        // A deleted sound (an `MSND` without data) comes along as it is: `ACTR::FPaste`
+        // drops a sound event only when its `MSND` chunk is gone, which a copy can't
+        // leave (`ercSocNoSndOnPaste`); the retail check (docs/retail-testing.md) saw a
+        // pasted actor keep it, in the same movie and in another.
+        let remap = self.bring(Some(env), &clip.carry)?;
         remap.actor(&mut af);
         let template = af.template;
         self.check_source(env.library(), template.sid)?;
@@ -745,7 +724,7 @@ impl MovieDoc {
         {
             return Err(Error::too_large("no free actor ids for the scene's actors"));
         }
-        let remap = self.bring(env, &clip.carry, true)?;
+        let remap = self.bring(env, &clip.carry)?;
         for a in &mut s.actors {
             remap.actor(&mut a.actor);
             a.actor.arid += offset;
@@ -815,8 +794,6 @@ pub struct PasteCommand<'e, 'l> {
     pub place: Place,
     /// What the last run made.
     pub pasted: Option<Pasted>,
-    /// What the last run left out (an actor's events of deleted sounds).
-    pub warnings: Vec<String>,
 }
 
 impl<'e, 'l> PasteCommand<'e, 'l> {
@@ -829,7 +806,6 @@ impl<'e, 'l> PasteCommand<'e, 'l> {
             onto: None,
             place: Place::default(),
             pasted: None,
-            warnings: Vec::new(),
         }
     }
 }
@@ -843,7 +819,6 @@ impl Command for PasteCommand<'_, '_> {
     }
 
     fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect> {
-        self.warnings.clear();
         if let Clip::Scene(c) = &self.clip {
             let at = self.scene;
             if at > ed.doc().scene_count() {
@@ -864,13 +839,7 @@ impl Command for PasteCommand<'_, '_> {
         ed.touch_movie();
         let doc = ed.touch_scene(self.scene)?;
         let p = doc.paste(
-            self.env,
-            self.scene,
-            self.frame,
-            &self.clip,
-            self.onto,
-            self.place,
-            &mut self.warnings,
+            self.env, self.scene, self.frame, &self.clip, self.onto, self.place,
         )?;
         self.pasted = Some(p);
         *ed.cursor = Cursor {

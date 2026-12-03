@@ -632,9 +632,8 @@ fn short_paths_are_refused() {
 }
 
 /// SPACE.3MM's scene 3 has music of a deleted sound (an `MSND` without data). The scene
-/// still cuts, and pastes into another movie with that `MSND` as it is; an actor given
-/// that sound pastes without its events, with a warning (`ercSocNoSndOnPaste`), and
-/// with the rest of them.
+/// still cuts, and pastes into another movie with that `MSND` as it is; so does an actor
+/// given that sound, with all of its sound events (as retail does: docs/retail-testing.md).
 #[test]
 fn deleted_sounds_do_not_block_the_clipboard() {
     let Some(lib) = library() else { return };
@@ -670,7 +669,6 @@ fn deleted_sounds_do_not_block_the_clipboard() {
     let mut b = new_movie(&lib, "To", 1);
     let mut cmd = PasteCommand::new(Some(&env), 1, 0, cut.clip.clone().unwrap());
     run(&lib, &mut b, &mut cmd, "paste scene with a deleted sound");
-    assert!(cmd.warnings.is_empty());
     let saved = MovieDoc::open(bytes(b.doc())).unwrap();
     let s = saved
         .sounds()
@@ -755,12 +753,6 @@ fn deleted_sounds_do_not_block_the_clipboard() {
         .count();
     let mut cmd = PasteCommand::new(Some(&env), 0, 1, clip.clone());
     run(&lib, &mut b, &mut cmd, "paste actor with a deleted sound");
-    assert_eq!(cmd.warnings.len(), 1, "{:?}", cmd.warnings);
-    assert!(
-        cmd.warnings[0].contains("\"Deleted\""),
-        "{:?}",
-        cmd.warnings
-    );
     let Some(Pasted::Actor(p)) = cmd.pasted else {
         panic!()
     };
@@ -772,9 +764,20 @@ fn deleted_sounds_do_not_block_the_clipboard() {
             |e| matches!(&e.kind, ActorEventKind::Sound(s) if s.tag.sid == mm_core::SID_USE_CRF),
         )
         .count();
-    assert_eq!(user_pasted, user_events - 1, "the rest of its sounds");
-    assert!(!b.doc().sounds().iter().any(|s| s.info.name == "Deleted"));
-    assert_eq!(sound_names(&bytes(b.doc()), 0, p), ["Kept"]);
+    assert_eq!(
+        user_pasted, user_events,
+        "every sound event, the deleted one's too"
+    );
+    let saved = MovieDoc::open(bytes(b.doc())).unwrap();
+    let d = saved
+        .sounds()
+        .iter()
+        .find(|s| s.info.name == "Deleted")
+        .expect("the deleted sound came along");
+    assert!(d.info.data.is_none() && d.info.invalid);
+    let mut names = sound_names(&bytes(b.doc()), 0, p);
+    names.sort();
+    assert_eq!(names, ["Deleted", "Kept"]);
 }
 
 /// Pasted into the movie it came from after undoing and redoing other edits: what is at
