@@ -108,7 +108,7 @@ failed first, was fixed on our side and then seen working.
 | Thumbnails | verified | Retail's Open dialog previews our movies with their first scene's thumbnail (drawn by us). The scene sorter was not opened | `docs/img/retail-open.png` |
 | Retail saves our movies | verified | All fixtures and the 16 rewritten samples saved by retail; `mmmovie diff --play` finds only the title and the `MVIE` name (retail names a movie after its file) and, in CITYTOUR and SPACE, the order of the source list (retail writes the session's merged list). The same as for the shipped samples saved by retail, the control | `out/*-retail.3mm` |
 | Retail edits our movie and our tools read it | verified | An actor pasted into `text3d.3mm` (ours) in retail; `mmedit check` gives 0 warnings on it and on every retail save | `target/retail/snd/cross.3mm` |
-| Rewritten samples (`re-*`: every scene written by us, thumbnails redrawn by us) | verified | All 16 open and are saved by retail; BONGO, BOOOOOO, CITYTOUR, GRAVEYRD, HAUNTED and HOSPITAL rewritten play to the end in the time the originals take (28.3, 32.8, 70.0, 50.5, 84.1 and 137.1 s). Stepped frames of `re-graveyrd` (18) and `re-bongo` (9) are pixel for pixel what retail shows for the originals | `out/G-*`, `out/B-*` |
+| Rewritten samples (`re-*`: every scene written by us, thumbnails redrawn by us) | verified | All 16 open and are saved by retail (on the UK disc; on the US disc the 11 that stopped by themselves); Played: 11 (BONGO, BOOOOOO, CITYTOUR, GRAVEYRD, HAUNTED, HOSPITAL, JUNGLE, MESSAGE, THELODGE, THETHIEF, WHERE) to the end; SPROG, TERROR and THEBOOK until the 4-minute limit, still playing; SPACE and VENUS31 until the harness mistook a frame for a message (the white astronaut of SPACE scene 11, VENUS31 scene 2 frame 81), at exactly the frames where the original samples stop it too, the control. Stepped frames of `re-graveyrd` (18) and `re-bongo` (9) are pixel for pixel what retail shows for the originals | `out/G-*`, `out/B-*` |
 | Actor and prop packs | verified | Listed in the browsers with thumbnails; placed; actions listed by name and previewed; recorded; costume changed; a movie saved with them names the pack's product, and `mmedit check` reads it | `docs/img/retail-pack.png` |
 | Room packs | fixed | Retail refused a movie in an imported room without a message: our rooms had no `BDS`. Now listed in the scene browser with camera thumbnails; both views work; the robot is hidden behind the cube where it should be | same |
 | Pack chunk numbers above `0x40000000`, precomputed normals and bounds, sid registration | verified | All of the above works with them; stepped frames differ from ours in 0.02–0.17% of pixels | `pk/out/pack/` |
@@ -126,7 +126,8 @@ with the pack installed).
 Retail reports a file it can't read with a red-framed balloon (`status` says `balloon`).
 Two cases give **no message**: an actor whose events or path are junk, and (before the
 fix) a background without a `BDS`. Both leave an empty Studio with no movie: `status`
-says `other`. So a check must look for the movie being open, not only for a message.
+says `other`. So a check must look for the movie being open, not only for a message. The harness tells a balloon by its colours, which a few frames of the samples
+also have (SPACE, VENUS31): a `balloon` while playing needs a look at the screenshot.
 
 ### Frame comparison
 
