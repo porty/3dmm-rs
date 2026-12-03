@@ -1,4 +1,4 @@
-//! Drives the real `mmeditor` binary headless with Rune's `--script` and `--snap` (debug
+//! Drives the real `movie-editor` binary headless with Rune's `--script` and `--snap` (debug
 //! builds have Rune's tooling), and checks the movies the scripts save:
 //!
 //! * `new-movie.json`: a scene from the background browser, an actor placed by clicking
@@ -20,7 +20,7 @@ use mm_edit::MovieDoc;
 use mm_movie::file::SceneEventKind;
 use mm_movie::{ActorEventKind, Movie, Player, PlayerOptions};
 
-/// Run `script` (its `target/mmeditor-….3mm` save path redirected to a temporary
+/// Run `script` (its `target/movie-editor-….3mm` save path redirected to a temporary
 /// folder); returns the saved movie's path, or `None` when skipped.
 fn run(name: &str, script: &str, saves: &str) -> Option<(PathBuf, PathBuf)> {
     if !cfg!(debug_assertions) {
@@ -31,7 +31,7 @@ fn run(name: &str, script: &str, saves: &str) -> Option<(PathBuf, PathBuf)> {
         eprintln!("skipped: no MM_CONTENT_DIR");
         return None;
     }
-    let dir = std::env::temp_dir().join(format!("mmeditor-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("movie-editor-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let movie = dir.join("made.3mm");
     let snap = dir.join("end.png");
@@ -39,7 +39,7 @@ fn run(name: &str, script: &str, saves: &str) -> Option<(PathBuf, PathBuf)> {
     let path = movie.to_string_lossy().replace('\\', "/");
     std::fs::write(&script_file, script.replace(saves, &path)).unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_mmeditor"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_movie-editor"))
         .arg("--script")
         .arg(&script_file)
         .arg("--snap")
@@ -57,7 +57,7 @@ fn run(name: &str, script: &str, saves: &str) -> Option<(PathBuf, PathBuf)> {
         }
         if Instant::now() > deadline {
             let _ = child.kill();
-            panic!("mmeditor did not finish the script");
+            panic!("movie-editor did not finish the script");
         }
         std::thread::sleep(Duration::from_millis(50));
     };
@@ -68,7 +68,7 @@ fn run(name: &str, script: &str, saves: &str) -> Option<(PathBuf, PathBuf)> {
         let _ = std::fs::remove_dir_all(&dir);
         return None;
     }
-    assert!(status.success(), "mmeditor failed: {err}");
+    assert!(status.success(), "movie-editor failed: {err}");
     assert!(
         std::fs::metadata(&snap).unwrap().len() > 1000,
         "no snapshot"
@@ -96,7 +96,7 @@ fn scripted_session_saves_a_playable_movie() {
     let Some((dir, path)) = run(
         "new",
         include_str!("../scripts/new-movie.json"),
-        "target/mmeditor-demo.3mm",
+        "target/movie-editor-demo.3mm",
     ) else {
         return;
     };
@@ -122,7 +122,7 @@ fn scripted_recording_by_dragging() {
     let Some((dir, path)) = run(
         "path",
         include_str!("../scripts/record-path.json"),
-        "target/mmeditor-path.3mm",
+        "target/movie-editor-path.3mm",
     ) else {
         return;
     };
@@ -140,7 +140,7 @@ fn scripted_sounds() {
     let Some((dir, path)) = run(
         "sound",
         include_str!("../scripts/add-sound.json"),
-        "target/mmeditor-sound.3mm",
+        "target/movie-editor-sound.3mm",
     ) else {
         return;
     };
@@ -167,7 +167,7 @@ fn scripted_text_box() {
     let Some((dir, path)) = run(
         "text",
         include_str!("../scripts/type-text.json"),
-        "target/mmeditor-text.3mm",
+        "target/movie-editor-text.3mm",
     ) else {
         return;
     };

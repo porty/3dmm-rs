@@ -24,3 +24,6 @@ mm-web = { path = "../../crates/mm-web" }
 
 [lints]
 workspace = true
+
+[build-dependencies]
+mm-winres = { path = "../../crates/mm-winres" }

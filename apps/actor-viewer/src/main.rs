@@ -9,6 +9,8 @@
 //! Headless: `actor-viewer --snap docs/img/actor-viewer.png --size 1400x800 --scene isolated`.
 
 #![forbid(unsafe_code)]
+// Release builds on Windows are GUI-subsystem programs: no console window opens with them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
@@ -62,6 +64,9 @@ struct Stage {
 
 struct Viewer {
     lib: Option<Arc<Library>>,
+    /// The first-run content picker, while there is no content (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    picker: Option<mm_gui::content::ContentPicker>,
     items: Vec<Item>,
     selected: Option<usize>,
     loaded: Option<Loaded>,
@@ -105,25 +110,60 @@ fn fit_stage(space: (u32, u32)) -> (u32, u32) {
     ((STAGE.0 as f32 * k) as u32, (STAGE.1 as f32 * k) as u32)
 }
 
+/// The content as every app finds it (`mm_content::locate`; `--content` is not parsed
+/// here, `MM_CONTENT_DIR` and the settings file are).
 #[cfg(not(target_arch = "wasm32"))]
 fn content_dir() -> Option<PathBuf> {
-    std::env::var_os("MM_CONTENT_DIR").map(PathBuf::from)
+    mm_content::locate::locate(&[]).ok().map(|l| l.path)
+}
+
+/// Places on this computer that hold the content (offered by the picker).
+#[cfg(not(target_arch = "wasm32"))]
+fn content_candidates() -> Vec<PathBuf> {
+    use mm_content::locate;
+    locate::beside_app()
+        .into_iter()
+        .chain(locate::detect_candidates())
+        .filter(|p| locate::looks_like_content(p))
+        .collect()
 }
 
 impl Viewer {
     #[cfg(not(target_arch = "wasm32"))]
     fn open(&mut self, dir: &Path) {
-        match Library::open_dir(dir) {
+        match Library::open_path(dir) {
             Ok(lib) => {
+                self.picker = None;
                 let name = dir.file_name().map_or_else(
                     || dir.display().to_string(),
                     |n| n.to_string_lossy().into_owned(),
                 );
                 self.open_library(Arc::new(lib), &name);
             }
-            Err(e) => self.status = format!("{}: {e}", dir.display()),
+            Err(e) => {
+                self.status = format!("{}: {e}", dir.display());
+                if let Some(p) = self.picker.as_mut() {
+                    p.error = format!(
+                        "{}: {e}. Choose the CD's drive, the .iso file, or the 3D Movie Maker \
+                         folder (it holds TMPLS.3CN).",
+                        dir.display()
+                    );
+                }
+            }
         }
         self.redraw = true;
+    }
+
+    /// The picker's choice: open it and, if it worked, remember it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn use_content(&mut self, path: PathBuf) {
+        self.open(&path);
+        if self.picker.is_none() {
+            match mm_content::locate::Settings::remember_content(&path) {
+                Ok(f) => self.status += &format!(" (remembered in {})", f.display()),
+                Err(e) => self.status += &format!(" (not remembered: {e})"),
+            }
+        }
     }
 
     /// Show the actors and props of `lib` (`name` says where it came from).
@@ -460,7 +500,7 @@ fn open_folder_button(theme: &Theme) -> El {
     mm_gui::widgets::button_tx(theme, "open", "Open folder…", |tx| {
         tx.open_folder(
             mm_gui::rune::FileDialogOptions {
-                title: "Open 3D Movie Maker content folder".into(),
+                title: "Open 3D Movie Maker content (the CD or its folder)".into(),
                 ..Default::default()
             },
             |s: &mut Viewer, r, _| match r {
@@ -480,6 +520,8 @@ impl App for Viewer {
     fn init() -> Self {
         let mut v = Viewer {
             lib: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            picker: None,
             items: Vec::new(),
             selected: None,
             loaded: None,
@@ -499,7 +541,7 @@ impl App for Viewer {
             redraw: true,
             fb: Framebuffer::new(STAGE.0, STAGE.1),
             view: FramebufferView::new(),
-            status: "Open a content folder (or set MM_CONTENT_DIR)".into(),
+            status: "Choose the 3D Movie Maker content".into(),
             info: String::new(),
             stage_px: std::cell::Cell::new((0, 0)),
             rendered_for: (0, 0),
@@ -507,8 +549,14 @@ impl App for Viewer {
             web: (mm_web::Content::new(), 0, String::new()),
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(d) = content_dir() {
-            v.open(&d);
+        match content_dir() {
+            Some(d) => v.open(&d),
+            None => {
+                v.picker = Some(mm_gui::content::ContentPicker::new(
+                    content_candidates(),
+                    String::new(),
+                ))
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -810,6 +858,16 @@ impl App for Viewer {
             .child(spacer())
             .child(caption(theme, self.status.clone()));
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let stage = match &self.picker {
+            Some(p) => mm_gui::content::content_picker(
+                theme,
+                p,
+                |s: &mut Viewer| s.picker.get_or_insert_with(Default::default),
+                |s: &mut Viewer, path| s.use_content(path),
+            ),
+            None => stage,
+        };
         let main = col()
             .w_full()
             .h_full()

@@ -569,6 +569,14 @@ impl Content {
         };
         web::spawn::<S, _, _>(async move {
             let r = async {
+                // An ISO image of the CD: its content files and movies, read in place.
+                if is_iso(&f.bytes) {
+                    web::yield_now().await;
+                    let size = f.bytes.len() as f64;
+                    let files =
+                        mm_content::iso::extract(f.bytes, wanted).map_err(|e| e.to_string())?;
+                    return loaded(files, format!("{} ({})", f.name, mb(size)));
+                }
                 let mut zip = ZipFiles::new(f.bytes, wanted).map_err(|e| e.to_string())?;
                 let total = zip.total_bytes() as f64;
                 let mut files = Vec::with_capacity(zip.len());
@@ -645,9 +653,11 @@ impl Content {
             .child(open_file_button(
                 theme,
                 "content-zip",
-                "Zip…",
-                FileRequest::new("Open a .zip of 3D Movie Maker's content")
-                    .filter("Zip archives", &["zip"]),
+                "Zip or ISO…",
+                FileRequest::new(
+                    "Open the 3D Movie Maker CD's ISO image, or a .zip of its content",
+                )
+                .filter("ISO images and zip archives", &["iso", "zip"]),
                 move |s: &mut S, r| get(s).open_zip(get, r),
             ))
             .child(button(
@@ -690,6 +700,11 @@ impl Content {
             .child(packs)
             .child(caption(theme, self.status()).wrap())
     }
+}
+
+/// Whether `bytes` are an ISO 9660 image (`CD001` in the first volume descriptor).
+fn is_iso(bytes: &[u8]) -> bool {
+    bytes.get(0x8001..0x8006) == Some(b"CD001")
 }
 
 fn loaded(files: Vec<(String, Vec<u8>)>, source: String) -> Result<Option<Loaded>, String> {

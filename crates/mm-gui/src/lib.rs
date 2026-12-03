@@ -18,6 +18,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod content;
 pub mod files;
 mod framebuffer;
 mod image;

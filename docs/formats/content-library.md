@@ -146,6 +146,26 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
   The optional `zip` feature (`archive::ZipFiles`, pure Rust: `zip` + `flate2`'s
   `miniz_oxide`) reads an archive entry by entry, at most 2 GiB in all. The web apps use
   both (`docs/web.md`).
+* `iso::IsoSource` reads content straight from an ISO 9660 image of the CD (`mm-iso`: a
+  pure-Rust ISO 9660 + Joliet reader, no `unsafe`, limits on directory size, entry count,
+  depth and file size, loops refused; fuzzed by `iso_image`, see `docs/fuzzing.md`).
+  `Library::open_iso(path)` / `from_iso` find the product directories inside the image as
+  `find_product_dirs` does on disk (the US and UK discs: `3DMOVIE/`), sharing one open
+  image between them. `Library::open_path` opens a directory or an `.iso`, and is what
+  `from_env`, `--content` and `open_dirs` use. `iso::extract` pulls the wanted files out of
+  an image held in memory (the web apps' *Zip or ISO…*).
+* `locate` (not on `wasm32-unknown-unknown`) is how the programs find the content without
+  being told: `--content`, `MM_CONTENT_DIR`, `content = PATH` in the settings file
+  (`3dmm-rs-settings.txt` next to the programs when that folder is writable, else
+  `settings.txt` in `%APPDATA%\3dmm-rs`, `~/Library/Application Support/3dmm-rs` or
+  `$XDG_CONFIG_HOME/3dmm-rs`; `MM_SETTINGS` overrides), then next to the programs (an `.iso`,
+  `content/`, `3DMOVIE`, `3D Movie Maker`, `Microsoft Kids`, `content-files`), then a CD
+  in a drive or an installed copy (drive letters and Program Files on Windows,
+  `/Volumes` on macOS, `/media`, `/run/media`, `/mnt`, `/cdrom` on Linux). When nothing is
+  found, the message names `--content`, `MM_CONTENT_DIR` and the settings file. The GUI
+  apps show `mm_gui::content::content_picker` instead and remember the choice
+  (`Settings::remember_content`). `sample_movies` lists the CD's `SAMPLES` (inside an
+  image, or next to an installed or copied content folder).
 * `SourceTable` holds `sid = "Long/Short"` registrations. `SourceTable::builtin()` has the
   ones listed above (2 is authoritative; 3–6 apply only when a directory of that name
   exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened

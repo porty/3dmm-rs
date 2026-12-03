@@ -14,6 +14,6 @@
   {"t": 7.0, "type": "tap", "key": "sounds-row-3"},
   {"t": 7.3, "type": "tap", "key": "snd-add"},
   {"t": 7.8, "type": "tap", "key": "save-as"},
-  {"t": 8.0, "type": "file-dialog", "path": "target/mmeditor-sound.3mm"},
+  {"t": 8.0, "type": "file-dialog", "path": "target/movie-editor-sound.3mm"},
   {"t": 8.9, "type": "mark", "name": "end"}
 ]}

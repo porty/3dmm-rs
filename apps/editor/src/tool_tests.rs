@@ -812,7 +812,7 @@ fn typing_sessions() {
     assert!(s.text_file(0).is_some(), "the box is still there");
     assert_eq!(s.text_edit.text, "Hellor");
     // Typing not committed yet counts as a change, and Save commits it first.
-    let dir = std::env::temp_dir().join(format!("mmeditor-typing-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("movie-editor-typing-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.3mm");
     assert!(s.save_to(path.clone()));

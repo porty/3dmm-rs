@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn atomic_write_replaces() {
-        let d = std::env::temp_dir().join(format!("mmeditor-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("movie-editor-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let p = d.join("a.3mm");
         write_atomic(&p, b"one").unwrap();
@@ -159,12 +159,12 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn atomic_write_does_not_follow_links() {
-        let d = std::env::temp_dir().join(format!("mmeditor-link-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("movie-editor-link-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let victim = d.join("victim");
         std::fs::write(&victim, b"keep").unwrap();
         // The old fixed temporary name.
-        std::os::unix::fs::symlink(&victim, d.join(".a.3mm.mmeditor-tmp")).unwrap();
+        std::os::unix::fs::symlink(&victim, d.join(".a.3mm.movie-editor-tmp")).unwrap();
         let p = d.join("a.3mm");
         write_atomic(&p, b"movie").unwrap();
         assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn atomic_write_through_links_keeps_mode() {
         use std::os::unix::fs::PermissionsExt as _;
-        let d = std::env::temp_dir().join(format!("mmeditor-mode-{}", std::process::id()));
+        let d = std::env::temp_dir().join(format!("movie-editor-mode-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let real = d.join("real.3mm");
         std::fs::write(&real, b"old").unwrap();

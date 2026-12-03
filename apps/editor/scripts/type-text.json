@@ -16,6 +16,6 @@
   {"t": 7.5, "type": "tap", "key": "size-up"},
   {"t": 7.8, "type": "tap", "key": "size-up"},
   {"t": 8.2, "type": "tap", "key": "save-as"},
-  {"t": 8.4, "type": "file-dialog", "path": "target/mmeditor-text.3mm"},
+  {"t": 8.4, "type": "file-dialog", "path": "target/movie-editor-text.3mm"},
   {"t": 9.3, "type": "mark", "name": "end"}
 ]}

@@ -12,6 +12,7 @@ mm-gui = { path = "../../crates/mm-gui" }
 mm-chunky = { path = "../../crates/mm-chunky" }
 mm-image = { path = "../../crates/mm-image" }
 mm-bkgd = { path = "../../crates/mm-bkgd" }
+mm-content = { path = "../../crates/mm-content" }
 
 # The browser front: downloading the site's backgrounds (wasm32 only).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -19,3 +20,6 @@ mm-web = { path = "../../crates/mm-web" }
 
 [lints]
 workspace = true
+
+[build-dependencies]
+mm-winres = { path = "../../crates/mm-winres" }

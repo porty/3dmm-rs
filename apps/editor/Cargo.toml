@@ -1,6 +1,6 @@
 [package]
 name = "movie-editor"
-description = "mmeditor: a GUI editor for 3D Movie Maker movies (.3mm): scenes, backgrounds, cameras, actors and props, saved as 3D Movie Maker 1.0 saves"
+description = "movie-editor: a GUI editor for 3D Movie Maker movies (.3mm): scenes, backgrounds, cameras, actors and props, saved as 3D Movie Maker 1.0 saves"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,7 +8,7 @@ rust-version.workspace = true
 publish = false
 
 [[bin]]
-name = "mmeditor"
+name = "movie-editor"
 path = "src/main.rs"
 
 [features]
@@ -37,3 +37,6 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[build-dependencies]
+mm-winres = { path = "../../crates/mm-winres" }

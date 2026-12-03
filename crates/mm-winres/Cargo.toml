@@ -1,0 +1,15 @@
+[package]
+name = "mm-winres"
+description = "Build-script helper: the Windows icon and version information of the 3dmm-rs GUI apps"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# Compiles the .rc file with the platform's resource compiler (rc.exe for MSVC, windres
+# for MinGW, llvm-rc when cross-compiling with cargo-xwin).
+embed-resource = "3"
+
+[lints]
+workspace = true

@@ -1,7 +1,8 @@
 //! Background viewer: lists every background of a `bkgds.3cn`, shows each camera's
 //! pre-rendered picture (or its depth buffer) with the right palette, and the palette itself.
 //!
-//! The file comes from `MM_BKGD_FILE`, else `$MM_CONTENT_DIR/bkgds.3cn`, or the Open button.
+//! The file comes from `MM_BKGD_FILE`, else the content's `bkgds.3cn` (found as every app
+//! finds it, `mm_content::locate`; a first-run picker asks for it), or the Open button.
 //! In a browser the site's original `bkgds.3cn` (30 MB) is downloaded, and cached, when
 //! "Load original backgrounds" is pressed; at start only when it is cached already (or
 //! the page asks, `?content=original`).
@@ -9,6 +10,8 @@
 //! P palette. Headless: `bkgd-viewer --snap docs/img/bkgd-viewer.png --size 1200x720`.
 
 #![forbid(unsafe_code)]
+// Release builds on Windows are GUI-subsystem programs: no console window opens with them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
@@ -27,7 +30,10 @@ use mm_gui::{
 use mm_image::Palette;
 
 struct Viewer {
-    file: Option<ChunkyFile>,
+    file: Option<std::sync::Arc<ChunkyFile>>,
+    /// The first-run content picker, while there is nothing to show (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    picker: Option<mm_gui::content::ContentPicker>,
     path: Option<PathBuf>,
     backgrounds: Vec<Background>,
     selected: Option<usize>,
@@ -45,23 +51,59 @@ struct Viewer {
     download: Option<mm_gui::web::Progress>,
 }
 
+/// Places on this computer that hold the content (offered by the picker).
 #[cfg(not(target_arch = "wasm32"))]
-fn default_path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("MM_BKGD_FILE") {
-        return Some(PathBuf::from(p));
-    }
-    let dir = PathBuf::from(std::env::var_os("MM_CONTENT_DIR")?);
-    std::fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bkgds.3cn"))
-        })
+fn content_candidates() -> Vec<PathBuf> {
+    use mm_content::locate;
+    locate::beside_app()
+        .into_iter()
+        .chain(locate::detect_candidates())
+        .filter(|p| locate::looks_like_content(p))
+        .collect()
 }
 
 impl Viewer {
+    /// The backgrounds of the content at `path` (a folder or an ISO image).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn load_content(&mut self, path: &Path) -> Result<(), String> {
+        let lib = mm_content::Library::open_path(path).map_err(|e| e.to_string())?;
+        let f = lib
+            .default_product()
+            .ok_or("no 3D Movie Maker product")?
+            .file("bkgds.3cn")
+            .map_err(|e| format!("bkgds.3cn: {e}"))?;
+        let b = Background::load_all(&f).map_err(|e| e.to_string())?;
+        self.status = format!("{}: {} backgrounds", path.display(), b.len());
+        self.selected = (!b.is_empty()).then_some(0);
+        self.file = Some(f);
+        self.backgrounds = b;
+        self.path = None;
+        self.cam = 0;
+        self.picker = None;
+        self.redraw = true;
+        Ok(())
+    }
+
+    /// The picker's choice: open it and, if it worked, remember it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn use_content(&mut self, path: PathBuf) {
+        match self.load_content(&path) {
+            Ok(()) => match mm_content::locate::Settings::remember_content(&path) {
+                Ok(f) => self.status += &format!(" (remembered in {})", f.display()),
+                Err(e) => self.status += &format!(" (not remembered: {e})"),
+            },
+            Err(e) => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.error = format!(
+                        "{}: {e}. Choose the CD's drive, the .iso file, or the 3D Movie Maker \
+                         folder (it holds BKGDS.3CN).",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     fn load(&mut self, path: &Path) {
         let name = path.file_name().map_or_else(
@@ -86,9 +128,13 @@ impl Viewer {
             Ok((f, b)) => {
                 self.status = format!("{name}: {} backgrounds", b.len());
                 self.selected = (!b.is_empty()).then_some(0);
-                self.file = Some(f);
+                self.file = Some(std::sync::Arc::new(f));
                 self.backgrounds = b;
                 self.path = path;
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.picker = None;
+                }
                 self.cam = 0;
             }
             Err(e) => self.status = format!("{name}: {e}"),
@@ -235,6 +281,8 @@ impl App for Viewer {
     fn init() -> Self {
         let mut v = Viewer {
             file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            picker: None,
             path: None,
             backgrounds: Vec::new(),
             selected: None,
@@ -246,13 +294,18 @@ impl App for Viewer {
             view: FramebufferView::new(),
             pal_fb: Framebuffer::new(96, 96),
             pal_view: FramebufferView::new(),
-            status: "Open a bkgds.3cn (or set MM_CONTENT_DIR)".into(),
+            status: "Choose the 3D Movie Maker content, or Open… a bkgds.3cn".into(),
             #[cfg(target_arch = "wasm32")]
             download: None,
         };
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(p) = default_path() {
-            v.load(&p);
+        if let Some(p) = std::env::var_os("MM_BKGD_FILE") {
+            v.load(Path::new(&p));
+        } else {
+            let found = mm_content::locate::locate(&[]).map_err(|_| String::new());
+            if let Err(e) = found.and_then(|l| v.load_content(&l.path)) {
+                v.picker = Some(mm_gui::content::ContentPicker::new(content_candidates(), e));
+            }
         }
         #[cfg(target_arch = "wasm32")]
         {
@@ -443,6 +496,16 @@ impl App for Viewer {
             .child(widgets::spacer())
             .child(caption(theme, self.status.clone()));
 
+        #[cfg(not(target_arch = "wasm32"))]
+        let stage = match &self.picker {
+            Some(p) => mm_gui::content::content_picker(
+                theme,
+                p,
+                |s: &mut Viewer| s.picker.get_or_insert_with(Default::default),
+                |s: &mut Viewer, path| s.use_content(path),
+            ),
+            None => stage,
+        };
         let main = col()
             .w_full()
             .h_full()

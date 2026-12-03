@@ -16,6 +16,6 @@
   {"t": 10.8, "type": "key", "name": "Right"},
   {"t": 10.9, "type": "key", "name": "Right"},
   {"t": 11.2, "type": "tap", "key": "save-as"},
-  {"t": 11.4, "type": "file-dialog", "path": "target/mmeditor-path.3mm"},
+  {"t": 11.4, "type": "file-dialog", "path": "target/movie-editor-path.3mm"},
   {"t": 12.3, "type": "mark", "name": "end"}
 ]}

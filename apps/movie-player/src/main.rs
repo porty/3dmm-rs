@@ -32,6 +32,8 @@
 //! 1280x800 --scale 1`.
 
 #![forbid(unsafe_code)]
+// Release builds on Windows are GUI-subsystem programs: no console window opens with them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
 #[cfg(not(target_arch = "wasm32"))]
@@ -60,6 +62,9 @@ const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 enum MovieSrc {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     Path(PathBuf),
+    /// In an ISO image of the CD.
+    #[cfg(not(target_arch = "wasm32"))]
+    Iso(mm_content::locate::MovieRef),
     #[cfg(target_arch = "wasm32")]
     Web(mm_web::MovieSrc),
 }
@@ -74,6 +79,8 @@ impl MovieEntry {
     fn path(&self) -> Option<&std::path::Path> {
         match &self.src {
             MovieSrc::Path(p) => Some(p),
+            #[cfg(not(target_arch = "wasm32"))]
+            MovieSrc::Iso(_) => None,
             #[cfg(target_arch = "wasm32")]
             MovieSrc::Web(_) => None,
         }
@@ -105,6 +112,8 @@ fn read_movie(path: &std::path::Path) -> Result<Vec<u8>, String> {
 enum LoadSource {
     Path(PathBuf),
     Bytes(Vec<u8>),
+    #[cfg(not(target_arch = "wasm32"))]
+    Ref(mm_content::locate::MovieRef),
 }
 
 impl LoadSource {
@@ -112,6 +121,8 @@ impl LoadSource {
         match self {
             LoadSource::Path(p) => read_movie(&p),
             LoadSource::Bytes(b) => Ok(b),
+            #[cfg(not(target_arch = "wasm32"))]
+            LoadSource::Ref(r) => r.read(MAX_MOVIE_BYTES),
         }
     }
 }
@@ -133,6 +144,9 @@ struct Loading {
 
 struct Player {
     lib: Option<Arc<Library>>,
+    /// The first-run content picker, while there is no content (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    picker: Option<mm_gui::content::ContentPicker>,
     loading: Option<Loading>,
     /// The newest load requested while another was still running: started when that one
     /// ends, so at most one load thread runs and stale ones never pile up.
@@ -205,46 +219,42 @@ fn fmt_time(ms: f64) -> String {
     format!("{}:{:04.1}", (s / 60.0).floor() as u64, s % 60.0)
 }
 
+/// The movies to list: every `*.3mm` under `MM_MOVIES_DIR` (a path list) or the
+/// settings file's `movies` folder, then the sample movies that come with the content
+/// (`SAMPLES` on the CD or in its ISO image).
 #[cfg(not(target_arch = "wasm32"))]
-fn find_movies() -> Vec<MovieEntry> {
-    fn walk(dir: &std::path::Path, depth: u32, out: &mut Vec<MovieEntry>) {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                if depth < 8 && name != ".git" {
-                    walk(&p, depth + 1, out);
-                }
-            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("3mm")) {
-                out.push(MovieEntry {
-                    name: p
-                        .file_stem()
-                        .map_or(name.clone(), |s| s.to_string_lossy().into_owned()),
-                    folder: dir
-                        .file_name()
-                        .map(|s| s.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    src: MovieSrc::Path(p),
-                });
-            }
-        }
+fn find_movies(content: Option<&std::path::Path>) -> Vec<MovieEntry> {
+    use mm_content::locate::{self, MovieRef};
+    let mut dirs: Vec<PathBuf> = std::env::var_os("MM_MOVIES_DIR")
+        .map(|v| std::env::split_paths(&v).collect())
+        .unwrap_or_default();
+    if dirs.is_empty()
+        && let Some(m) = locate::Settings::load().movies
+    {
+        dirs.push(m);
     }
-    let mut out = Vec::new();
-    if let Some(v) = std::env::var_os("MM_MOVIES_DIR") {
-        for d in std::env::split_paths(&v) {
-            walk(&d, 0, &mut out);
-        }
+    let mut found: Vec<locate::MovieEntry> =
+        dirs.iter().flat_map(|d| locate::movies_in_dir(d)).collect();
+    if let Some(c) = content {
+        found.extend(locate::sample_movies(c));
     }
+    let mut out: Vec<MovieEntry> = found
+        .into_iter()
+        .map(|m| MovieEntry {
+            name: m.name,
+            folder: m.folder,
+            src: match m.source {
+                MovieRef::File(p) => MovieSrc::Path(p),
+                r => MovieSrc::Iso(r),
+            },
+        })
+        .collect();
     out.sort_by_key(|m| (m.name.to_lowercase(), m.folder.to_lowercase()));
     out
 }
 
 #[cfg(target_arch = "wasm32")]
-fn find_movies() -> Vec<MovieEntry> {
+fn find_movies(_content: Option<&std::path::Path>) -> Vec<MovieEntry> {
     Vec::new()
 }
 
@@ -370,8 +380,7 @@ impl Player {
     }
 
     fn no_library(&mut self, name: &str) {
-        self.status =
-            format!("{name}: no content library (set MM_CONTENT_DIR or pass --content DIR)");
+        self.status = format!("{name}: the 3D Movie Maker content isn't loaded yet");
     }
 
     /// Start loading a movie; the UI keeps running and shows "Loading…".
@@ -570,6 +579,11 @@ impl Player {
             MovieSrc::Path(p) => {
                 let p = p.clone();
                 self.open_path(&p, false);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            MovieSrc::Iso(r) => {
+                let (name, r) = (format!("{}.3mm", m.name), r.clone());
+                self.open_source(name, LoadSource::Ref(r));
             }
             #[cfg(target_arch = "wasm32")]
             MovieSrc::Web(src) => {
@@ -802,7 +816,18 @@ impl Player {
 
     fn on_soundfont(&mut self, r: OpenedResult) {
         match (r, self.audio.as_mut()) {
-            (Ok(Some(f)), Some(a)) => a.choose_font(f.name, f.bytes),
+            (Ok(Some(f)), Some(a)) => {
+                // Remembered for next time (desktop: the settings file).
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(p) = &f.path {
+                    let mut st = mm_content::locate::Settings::load();
+                    st.soundfont = Some(p.clone());
+                    if let Err(e) = st.save() {
+                        self.status = format!("SoundFont not remembered: {e}");
+                    }
+                }
+                a.choose_font(f.name, f.bytes)
+            }
             (Ok(_), _) => {}
             (Err(e), _) => self.status = format!("SoundFont: {e}"),
         }
@@ -949,26 +974,27 @@ impl Player {
     }
 }
 
-/// The content library: `--content DIR`, else `MM_CONTENT_DIR`. Returns an error message
-/// instead when there is none.
+/// The content library (`mm_content::locate`: `--content`, `MM_CONTENT_DIR`, the
+/// settings file, next to the program, a CD in a drive) and where it is, or why there is
+/// none.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_library(dirs: &[PathBuf]) -> (Option<Library>, String) {
-    let r = Library::open_dirs(dirs).map_err(|e| {
-        if dirs.is_empty() {
-            format!("No content library (set MM_CONTENT_DIR or pass --content DIR): {e}")
-        } else {
-            e.to_string()
-        }
-    });
-    match r {
-        Ok(l) => (Some(l), String::new()),
-        Err(e) => (None, e),
+fn load_library(dirs: &[PathBuf]) -> (Option<Library>, Option<PathBuf>, String) {
+    match mm_content::locate::locate(dirs) {
+        Ok(loc) => match loc.open() {
+            Ok(lib) => (Some(lib), Some(loc.path), String::new()),
+            Err(e) => (None, None, e),
+        },
+        Err(_) => (None, None, String::new()),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_library(_dirs: &[PathBuf]) -> (Option<Library>, String) {
-    (None, "Load the content (left), then choose a movie".into())
+fn load_library(_dirs: &[PathBuf]) -> (Option<Library>, Option<PathBuf>, String) {
+    (
+        None,
+        None,
+        "Load the content (left), then choose a movie".into(),
+    )
 }
 
 impl App for Player {
@@ -978,9 +1004,22 @@ impl App for Player {
 
     fn init() -> Self {
         let args = parse_args(mm_gui::rune::extra_args());
-        let (lib, mut status) = load_library(&args.content);
+        let (lib, content_path, why) = load_library(&args.content);
+        #[cfg(not(target_arch = "wasm32"))]
+        let picker = lib
+            .is_none()
+            .then(|| mm_gui::content::ContentPicker::new(content_candidates(), why.clone()));
+        let mut status = if lib.is_some() || cfg!(target_arch = "wasm32") {
+            why
+        } else {
+            String::new()
+        };
         if status.is_empty() {
-            status = "Open a movie".into();
+            status = if lib.is_some() {
+                "Open a movie".into()
+            } else {
+                "Choose the 3D Movie Maker content".into()
+            };
         }
         if !args.errors.is_empty() {
             status = args.errors.join("; ");
@@ -990,7 +1029,15 @@ impl App for Player {
         let (audio, audio_off) = if no_audio {
             (None, "sound off".to_string())
         } else {
-            match Audio::open(args.audio_capture.clone(), args.soundfont.clone()) {
+            #[cfg(not(target_arch = "wasm32"))]
+            let font = args.soundfont.clone().or_else(|| {
+                mm_content::locate::Settings::load()
+                    .soundfont
+                    .filter(|p| p.is_file())
+            });
+            #[cfg(target_arch = "wasm32")]
+            let font = args.soundfont.clone();
+            match Audio::open(args.audio_capture.clone(), font) {
                 Ok(mut a) => {
                     if let Some(v) = args.volume {
                         a.volume = v;
@@ -1007,7 +1054,9 @@ impl App for Player {
             loading: None,
             pending: None,
             loads: 0,
-            movies: find_movies(),
+            movies: find_movies(content_path.as_deref()),
+            #[cfg(not(target_arch = "wasm32"))]
+            picker,
             selected_movie: None,
             picks: 0,
             session: None,
@@ -1210,7 +1259,7 @@ impl App for Player {
                     if cfg!(target_arch = "wasm32") {
                         "No movies listed yet".to_string()
                     } else {
-                        "Set MM_MOVIES_DIR to list movies".to_string()
+                        "No movies listed yet: use Open…".to_string()
                     }
                 } else {
                     format!("{n_movies} movies")
@@ -1445,6 +1494,16 @@ impl App for Player {
         } else {
             main
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let stage = match &self.picker {
+            Some(p) => mm_gui::content::content_picker(
+                theme,
+                p,
+                |s: &mut Player| s.picker.get_or_insert_with(Default::default),
+                |s: &mut Player, path| s.use_content(path),
+            ),
+            None => stage,
+        };
         let main = main.child(stage).child(scrub).child(status);
         // `widgets::sidebar_layout` with a zero-basis main column (the stage takes exactly the
         // space left over, as in actor-viewer).
@@ -1475,8 +1534,49 @@ impl App for Player {
     }
 }
 
+/// Places on this computer that hold the content (offered by the picker).
+#[cfg(not(target_arch = "wasm32"))]
+fn content_candidates() -> Vec<PathBuf> {
+    use mm_content::locate;
+    locate::beside_app()
+        .into_iter()
+        .chain(locate::detect_candidates())
+        .filter(|p| locate::looks_like_content(p))
+        .collect()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Player {
+    /// The picker's choice: open it, remember it, list its sample movies.
+    fn use_content(&mut self, path: PathBuf) {
+        match Library::open_path(&path) {
+            Ok(lib) => {
+                self.lib = Some(Arc::new(lib));
+                self.picker = None;
+                self.movies = find_movies(Some(&path));
+                self.selected_movie = None;
+                self.status = match mm_content::locate::Settings::remember_content(&path) {
+                    Ok(f) => format!(
+                        "Content: {} (remembered in {}) · choose a movie",
+                        path.display(),
+                        f.display()
+                    ),
+                    Err(e) => format!("Content: {} (not remembered: {e})", path.display()),
+                };
+                self.generation += 1;
+            }
+            Err(e) => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.error = format!(
+                        "{}: {e}. Choose the CD's drive, the .iso file, or the 3D Movie Maker \
+                         folder (it holds TMPLS.3CN).",
+                        path.display()
+                    );
+                }
+            }
+        }
+    }
+
     /// The Export… panel: preset, smooth motion, frame rate, Save as…, progress, Cancel.
     fn export_panel(&self, theme: &Theme, width: f32) -> El {
         use mm_movie_cli::Preset;

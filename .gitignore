@@ -3,3 +3,5 @@
 *.png
 !docs/**/*.png
 /.mm-content
+
+!assets/**/*.png

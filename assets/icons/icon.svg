@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- 3dmm-rs app icon: a clapperboard over a stage spotlight. MIT, like the project. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3b6fd8"/>
+      <stop offset="1" stop-color="#1c2f6b"/>
+    </linearGradient>
+    <radialGradient id="spot" cx="0.5" cy="0.35" r="0.55">
+      <stop offset="0" stop-color="#ffe9a8" stop-opacity="0.9"/>
+      <stop offset="1" stop-color="#ffe9a8" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#bg)"/>
+  <ellipse cx="128" cy="100" rx="110" ry="80" fill="url(#spot)"/>
+  <!-- board -->
+  <rect x="44" y="112" width="168" height="100" rx="10" fill="#1d1d24"/>
+  <rect x="56" y="132" width="144" height="10" rx="3" fill="#f2f2f2" opacity="0.85"/>
+  <rect x="56" y="152" width="100" height="10" rx="3" fill="#f2f2f2" opacity="0.6"/>
+  <rect x="56" y="172" width="120" height="10" rx="3" fill="#f2f2f2" opacity="0.6"/>
+  <!-- clapper stick, opened -->
+  <g transform="rotate(-16 44 104)">
+    <rect x="44" y="76" width="168" height="30" rx="6" fill="#f2f2f2"/>
+    <path d="M64 76 h24 l-18 30 h-24 z M112 76 h24 l-18 30 h-24 z M160 76 h24 l-18 30 h-24 z" fill="#1d1d24"/>
+  </g>
+  <rect x="44" y="104" width="168" height="14" rx="4" fill="#f2f2f2"/>
+  <path d="M60 104 h22 l-12 14 h-22 z M108 104 h22 l-12 14 h-22 z M156 104 h22 l-12 14 h-22 z" fill="#1d1d24"/>
+  <!-- star -->
+  <path d="M196 34 l9 19 21 3 -15 15 4 21 -19 -10 -19 10 4 -21 -15 -15 21 -3 z" fill="#ffd23f"/>
+</svg>

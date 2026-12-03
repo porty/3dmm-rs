@@ -62,9 +62,13 @@ player and actor viewer) fills an in-memory `mm_content::Library` three ways:
   files.tsv>`; older versions are deleted), so the next visit loads from the cache
   (and does so automatically at start-up). Sample movies and the SoundFont are cached
   the same way.
-- **Zip…:** a `.zip` of a content folder, read with `mm_content::archive::ZipFiles` (pure
-  Rust: `zip` for the directory, `miniz_oxide` inflating 2 MB per step with a yield to the
-  browser in between). Only content files and movies are inflated. 73 MB zip → 0.5 s here.
+- **Zip or ISO…:** a `.zip` of a content folder, read with `mm_content::archive::ZipFiles`
+  (pure Rust: `zip` for the directory, `miniz_oxide` inflating 2 MB per step with a yield
+  to the browser in between). Only content files and movies are inflated. 73 MB zip → 0.5 s
+  here. Or an `.iso` image of the CD (recognised by its `CD001` signature, whatever its
+  name): `mm_content::iso::extract` copies the content files and the sample movies out of
+  it (`mm-iso`, the same reader as the desktop apps). The image is read into memory whole,
+  so it counts against the tab's limits below.
 - **Folder…:** `<input type="file" webkitdirectory>` (every current desktop browser; the
   File System Access directory picker is Chromium-only and not needed for reading). Only
   wanted files (`*.3cn *.3th *.chk products.tsv *.3mm`) are read, one at a time straight
@@ -146,7 +150,7 @@ The mixer and the MIDI synthesizer run on the main thread in cpal's buffer callb
 
 ## The editor
 
-`editor/` is `mmeditor` ([edit.md](edit.md#in-a-browser-m8)): the same content panel, and
+`editor/` is `movie-editor` ([edit.md](edit.md#in-a-browser-m8)): the same content panel, and
 the site's samples under *Samples…* (`editor/?movie=JUNGLE` opens one). What the browser
 adds, all in `mm_gui::web` (`web.js`):
 

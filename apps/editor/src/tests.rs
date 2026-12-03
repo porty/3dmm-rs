@@ -123,7 +123,7 @@ fn make_a_movie() {
     while s.refresh_thumbs() {}
     assert!(s.thumbs[0].0.is_some());
 
-    let dir = std::env::temp_dir().join(format!("mmeditor-test-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("movie-editor-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("made.3mm");
     assert!(s.save_to(path.clone()), "{}", s.status);
@@ -235,7 +235,7 @@ fn scene_operations_and_playback() {
 #[test]
 fn prompts_paths_and_history() {
     let Some(mut s) = studio() else { return };
-    let dir = std::env::temp_dir().join(format!("mmeditor-prompts-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("movie-editor-prompts-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let bg = s.catalog.backgrounds[0].tag;
     s.add_scene(bg, 0);

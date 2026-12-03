@@ -7,7 +7,7 @@ operations, thumbnails drawn as retail draws them, and the `mmedit` command line
 actors and props: placing, actions, costumes, rotation, size, squash and stretch,
 freezing, leaving the stage, deleting, and the roll call (M3); path recording,
 moving and tweaking (M4); scene and actor sounds and WAVE import (M5); text boxes (M6). The GUI
-editor, `mmeditor`, is [below](#the-editor-app-mmeditor) (M7a, part of M7b). The crate does no I/O and builds
+editor, `movie-editor`, is [below](#the-editor-app-movie-editor) (M7a, part of M7b). The crate does no I/O and builds
 for wasm32 (the thumbnails need its `render` feature). Source references are to
 `Microsoft-3D-Movie-Maker/` (`SRC/ENGINE`, `SRC/STUDIO`, `kauai/SRC`).
 
@@ -615,17 +615,17 @@ a word (`a#b` is one word). Frame numbers may be negative (`scene extend 0 -5`).
 that ends with unsaved changes, or runs `new` or `open` over them, fails unless
 `--discard` is given.
 
-## The editor app (`mmeditor`)
+## The editor app (`movie-editor`)
 
-`apps/editor` (binary `mmeditor`) is the GUI on `mm-edit`: milestones M7a (the app shell),
+`apps/editor` (binary `movie-editor`) is the GUI on `mm-edit`: milestones M7a (the app shell),
 M7b (actor and path tools) and M7c (text and sound). It is a Rune app through `mm-gui`
 ([rune.md](rune.md)).
 
-![mmeditor](img/editor.png)
+![movie-editor](img/editor.png)
 
 *A new movie made by `apps/editor/scripts/new-movie.json`: a scene from the background
 browser (street level camera), Bella placed by a click on the pavement, then Crawl. Rendered
-headless with `mmeditor --script apps/editor/scripts/new-movie.json --snap
+headless with `movie-editor --script apps/editor/scripts/new-movie.json --snap
 docs/img/editor.png --at mark:end --size 1400x860 --scale 1`; the marks `backgrounds` and
 `actors` give [editor-backgrounds.png](img/editor-backgrounds.png) and
 [editor-actors.png](img/editor-actors.png). An opened sample:
@@ -653,7 +653,7 @@ N sounds, G respect ground, Space play/pause, Left/Right frame, Home/End first/l
 types in the selected box, Escape cancels a gesture, typing, points or a tool, Ctrl+X,
 Ctrl+C and Ctrl+V cut, copy and paste, Up/Down raise and lower a recording, Ctrl+Z
 undo, Ctrl+Y or Ctrl+Shift+Z redo, Ctrl+S save, H or ? shows the keys. The status line
-says what the current tool does. Command line: `mmeditor [MOVIE.3mm] [--content DIR]
+says what the current tool does. Command line: `movie-editor [MOVIE.3mm] [--content DIR]
 [--seek SCENE:FRAME] [--no-audio]`; the content comes from `--content` or
 `MM_CONTENT_DIR`.
 
@@ -701,7 +701,7 @@ player at **<https://porty.github.io/3dmm-rs/editor/>** ([web.md](web.md)). The 
 side is `apps/editor/src/web.rs` and `mm_gui::web`; no threads (Pages sends no COOP/COEP
 headers), no JSPI.
 
-![mmeditor in headless Chromium](img/web-editor.png)
+![movie-editor in headless Chromium](img/web-editor.png)
 
 *The deployed editor in headless Chromium (CPU canvas): a new movie with a story text box
 typed in place, Billy placed by a click and his walk recorded by dragging (scripted pointer

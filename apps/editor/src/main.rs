@@ -1,4 +1,4 @@
-//! mmeditor: a movie editor for 3D Movie Maker movies (`.3mm`), on `mm-edit` (editor
+//! movie-editor: a movie editor for 3D Movie Maker movies (`.3mm`), on `mm-edit` (editor
 //! milestones M7a–M7c, `docs/editor-design.md` §9).
 //!
 //! * The movie: New, Open…, Save, Save As… (saved as 3D Movie Maker 1.0 saves, atomically,
@@ -23,11 +23,13 @@
 //! what is shown is what would be saved. Keys: see [`KEYS_HELP`] (H in the app).
 //!
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`. Command line (besides Rune's
-//! headless flags): `mmeditor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]
-//! [--no-audio]`. Headless: `mmeditor --script apps/editor/scripts/new-movie.json --snap
+//! headless flags): `movie-editor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]
+//! [--no-audio]`. Headless: `movie-editor --script apps/editor/scripts/new-movie.json --snap
 //! out.png --at mark:end --size 1400x860 --scale 1`.
 
 #![forbid(unsafe_code)]
+// Release builds on Windows are GUI-subsystem programs: no console window opens with them.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod audio;
 mod autosave;
@@ -170,16 +172,24 @@ fn parse_args(argv: &[String]) -> Args {
     a
 }
 
-/// The content library: `--content DIR`, else `MM_CONTENT_DIR`.
+/// The content library, found as every app finds it (`mm_content::locate`: `--content`,
+/// `MM_CONTENT_DIR`, the settings file, next to the program, a CD in a drive). `Err("")`
+/// when nothing was found (the first-run picker asks).
 #[cfg(not(target_arch = "wasm32"))]
 fn load_library(dirs: &[PathBuf]) -> Result<Library, String> {
-    Library::open_dirs(dirs).map_err(|e| {
-        if dirs.is_empty() {
-            format!("No content library (set MM_CONTENT_DIR or pass --content DIR): {e}")
-        } else {
-            e.to_string()
-        }
-    })
+    let loc = mm_content::locate::locate(dirs).map_err(|_| String::new())?;
+    loc.open()
+}
+
+/// Places on this computer that hold the content (offered by the picker).
+#[cfg(not(target_arch = "wasm32"))]
+fn content_candidates() -> Vec<PathBuf> {
+    use mm_content::locate;
+    locate::beside_app()
+        .into_iter()
+        .chain(locate::detect_candidates())
+        .filter(|p| locate::looks_like_content(p))
+        .collect()
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -234,6 +244,9 @@ struct Shown {
 struct Studio {
     /// The content, for the life of the app (the actor operations borrow it).
     lib: Option<&'static Library>,
+    /// The first-run content picker, while there is no content (desktop).
+    #[cfg(not(target_arch = "wasm32"))]
+    picker: Option<mm_gui::content::ContentPicker>,
     env: Option<ActorEnv<'static>>,
     catalog: Catalog,
     project: Project,
@@ -332,6 +345,8 @@ impl Studio {
         let (w, h) = stage::stage_size();
         Studio {
             lib,
+            #[cfg(not(target_arch = "wasm32"))]
+            picker: None,
             env,
             catalog,
             project,
@@ -396,6 +411,34 @@ impl Studio {
         self.shown = None;
         self.presented = None;
         self.stale_all();
+    }
+
+    /// The picker's choice: open it, remember it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn use_content(&mut self, path: PathBuf) {
+        match Library::open_path(&path) {
+            Ok(lib) => {
+                self.set_library(std::sync::Arc::new(lib));
+                self.picker = None;
+                self.status = match mm_content::locate::Settings::remember_content(&path) {
+                    Ok(f) => format!(
+                        "Content: {} (remembered in {}) · add a scene (Scenes ▸ + Scene)",
+                        path.display(),
+                        f.display()
+                    ),
+                    Err(e) => format!("Content: {} (not remembered: {e})", path.display()),
+                };
+            }
+            Err(e) => {
+                if let Some(p) = self.picker.as_mut() {
+                    p.error = format!(
+                        "{}: {e}. Choose the CD's drive, the .iso file, or the 3D Movie Maker \
+                         folder (it holds TMPLS.3CN).",
+                        path.display()
+                    );
+                }
+            }
+        }
     }
 
     /// Add a content pack's folder to the library (`Library::add_files`): its actors and
@@ -1447,10 +1490,20 @@ impl App for Studio {
             ),
             Err(e) => (None, e),
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let picker = lib.is_none().then(|| {
+            let p = mm_gui::content::ContentPicker::new(content_candidates(), status.clone());
+            status = "Choose the 3D Movie Maker content".into();
+            p
+        });
         if !args.errors.is_empty() {
             status = args.errors.join("; ");
         }
         let mut s = Studio::with_audio(lib, status, !args.no_audio);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            s.picker = picker;
+        }
         #[cfg(target_arch = "wasm32")]
         s.web_init();
         if let Some(path) = &args.movie {
@@ -1686,6 +1739,16 @@ impl App for Studio {
             theme.stage,
             |s: &mut Studio, e, inp| s.on_stage(e, inp),
         );
+        #[cfg(not(target_arch = "wasm32"))]
+        let stage = match &self.picker {
+            Some(p) => mm_gui::content::content_picker(
+                theme,
+                p,
+                |s: &mut Studio| s.picker.get_or_insert_with(Default::default),
+                |s: &mut Studio, path| s.use_content(path),
+            ),
+            None => stage,
+        };
         let mut stage_box = el()
             .key("stage-box")
             .w_full()

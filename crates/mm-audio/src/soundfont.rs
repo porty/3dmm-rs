@@ -44,11 +44,23 @@ pub fn search_dirs() -> Vec<PathBuf> {
     if let Some(d) = std::env::var_os("APPDATA") {
         v.push(PathBuf::from(d).join("3dmm-rs"));
     }
-    // Next to the executable (portable installs).
+    // Next to the executable (portable installs, the release zips' `soundfonts` folder).
+    // In a macOS app bundle (`X.app/Contents/MacOS`), its `Resources` and the folder
+    // holding the bundle.
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
     {
+        let contents = dir.parent().filter(|c| {
+            dir.file_name().is_some_and(|n| n == "MacOS")
+                && c.file_name().is_some_and(|n| n == "Contents")
+        });
+        if let Some(c) = contents {
+            v.push(c.join("Resources").join("soundfonts"));
+            if let Some(outside) = c.parent().and_then(Path::parent) {
+                v.push(outside.join("soundfonts"));
+            }
+        }
         v.push(dir.join("soundfonts"));
         v.push(dir);
     }
@@ -112,9 +124,10 @@ pub fn find(explicit: Option<&Path>, sf3: bool) -> Result<PathBuf, String> {
         }
     }
     pick(found.iter().map(PathBuf::as_path), sf3).ok_or_else(|| {
-        "no General MIDI SoundFont (.sf2) found: set MM_SOUNDFONT or pass a path, install \
-         one (e.g. FluidR3_GM, GeneralUser GS) in /usr/share/soundfonts, or run \
-         scripts/get-soundfont.sh"
+        "no General MIDI SoundFont (.sf2) found: put one in a \"soundfonts\" folder next to \
+         the programs (the get-soundfont script there downloads GeneralUser GS), set \
+         MM_SOUNDFONT or pass a path, or install one (e.g. FluidR3_GM) in \
+         /usr/share/soundfonts"
             .to_string()
     })
 }
