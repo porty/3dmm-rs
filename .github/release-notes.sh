@@ -31,8 +31,9 @@ sample movies. `PORTABLE.txt` in the zip explains the rest.
 | Linux arm64, glibc 2.35+ | `linux-arm64` |
 
 The 3D Movie Maker content is not included: you need your own CD, ISO or installation.
-The programs are not code-signed (Windows SmartScreen: More info, Run anyway; macOS:
-right-click, Open). `SHA256SUMS.txt` has the checksums; build provenance:
+The programs are not code-signed (Windows SmartScreen: More info, Run anyway). On macOS,
+first remove the download quarantine from the unzipped folder, in Terminal:
+`xattr -dr com.apple.quarantine FOLDER` (see `PORTABLE.txt`). `SHA256SUMS.txt` has the checksums; build provenance:
 `gh attestation verify ZIP --repo porty/3dmm-rs`.
 
 EOS

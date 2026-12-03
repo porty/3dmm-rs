@@ -62,8 +62,29 @@ pub fn search_dirs() -> Vec<PathBuf> {
             }
         }
         v.push(dir.join("soundfonts"));
+        // On macOS the release zip keeps the SoundFont inside the apps that play music;
+        // the command-line tools next to them look there.
+        if cfg!(target_os = "macos") {
+            v.extend(bundle_soundfont_dirs(&dir));
+        }
         v.push(dir);
     }
+    v
+}
+
+/// `X.app/Contents/Resources/soundfonts` of every app bundle in `dir`, sorted.
+fn bundle_soundfont_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("app")))
+                .map(|p| p.join("Contents").join("Resources").join("soundfonts"))
+                .filter(|p| p.is_dir())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
     v
 }
 
@@ -683,6 +704,18 @@ pub fn test_font() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_bundles_next_to_the_tools_are_searched() {
+        let d = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/sf-bundles");
+        let _ = std::fs::remove_dir_all(&d);
+        let res = d.join("3DMM Movie Player.app/Contents/Resources/soundfonts");
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::create_dir_all(d.join("Other.app/Contents")).unwrap();
+        std::fs::create_dir_all(d.join("soundfonts")).unwrap();
+        assert_eq!(bundle_soundfont_dirs(&d), [res]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 
     #[test]
     fn picks_general_midi_sf2_first() {

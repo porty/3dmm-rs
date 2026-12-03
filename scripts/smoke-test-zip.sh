@@ -69,6 +69,13 @@ case "$label" in
         exe="$(ls "$app"/Contents/MacOS/*)"
         [ -x "$exe" ] || fail "$g.app's executable is not executable"
         if command -v codesign > /dev/null; then codesign --verify --strict "$app" || fail "$g.app: bad signature"; fi
+        # The SoundFont lives inside the apps that play music (found under App Translocation).
+        case "$g" in *Player | *Editor)
+            if grep -q "Contents/Resources/soundfonts" "$dir/PORTABLE.txt"; then
+                ls "$app"/Contents/Resources/soundfonts/*.sf2 > /dev/null || fail "$g.app has no SoundFont"
+                ls "$app"/Contents/Resources/soundfonts/*LICENSE* > /dev/null || fail "$g.app has no SoundFont licence"
+            fi ;;
+        esac
         if command -v lipo > /dev/null; then
             archs="$(lipo -archs "$exe")"
             echo "$g.app: $archs"

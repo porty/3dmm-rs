@@ -28,8 +28,10 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
   next to the programs (an `.iso`, a `content` folder, an installed `3DMOVIE` folder), or
   a 3D Movie Maker CD in a drive.
 - The GUI apps ask for the content the first time ("Locate your 3D Movie Maker CD, ISO or
-  installed folder") and remember it. The settings file stays next to the programs
-  (portable) when that folder can be written to, otherwise in the OS's config folder.
+  installed folder"), offering any CD or installed copy they find, and remember it. The
+  settings file stays next to the programs in the portable folder (one with
+  `PORTABLE.txt`), otherwise in the OS's config folder; in it, `~` is the home folder and
+  relative paths are relative to the file, so the portable folder can be moved.
 - The CD is read directly, as a drive or as an `.iso` image (ISO 9660 and Joliet, pure
   Rust, fuzzed): the US and UK discs, installed copies and McZee's Cut's content-files.
   The movie player lists the CD's sample movies. The web apps take an `.iso` too.
@@ -40,9 +42,12 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
 - Zips for windows-x64, windows-arm64, windows-x86 (command-line tools only), a universal
   macOS zip (Apple silicon and Intel) and linux-x64/arm64 (glibc 2.35+).
 - MIDI music works out of the box: the GeneralUser GS SoundFont (by S. Christian Collins,
-  under its own licence) is in `soundfonts/`.
+  under its own licence) is in `soundfonts/` (on macOS inside the movie player and editor
+  apps, where it is found even when macOS runs them from a random path).
 - Windows: icons and version information in the GUI programs, no console window, no
-  Visual C++ runtime needed. macOS: `.app` bundles with icons, ad-hoc signed. Linux:
+  Visual C++ runtime needed. macOS: `.app` bundles with icons, ad-hoc signed, not
+  notarized: remove the download quarantine first (`xattr -dr com.apple.quarantine`, see
+  `PORTABLE.txt`). Linux:
   `.desktop` files and an optional script adding them to the application menu.
 - `PORTABLE.txt` in each zip explains how to start; `THIRD-PARTY-NOTICES.txt` lists every
   bundled library and its licence.

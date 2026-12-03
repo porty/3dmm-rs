@@ -31,7 +31,7 @@ pub fn portable_txt(
     let player = gui_name("movie-player", "3DMM Movie Player");
     let start = match platform {
         Platform::Windows => format!("double-click {player}"),
-        Platform::Mac => format!("double-click {player}\n   (the first time, see MACOS below)"),
+        Platform::Mac => format!("double-click {player}"),
         Platform::Linux => format!("run ./{player} (or double-click it in a file manager)"),
     };
     let kids = match platform {
@@ -43,11 +43,18 @@ pub fn portable_txt(
           the original 3D Movie Maker content (actors, rooms, sounds), which is not\n\
           included: you need the 3D Movie Maker CD, an ISO image of it, or a copy\n\
           installed on a computer.\n\n";
+    let mac_step = if platform == Platform::Mac {
+        "\n   On a Mac, then remove the download quarantine from it, once (see MACOS below):\n\
+         \x20    xattr -dr com.apple.quarantine FOLDER\n\
+         \x20  (in Terminal; type the start and drag this folder onto the window for FOLDER)."
+    } else {
+        ""
+    };
     if gui {
         t += &format!(
             "GETTING STARTED\n\
              1. Unzip this folder anywhere you like (a USB stick works too) and keep its files\n\
-             \x20  together.\n\
+             \x20  together.{mac_step}\n\
              2. Start the movie player: {start}.\n\
              3. The first time, it asks you to \"Locate your 3D Movie Maker CD, ISO or\n\
              \x20  installed folder\": choose the CD's drive, the .iso file, or the installed\n\
@@ -79,16 +86,23 @@ pub fn portable_txt(
         Platform::Windows => s.replace("PROG", ".\\mmmovie.exe"),
         _ => s.replace("PROG", "./mmmovie"),
     };
+    // The discs' volume labels: 3DMOVIE100 (US), 3DMOVIEMAKER (UK).
     let iso = match platform {
         Platform::Windows => "D:\\",
-        Platform::Mac => "/Volumes/3DMOVIE",
-        Platform::Linux => "/media/$USER/3DMOVIE",
+        Platform::Mac => "/Volumes/3DMOVIE100",
+        Platform::Linux => "/run/media/$USER/3DMOVIE100",
+    };
+    let setting = match platform {
+        Platform::Windows => "D:\\",
+        Platform::Mac => "/Volumes/3DMOVIE100",
+        Platform::Linux => "~/Games/3DMOVIE.ISO",
     };
     t += &format!(
         "  For example:\n\
          \x20   {}\n\
          \x20   {}\n\
-         \x20   {}\n\n",
+         \x20   {}\n\
+         \x20 (The US CD is called 3DMOVIE100, the UK CD 3DMOVIEMAKER.)\n\n",
         ex("PROG info MOVIE.3mm"),
         ex("PROG video MOVIE.3mm -o movie.mp4      (needs ffmpeg installed)"),
         ex(&format!("PROG --content {iso} info MOVIE.3mm")),
@@ -101,13 +115,16 @@ pub fn portable_txt(
         Platform::Linux => "a 3D Movie Maker CD mounted under /media, /run/media, /mnt or /cdrom",
     };
     t += &format!(
-        "WHERE THE CONTENT IS FOUND (the first that works)\n\
+        "WHERE THE CONTENT IS FOUND (in this order)\n\
          \x20 1. --content PATH on the command line (a folder or an .iso)\n\
          \x20 2. the MM_CONTENT_DIR environment variable\n\
-         \x20 3. \"content = PATH\" in the settings file (the GUI apps write it for you)\n\
+         \x20    These two are used as given: if the path is wrong, that is the error.\n\
+         \x20 3. \"content = PATH\" in the settings file (the GUI apps write it for you),\n\
+         \x20    unless that path is gone (a CD taken out)\n\
          \x20 4. next to the programs: an .iso file, a folder named \"content\" (holding the\n\
          \x20    files or an .iso), or a 3DMOVIE / \"3D Movie Maker\" / \"Microsoft Kids\" folder\n\
          \x20 5. {drives}\n\
+         \x20    (the command-line tools use it; the GUI apps offer it in their first window)\n\
          Add-on content packs: repeat --content, or list them in MM_EXTRA_CONTENT.\n\n"
     );
     let config = match platform {
@@ -120,15 +137,26 @@ pub fn portable_txt(
          3dmm-rs-settings.txt next to the programs (portable: it travels with the folder),\n\
          or, when this folder can't be written to,\n\
          \x20 {config}\n\
-         It is a text file with lines like\n\
-         \x20 content = {iso}\n\
+         Once written, it stays where it is. It is a text file with lines like\n\
+         \x20 content = {setting}\n\
          \x20 movies = FOLDER        (where the player lists movies from)\n\
          \x20 soundfont = FILE\n\
-         Delete a line to forget it.\n\
-         MM_SETTINGS=FILE uses another file.\n\n"
+         ~ is your home folder; a relative path is relative to the settings file's folder\n\
+         (so \"content = 3DMOVIE.ISO\" is the .iso next to the programs). Delete a line to\n\
+         forget it. MM_SETTINGS=FILE uses another file.\n\n"
     );
     t += "MUSIC\n";
     match soundfont {
+        Some(sf) if platform == Platform::Mac => {
+            t += &format!(
+                "The movies' MIDI music plays with the General MIDI SoundFont {sf}\n\
+                 (GeneralUser GS by S. Christian Collins), kept inside the movie player and\n\
+                 the movie editor (Contents/Resources/soundfonts, with its licence), so it is\n\
+                 found wherever macOS runs them from. To use another .sf2, put it in a\n\
+                 \"soundfonts\" folder next to the apps, choose it with the movie player's\n\
+                 \"SoundFont...\" button, set MM_SOUNDFONT=FILE, or pass --soundfont FILE.\n\n"
+            )
+        }
         Some(sf) => {
             t += &format!(
                 "The movies' MIDI music plays with the General MIDI SoundFont in\n\
@@ -160,13 +188,18 @@ pub fn portable_txt(
         Platform::Mac => {
             t += "MACOS\n\
                   One download for Apple silicon and Intel Macs (universal), macOS 11 or later.\n\
-                  The apps are ad-hoc signed but not notarized, so the first time macOS refuses\n\
-                  to open them: right-click (or Control-click) the app, choose Open, then Open.\n\
-                  If macOS says the app is damaged, or for the command-line tools, remove the\n\
-                  download quarantine once, in Terminal, from this folder:\n\
-                  \x20 xattr -dr com.apple.quarantine .\n\
-                  Then the settings file can be kept next to the apps too (otherwise macOS runs\n\
-                  them from a read-only copy and the settings go to Application Support).\n\n"
+                  The apps are ad-hoc signed but not notarized. Before the first start, remove\n\
+                  the download quarantine from the whole folder, once, in Terminal:\n\
+                  \x20 xattr -dr com.apple.quarantine FOLDER\n\
+                  (type the start, then drag this folder onto the Terminal window for FOLDER).\n\
+                  Without it, macOS refuses to open the apps (\"damaged\" or \"unidentified\n\
+                  developer\") and the command-line tools; if you open an app anyway (right-click,\n\
+                  Open), macOS runs it from a random read-only copy of the app alone, so:\n\
+                  \x20 - an .iso or content folder next to the apps is not found (pick it in the\n\
+                  \x20   first-run window instead),\n\
+                  \x20 - the settings go to ~/Library/Application Support/3dmm-rs, not next to\n\
+                  \x20   the apps, and a SoundFont put in the soundfonts folder is not found.\n\
+                  The bundled music works either way.\n\n"
         }
         Platform::Linux => {
             t += "LINUX\n\
@@ -204,10 +237,18 @@ mod tests {
             assert!(t.contains("THIRD-PARTY-NOTICES.txt"));
             if sf.is_none() {
                 assert!(t.contains("get-soundfont.ps1") && t.contains("get-soundfont.sh"));
-            } else {
+            } else if p != Platform::Mac {
                 assert!(t.contains("soundfonts/GeneralUser-GS.sf2"));
             }
             assert!(t.lines().all(|l| l.chars().count() <= 92), "{t}");
+            // Nothing expands $USER in the settings file: no such example there.
+            let example = t.lines().find(|l| l.starts_with("  content = ")).unwrap();
+            assert!(!example.contains('$'), "{example}");
+            if p == Platform::Mac {
+                assert!(t.contains("xattr -dr com.apple.quarantine FOLDER"), "{t}");
+                assert!(t.contains("Contents/Resources/soundfonts"), "{t}");
+                assert!(t.contains("/Volumes/3DMOVIE100"), "{t}");
+            }
             // Each system's own paths only.
             let windowsy =
                 t.contains("D:\\") || t.contains("Program Files") || t.contains("Kids\\");

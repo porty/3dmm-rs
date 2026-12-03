@@ -68,6 +68,9 @@ pub const GUI_APPS: [(&str, &str, &str, &str); 4] = [
     ),
 ];
 
+/// The GUI apps that play MIDI music (their macOS bundles carry the SoundFont).
+pub const MUSIC_APPS: [&str; 2] = ["movie-player", "movie-editor"];
+
 /// The command-line tools and what they do.
 pub const CLI_TOOLS: [(&str, &str); 6] = [
     (
@@ -212,6 +215,31 @@ fn dist(args: &[String]) -> Result<()> {
         }
         names.push(file);
     }
+    // The SoundFont and its licence: in `soundfonts/` next to the programs, or on macOS
+    // inside the bundles that play music (Contents/Resources/soundfonts), where they are
+    // found even when macOS runs a quarantined app from a random path (App Translocation);
+    // the command-line tools look in those bundles too.
+    let font = match (&soundfont, &soundfont_license) {
+        (Some(sf), Some(lic)) => {
+            let file = sf.file_name().unwrap().to_string_lossy().into_owned();
+            let stem = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s);
+            let dirs: Vec<String> = if mac && gui {
+                GUI_APPS
+                    .iter()
+                    .filter(|g| MUSIC_APPS.contains(&g.1))
+                    .map(|g| format!("{name}/{}.app/Contents/Resources/soundfonts", g.2))
+                    .collect()
+            } else {
+                vec![format!("{name}/soundfonts")]
+            };
+            for d in dirs {
+                entries.add_file(format!("{d}/{file}"), sf, false)?;
+                entries.add_file(format!("{d}/{stem}-LICENSE.txt"), lic, false)?;
+            }
+            Some(file)
+        }
+        _ => None,
+    };
     if mac && std::env::consts::OS == "macos" {
         bundle::codesign_staged(&mut entries, &name, &root)?;
     } else if mac {
@@ -231,16 +259,6 @@ fn dist(args: &[String]) -> Result<()> {
             exe,
         )?;
     }
-    let font = match (&soundfont, &soundfont_license) {
-        (Some(sf), Some(lic)) => {
-            let file = sf.file_name().unwrap().to_string_lossy().into_owned();
-            entries.add_file(format!("{name}/soundfonts/{file}"), sf, false)?;
-            let stem = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s);
-            entries.add_file(format!("{name}/soundfonts/{stem}-LICENSE.txt"), lic, false)?;
-            Some(file)
-        }
-        _ => None,
-    };
     let notices_target = if target == UNIVERSAL_MAC {
         "aarch64-apple-darwin"
     } else {

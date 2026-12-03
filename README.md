@@ -12,7 +12,9 @@ none of the original content is checked in here.
    [releases page](https://github.com/porty/3dmm-rs/releases): `windows-x64`,
    `windows-arm64`, `macos-universal` (Apple silicon and Intel), `linux-x64` or
    `linux-arm64` (`windows-x86` has the command-line tools only).
-2. Unzip it anywhere (a USB stick works too). Nothing is installed.
+2. Unzip it anywhere (a USB stick works too). Nothing is installed. On macOS, then remove
+   the download quarantine once, in Terminal: `xattr -dr com.apple.quarantine FOLDER`
+   (the apps are not notarized; `PORTABLE.txt` says why this matters).
 3. Start **movie-player** (`3DMM Movie Player.app` on macOS). The first time, it asks you
    to *locate your 3D Movie Maker CD, ISO or installed folder*: choose the CD drive, an
    `.iso` image of the CD, or an installed `3D Movie Maker` folder. The choice is

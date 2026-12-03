@@ -208,7 +208,10 @@ on Windows) by default. Opt-in only. Both scripts are in the portable zips.
 
 The release zips bundle **GeneralUser GS** as `soundfonts/GeneralUser-GS.sf2`, with its
 licence next to it as `soundfonts/GeneralUser-GS-LICENSE.txt`, so music plays with no
-setup. The licence allows it (use in software projects, repackaging), and the release is
+setup. On macOS they are inside the movie player's and movie editor's bundles instead
+(`Contents/Resources/soundfonts`), because a quarantined app runs from a random path
+where nothing next to it is found; the command-line tools look in the bundles beside
+them. The licence allows it (use in software projects, repackaging), and the release is
 our own hosted copy, as the author asks. `THIRD-PARTY-NOTICES.txt` and `PORTABLE.txt`
 name it and its author. The release workflow downloads the font and its `LICENSE.txt`
 from the author's repository at commit `97049183643d5fc5a9322a69c5b09efb667c6c3a` and

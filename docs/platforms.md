@@ -168,7 +168,15 @@ twice as large, which the 30 MB SoundFont makes matter less. Each `.app` has an
 `Info.plist` (bundle id `io.github.porty.3dmm-rs.<exe>`, macOS 11+), `PkgInfo` and
 `icon.icns`, and is ad-hoc signed (`codesign --sign -`, verified) when built on a Mac, which
 Apple silicon needs to run it at all. They are not notarized (no Developer ID), so
-Gatekeeper asks the first time: right-click > Open, or `xattr -dr com.apple.quarantine .`.
+`PORTABLE.txt` has users remove the download quarantine from the unzipped folder first
+(`xattr -dr com.apple.quarantine FOLDER`). Without that, Gatekeeper refuses the apps and
+tools, and an app opened anyway (right-click > Open) runs translocated: macOS copies the
+`.app` alone to a random read-only path, so nothing next to it (an `.iso`, a `content`
+folder, `PORTABLE.txt`, `soundfonts/`) is found and the settings go to Application
+Support. So the SoundFont is inside the bundles that play music, the movie player's and
+the movie editor's `Contents/Resources/soundfonts` (with its licence), where
+`mm_audio::soundfont` looks first; the command-line tools look in the bundles next to
+them. The content can still be picked in the first-run window.
 
 **Linux.** Built on Ubuntu 22.04, so the programs need glibc 2.35 or later (Ubuntu 22.04,
 Debian 12, Fedora 36, and newer). The command-line tools link only `libc`, `libm` and
