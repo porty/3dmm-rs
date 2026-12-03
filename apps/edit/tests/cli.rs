@@ -273,7 +273,7 @@ scene extend 0 40
 actor add 0 Charlie --frame 1     # arid 0
 actor action 0 0 "Walk Slowly"
 actor costume 0 0 --cmid 8
-actor add 0 Cube --frame 5 --at 2,-15   # arid 1
+actor add 0 Cube --frame 5 --at -2,-15   # arid 1
 actor size 0 1 1.5
 actor stretch 0 1 1 2 0.5
 actor rotate 0 1 --y 45
@@ -333,7 +333,7 @@ fn scripted_actors_save_reopen_and_play() {
         &["add", "0", "Charlie", "--frame", "1"],
         &["action", "0", "0", "Walk Slowly"],
         &["costume", "0", "0", "--cmid", "8"],
-        &["add", "0", "Cube", "--frame", "5", "--at", "2,-15"],
+        &["add", "0", "Cube", "--frame", "5", "--at", "-2,-15"],
         &["size", "0", "1", "1.5"],
         &["stretch", "0", "1", "1", "2", "0.5"],
         &["rotate", "0", "1", "--y", "45"],

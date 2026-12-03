@@ -178,7 +178,12 @@ impl From<WaitArg> for Wait {
 #[derive(clap::Args, Debug, Clone, Default)]
 pub struct PlaceArgs {
     /// On the floor at world X,Z (meters are 10 units), e.g. `--at 2.5,-20`
-    #[arg(long, value_name = "X,Z", conflicts_with = "point")]
+    #[arg(
+        long,
+        value_name = "X,Z",
+        allow_hyphen_values = true,
+        conflicts_with = "point"
+    )]
     pub at: Option<String>,
     /// The camera's placement point N (0 is the default one)
     #[arg(long)]
