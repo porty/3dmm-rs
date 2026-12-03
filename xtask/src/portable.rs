@@ -34,6 +34,10 @@ pub fn portable_txt(
         Platform::Mac => format!("double-click {player}\n   (the first time, see MACOS below)"),
         Platform::Linux => format!("run ./{player} (or double-click it in a file manager)"),
     };
+    let kids = match platform {
+        Platform::Windows => "Microsoft Kids\\3D Movie Maker",
+        _ => "Microsoft Kids/3D Movie Maker",
+    };
     let mut t = format!("3dmm-rs {version} for {target}: portable, nothing to install.\n\n");
     t += "3dmm-rs plays, makes and converts Microsoft 3D Movie Maker (1995) movies. It needs\n\
           the original 3D Movie Maker content (actors, rooms, sounds), which is not\n\
@@ -47,7 +51,7 @@ pub fn portable_txt(
              2. Start the movie player: {start}.\n\
              3. The first time, it asks you to \"Locate your 3D Movie Maker CD, ISO or\n\
              \x20  installed folder\": choose the CD's drive, the .iso file, or the installed\n\
-             \x20  3D Movie Maker folder (Microsoft Kids\\3D Movie Maker; McZee's Cut's\n\
+             \x20  3D Movie Maker folder ({kids}; McZee's Cut's\n\
              \x20  content-files works too). The CD or ISO is read in place, nothing is copied.\n\
              \x20  Your choice is remembered for every program here (see SETTINGS).\n\
              4. Pick one of the CD's sample movies on the left and press Play. To make your\n\
@@ -89,14 +93,23 @@ pub fn portable_txt(
         ex("PROG video MOVIE.3mm -o movie.mp4      (needs ffmpeg installed)"),
         ex(&format!("PROG --content {iso} info MOVIE.3mm")),
     );
-    t += "WHERE THE CONTENT IS FOUND (the first that works)\n\
-          \x20 1. --content PATH on the command line (a folder or an .iso)\n\
-          \x20 2. the MM_CONTENT_DIR environment variable\n\
-          \x20 3. \"content = PATH\" in the settings file (the GUI apps write it for you)\n\
-          \x20 4. next to the programs: an .iso file, a folder named \"content\" (holding the\n\
-          \x20    files or an .iso), or a 3DMOVIE / \"3D Movie Maker\" / \"Microsoft Kids\" folder\n\
-          \x20 5. a 3D Movie Maker CD in a drive, or an installed copy in Program Files\n\
-          Add-on content packs: repeat --content, or list them in MM_EXTRA_CONTENT.\n\n";
+    let drives = match platform {
+        Platform::Windows => {
+            "a 3D Movie Maker CD in a drive, or an installed copy in Program Files"
+        }
+        Platform::Mac => "a 3D Movie Maker CD (or a mounted .iso) under /Volumes",
+        Platform::Linux => "a 3D Movie Maker CD mounted under /media, /run/media, /mnt or /cdrom",
+    };
+    t += &format!(
+        "WHERE THE CONTENT IS FOUND (the first that works)\n\
+         \x20 1. --content PATH on the command line (a folder or an .iso)\n\
+         \x20 2. the MM_CONTENT_DIR environment variable\n\
+         \x20 3. \"content = PATH\" in the settings file (the GUI apps write it for you)\n\
+         \x20 4. next to the programs: an .iso file, a folder named \"content\" (holding the\n\
+         \x20    files or an .iso), or a 3DMOVIE / \"3D Movie Maker\" / \"Microsoft Kids\" folder\n\
+         \x20 5. {drives}\n\
+         Add-on content packs: repeat --content, or list them in MM_EXTRA_CONTENT.\n\n"
+    );
     let config = match platform {
         Platform::Windows => "%APPDATA%\\3dmm-rs\\settings.txt",
         Platform::Mac => "~/Library/Application Support/3dmm-rs/settings.txt",
@@ -107,8 +120,11 @@ pub fn portable_txt(
          3dmm-rs-settings.txt next to the programs (portable: it travels with the folder),\n\
          or, when this folder can't be written to,\n\
          \x20 {config}\n\
-         It is a text file with lines like \"content = D:\\\", \"movies = FOLDER\" (where the\n\
-         player lists movies from) and \"soundfont = FILE\"; delete a line to forget it.\n\
+         It is a text file with lines like\n\
+         \x20 content = {iso}\n\
+         \x20 movies = FOLDER        (where the player lists movies from)\n\
+         \x20 soundfont = FILE\n\
+         Delete a line to forget it.\n\
          MM_SETTINGS=FILE uses another file.\n\n"
     );
     t += "MUSIC\n";
@@ -192,6 +208,10 @@ mod tests {
                 assert!(t.contains("soundfonts/GeneralUser-GS.sf2"));
             }
             assert!(t.lines().all(|l| l.chars().count() <= 92), "{t}");
+            // Each system's own paths only.
+            let windowsy =
+                t.contains("D:\\") || t.contains("Program Files") || t.contains("Kids\\");
+            assert_eq!(windowsy, p == Platform::Windows, "{t}");
         }
         let cli = portable_txt("i686-pc-windows-msvc", Platform::Windows, &[], false, None);
         assert!(cli.contains("command-line tools only"));
