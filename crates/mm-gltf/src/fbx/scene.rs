@@ -2,7 +2,7 @@
 //! with the `Definitions` templates' defaults, node transforms (the FBX SDK's pivot and
 //! pre/post-rotation chain) and animation curves.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mm_core::{Error, Result};
 
@@ -173,6 +173,9 @@ impl<'a> Scene<'a> {
         }
         let mut up: HashMap<i64, Vec<Link<'a>>> = HashMap::new();
         let mut down: HashMap<i64, Vec<Link<'a>>> = HashMap::new();
+        // A connection written twice is one: repeated links would otherwise make every
+        // walk over them (skin clusters, curve nodes) do its work again per copy.
+        let mut seen: HashSet<(i64, i64, Option<&'a str>)> = HashSet::new();
         if let Some(conns) = doc.root("Connections") {
             for c in conns.children_named("C") {
                 let kind = c.prop(0).and_then(Prop::as_str).unwrap_or("");
@@ -186,6 +189,9 @@ impl<'a> Scene<'a> {
                     "OP" | "PP" => c.prop(3).and_then(Prop::as_str),
                     _ => None,
                 };
+                if !seen.insert((child, parent, property)) {
+                    continue;
+                }
                 let l = Link {
                     child,
                     parent,
@@ -394,19 +400,37 @@ impl Local {
 
 impl<'a> Scene<'a> {
     /// A model's local transform inputs at rest.
+    ///
+    /// With `RotationActive` false (its default) the rotation order and the pre- and
+    /// post-rotations are ignored, as the FBX SDK documents (`FbxNode::SetRotationActive`:
+    /// "the RotationOrder, the Pre/Post rotation values and the rotation limits should
+    /// be ignored") and Blender's importer does. `InheritType` defaults to `RrSs` (0),
+    /// the SDK's default, which is also what Unreal writes for every model.
     pub fn local(&self, o: &Object<'a>) -> Local {
+        let active = self.i64(o, "RotationActive", 0) != 0;
+        let if_active = |name: &str| {
+            if active {
+                self.vec3(o, name, [0.0; 3])
+            } else {
+                [0.0; 3]
+            }
+        };
         Local {
             t: self.vec3(o, "Lcl Translation", [0.0; 3]),
             r: self.vec3(o, "Lcl Rotation", [0.0; 3]),
             s: self.vec3(o, "Lcl Scaling", [1.0; 3]),
-            order: self.i64(o, "RotationOrder", 0),
-            pre: self.vec3(o, "PreRotation", [0.0; 3]),
-            post: self.vec3(o, "PostRotation", [0.0; 3]),
+            order: if active {
+                self.i64(o, "RotationOrder", 0)
+            } else {
+                0
+            },
+            pre: if_active("PreRotation"),
+            post: if_active("PostRotation"),
             r_offset: self.vec3(o, "RotationOffset", [0.0; 3]),
             r_pivot: self.vec3(o, "RotationPivot", [0.0; 3]),
             s_offset: self.vec3(o, "ScalingOffset", [0.0; 3]),
             s_pivot: self.vec3(o, "ScalingPivot", [0.0; 3]),
-            inherit: self.i64(o, "InheritType", 1),
+            inherit: self.i64(o, "InheritType", 0),
         }
     }
 
@@ -514,16 +538,31 @@ impl Curve {
         let refs = arr("KeyAttrRefCount")
             .and_then(Prop::to_i64s)
             .unwrap_or_default();
-        // Attribute runs: attribute a holds for refs[a] keys.
+        // Attribute runs: attribute a holds for refs[a] keys. The runs must cover every
+        // key (none: all keys share the first attribute).
+        let refs: Vec<usize> = refs
+            .into_iter()
+            .map(|r| usize::try_from(r).map_err(|_| bad("a negative key attribute count")))
+            .collect::<Result<_>>()?;
+        let covered = refs
+            .iter()
+            .try_fold(0usize, |a, &r| a.checked_add(r))
+            .ok_or_else(|| bad("key attribute counts overflow"))?;
+        if !refs.is_empty() && covered < times.len() {
+            return Err(bad(format!(
+                "key attributes cover {covered} of {} keys",
+                times.len()
+            )));
+        }
         let mut keys = Vec::with_capacity(times.len());
         let mut a = 0usize;
-        let mut left = refs.first().copied().unwrap_or(i64::MAX);
+        let mut left = refs.first().copied().unwrap_or(usize::MAX);
         for _ in 0..times.len() {
-            while left <= 0 && a + 1 < refs.len() {
+            while left == 0 && a + 1 < refs.len() {
                 a += 1;
                 left = refs[a];
             }
-            left -= 1;
+            left = left.saturating_sub(1);
             let f = flags
                 .get(a)
                 .or(flags.last())
@@ -739,5 +778,125 @@ mod tests {
         assert!((c.eval(0.5) - 0.5).abs() < 1e-9);
         let s = 0.25f64;
         assert!((c.eval(s) - (3.0 * s * s - 2.0 * s * s * s)).abs() < 1e-9);
+    }
+
+    fn node(name: &str, props: Vec<Prop>, children: Vec<Node>) -> Node {
+        Node {
+            name: name.into(),
+            props,
+            children,
+        }
+    }
+
+    fn curve_node(refs: Vec<i64>) -> Node {
+        node(
+            "AnimationCurve",
+            vec![],
+            vec![
+                node("KeyTime", vec![Prop::I64Array(vec![0, 1, 2])], vec![]),
+                node("KeyValueFloat", vec![Prop::F32Array(vec![0.0; 3])], vec![]),
+                node("KeyAttrFlags", vec![Prop::I32Array(vec![4; 4])], vec![]),
+                node("KeyAttrDataFloat", vec![Prop::F32Array(vec![0.0; 16])], vec![]),
+                node("KeyAttrRefCount", vec![Prop::I64Array(refs)], vec![]),
+            ],
+        )
+    }
+
+    #[test]
+    fn key_attribute_counts_are_checked() {
+        // Review: a count of i64::MIN overflowed (a panic in debug builds), and counts
+        // short of the keys were taken silently.
+        for (refs, want) in [
+            (vec![i64::MIN], "negative"),
+            (vec![-1, 4], "negative"),
+            (vec![1, 1], "cover 2 of 3"),
+            (vec![i64::MAX, i64::MAX, 4], "overflow"),
+        ] {
+            let e = Curve::read(&curve_node(refs.clone()), 100)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(want), "{refs:?}: {e}");
+        }
+        assert!(Curve::read(&curve_node(vec![1, 0, 2]), 100).is_ok());
+        assert!(Curve::read(&curve_node(vec![]), 100).is_ok());
+    }
+
+    fn model_doc(props: Vec<Node>) -> Document {
+        let p70 = node("Properties70", vec![], props);
+        Document {
+            version: 7400,
+            binary: true,
+            roots: vec![
+                node(
+                    "Objects",
+                    vec![],
+                    vec![node(
+                        "Model",
+                        vec![
+                            Prop::I64(7),
+                            Prop::Str("m\0\u{1}Model".into()),
+                            Prop::Str("Null".into()),
+                        ],
+                        vec![p70],
+                    )],
+                ),
+                node(
+                    "Connections",
+                    vec![],
+                    (0..3)
+                        .map(|_| {
+                            node(
+                                "C",
+                                vec![Prop::Str("OO".into()), Prop::I64(7), Prop::I64(0)],
+                                vec![],
+                            )
+                        })
+                        .collect(),
+                ),
+            ],
+        }
+    }
+
+    fn p(name: &str, values: Vec<Prop>) -> Node {
+        let mut v = vec![
+            Prop::Str(name.into()),
+            Prop::Str(String::new()),
+            Prop::Str(String::new()),
+            Prop::Str("A".into()),
+        ];
+        v.extend(values);
+        node("P", v, vec![])
+    }
+
+    #[test]
+    fn rotation_order_and_pre_post_rotation_need_rotation_active() {
+        let rot = || {
+            vec![
+                p("RotationOrder", vec![Prop::I32(5)]),
+                p(
+                    "PreRotation",
+                    vec![Prop::F64(10.0), Prop::F64(20.0), Prop::F64(30.0)],
+                ),
+                p(
+                    "PostRotation",
+                    vec![Prop::F64(-40.0), Prop::F64(15.0), Prop::F64(25.0)],
+                ),
+            ]
+        };
+        let inactive = model_doc(rot());
+        let s = Scene::new(&inactive).expect("scene");
+        let l = s.local(&s.objects[0]);
+        assert_eq!((l.order, l.pre, l.post), (0, [0.0; 3], [0.0; 3]));
+        // Unreal's default inheritance (the SDK's), not the parent-world one.
+        assert_eq!(l.inherit, 0);
+        let mut props = rot();
+        props.push(p("RotationActive", vec![Prop::I32(1)]));
+        let active = model_doc(props);
+        let s = Scene::new(&active).expect("scene");
+        let l = s.local(&s.objects[0]);
+        assert_eq!((l.order, l.pre), (5, [10.0, 20.0, 30.0]));
+        // The connection written three times is one link.
+        assert_eq!(s.up[&7].len(), 1);
+        assert_eq!(s.down[&0].len(), 1);
     }
 }
