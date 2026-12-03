@@ -33,6 +33,7 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-gltf | `gltf_import` | a `.glb`/`.gltf` imported as a template (textures at most 64 px); whatever is accepted must write as a `TMPL` tree, load back and pose for every action |
 | mm-iso | `iso_image` | an ISO 9660 image (`mm_iso::IsoImage`, at most 4,096 entries, files up to 1 MB): list it and read every file; every listed path is made of safe components (no `..`, `\`, control characters) and every extent lies in the image |
 | mm-gltf | `room_import` | a `.glb`/`.gltf` imported as a room (no supersampling, textures up to 1024 px within 1 M texels, a raster budget of 1.2 M pixels, `--auto-cameras 1`); whatever is accepted must write as a `BKGD` that loads back with every 544×306 view decoding |
+| mm-gltf | `fbx_import` | an FBX (binary or ASCII) converted to glTF with small limits (256 Ki records, 1 Mi array elements, 64 MiB decoded), then imported as a template (textures at most 64 px); whatever is accepted must write as a `TMPL` tree, load back and pose for every action |
 
 A fuzz project may commit seeds in `fuzz/seeds/<target>/` (small files that are not
 content, e.g. mm-gltf's `robot.glb` fixture and a minimal `.gltf`); CI copies them into
@@ -127,3 +128,12 @@ images made by `mm_iso::write::build` (one plain, one with a Joliet tree, both r
 back by `bsdtar`): 8,330,320 runs at about 27,700 exec/s, 793 edges, 2,639 features,
 peak RSS 499 MB, no crashes, leaks or timeouts. ISO images are untrusted input (users
 point the apps at any `.iso`); the reader's limits are in `crates/mm-iso/src/lib.rs`.
+
+`fbx_import` was run on 2026-12-04 for 300 s (nightly-2026-11-28, ASan), seeded with the
+five committed Blender-made seeds (binary and ASCII) on top of a corpus of 3,641 inputs from
+earlier runs: 149,458 runs at about 500 exec/s, peak RSS 774 MB, no crashes, leaks or
+timeouts. Its first runs found two panics:
+- slicing a non-ASCII node name at a byte that is not a character boundary while looking
+  for Unreal's helper prefixes (`UCX_`, `SOCKET_`, ...), now a byte comparison;
+- a NUL in a node name, which made the template unwritable; names now lose control
+  characters (`names_with_control_characters_are_cleaned`).

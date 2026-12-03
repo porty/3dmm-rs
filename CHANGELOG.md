@@ -4,6 +4,31 @@ All notable changes to 3dmm-rs. The format follows [Keep a Changelog](https://ke
 and versions follow [Semantic Versioning](https://semver.org/) (before 1.0, minor versions
 may break things).
 
+## [Unreleased]
+
+### Added
+
+- **Import from Unreal Engine (FBX).** `mmactor import` and `mmbkgd import` read FBX
+  (binary 7.x with 32- or 64-bit offsets and zlib arrays, and ASCII), told by the file's
+  contents. Static meshes become props, skeletal meshes actors (with their LODs reduced
+  to `LOD0`), animation sequences actions (`--anim FILE`, one sequence per file, named
+  after the file), and levels rooms (their cameras as views, by the camera actors'
+  names). Unreal's collision hulls and sockets (`UCX_`, `UBX_`, `USP_`, `UCP_`,
+  `SOCKET_`) are left out unless `--keep-helpers` is given; root motion becomes the
+  action's travel. Checked against Unreal Engine 5.8.4's exports and Blender's; see
+  [docs/import.md](docs/import.md#unreal-engine) and [docs/formats/fbx.md](docs/formats/fbx.md).
+- glTF import reads every `JOINTS_n`/`WEIGHTS_n` set (Unreal's glTF has eight
+  influences).
+- `scripts/unreal/export_samples.sh`: re-exports Unreal sample assets headless for
+  checking the importer against a new engine version (the exports stay in `target/`).
+- `scripts/blender/unreal_fixtures.py` and `gltf_to_fbx.py`: the FBX test fixtures and
+  the Blender round trip of shipped templates.
+- An `fbx_import` fuzz target.
+
+### Fixed
+
+- Imported names drop control characters (a NUL made the template unwritable).
+
 ## [0.1.0] - 2026-12-04
 
 The first release: portable zips for Windows, macOS and Linux, and the web apps on

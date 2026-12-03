@@ -21,9 +21,11 @@ Engine:
 - [Movie editing](edit.md) — `mm-edit` (milestone M1): the `MovieDoc` working document, saving
   in retail's order and layout, the semantic diff (`mmmovie diff`), and how saves are checked
   against retail's.
-- [Importing actors and props](import.md) — phase 4a: glTF 2.0 (Blender) to a template in a
-  content pack (an add-on product): the mapping, packs and their numbering, installing in
-  retail, loading in our apps and on the web, the round-trip oracle, limitations.
+- [Importing actors and props](import.md) — phase 4a–c: glTF 2.0 (Blender) and FBX
+  (Unreal Engine) to a template or room in a content pack (an add-on product): the
+  mapping, packs and their numbering, installing in retail, loading in our apps and on
+  the web, Unreal's conventions and what was checked against Unreal 5.8, the oracles,
+  limitations.
 - [Checking in retail](retail-testing.md) — milestone M9: the Wine harness
   (`scripts/retail/`) that runs the retail 3D Movie Maker on its own display, and what
   retail does with our movies, packs and rooms.
@@ -41,4 +43,6 @@ File formats (`formats/`):
 - [Images](formats/images.md) — palettes, MBMP, TMAP and ZBMP.
 - [Backgrounds](formats/backgrounds.md) — BKGD, CAM, GLLT, BDS.
 - [Models](formats/models.md) — models, materials, templates and actions.
+- [FBX](formats/fbx.md) — FBX as the importer reads it: records, space, transforms,
+  geometry, skins, cameras, animation curves, budgets.
 - [Movies](formats/movie.md) — the `.3mm` movie file.

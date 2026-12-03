@@ -1,9 +1,10 @@
 # Importing actors, props and rooms (glTF → content pack)
 
 Status: phase 4a (actors and props) done 2026-12-02; phase 4b (rooms as backgrounds, see
-[Rooms](#rooms)) done 2026-12-03. `mmactor import` turns a glTF 2.0 file (`.glb`, or
-`.gltf` with its files), for example Blender's export, into an actor or prop template in a
-*content pack*. A content pack is an add-on product directory laid out like retail's.
+[Rooms](#rooms)) done 2026-12-03; phase 4c (FBX and Unreal Engine, see
+[Unreal Engine](#unreal-engine)) done 2026-12-04. `mmactor import` turns a glTF 2.0 file
+(`.glb`, or `.gltf` with its files), for example Blender's export, or an FBX file, for
+example Unreal Engine's, into an actor or prop template in a *content pack*. A content pack is an add-on product directory laid out like retail's.
 Our actor browser, editor, players and web apps load packs, and so does retail 3D Movie
 Maker 1.0, as an add-on product (tried under Wine; see
 [Retail compatibility](#retail-compatibility)).
@@ -13,7 +14,7 @@ Maker 1.0, as an add-on product (tried under Wine; see
 *`crates/mm-gltf/tests/fixtures/robot.glb` imported, placed with `mmedit` and recorded
 walking, as `mmmovie render` draws it (scene 0, frame 7, camera 3).*
 
-Code: `crates/mm-gltf` (`import.rs`, `pack.rs`, `render.rs`, `quant.rs`), the template
+Code: `crates/mm-gltf` (`import.rs`, `pack.rs`, `render.rs`, `quant.rs`, `fbx/`), the template
 writer in `crates/mm-model` (`build.rs`, `write.rs`), the library in `crates/mm-content`,
 `apps/actors` (`mmactor import`, `mmactor pack`).
 
@@ -53,10 +54,20 @@ add the content pack (--content DIR or MM_EXTRA_CONTENT)
 ## `mmactor import`
 
 ```
-mmactor import <in.glb|in.gltf> --pack <DIR> [--name NAME] [--kind actor|prop]
+mmactor import <in.glb|in.gltf|in.fbx> --pack <DIR> [--name NAME] [--kind actor|prop]
                [--sid N] [--long-name NAME] [--scale U | --height U] [--step U]
                [--fps F] [--dither] [--max-texture PX] [--scene I]
+               [--anim FBX]... [--keep-helpers]
 ```
+
+- **The format** is told by the file's contents, not its name: binary or ASCII FBX, a
+  `.glb`, or `.gltf` JSON. An FBX is converted to glTF in memory and imported the same
+  way ([formats/fbx.md](formats/fbx.md)).
+- **`--anim FBX`** (repeatable) adds the animations of another FBX file holding the same
+  skeleton, as Unreal exports one animation sequence per file. Each file's animation is
+  named after the file when Unreal called it "Unreal Take".
+- **`--keep-helpers`** keeps nodes named as Unreal's collision hulls and sockets (`UCX_`,
+  `UBX_`, `USP_`, `UCP_`, `SOCKET_`), which are left out by default, in glTF too.
 
 - **A `.gltf`'s other files** (buffers, images) are read from its own directory only
   (`mm_gltf::import::read_relative`): URIs with `..`, an absolute path or a drive are
@@ -98,7 +109,7 @@ matrix relative to its parent per cel, and a material per costume
 |---|---|
 | Node with a mesh | A body part (`GLPI` entry). Its parent is the nearest ancestor with a mesh; nodes in between are folded into the matrices. Parts are numbered in preorder, or by `3dmm_part`. |
 | Mesh primitive | A `BMDL` (prepared: `MODL::_FInit`'s pre-prepared path, with bounds, radius and normals). A mesh with several materials becomes one part per material; the extra parts are children of the first at the identity matrix, because a `BMDL` has one material. A model over 32,767 vertices or faces is split into sub-parts. |
-| Skinned mesh | Cut into rigid pieces. Each triangle goes to the joint with the largest total weight over its corners (weights are read per vertex index, so coincident vertices keep their own). Each joint that gets triangles becomes a part, with its vertices brought into the joint's space by the inverse bind matrix. |
+| Skinned mesh | Cut into rigid pieces. Each triangle goes to the joint with the largest total weight over its corners, over every `JOINTS_n`/`WEIGHTS_n` set (Unreal writes two). Weights are read per vertex index, so coincident vertices keep their own. Each joint that gets triangles becomes a part, with its vertices brought into the joint's space by the inverse bind matrix. |
 | Node TRS and animation | `GLXF` matrices: every distinct matrix once, `CEL` entries indexing them. Template space is glTF space turned by the inverse of the rest orientation (`TMPLF` `xa, ya, za`; by default `ya = 90°`, as on every shipped actor, which turns glTF's front, +Z, to the template's −X) and scaled. |
 | Animation | An `ACTN` with its `GGCL` cels, named after the animation and sampled at 6 cels a second. Linear keys are slerped and cubic splines evaluated. A part scaled to 0 shows an empty model in that cel. Cels are capped at 3,600. A last cel that repeats the first is dropped, because 3DMM loops actions. |
 | No animation | A single one-cel stationary action, "At Rest", which is the name the shipped templates use for their first action. |
@@ -380,8 +391,9 @@ with the generated `.reg`; [retail-testing.md](retail-testing.md)):
 
 ## Rooms
 
-`mmbkgd import` turns a glTF scene (a room modelled in Blender and exported as `.glb`)
-into a **background** (`BKGD`) in a content pack. Each camera in the file becomes one of
+`mmbkgd import` turns a glTF scene (a room modelled in Blender and exported as `.glb`),
+or an FBX scene (an Unreal level, see [Unreal Engine](#unreal-engine)), into a
+**background** (`BKGD`) in a content pack. Each camera in the file becomes one of
 its camera views. The scene browser lists it, the editor switches between its views,
 actors stand in it and are hidden behind its objects, and the players play movies made
 in it. Code: `crates/mm-gltf/src/room.rs` (`import_room`), `pack.rs`
@@ -437,6 +449,7 @@ reader and the pack. Options:
 | `--max-texture N` | 1024 | larger textures are scaled down |
 | `--scene N`, `--sid`, `--long-name` | | as for `mmactor import` |
 | `--preview DIR` | | also write PNGs of every view, depth buffer and thumbnail |
+| `--keep-helpers` | off | keep Unreal's collision hulls and sockets (`UCX_`…, `SOCKET_`), which are left out |
 
 ### Mapping
 
@@ -603,9 +616,164 @@ must be imported again.**
 - A view's picture is 544×306 whatever the output: higher-resolution video export
   upscales it.
 
+## Unreal Engine
+
+Actors, props and rooms made in Unreal Engine come in as FBX, the format Unreal exports
+and imports itself. Unreal's glTF exporter plugin works too, through the glTF path. The
+FBX reader is described in [formats/fbx.md](formats/fbx.md). This section covers what to
+export from Unreal and what comes across.
+
+![The Unreal-style robot walking in the Unreal-style room](img/unreal-import.png)
+
+*`crates/mm-gltf/tests/fixtures/ue_robot.fbx` (a rigged robot that waves and walks)
+placed with `mmedit` and recorded walking in `ue_room.fbx` (two cameras, a light, a
+`UCX_` hull, left out), as `mmmovie render` draws it (camera "Front"). Both were made in
+Blender with Unreal's FBX settings (`scripts/blender/unreal_fixtures.py`).*
+
+### Exporting from Unreal
+
+| What | In Unreal | Import |
+|---|---|---|
+| Prop | Static mesh: Asset Actions → Export → FBX | `mmactor import SM_Crate.fbx --pack P --kind prop` |
+| Actor | Skeletal mesh: Export → FBX (the mesh, its skeleton, LODs) | `mmactor import SKM_Hero.fbx --pack P` |
+| Its actions | Each animation sequence: Export → FBX (one file each, the skeleton and the motion) | `mmactor import SKM_Hero.fbx --anim Walk.fbx --anim Idle.fbx --pack P` |
+| Actor in one file | An animation sequence with "Export Preview Mesh" | `mmactor import Walk.fbx --pack P` |
+| Room | A level: File → Export All (or Export Selected) → FBX | `mmbkgd import Level.fbx --pack P` |
+| Any of these | File → Export → glTF (the glTF Exporter plugin) | as for glTF |
+
+Name the camera actors: the views take their names. Unreal's FBX options can stay at
+their defaults; collision may stay on, because the hulls are left out. Material baking
+needs a renderer and is not needed.
+
+`scripts/unreal/export_samples.sh` does all of this headless (no window), for
+re-checking against a new Unreal version ([below](#checked-against-unreal-engine-58)).
+
+### Mapping
+
+Unreal's conventions are read as Unreal means them:
+- **Axes and units.** Z up, centimetres, from `GlobalSettings`. A 180 cm mannequin
+  becomes 18 units, like a shipped actor.
+- **Collision and sockets.** `UCX_`, `UBX_`, `USP_`, `UCP_` and `SOCKET_` nodes are left
+  out, with a warning, unless `--keep-helpers` is given. This applies to glTF too.
+- **Levels of detail.** `LOD0` is kept and the other levels are left out.
+- **The skeleton.** Bones are parts: each triangle goes to its most weighted bone, over
+  all eight influences. A mesh beside its skeleton is attached to it.
+- **Root motion.** The `root` bone's travel becomes the action's distance per cel (the
+  glTF rule, [Mapping](#mapping)): a walk walks along the path.
+- **Sequence names.** Unreal calls every exported sequence "Unreal Take", so the action
+  takes the file's name.
+- **Material slots** become materials. A slot's material is a costume only through
+  `KHR_materials_variants` (glTF), which FBX cannot carry, so an FBX actor has one
+  costume.
+- **Materials.** Unreal writes each material's constant base colour; a procedural
+  material (Unreal's grid) comes out as FBX's default 0.8 grey. Textures are its baked
+  or source PNG, JPEG, TGA or BMP files, embedded or beside the FBX.
+- **Cameras.** Unreal's cameras keep their horizontal field of view: Unreal writes the
+  focal length for it against the film's height, and the reader allows for that.
+
+From Blender, the export Unreal expects is FBX, Forward X, Up Z, Apply Unit, no leaf
+bones, "All Actions" (`scripts/blender/unreal_fixtures.py` shows the settings in full).
+Three things are worth knowing:
+- **Unit scale.** With the scene's unit scale at 0.01 (centimetres, as for Unreal),
+  Blender's FBX is right, but its glTF exporter ignores the unit scale, so the same
+  scene's `.glb` is 100 times too large; import it with `--scale 0.1`.
+- **Several animated objects.** Blender 4.4 and later keep an animation that moves
+  several objects (not bones) as one action with a slot per object. Its FBX "All
+  Actions" export gives every object the first slot whose curves fit it, so every
+  object moves like the first. Export an armature instead, or one file per action as
+  `scripts/blender/gltf_to_fbx.py` does.
+- **Texture rotation.** Blender writes a texture's rotation in radians where FBX means
+  degrees, so a rotated texture comes out turned. Translation and scale are right.
+
+### Checked against Unreal Engine 5.8
+
+The importer was checked against real exports from Unreal Engine 5.8.4 for Linux. The
+exported files are Epic's content, under the Unreal Engine EULA: they are not in the
+repository. `scripts/unreal/export_samples.sh` makes them again under `target/unreal/`.
+It works on a throwaway project holding the templates' mannequins and LevelPrototyping
+meshes. It runs `UnrealEditor-Cmd` with `-RenderOffScreen` and no display:
+`-run=pythonscript` and `-nullrhi` crash on skeletal mesh export. It points `HOME` under
+`target/unreal/` and turns crash reports and usage data off. Running it writes:
+- the asset files;
+- `~/.zen/History` and `~/.zen/States`, which Unreal's Zen server keeps in the real home
+  whatever `HOME` says;
+- `Engine/Intermediate` inside the engine.
+
+The editor may crash while shutting down after the script has finished, so the script
+judges the run by its log. `crates/mm-gltf/tests/unreal_exports.rs` (`MM_UE_EXPORTS=
+target/unreal/out`) imports each FBX and compares it with Unreal's glTF export of the
+same asset.
+
+**Verified** (UE 5.8.4, FBX 2020.2, binary 7.7):
+
+| Export | Result |
+|---|---|
+| Static meshes (LevelPrototyping cube, chamfered cube, cylinder, ramp, plane) | The same as Unreal's glTF, pixel for pixel. Each `UCX_` hull is left out, and the prop is named after the mesh. |
+| Skeletal meshes (SKM_Manny_Simple, SKM_Quinn_Simple) | 79 and 81 parts, as in the glTF. At rest, within 0.016% of the glTF's pixels. `LOD1` and `LOD2` are left out. |
+| A mesh file plus a sequence file, and the sequence exported with its preview mesh | Identical. The action is named after the file. |
+| MF_Unarmed_Walk_Fwd (Quinn's) | Within 0.07% of the glTF at every cel compared. |
+| MF_Unarmed_Jog_Fwd | Its root motion (10.6 m forward on `root`) becomes the action's travel, 115.6 units over 12 cels. Unreal's glTF has the root locked, so poses away from the start differ by that offset. |
+| MM_Idle (Manny's, previewed on Quinn) | The FBX keeps the track as authored. Unreal's glTF evaluates it on Quinn, with the pelvis translation retargeted ×1.029 (Quinn's pelvis height over Manny's), so they differ by 3–4% of pixels. |
+| A level: floor, two walls, a crate, two cameras, a point light | The views are named after the camera actors ("Front", "Corner"; Unreal's glTF calls both "CameraComponent"). Camera matrices and fields of view are the same as the glTF's, the light is in the same place, and the four hulls of the placed meshes are left out. The pictures differ by 14–20%, because Unreal writes its procedural grid material as 0.8 grey in FBX and white in glTF. |
+
+Unreal's FBX keys every 1/30 s with cubic, auto-tangent keys, and its glTF samples are at
+the same times with the same values.
+
+**Assumed, not checked against Unreal:**
+- ASCII FBX (Unreal writes binary);
+- FBX before 7.7 from older Unreal versions;
+- morph targets and vertex colours (left out either way);
+- sockets (`SOCKET_`, which content creation tools write for Unreal);
+- textured Unreal materials (the samples' materials are procedural);
+- spot and directional lights from a level;
+- "Map Skeletal Motion To Root" and "Export Local Time" set otherwise.
+
+The FBX semantics for these come from the FBX SDK's documentation and Blender's files.
+Blender's FBX was checked separately:
+- the fixtures below, against Blender's own glTF of the same scene;
+- shipped templates through Blender, against Blender's glTF of the same scene and the
+  original (the round trip in `round_trip.rs`, Blender 5.2, 2026-12-04):
+
+| Template | Frames | Worst vs Blender's glTF | Mean vs original | Blender's glTF mean vs original |
+| --- | ---: | ---: | ---: | ---: |
+| Cube | 50 | 0.083% | 0.036% | 0.009% |
+| Airplane | 50 | 0.052% | 0.016% | 0.000% |
+| Gabriel | 196 | 0.474% | 1.044% | 0.864% |
+| Wanda | 194 | 0.302% | 0.781% | 0.621% |
+| Sasha the Dog | 62 | 0.385% | 3.425% | 3.343% |
+
+  Figures are differing pixels per frame. The loss against the original is mostly
+  Blender's own (its glTF round trip loses nearly as much); the FBX adds at most 0.2%.
+
+### Tests
+
+- **`crates/mm-gltf/tests/fbx.rs`** — the cross-format oracle. It uses Blender-generated
+  fixtures (`tests/fixtures/ue_robot.fbx`, `.glb`, `ue_room.fbx`, `.glb`, made by
+  `scripts/blender/unreal_fixtures.py` with Unreal's FBX settings):
+  - the robot from FBX against its glTF twin: the same parts, actions, cels and step
+    distances; posed parts within 6·10⁻⁸ units; 0 pixels differ over 18 frames;
+  - the room: the same views, camera matrices, fields of view and light; at most 0.001%
+    of picture and depth pixels differ;
+  - the same robot as ASCII and as binary 7.5 with 64-bit offsets;
+  - its animations as separate files;
+  - axes and units, LOD groups, helpers, pivots and pre-rotation, the curve
+    interpolation modes, stacks merged by name, "Unreal Take", texture transforms and
+    names with control characters;
+  - hostile files (zip bombs, deep nesting, huge counts, bad offsets, cyclic
+    connections, budgets, paths outside the folder), each refused with an error.
+- **`round_trip.rs`, `shipped_templates_survive_blender_fbx`** (needs `MM_CONTENT_DIR`
+  and `MM_BLENDER`) takes shipped templates through glTF and Blender into FBX
+  (`scripts/blender/gltf_to_fbx.py`, Unreal's layout: a mesh file and a file per action)
+  and imports them back. It checks the template's name, flags, part sets, action names
+  and cel counts. Pictures must match Blender's own glTF export of the same scene within
+  0.5% per frame, and the original within 2% on average.
+- **`unreal_exports.rs`** (`MM_UE_EXPORTS`) compares real Unreal exports, as above.
+- **`apps/edit/tests/cli.rs`** places the FBX robot in the FBX room with `mmedit`,
+  records it walking, and `mmedit check` passes.
+- **Fuzzing.** The `fbx_import` fuzz target is in [fuzzing.md](fuzzing.md).
+
 ## Next steps
 
 - A default sound for imported rooms (`--sound`), and per-view lighting.
-- Import from Unreal Engine (FBX or glTF from its exporter).
 - Skinning beyond the dominant joint: blending at joints by extra bridging parts, or
   baking per-cel models (costly in `BMDL`s).

@@ -38,7 +38,8 @@ command-line tools, where content is looked for, the settings file, and per-syst
 - `mm-model` — models, materials, actor/prop templates, actions, bodies and 3-D fonts.
 - `mm-content` — the content library: lazily opened products, indexes, TAG resolution,
   add-on products and content packs.
-- `mm-gltf` — actors and props to and from glTF 2.0: export, import (Blender's .glb) and
+- `mm-gltf` — actors and props to and from glTF 2.0: export, import (Blender's .glb, and
+  FBX from Unreal Engine or Blender, read into the same importer), rooms, and
   content packs (add-on product directories laid out as retail's) that our apps load.
 - `mm-render` — deterministic CPU renderer reproducing BRender: 8-bit faithful or truecolor.
 - `mm-movie` — `.3mm` movies: decoding, frame-exact playback engine, frame renderer.
@@ -57,7 +58,7 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
 - `mmchunk` (`apps/chunky`) — inspect, extract and rebuild chunky files.
 - `mmbkgd` (`apps/bkgd`) — list, render and export backgrounds and image chunks.
 - `mmactor` (`apps/actors`) — list, inspect, pose, render and export actors/props (OBJ, glTF);
-  import glTF actors and props into a content pack (see [`docs/import.md`](docs/import.md)).
+  import glTF and FBX actors and props into a content pack (see [`docs/import.md`](docs/import.md)).
 - `mmscene` (`apps/scene-render`) — render actors over a background view to PNG frames.
 - `mmmovie` (`apps/movie`) — inspect and dump movies, render them to PNG frames, video
   (ffmpeg; presets up to 4K with smooth motion, see [`docs/export.md`](docs/export.md))
@@ -87,7 +88,9 @@ supersampling and edge-aware background upscaling, and keeps every 4th frame exa
 ## Your own actors
 
 `mmactor import robot.glb --pack Robots` turns a glTF 2.0 file (for example from Blender)
-into an actor or prop in a *content pack*, an add-on product directory: parts from the
+or an FBX file (for example from Unreal Engine: meshes, skeletal meshes with their
+animation sequences, levels as rooms with `mmbkgd import`) into an actor or prop in a
+*content pack*, an add-on product directory: parts from the
 node tree, animations as actions, material variants as costumes, colours in 3DMM's
 palette. Add the pack with `--content Robots` (repeatable) or `MM_EXTRA_CONTENT`, in the
 editor's content panel, or in the web apps' (kept in the browser). Movies name the pack
