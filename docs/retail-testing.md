@@ -18,7 +18,9 @@ hides its legs.*
 server, in a Wine prefix of its own. It reads screenshots straight from the display's
 memory and sends input through XTEST, so it needs no window manager, and nothing shows on
 the desktop. Only the Python standard library is used, plus `wine`, `Xvfb`, `bsdtar` and
-libX11/libXtst; `pipewire` and `wireplumber` for sound; `aseqdump` (alsa-utils) for MIDI.
+libX11/libXtst and `xauth`; `pipewire` and `wireplumber` for sound; `aseqdump` and
+`aconnect` (alsa-utils) for MIDI (required when the host has an ALSA sequencer: see
+[isolation](#isolation-and-wine-settings)).
 
 ```sh
 # Once per disc: extract the image and install what SETUP.STF would.
@@ -44,16 +46,21 @@ repository.
 | `setup ISO` | Extracts the image with `bsdtar`, makes a prefix (`wineboot`), copies the files SETUP.STF installs to `C:\Program Files (x86)\Microsoft Kids\3D Movie Maker`, the sample users' movies and the Comic Sans fonts, and writes SETUP.STF's registry values (under `WOW6432Node`). The disc is drive D:. |
 | `pack DIR REG` | Installs a content pack as [import.md](import.md#installing-in-retail) says: the directory beside 3D Movie Maker's, the `.reg` imported. |
 | `start [MOVIE]` | Starts the display, the sound server, the MIDI recorder and `3DMOVIE.EXE /M` in a 640×480 Wine desktop. A movie given is copied to `C:\m` and opened in the Studio. |
-| `status` | `idle` (a movie open in the Studio, with the scene and frame read off its counters), `balloon` (a message), `exited`, or `other`. |
-| `check [--save] [--no-play] MOVIE…` | For each movie: start, wait until it is open, play it from the first scene until it stops, for at most 4 minutes (clicking the stage after 4 s without change), recording a picture a second, the stage's distinct pictures per frame, the sound (`.wav`, loudness per second) and the MIDI notes; with `--save`, save it with the Studio's portfolio and keep the file. Writes `OUT/NAME.json` and prints one line per movie. |
+| `status` | `idle` (a movie open in the Studio, with the scene and frame read off its counters), `playing`, `balloon` (a message), or `other` (anything else, such as an empty Studio). |
+| `check [--save] [--no-play] [--expect-refused] MOVIE…` | For each movie: start, wait until it is open, play it from the first scene until it stops, for at most 4 minutes (clicking the stage after 4 s without change), recording a picture a second, the stage's distinct pictures per frame, the sound (`.wav`, loudness per second) and the MIDI notes; with `--save`, save it with the Studio's portfolio and keep the file. Writes `OUT/NAME.json` (with `problems`, and the file's SHA-256 before and after a save) and prints it. It fails (exit 1) unless the movie opened, playing ended with the Studio idle on the last scene's last frame as `mmmovie dump` gives it, and a save changed the file; with `--expect-refused`, unless retail refused to open it. `exited` in the JSON means the game had gone. |
 | `compare MOVIE SCENE:FRAMES…` | Steps the Studio to each frame with the frame controls and compares the 544×306 stage with `mmmovie render`'s frame: the share of pixels differing by more than 1 and by more than 32, and a diff picture. |
-| `save OUT` | Saves the open movie (portfolio, Save) and copies it out. |
-| `shot`, `click`, `drag`, `key`, `type`, `windows` | Screenshots, input, and the Win32 windows with their text (`winlist.exe`, built with mingw on first use). |
-| `stop` | `wineserver -k` for this prefix, then the processes this work directory started, by PID. |
+| `save OUT` | Saves the open movie (portfolio, Save) and copies it out; prints the hashes before and after and fails if retail left the file unchanged. |
+| `timing N` | Plays scene 1 of the open movie and prints, for N frames, when the 3-D picture and the text box change against the frame counter (for `text-timing.3mm`; [Text timing](#text-timing)). |
+| `paste-actor X Y DX DY` | The Studio's Copy Actor on the actor at (X, Y), then Paste dropped at (DX, DY). |
+| `theater MOVIE OUT` | Opens MOVIE in the Theater (the map, the Theater, "Yes, see a movie", the Open dialog) and writes a picture every 2.5 s, clicking the picture once on the way. |
+| `shot`, `click`, `drag`, `key`, `type`, `windows [midi]` | Screenshots, input, and the Win32 windows with their text, or the MIDI devices Wine offers (`winlist.exe`, built with mingw on first use). |
+| `env` | The environment the harness gives Wine, as shell `export`s. |
+| `stop` | `wineserver -k` for this prefix, then the processes this work directory started, by PID, each only if it is still the same process (below). |
 
 `fixtures.py` writes, with `mmedit run` scripts: one movie per editor feature (`scenes`,
 `actors`, `paths`, `sounds`, `import-adpcm`, `import-pcm`, `import-actor`, `import-midi`,
-`text`, `text-timing`, `text3d`, `clip` and `clip2`, `pause-click`); with `--samples`, each
+`text`, `text-timing`, `text3d`, `clip` and `clip2`, `pause-click` and its control
+`pause-none`); with `--samples`, each
 shipped sample with every scene written again by us (`re-NAME.3mm`: each scene's
 transition changed and set back, so only the thumbnails, redrawn by us, differ from the
 original); and broken copies of `paths` (`bad-*.3mm`).
@@ -62,19 +69,42 @@ original); and broken copies of `paths` (`bad-*.3mm`).
 
 - `WINEPREFIX`, `HOME`, `XDG_*` and `XDG_RUNTIME_DIR` point inside the work directory, so
   the prefix's "My Documents" links land in the private home. Only `PATH`, `LANG` and
-  `LC_ALL` are kept from the caller's environment. The prefix's drive links other than
-  C: are removed (no Z: to the real root).
+  `LC_ALL` are kept from the caller's environment.
+- Drives: only C: and the disc as D:. Wine's mount manager learns the host's disks from
+  UDisks over the system D-Bus and gives them letters (an `e::` link to a loop device came
+  back that way); `DBUS_SYSTEM_BUS_ADDRESS` and `DBUS_SESSION_BUS_ADDRESS` point at no
+  socket, and every `start` removes any other drive link again. Wine re-adds its `com1`
+  to `com32` serial port links each time; they are not drives and are left. Wine's shell
+  also lists the host's root as "/" in file dialogs; its namespace keys are deleted at
+  setup (and again at `start` if a prefix update restored them), so the game's Open and
+  Save dialogs show only C: and D:.
 - `WINEDLLOVERRIDES=winemenubuilder.exe=d;mscoree=d;mshtml=d`: no desktop entries or file
   associations, no Mono or Gecko prompts.
-- `Xvfb -displayfd` picks a free display number; `-fbdir` maps its screen to a file the
-  harness reads. `DISPLAY` is that display and `WAYLAND_DISPLAY` is not passed on.
+- Display: `Xvfb :N -nolisten tcp -auth run/xauth`, with a fresh MIT-MAGIC-COOKIE in
+  `run/xauth` (no `-ac`, so other local clients can't connect to it). N is the first free
+  number from 64 on: no lock file, no socket file and no abstract socket of that number.
+  (Not `-displayfd`: an X server takes another server's socket file for a stale one and
+  replaces it, which on a first try took over `:0`'s socket path.) `-fbdir` maps the
+  screen to a file the harness reads. `DISPLAY` and `XAUTHORITY` are set only for that
+  server and `WAYLAND_DISPLAY` is not passed on.
+- Processes: `run/state.json` records each process started with the boot ID and its
+  start time (`/proc/PID/stat` field 22). A PID is signalled or its display reused only
+  if both still match, so a stale file never makes the harness stop someone else's
+  process or draw on someone else's display.
 - Sound: a PipeWire with its own config, socket and a `null-audio-sink` (which keeps
   time, so waits for sounds end as they should), and `wireplumber -p policy` to link the
   game's stream to it; the prefix's Wine uses `winepulse` with `PULSE_SERVER` set to that
   socket. Nothing reaches the user's sound server. The sink's monitor is recorded with
   `pw-record` into the `.wav`.
-- MIDI: Wine offers each ALSA sequencer client as a MIDI device and 3DMM takes the first;
-  `aseqdump` started before the game is that client and writes the notes down.
+- MIDI: the ALSA sequencer is the host's, not private: Wine offers each writable port
+  on it as a MIDI device, the user's synthesizers included. `aseqdump` (started before
+  the game) is a port that only writes the notes down, and the prefix's MIDI mapper is
+  pinned to it (`MIDIMap`: `UseScheme` 0, `CurrentInstrument` "aseqdump - aseqdump").
+  After playing, `check`, `timing` and `theater` read `aconnect -l` and stop the game and
+  fail if a Wine client of this prefix is connected to any other port (seen working by
+  pinning the mapper to "Midi Through Port-0": "Wine's MIDI went to sequencer client 14,
+  not our recorder: stopped"). Without `aseqdump` or `aconnect` on a host with a
+  sequencer, `start` refuses.
 - The registry answers the start-up questions beforehand (`WaveOutMsg`, `MidiOutMsg`,
   `GreaterThan8bppMsg`, `SwitchResolution` 0), and `/M` keeps the game from minimising
   when another window is activated. Retail runs in 24-bit colour under Wine with no
@@ -102,21 +132,22 @@ failed first, was fixed on our side and then seen working.
 | Imported sound on an actor | verified | Heard at the actor's frame | `out/import-actor.wav` |
 | Imported MIDI | verified | Exactly the notes 60 62 64 65 67 69 71 72 were sent, in order | `out/import-midi.json` |
 | Text boxes: story and credits, fonts, sizes, styles, colours, alignment, background, hiding, deleting (`text`) | fixed | The background was drawn over the box's border; now inside it, as retail | `out/text-compare/` |
-| When a text box shows | verified | See [Text timing](#text-timing) | `out/text-timing.json` |
+| When a text box shows | verified | See [Text timing](#text-timing) | `retail.py timing 20` on `text-timing.3mm` |
 | 3-D text: add, shape, font, material, action, edit (`text3d`) | verified | Opens, plays, saves; 0.1% of pixels differ by more than 32 | `out/text3d-compare/` |
 | Copy and paste of actors, paths, text boxes and a scene, across movies; cut (`clip`, `clip2`) | verified | Both open, play and save | `out/clip*.json` |
 | Thumbnails | verified | Retail's Open dialog previews our movies with their first scene's thumbnail (drawn by us). The scene sorter was not opened | `docs/img/retail-open.png` |
-| Retail saves our movies | verified | All fixtures and the 16 rewritten samples saved by retail; `mmmovie diff --play` finds only the title and the `MVIE` name (retail names a movie after its file) and, in CITYTOUR and SPACE, the order of the source list (retail writes the session's merged list). The same as for the shipped samples saved by retail, the control | `out/*-retail.3mm` |
-| Retail edits our movie and our tools read it | verified | An actor pasted into `text3d.3mm` (ours) in retail; `mmedit check` gives 0 warnings on it and on every retail save | `target/retail/snd/cross.3mm` |
-| Rewritten samples (`re-*`: every scene written by us, thumbnails redrawn by us) | verified | All 16 open and are saved by retail (on the UK disc; on the US disc the 11 that stopped by themselves); Played: 11 (BONGO, BOOOOOO, CITYTOUR, GRAVEYRD, HAUNTED, HOSPITAL, JUNGLE, MESSAGE, THELODGE, THETHIEF, WHERE) to the end; SPROG, TERROR and THEBOOK until the 4-minute limit, still playing; SPACE and VENUS31 until the harness mistook a frame for a message (the white astronaut of SPACE scene 11, VENUS31 scene 2 frame 81), at exactly the frames where the original samples stop it too, the control. Stepped frames of `re-graveyrd` (18) and `re-bongo` (9) are pixel for pixel what retail shows for the originals | `out/G-*`, `out/B-*` |
+| Retail saves our movies | verified | All fixtures that open and the 16 rewritten samples saved by retail (not `pause-click`, whose play never ends, nor the `bad-*` ones retail refuses); `mmmovie diff --play` finds only the title and the `MVIE` name (retail names a movie after its file) and, in CITYTOUR and SPACE, the order of the source list (retail writes the session's merged list). The same as for the shipped samples saved by retail, the control | `out/*-retail.3mm` |
+| Retail edits our movie and our tools read it | verified | An actor pasted into `text3d.3mm` (ours) in retail (`paste-actor`, then `save`); `mmedit check` gives 0 warnings on it and on every retail save | `target/retail/snd/cross.3mm` |
+| Rewritten samples (`re-*`: every scene written by us, thumbnails redrawn by us) | verified | All 16 open and are saved by retail (on the UK disc; on the US disc the 11 that stopped by themselves); Played: 11 (BONGO, BOOOOOO, CITYTOUR, GRAVEYRD, HAUNTED, HOSPITAL, JUNGLE, MESSAGE, THELODGE, THETHIEF, WHERE) to the end; SPROG, TERROR and THEBOOK until the 4-minute limit, still playing; SPACE and VENUS31 until the harness mistook a frame for a message (the white astronaut of SPACE scene 11, VENUS31 scene 2 frame 81), at exactly the frames where the original samples stop it too, the control. Stepped frames of `re-graveyrd` (18) and `re-bongo` (9) are pixel for pixel what retail shows for the originals (by hand: `compare` run on both, then `magick compare -metric AE` on each pair of `*-retail.png`) | `out/G-*`, `out/B-*` |
 | Actor and prop packs | verified | Listed in the browsers with thumbnails; placed; actions listed by name and previewed; recorded; costume changed; a movie saved with them names the pack's product, and `mmedit check` reads it | `docs/img/retail-pack.png` |
 | Room packs | fixed | Retail refused a movie in an imported room without a message: our rooms had no `BDS`. Now listed in the scene browser with camera thumbnails; both views work; the robot is hidden behind the cube where it should be | same |
 | Pack chunk numbers above `0x40000000`, precomputed normals and bounds, sid registration | verified | All of the above works with them; stepped frames differ from ours in 0.02–0.17% of pixels | `pk/out/pack/` |
 | Pack on the hard disk or only at a drive root | verified | In `Microsoft Kids\Robots` everything works. At `C:\Robots` only, a movie using it opens, but the actor browser doesn't list the robot (3 pages instead of 4): the browsers read thumbnails only from product directories under `Microsoft Kids` | |
-| Pause for a click (`pause-click`) | retail limitation | In the Studio the movie stops at the pause and clicks on the stage (59 over 4 minutes) don't resume it: only Stop ends it. While playing, the Studio covers the stage with a "glass" GOB (`kidGenericGlass`, `STUDIO.CHT`), which by the source is why the movie view never sees the click. Not tried in the Theater. No shipped sample uses this pause | |
+| Pause for a click (`pause-click`) | retail limitation | See [open questions](#open-questions): retail's Studio can't make this pause, and under Wine a click resumes it neither in the Studio nor in the Theater | `theater` pictures |
 | Pasting an actor with a deleted sound | fixed | See [open questions](#open-questions) | `target/retail/snd/` |
 | UK disc | verified | See [below](#us-and-uk-discs) | `uk/out/` |
-| Theater playback, the building, Help | not tested | The harness opens movies straight into the Studio | |
+| Theater playback | partly | `theater` plays a movie there: `pause-none` (the control) plays its two scenes to the end | |
+| The building, Help | not tested | The harness opens movies straight into the Studio | |
 
 `out/` is `target/retail/us/out/` and `pk/` is `target/retail/pk/` (a second US prefix
 with the pack installed).
@@ -162,6 +193,18 @@ from its first frame.
 
 ### Open questions
 
+- **The pause until a click.** Retail's shipped Studio has no tool for it: the Sounds
+  room's pause tools are Wait For Sound to End only (the others are Play Once, Loop,
+  Listener and Action Matcher), and in the source no gadget enqueues `cidPauseUntilClick`
+  (`kidPausesMouse` appears only in the help tour and tooltips). So retail can't make one
+  and there is nothing of retail's to compare our event with; ours matches what
+  `SCEN::FPauseCore` writes. Played: in the Studio the movie stops at the pause and 59
+  clicks over 4 minutes don't resume it, only Stop ends it (while playing the Studio
+  covers the stage with a "glass" GOB, `kidGenericGlass`). In the Theater, `pause-click`
+  (a click pause at frame 4 of scene 1, then a second scene) stays on scene 1 after a
+  click, a slow click, Space, Return and a right-click, while `pause-none` (the same
+  without the pause) goes on to scene 2 and ends. So under Wine a click ends it nowhere;
+  whether Windows behaves otherwise is not known. No shipped sample uses this pause.
 - **An actor pasted with a deleted sound** (an `MSND` whose data was deleted): retail
   **keeps** the sound event and the `MSND` (without data), both in the same movie and
   pasted into another one. We dropped it, with a warning; now we keep it (fixed). The
@@ -182,6 +225,8 @@ from its first frame.
 | A text box's background covered its 5-pixel border | `mm-movie: a text box's background fills only inside its border` | `mm-movie` `tests/synthetic.rs` `text_box_background_stays_inside_the_border` |
 | A pasted actor lost the events of a deleted sound | `mm-edit: a pasted actor keeps the events of a deleted sound` | `mm-edit` `tests/clipboard.rs` `deleted_sounds_do_not_block_the_clipboard` |
 | `mmedit … --at -12,-5` was taken as an option | `mmedit: --at takes a negative X` | `mmedit` `tests/cli.rs` `scripted_actors_save_reopen_and_play` |
+| A deleted sound no scene used any more stayed in our saves; retail's `MVIE::_DoSndGarbageCollection` drops it whenever the movie closes | `mm-edit: saving drops deleted sounds nothing uses` | `mm-edit` `tests/clipboard.rs` `save_drops_unused_deleted_sounds` |
+| Room packs made before the `BDS` fix weren't flagged: `mmbkgd pack` now warns, and `mmedit check` fails on a movie using such a room | `mm-bkgd, mmedit: warn about rooms retail won't open` | `mmbkgd` `tests/cli.rs` `pack_warns_about_rooms_without_a_bds`; `mmedit` `tests/cli.rs` `imported_room_hosts_a_movie` |
 
 ## US and UK discs
 

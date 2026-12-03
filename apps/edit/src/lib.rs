@@ -156,8 +156,8 @@ impl From<TransitionArg> for Transition {
 /// The pauses the Studio offers (`STUDIO.CPP`).
 #[derive(ValueEnum, Debug, Clone, Copy)]
 pub enum WaitArg {
-    /// Wait for a click (retail's Studio covers the stage while playing, so there only
-    /// Stop ends it: docs/retail-testing.md)
+    /// Wait for a click (retail's Studio can't make this pause, and under Wine a click
+    /// resumes it neither in the Studio nor in the Theater: docs/retail-testing.md)
     Click,
     /// Wait until the sounds end
     Sound,
