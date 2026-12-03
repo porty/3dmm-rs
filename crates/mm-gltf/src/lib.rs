@@ -4,6 +4,9 @@
 //!   prop template ([`mm_model::NewTemplate`]): nodes with meshes become body parts,
 //!   animations become actions sampled at the cel rate, materials become palette ramps or
 //!   quantised textures, `KHR_materials_variants` become costumes.
+//! * [`fbx`] — FBX (Unreal Engine's and Blender's export format, binary or ASCII) read
+//!   into the same glTF document the importers take, so [`import()`] and
+//!   [`import_room()`] accept `.fbx` too (told by the bytes).
 //! * [`export`] — the inverse: a whole template (hierarchy, actions, costumes) as `.glb`.
 //! * [`pack`] — content packs: a product directory with a `.3cn` content file, a `.3th`
 //!   thumbnail file and a `products.tsv` registration, laid out like a retail add-on, that
@@ -15,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod export;
+pub mod fbx;
 pub mod glb;
 pub mod import;
 pub mod pack;

@@ -104,6 +104,9 @@ pub struct ImportOptions {
     pub max_texture: u32,
     /// The scene to import (default: the file's default scene, else the first).
     pub scene: Option<usize>,
+    /// Keep nodes named as Unreal's collision hulls and sockets (`UCX_`, `UBX_`, `USP_`,
+    /// `UCP_`, `SOCKET_`); by default they and their children are left out.
+    pub keep_helpers: bool,
 }
 
 impl Default for ImportOptions {
@@ -118,6 +121,7 @@ impl Default for ImportOptions {
             dither: false,
             max_texture: 512,
             scene: None,
+            keep_helpers: false,
         }
     }
 }
@@ -182,8 +186,22 @@ pub fn read_relative(base: &std::path::Path, uri: &str) -> Result<Vec<u8>> {
     std::fs::read(&p).map_err(|e| Error::not_found(format!("{}: {e}", p.display())))
 }
 
-/// Import a glTF (`.glb` bytes, or `.gltf` JSON with `resolve` for its other files).
+/// Import a glTF (`.glb` bytes, or `.gltf` JSON with `resolve` for its other files) or
+/// an FBX (binary or ASCII, told by its bytes; `resolve` reads textures beside it; see
+/// [`crate::fbx`]).
 pub fn import(
+    data: &[u8],
+    resolve: Option<Resolver<'_>>,
+    opts: &ImportOptions,
+) -> Result<Imported> {
+    if crate::fbx::is_fbx(data) {
+        return crate::fbx::import_with_animations(data, &[], resolve, opts);
+    }
+    import_gltf(data, resolve, opts)
+}
+
+/// Import a glTF only.
+pub(crate) fn import_gltf(
     data: &[u8],
     resolve: Option<Resolver<'_>>,
     opts: &ImportOptions,
@@ -894,17 +912,35 @@ impl<'a> Cx<'a> {
         let mut stack: Vec<(usize, Option<usize>)> =
             scene.nodes().map(|n| (n.index(), None)).collect();
         stack.reverse();
+        let mut helpers = 0usize;
         while let Some((i, parent)) = stack.pop() {
             if seen[i] {
                 return Err(bad(format!("node {i} appears twice in the scene")));
             }
             seen[i] = true;
+            let node = doc.nodes().nth(i).ok_or_else(|| bad("missing node"))?;
+            if !self.opts.keep_helpers && node.name().is_some_and(crate::fbx::is_unreal_helper) {
+                helpers += 1;
+                continue;
+            }
             info[i].parent = parent;
             order.push(i);
-            let node = doc.nodes().nth(i).ok_or_else(|| bad("missing node"))?;
             for c in node.children().collect::<Vec<_>>().into_iter().rev() {
                 stack.push((c.index(), Some(i)));
             }
+        }
+        // From here on "seen" means "in the scene": helper subtrees are not.
+        let seen: Vec<bool> = {
+            let mut v = vec![false; n_nodes];
+            for &i in &order {
+                v[i] = true;
+            }
+            v
+        };
+        if helpers > 0 {
+            self.warn(format!(
+                "{helpers} collision or socket helper node(s) (UCX_, UBX_, USP_, UCP_, SOCKET_) left out"
+            ));
         }
         if order.is_empty() {
             return Err(bad("the scene has no nodes"));

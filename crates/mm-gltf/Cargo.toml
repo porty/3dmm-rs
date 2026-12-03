@@ -18,7 +18,9 @@ mm-bkgd = { path = "../mm-bkgd" }
 gltf = { version = "1.4", default-features = false, features = ["names", "utils", "extras", "KHR_materials_variants", "KHR_texture_transform", "KHR_lights_punctual", "KHR_materials_unlit"] }
 serde_json = "1"
 # Base colour textures: PNG and JPEG, pure Rust.
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "tga", "bmp"] }
+# FBX arrays are zlib-compressed: inflate with a size limit (pure Rust).
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
 proptest.workspace = true

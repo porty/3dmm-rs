@@ -52,6 +52,7 @@ impl GlbBuilder {
             1 => "SCALAR",
             2 => "VEC2",
             3 => "VEC3",
+            16 => "MAT4",
             _ => "VEC4",
         };
         let mut a =

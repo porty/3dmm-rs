@@ -2148,6 +2148,7 @@ version = "0.1.0"
 dependencies = [
  "gltf",
  "image",
+ "miniz_oxide 0.9.1",
  "mm-bkgd",
  "mm-chunky",
  "mm-content",
