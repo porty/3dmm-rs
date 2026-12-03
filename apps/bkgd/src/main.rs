@@ -32,13 +32,20 @@ macro_rules! out {
     about = "3D Movie Maker backgrounds and image chunks"
 )]
 struct Cli {
+    /// The 3D Movie Maker content: the CD (its drive or mount point), an ISO image of it,
+    /// or an installed `3D Movie Maker` folder. Found by itself when it is next to the
+    /// programs, remembered in the settings file, on a CD in a drive, or in
+    /// $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also
+    /// $MM_EXTRA_CONTENT).
+    #[arg(long, global = true, value_name = "PATH")]
+    content: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(clap::Args, Clone)]
 struct BkgdFile {
-    /// The background file (default: $MM_CONTENT_DIR/bkgds.3cn)
+    /// The background file (default: bkgds.3cn of the content, see --content)
     #[arg(long, short = 'f', value_name = "FILE")]
     file: Option<PathBuf>,
 }
@@ -110,7 +117,7 @@ enum Cmd {
         #[arg(short = 'o', long)]
         out: PathBuf,
         /// Patch the studio palette with this background's GLCR (name or number, read from
-        /// $MM_CONTENT_DIR/bkgds.3cn or --bkgd-file)
+        /// the content's bkgds.3cn or --bkgd-file)
         #[arg(long)]
         bkgd: Option<String>,
         #[arg(long)]
@@ -204,23 +211,18 @@ fn open(path: &Path) -> Res<ChunkyFile> {
     ChunkyFile::open(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn bkgd_path(f: &Option<PathBuf>) -> Res<PathBuf> {
+/// The background file: `--file`, else the content's `bkgds.3cn` (see `--content`).
+fn background_file(f: &Option<PathBuf>, content: &[PathBuf]) -> Res<std::sync::Arc<ChunkyFile>> {
     if let Some(p) = f {
-        return Ok(p.clone());
+        return open(p).map(std::sync::Arc::new);
     }
-    let dir = std::env::var_os("MM_CONTENT_DIR")
-        .ok_or("no background file: pass --file or set MM_CONTENT_DIR")?;
-    let dir = PathBuf::from(dir);
-    // case-insensitive lookup of bkgds.3cn
-    let found = std::fs::read_dir(&dir)
-        .map_err(|e| format!("{}: {e}", dir.display()))?
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bkgds.3cn"))
-        });
-    found.ok_or_else(|| format!("no bkgds.3cn in {}", dir.display()))
+    let (lib, loc) = mm_content::locate::open_content(content)?;
+    let product = lib
+        .default_product()
+        .ok_or_else(|| format!("no 3D Movie Maker product in {}", loc.describe()))?;
+    product
+        .file("bkgds.3cn")
+        .map_err(|e| format!("bkgds.3cn in {}: {e}", loc.describe()))
 }
 
 fn find_background(file: &ChunkyFile, key: &str) -> Res<Background> {
@@ -299,14 +301,14 @@ fn run(cli: Cli) -> Res<()> {
         Cmd::Import(args) => return import(&args),
         Cmd::Pack { dir, remove } => return pack_cmd(&dir, remove.as_deref()),
         Cmd::List { file } => {
-            let f = open(&bkgd_path(&file.file)?)?;
+            let f = background_file(&file.file, &cli.content)?;
             out!("{:>10}  {:>4}  NAME", "CNO", "CAMS");
             for b in mm_bkgd::list(&f) {
                 out!("{:>#10x}  {:>4}  {}", b.cno.0, b.cameras, b.name);
             }
         }
         Cmd::Info { background, file } => {
-            let f = open(&bkgd_path(&file.file)?)?;
+            let f = background_file(&file.file, &cli.content)?;
             let b = find_background(&f, &background)?;
             out!("{} ({})", b.name, b.id);
             out!(
@@ -368,7 +370,7 @@ fn run(cli: Cli) -> Res<()> {
             palette,
             file,
         } => {
-            let f = open(&bkgd_path(&file.file)?)?;
+            let f = background_file(&file.file, &cli.content)?;
             let b = find_background(&f, &background)?;
             let view = b.view(&f, cam).map_err(|e| e.to_string())?;
             let pal = match palette {
@@ -380,7 +382,7 @@ fn run(cli: Cli) -> Res<()> {
             eprintln!("{} cam {cam}: {w}x{h} -> {}", b.name, out.display());
         }
         Cmd::ExportAll { out, file } => {
-            let f = open(&bkgd_path(&file.file)?)?;
+            let f = background_file(&file.file, &cli.content)?;
             std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
             let mut n = 0;
             for b in Background::load_all(&f).map_err(|e| e.to_string())? {
@@ -414,7 +416,7 @@ fn run(cli: Cli) -> Res<()> {
         } => {
             let pal = match background {
                 Some(key) => {
-                    let f = open(&bkgd_path(&file.file)?)?;
+                    let f = background_file(&file.file, &cli.content)?;
                     find_background(&f, &key)?.screen_palette(&Palette::studio())
                 }
                 None => Palette::studio(),
@@ -433,7 +435,7 @@ fn run(cli: Cli) -> Res<()> {
             let f = open(&file)?;
             let mut pal = base_palette(palette);
             if let Some(key) = bkgd {
-                let bf = open(&bkgd_path(&bkgd_file)?)?;
+                let bf = background_file(&bkgd_file, &cli.content)?;
                 pal = find_background(&bf, &key)?.screen_palette(&pal);
             }
             let data = f.data_of(ctg, cno).map_err(|e| e.to_string())?;

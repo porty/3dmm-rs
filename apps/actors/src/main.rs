@@ -36,9 +36,12 @@ macro_rules! out {
     about = "3D Movie Maker actors and props: list, inspect, export, import from glTF"
 )]
 struct Cli {
-    /// Content directory (a product directory, `3D Movie Maker`'s parent or a
-    /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
-    #[arg(long, global = true, value_name = "DIR")]
+    /// The 3D Movie Maker content: the CD (its drive or mount point), an ISO image of it,
+    /// or an installed `3D Movie Maker` folder. Found by itself when it is next to the
+    /// programs, remembered in the settings file, on a CD in a drive, or in
+    /// $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also
+    /// $MM_EXTRA_CONTENT).
+    #[arg(long, global = true, value_name = "PATH")]
     content: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -178,11 +181,7 @@ fn main() -> ExitCode {
 }
 
 fn open_library(dirs: &[PathBuf]) -> Res<Library> {
-    if dirs.is_empty() {
-        Library::from_env().map_err(|e| format!("{e} (use --content DIR)"))
-    } else {
-        Library::open_dirs(dirs).map_err(|e| e.to_string())
-    }
+    mm_content::locate::open_content(dirs).map(|(lib, _)| lib)
 }
 
 fn load(lib: &Library, name: &str) -> Res<(Entry, mm_content::ChunkRef, ActorTemplate)> {

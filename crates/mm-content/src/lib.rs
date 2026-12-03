@@ -25,6 +25,9 @@
 
 #[cfg(feature = "zip")]
 pub mod archive;
+pub mod iso;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub mod locate;
 pub mod memory;
 mod source;
 mod sources;
@@ -664,30 +667,48 @@ impl Library {
             .or_else(|| self.products.iter().position(|p| p.sid == sid))
     }
 
-    /// [`open_dir`](Self::open_dir) on `$MM_CONTENT_DIR`, then
+    /// [`open_path`](Self::open_path) on `$MM_CONTENT_DIR`, then
     /// [`add_dir`](Self::add_dir) on every directory of `$MM_EXTRA_CONTENT` (a path list,
     /// `:`-separated, `;` on Windows), for example content packs.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn from_env() -> Result<Self> {
         let dir = std::env::var_os("MM_CONTENT_DIR")
             .ok_or_else(|| Error::not_found("MM_CONTENT_DIR is not set"))?;
-        let mut lib = Self::open_dir(dir)?;
+        let mut lib = Self::open_path(dir)?;
         lib.add_env_extras()?;
         Ok(lib)
     }
 
+    /// Open content wherever it is: an ISO image file (or CD device) with
+    /// [`open_iso`](Self::open_iso), else a directory with [`open_dir`](Self::open_dir).
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn open_path(path: impl AsRef<std::path::Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if path.is_dir() {
+            Self::open_dir(path)
+        } else if path.exists() {
+            Self::open_iso(path)
+        } else {
+            Err(Error::not_found(format!(
+                "{} does not exist",
+                path.display()
+            )))
+        }
+    }
+
     /// The library our command-line apps open: the first of `dirs` (or `$MM_CONTENT_DIR`
-    /// when there are none) with the others added ([`add_dir`](Self::add_dir), e.g.
-    /// content packs given with repeated `--content`), then `$MM_EXTRA_CONTENT`'s.
+    /// when there are none) with the others added ([`add_path`](Self::add_path), e.g.
+    /// content packs given with repeated `--content`), then `$MM_EXTRA_CONTENT`'s. Each
+    /// may be a directory or an ISO image. See [`locate`] for the apps' full search.
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn open_dirs<P: AsRef<std::path::Path>>(dirs: &[P]) -> Result<Self> {
         let Some((first, rest)) = dirs.split_first() else {
             return Self::from_env();
         };
-        let mut lib = Self::open_dir(first)
+        let mut lib = Self::open_path(first)
             .map_err(|e| Error::invalid(format!("{}: {e}", first.as_ref().display())))?;
         for d in rest {
-            lib.add_dir(d)
+            lib.add_path(d)
                 .map_err(|e| Error::invalid(format!("{}: {e}", d.as_ref().display())))?;
         }
         lib.add_env_extras()?;
@@ -713,6 +734,13 @@ impl Library {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub fn add_dir(&mut self, path: impl AsRef<std::path::Path>) -> Result<usize> {
         let other = Self::open_dir(path)?;
+        Ok(self.merge(other))
+    }
+
+    /// [`add_dir`](Self::add_dir) for a directory, or the products of an ISO image.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    pub fn add_path(&mut self, path: impl AsRef<std::path::Path>) -> Result<usize> {
+        let other = Self::open_path(path)?;
         Ok(self.merge(other))
     }
 

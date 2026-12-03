@@ -15,7 +15,6 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use mm_bkgd::Background;
-use mm_content::Library;
 use mm_image::Palette;
 use mm_math::{Mat34, Vec3};
 use mm_model::ActorTemplate;
@@ -33,8 +32,12 @@ type Res<T> = Result<T, String>;
     about = "Render 3DMM actors over a background to PNG frames"
 )]
 struct Cli {
-    /// Content directory; defaults to $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
-    #[arg(long, value_name = "DIR")]
+    /// The 3D Movie Maker content: the CD (its drive or mount point), an ISO image of it,
+    /// or an installed `3D Movie Maker` folder. Found by itself when it is next to the
+    /// programs, remembered in the settings file, on a CD in a drive, or in
+    /// $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also
+    /// $MM_EXTRA_CONTENT).
+    #[arg(long, value_name = "PATH")]
     content: Vec<PathBuf>,
     /// Background: case-insensitive substring of its name, or its chunk number.
     #[arg(long)]
@@ -114,7 +117,7 @@ fn parse_spec(s: &str) -> Res<(String, Option<Vec3>)> {
 }
 
 fn run(cli: Cli) -> Res<()> {
-    let lib = Library::open_dirs(&cli.content).map_err(|e| format!("{e} (use --content DIR)"))?;
+    let (lib, _) = mm_content::locate::open_content(&cli.content)?;
     let product = lib.default_product().ok_or("no content product found")?;
     let bfile = product.file("bkgds.3cn").map_err(|e| e.to_string())?;
     let backgrounds = Background::load_all(&bfile).map_err(|e| e.to_string())?;

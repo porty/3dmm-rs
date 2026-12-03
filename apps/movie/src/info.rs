@@ -119,7 +119,12 @@ pub fn info(path: &Path, bytes: Vec<u8>, lib: Option<&Library>, no_lib: Option<&
         out!("Sources:  {}", s.join(", "));
     }
     match no_lib {
-        Some(why) => out!("Content:  not available, decode-only info ({why})"),
+        Some(why) => {
+            out!("Content:  not available, decode-only info:");
+            for line in why.lines() {
+                out!("  {line}");
+            }
+        }
         None => out!("Content:  resolved"),
     }
     out!(
@@ -361,7 +366,7 @@ pub fn info(path: &Path, bytes: Vec<u8>, lib: Option<&Library>, no_lib: Option<&
             t.sounds,
             seconds(PlayerOptions::default().click_pause_ms)
         ),
-        None => out!("Timeline: needs content (use --content DIR or set MM_CONTENT_DIR)"),
+        None => out!("Timeline: needs the content (see --content in --help)"),
     }
     Ok(())
 }

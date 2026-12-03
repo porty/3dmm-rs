@@ -27,9 +27,12 @@ use mm_movie_cli::{
     about = "3D Movie Maker movies (.3mm): inspect, dump, render to PNG frames or video"
 )]
 struct Cli {
-    /// Content directory (a product directory, `3D Movie Maker`'s parent or a
-    /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
-    #[arg(long, global = true, value_name = "DIR")]
+    /// The 3D Movie Maker content: the CD (its drive or mount point), an ISO image of it,
+    /// or an installed `3D Movie Maker` folder. Found by itself when it is next to the
+    /// programs, remembered in the settings file, on a CD in a drive, or in
+    /// $MM_CONTENT_DIR. Repeat to add content packs or add-on product directories (also
+    /// $MM_EXTRA_CONTENT).
+    #[arg(long, global = true, value_name = "PATH")]
     content: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -321,14 +324,11 @@ fn read_movie(path: &Path) -> Res<Vec<u8>> {
 
 /// The content library, or why there is none.
 fn try_library(dirs: &[PathBuf]) -> Res<Library> {
-    if dirs.is_empty() && std::env::var_os("MM_CONTENT_DIR").is_none() {
-        return Err("no content directory (use --content DIR or set MM_CONTENT_DIR)".into());
-    }
-    Library::open_dirs(dirs).map_err(|e| e.to_string())
+    mm_content::locate::open_content(dirs).map(|(lib, _)| lib)
 }
 
 fn library(dirs: &[PathBuf]) -> Res<Library> {
-    try_library(dirs).map_err(|e| format!("content needed: {e}"))
+    try_library(dirs)
 }
 
 fn load_movie(lib: &Library, path: &Path) -> Res<Arc<Movie>> {

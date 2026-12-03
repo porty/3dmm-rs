@@ -35,10 +35,12 @@ use mm_edit_cli::{
                   or by chunk number."
 )]
 struct Cli {
-    /// Content directory (a product directory, `3D Movie Maker`'s parent or a
-    /// `Microsoft Kids` tree). Defaults to $MM_CONTENT_DIR. Needed for backgrounds,
-    /// thumbnails and `check`. Repeat to add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
-    #[arg(long, global = true, value_name = "DIR")]
+    /// The 3D Movie Maker content: the CD (its drive or mount point), an ISO image of it,
+    /// or an installed `3D Movie Maker` folder. Found by itself when it is next to the
+    /// programs, remembered in the settings file, on a CD in a drive, or in
+    /// $MM_CONTENT_DIR. Needed for backgrounds, actors, thumbnails and `check`. Repeat to
+    /// add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
+    #[arg(long, global = true, value_name = "PATH")]
     content: Vec<PathBuf>,
     #[command(subcommand)]
     cmd: Cmd,
@@ -175,11 +177,13 @@ enum Cmd {
     },
 }
 
+/// The content, found as the other apps find it (`mm_content::locate`). Optional: without
+/// it only what needs no content works, and what needs it says how to point at it.
 fn library(dirs: &[PathBuf]) -> Result<Option<Arc<Library>>> {
-    if dirs.is_empty() && std::env::var_os("MM_CONTENT_DIR").is_none() {
-        return Ok(None);
+    match mm_content::locate::locate(dirs) {
+        Ok(loc) => Ok(Some(Arc::new(loc.open().map_err(Fail)?))),
+        Err(_) => Ok(None),
     }
-    Ok(Some(Arc::new(Library::open_dirs(dirs)?)))
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {

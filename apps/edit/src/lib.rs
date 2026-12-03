@@ -1037,7 +1037,7 @@ impl Session {
 
     fn lib(&self) -> Result<&Library> {
         self.lib.as_deref().ok_or_else(|| {
-            Fail("this needs the content: pass --content DIR or set MM_CONTENT_DIR".into())
+            Fail("this needs the content: pass --content PATH (the CD, an .iso or an installed 3D Movie Maker folder) or see `--help`".into())
         })
     }
 
@@ -1124,7 +1124,7 @@ impl Session {
                     (Some(lib), Some(tag)) => BackgroundInfo::from_library(&lib, tag)
                         .map_err(|e| format!("scene {scene}'s background: {e}")),
                     (None, _) => Err("the camera views can't be checked without the content \
-                                      (pass --content DIR or set MM_CONTENT_DIR)"
+                                      (pass --content PATH (the CD, an .iso or an installed 3D Movie Maker folder) or see `--help`)"
                         .to_string()),
                     (_, None) => Err(format!("scene {scene} has no background")),
                 };
@@ -1204,7 +1204,7 @@ impl Session {
     /// Run an actor operation; returns the arid it changed.
     pub fn actor_op(&mut self, op: &ActorArg) -> Result<i32> {
         let lib = self.lib.clone().ok_or_else(|| {
-            Fail("actors need the content: pass --content DIR or set MM_CONTENT_DIR".into())
+            Fail("actors need the content: pass --content PATH (the CD, an .iso or an installed 3D Movie Maker folder) or see `--help`".into())
         })?;
         let env = ActorEnv::new(&lib)?;
         if let ActorArg::Path { op } = op {
@@ -1529,8 +1529,9 @@ impl Session {
             Some(l) => Some(ActorEnv::new(l)?),
             None => None,
         };
-        let need =
-            || Fail("this needs the content: pass --content DIR or set MM_CONTENT_DIR".into());
+        let need = || {
+            Fail("this needs the content: pass --content PATH (the CD, an .iso or an installed 3D Movie Maker folder) or see `--help`".into())
+        };
         let clip = match what {
             ClipArg::Actor {
                 scene,
@@ -1796,7 +1797,7 @@ impl Session {
         let lib = self.lib.clone().ok_or_else(|| {
             Fail(format!(
                 "no sound \"{name}\" in the movie; library sounds need the content \
-                 (--content DIR or MM_CONTENT_DIR)"
+                 (--content PATH: the CD, an .iso or an installed 3D Movie Maker folder)"
             ))
         })?;
         Ok(mm_edit::find_sound(&lib, name)?)
