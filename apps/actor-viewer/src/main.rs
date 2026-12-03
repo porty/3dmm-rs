@@ -114,7 +114,7 @@ fn fit_stage(space: (u32, u32)) -> (u32, u32) {
 /// here, `MM_CONTENT_DIR` and the settings file are).
 #[cfg(not(target_arch = "wasm32"))]
 fn content_dir() -> Option<PathBuf> {
-    mm_content::locate::locate(&[]).ok().map(|l| l.path)
+    mm_content::locate::locate_known(&[]).ok().map(|l| l.path)
 }
 
 /// Places on this computer that hold the content (offered by the picker).

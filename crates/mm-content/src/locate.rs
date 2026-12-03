@@ -1,27 +1,34 @@
 //! Where the apps find 3D Movie Maker's content, and the small settings file that
 //! remembers it.
 //!
-//! [`locate`] tries, in order:
+//! [`locate`] goes through these in order and takes the first one there is:
 //!
 //! 1. paths given on the command line (`--content PATH`, repeatable: the first is the
-//!    content, the others content packs);
-//! 2. `$MM_CONTENT_DIR`;
-//! 3. `content = PATH` in the settings file ([`Settings`]);
+//!    content, the others content packs), used as given: a wrong one is an error, not a
+//!    reason to look elsewhere;
+//! 2. `$MM_CONTENT_DIR`, likewise used as given;
+//! 3. `content = PATH` in the settings file ([`Settings`]), skipped when that path is
+//!    gone (a CD taken out, a moved folder);
 //! 4. next to the programs ([`app_dir`]): an ISO image (`*.iso`), a `content` folder (or
 //!    an ISO in it), a `3DMOVIE`, `3D Movie Maker`, `Microsoft Kids` or `content-files`
-//!    folder, or content files right there;
-//! 5. a 3D Movie Maker CD in a drive (`D:\3DMOVIE`; `/media/$USER/*`, `/run/media/$USER/*`,
-//!    `/mnt/*`, `/cdrom` on Linux; `/Volumes/*` on macOS) or an installed copy
-//!    (`Program Files\Microsoft Kids\3D Movie Maker`).
+//!    folder, or content files right there, the first that holds content;
+//! 5. a 3D Movie Maker CD in a drive or an installed copy ([`detect_candidates`]), the
+//!    first that holds content. The GUI apps leave this step out ([`locate_known`]) and
+//!    offer what it finds in their content picker instead.
 //!
 //! Each path may be a folder (a CD's root, an installed `3D Movie Maker` or `Microsoft
 //! Kids` folder, McZee's Cut's `content-files`) or an ISO image of the CD
 //! ([`Library::open_path`]).
 //!
 //! The settings file is `3dmm-rs-settings.txt` next to the programs when that folder is
-//! writable or already has one (portable mode), else `settings.txt` in the OS's config
-//! folder (`%APPDATA%\3dmm-rs`, `~/Library/Application Support/3dmm-rs`,
-//! `$XDG_CONFIG_HOME/3dmm-rs` or `~/.config/3dmm-rs`). `$MM_SETTINGS` names another file.
+//! a portable install: it has the file already, or the zip's `PORTABLE.txt`. Otherwise,
+//! or when that folder can't be written to, it is `settings.txt` in the OS's config folder
+//! (`%APPDATA%\3dmm-rs`, `~/Library/Application Support/3dmm-rs`, `$XDG_CONFIG_HOME/3dmm-rs`
+//! or `~/.config/3dmm-rs`). `$MM_SETTINGS` names another file. Once written, the file
+//! stays where it is (it is read from there first), even if the programs' folder becomes
+//! writable later. In the file, `~` is the home folder, and relative paths are relative
+//! to the file's own folder; paths inside that folder are written that way, so a portable
+//! folder can be moved with its content in it.
 
 use std::path::{Path, PathBuf};
 
@@ -67,24 +74,50 @@ pub fn config_dir() -> Option<PathBuf> {
     Some(base.join("3dmm-rs"))
 }
 
-/// Whether files can be created in `dir` (tried, then removed).
-fn writable(dir: &Path) -> bool {
-    // A unique-enough name without `std::process::id`, which panics on WASI.
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    let probe = dir.join(format!(".3dmm-rs-write-test-{nanos:09}"));
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-    {
-        Ok(f) => {
-            drop(f);
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
+/// The file marking a portable install (it comes in the release zips).
+pub const PORTABLE_MARKER: &str = "PORTABLE.txt";
+
+/// Whether `dir` is a portable install: it has a settings file or `PORTABLE.txt`. (Any
+/// writable folder is not enough: `~/.cargo/bin` is one.)
+fn is_portable(dir: &Path) -> bool {
+    dir.join(SETTINGS_FILE).is_file() || dir.join(PORTABLE_MARKER).is_file()
+}
+
+/// The home folder (`~` in the settings file).
+fn home_dir() -> Option<PathBuf> {
+    let var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    std::env::var_os(var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// A path from the settings file: `~` expanded, then relative to the file's folder `base`.
+fn resolve(value: &Path, base: Option<&Path>) -> PathBuf {
+    let text = value.to_string_lossy();
+    let expanded = if text == "~" {
+        home_dir()
+    } else {
+        text.strip_prefix("~/")
+            .or_else(|| text.strip_prefix("~\\"))
+            .and_then(|rest| home_dir().map(|h| h.join(rest)))
+    };
+    let p = expanded.unwrap_or_else(|| value.to_path_buf());
+    match base {
+        Some(b) if p.is_relative() => b.join(p),
+        _ => p,
+    }
+}
+
+/// A path as the settings file in folder `base` writes it: relative when it is inside
+/// `base`, as given otherwise.
+fn relative_to(p: &Path, base: Option<&Path>) -> PathBuf {
+    let Some(base) = base else {
+        return p.to_path_buf();
+    };
+    match p.strip_prefix(base) {
+        Ok(r) if r.as_os_str().is_empty() => PathBuf::from("."),
+        Ok(r) => r.to_path_buf(),
+        Err(_) => p.to_path_buf(),
     }
 }
 
@@ -125,8 +158,13 @@ impl Settings {
         s
     }
 
-    /// The file's text.
+    /// The file's text, with paths as given.
     pub fn to_text(&self) -> String {
+        self.text_in(None)
+    }
+
+    /// The file's text for a file in folder `base`: paths inside it relative.
+    fn text_in(&self, base: Option<&Path>) -> String {
         let mut out = String::from(
             "# 3dmm-rs settings (https://github.com/porty/3dmm-rs). Paths may be folders or\n\
              # ISO images; delete a line to forget it.\n",
@@ -145,7 +183,7 @@ impl Settings {
             ("soundfont", &self.soundfont),
         ] {
             if let Some(v) = v {
-                out += &format!("{k} = {}\n", v.display());
+                out += &format!("{k} = {}\n", relative_to(v, base).display());
             }
         }
         out
@@ -164,16 +202,28 @@ impl Settings {
     }
 
     /// The settings in the first file of [`search_paths`](Self::search_paths) that
-    /// exists (defaults when none does).
+    /// exists (defaults when none does), with `~` and relative paths resolved
+    /// ([`resolved`](Self::resolved)).
     pub fn load() -> Settings {
         for p in Self::search_paths() {
             if let Ok(text) = std::fs::read_to_string(&p) {
-                let mut s = Settings::parse(&text);
-                s.file = Some(p);
-                return s;
+                return Settings::parse(&text).resolved(&p);
             }
         }
         Settings::default()
+    }
+
+    /// These settings as read from `file`: `~` is the home folder, and relative paths
+    /// are relative to `file`'s folder (not to the current directory).
+    pub fn resolved(mut self, file: &Path) -> Settings {
+        let base = file.parent().map(absolute);
+        for v in [&mut self.content, &mut self.movies, &mut self.soundfont] {
+            if let Some(p) = v.as_mut() {
+                *p = resolve(p, base.as_deref());
+            }
+        }
+        self.file = Some(file.to_path_buf());
+        self
     }
 
     /// The file these were read from, if any.
@@ -182,32 +232,53 @@ impl Settings {
     }
 
     /// Where [`save`](Self::save) writes: the file they came from, else `$MM_SETTINGS`,
-    /// else next to the programs when that folder is writable (portable), else the config
-    /// folder.
+    /// else next to the programs when that folder is a portable install, else the config
+    /// folder. Nothing is written to find out.
     pub fn save_path(&self) -> Option<PathBuf> {
+        self.save_paths().into_iter().next()
+    }
+
+    /// [`save_path`](Self::save_path), then where to write instead if that fails (a
+    /// portable folder that can't be written to: the config folder).
+    fn save_paths(&self) -> Vec<PathBuf> {
         if let Some(f) = &self.file {
-            return Some(f.clone());
+            return vec![f.clone()];
         }
         if let Some(p) = std::env::var_os("MM_SETTINGS").filter(|v| !v.is_empty()) {
-            return Some(PathBuf::from(p));
+            return vec![PathBuf::from(p)];
         }
-        if let Some(d) = app_dir().filter(|d| writable(d)) {
-            return Some(d.join(SETTINGS_FILE));
-        }
-        config_dir().map(|d| d.join("settings.txt"))
+        let mut v = Vec::new();
+        v.extend(
+            app_dir()
+                .filter(|d| is_portable(d))
+                .map(|d| d.join(SETTINGS_FILE)),
+        );
+        v.extend(config_dir().map(|d| d.join("settings.txt")));
+        v
     }
 
     /// Write the settings; returns the file.
     pub fn save(&mut self) -> Result<PathBuf, String> {
-        let path = self
-            .save_path()
-            .ok_or("no folder for the settings file (no HOME or APPDATA)")?;
+        let mut err = String::from("no folder for the settings file (no HOME or APPDATA)");
+        for path in self.save_paths() {
+            match self.write_to(&path) {
+                Ok(()) => {
+                    self.file = Some(path.clone());
+                    return Ok(path);
+                }
+                Err(e) => err = e,
+            }
+        }
+        Err(err)
+    }
+
+    fn write_to(&self, path: &Path) -> Result<(), String> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        std::fs::write(&path, self.to_text()).map_err(|e| format!("{}: {e}", path.display()))?;
-        self.file = Some(path.clone());
-        Ok(path)
+        let base = path.parent().map(absolute);
+        std::fs::write(path, self.text_in(base.as_deref()))
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     /// Remember `content` (and save). Returns the settings file.
@@ -349,16 +420,73 @@ fn beside(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Where a 3D Movie Maker CD may be mounted, or a copy installed.
+/// How long [`detect_candidates`] waits for drives and mounts to answer in all: a dead
+/// network mount or a sleeping drive is passed over, not waited for.
+pub const DETECT_TIME_LIMIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// The paths of `candidates` for which `test` says yes, in order, each tested on its own
+/// thread: whatever hasn't answered within `limit` counts as no (its thread is left to
+/// finish by itself). Where threads can't start (WASI), tested one after another.
+fn probe_all(
+    candidates: Vec<PathBuf>,
+    test: fn(&Path) -> bool,
+    limit: std::time::Duration,
+) -> Vec<PathBuf> {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let mut ok = vec![false; candidates.len()];
+    let mut waiting = 0;
+    for (i, c) in candidates.iter().enumerate() {
+        let (tx, c2) = (tx.clone(), c.clone());
+        let spawned = std::thread::Builder::new()
+            .name("3dmm-rs detect".into())
+            .spawn(move || {
+                let _ = tx.send((i, test(&c2)));
+            });
+        match spawned {
+            Ok(_) => waiting += 1,
+            Err(_) => ok[i] = test(c),
+        }
+    }
+    drop(tx);
+    let deadline = std::time::Instant::now() + limit;
+    while waiting > 0 {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        match rx.recv_timeout(left) {
+            Ok((i, yes)) => {
+                ok[i] = yes;
+                waiting -= 1;
+            }
+            Err(_) => break,
+        }
+    }
+    candidates
+        .into_iter()
+        .zip(ok)
+        .filter_map(|(c, yes)| yes.then_some(c))
+        .collect()
+}
+
+/// Whether `root` has a `3DMOVIE` folder (a CD's root).
+fn has_3dmovie(root: &Path) -> bool {
+    children(root).iter().any(|c| {
+        c.file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("3DMOVIE"))
+            && c.is_dir()
+    })
+}
+
+/// Where a 3D Movie Maker CD may be mounted, or a copy installed, in the order to try
+/// them: on Windows the drives D: to Z: (CDs), then Program Files' `Microsoft Kids\3D
+/// Movie Maker`, then `C:\3DMOVIE`; on Linux the mounts under `/media/$USER`,
+/// `/run/media/$USER`, `/media`, `/mnt` and `/cdrom`; on macOS `/Volumes/*`. Each drive
+/// or mount is looked at on its own thread, within [`DETECT_TIME_LIMIT`] in all.
 pub fn detect_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if cfg!(windows) {
-        for letter in b'C'..=b'Z' {
-            let root = PathBuf::from(format!("{}:\\", letter as char));
-            if root.join("3DMOVIE").is_dir() {
-                out.push(root);
-            }
-        }
+        let drive = |letter: u8| PathBuf::from(format!("{}:\\", letter as char));
+        let cds: Vec<PathBuf> = (b'D'..=b'Z').map(drive).collect();
+        out.extend(probe_all(cds, has_3dmovie, DETECT_TIME_LIMIT));
         let mut program_files: Vec<PathBuf> = ["ProgramFiles(x86)", "ProgramFiles", "ProgramW6432"]
             .iter()
             .filter_map(|k| std::env::var_os(k).map(PathBuf::from))
@@ -369,6 +497,9 @@ pub fn detect_candidates() -> Vec<PathBuf> {
             if p.is_dir() && !out.contains(&p) {
                 out.push(p);
             }
+        }
+        if has_3dmovie(&drive(b'C')) {
+            out.push(drive(b'C'));
         }
     } else {
         let user = std::env::var_os("USER").map(PathBuf::from);
@@ -383,17 +514,14 @@ pub fn detect_candidates() -> Vec<PathBuf> {
             mounts.push("/media".into());
             mounts.push("/mnt".into());
         }
+        // Listing the mount points' parents is local; looking inside a mount may not be.
         let mut roots: Vec<PathBuf> = mounts.iter().flat_map(|m| children(m)).collect();
         if !cfg!(target_os = "macos") {
             roots.push("/cdrom".into());
         }
-        for r in roots {
-            let has_3dmovie = children(&r).iter().any(|c| {
-                c.is_dir()
-                    && c.file_name()
-                        .is_some_and(|n| n.eq_ignore_ascii_case("3DMOVIE"))
-            });
-            if has_3dmovie && !out.contains(&r) {
+        roots.dedup();
+        for r in probe_all(roots, has_3dmovie, DETECT_TIME_LIMIT) {
+            if !out.contains(&r) {
                 out.push(r);
             }
         }
@@ -403,6 +531,16 @@ pub fn detect_candidates() -> Vec<PathBuf> {
 
 /// Find the content (see the module documentation). `args` are the `--content` paths.
 pub fn locate(args: &[PathBuf]) -> Result<Located, String> {
+    locate_with(args, true)
+}
+
+/// [`locate`] without its last step, looking for CDs and installed copies: the GUI apps
+/// offer those in their picker rather than take one silently.
+pub fn locate_known(args: &[PathBuf]) -> Result<Located, String> {
+    locate_with(args, false)
+}
+
+fn locate_with(args: &[PathBuf], detect: bool) -> Result<Located, String> {
     if let Some((first, rest)) = args.split_first() {
         return Ok(Located {
             path: first.clone(),
@@ -440,7 +578,7 @@ pub fn locate(args: &[PathBuf]) -> Result<Located, String> {
     if let Some(l) = found(beside_app(), Origin::BesideApp) {
         return Ok(l);
     }
-    if let Some(l) = found(detect_candidates(), Origin::Detected) {
+    if detect && let Some(l) = found(detect_candidates(), Origin::Detected) {
         return Ok(l);
     }
     Err(not_found_message(&settings))
@@ -465,6 +603,8 @@ pub fn not_found_message(settings: &Settings) -> String {
     let beside = app_dir().map_or_else(|| "the programs".to_string(), |d| d.display().to_string());
     let example = if cfg!(windows) {
         "D:\\ or C:\\Games\\3DMOVIE.ISO"
+    } else if cfg!(target_os = "macos") {
+        "/Volumes/3DMOVIE100 or ~/3DMOVIE.ISO"
     } else {
         "/media/cdrom or ~/3DMOVIE.ISO"
     };
@@ -708,6 +848,104 @@ mod tests {
         assert_eq!(sample_movies(&d.join("content")).len(), 1);
         assert_eq!(sample_movies(&d.join("content/3DMOVIE")).len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn settings_paths_are_relative_to_the_file_not_the_current_directory() {
+        let d = scratch("relative");
+        let file = d.join("portable").join(SETTINGS_FILE);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        // The review's case: `content = content` meant ./content of whatever directory the
+        // program was started from.
+        let sf = absolute(&d).join("gm.sf2"); // absolute, outside the file's folder
+        let s = Settings::parse(&format!(
+            "content = content\nmovies = ../films\nsoundfont = {}\n",
+            sf.display()
+        ))
+        .resolved(&file);
+        let base = absolute(file.parent().unwrap());
+        assert_eq!(s.content, Some(base.join("content")));
+        assert_eq!(s.movies, Some(base.join("../films")));
+        assert_eq!(s.soundfont, Some(sf.clone()));
+        // Saved again, paths inside the folder stay relative: the folder can move.
+        let mut s = s;
+        s.content = Some(base.join("content").join("3DMOVIE.ISO"));
+        s.write_to(&file).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        let rel = Path::new("content").join("3DMOVIE.ISO");
+        assert!(
+            text.contains(&format!("content = {}\n", rel.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("soundfont = {}\n", sf.display())),
+            "{text}"
+        );
+        let moved = d.join("moved").join(SETTINGS_FILE);
+        std::fs::create_dir_all(moved.parent().unwrap()).unwrap();
+        std::fs::rename(&file, &moved).unwrap();
+        let again = Settings::parse(&std::fs::read_to_string(&moved).unwrap()).resolved(&moved);
+        assert_eq!(
+            again.content,
+            Some(absolute(moved.parent().unwrap()).join(&rel))
+        );
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_tilde_is_the_home_folder() {
+        let Some(home) = home_dir() else { return };
+        assert_eq!(
+            resolve(Path::new("~/3DMOVIE.ISO"), None),
+            home.join("3DMOVIE.ISO")
+        );
+        assert_eq!(resolve(Path::new("~"), Some(Path::new("/x"))), home);
+        assert_eq!(
+            resolve(Path::new("~x/a"), Some(Path::new("/b"))),
+            Path::new("/b/~x/a")
+        );
+    }
+
+    #[test]
+    fn only_a_marked_folder_is_portable() {
+        let d = scratch("portable-marker");
+        // Writable, but not a portable install (like ~/.cargo/bin).
+        assert!(!is_portable(&d));
+        std::fs::write(d.join(PORTABLE_MARKER), "x").unwrap();
+        assert!(is_portable(&d));
+        std::fs::remove_file(d.join(PORTABLE_MARKER)).unwrap();
+        std::fs::write(d.join(SETTINGS_FILE), "").unwrap();
+        assert!(is_portable(&d));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn the_message_writes_nothing() {
+        let Some(dir) = app_dir() else { return };
+        let count = || std::fs::read_dir(&dir).map(|r| r.count()).unwrap_or(0);
+        let before = count();
+        let m = not_found_message(&Settings::default());
+        assert!(m.contains("content = "));
+        assert_eq!(count(), before);
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "no threads: probes run one after another")]
+    fn probes_have_a_time_limit() {
+        fn slow(p: &Path) -> bool {
+            if p.ends_with("dead-mount") {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+            }
+            true
+        }
+        let t = std::time::Instant::now();
+        let got = probe_all(
+            vec!["/a".into(), "/x/dead-mount".into(), "/b".into()],
+            slow,
+            std::time::Duration::from_millis(300),
+        );
+        assert_eq!(got, [PathBuf::from("/a"), PathBuf::from("/b")]);
+        assert!(t.elapsed().as_secs() < 3);
     }
 
     #[test]

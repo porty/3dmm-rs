@@ -979,7 +979,7 @@ impl Player {
 /// none.
 #[cfg(not(target_arch = "wasm32"))]
 fn load_library(dirs: &[PathBuf]) -> (Option<Library>, Option<PathBuf>, String) {
-    match mm_content::locate::locate(dirs) {
+    match mm_content::locate::locate_known(dirs) {
         Ok(loc) => match loc.open() {
             Ok(lib) => (Some(lib), Some(loc.path), String::new()),
             Err(e) => (None, None, e),

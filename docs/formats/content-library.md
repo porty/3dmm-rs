@@ -160,17 +160,28 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
   (`iso::ExtractLimits`: wanted files, total and per-file bytes); records naming a wanted
   file's extent again are left out.
 * `locate` (not on `wasm32-unknown-unknown`) is how the programs find the content without
-  being told: `--content`, `MM_CONTENT_DIR`, `content = PATH` in the settings file
-  (`3dmm-rs-settings.txt` next to the programs when that folder is writable, else
-  `settings.txt` in `%APPDATA%\3dmm-rs`, `~/Library/Application Support/3dmm-rs` or
-  `$XDG_CONFIG_HOME/3dmm-rs`; `MM_SETTINGS` overrides), then next to the programs (an `.iso`,
-  `content/`, `3DMOVIE`, `3D Movie Maker`, `Microsoft Kids`, `content-files`), then a CD
-  in a drive or an installed copy (drive letters and Program Files on Windows,
-  `/Volumes` on macOS, `/media`, `/run/media`, `/mnt`, `/cdrom` on Linux). When nothing is
-  found, the message names `--content`, `MM_CONTENT_DIR` and the settings file. The GUI
-  apps show `mm_gui::content::content_picker` instead and remember the choice
-  (`Settings::remember_content`). `sample_movies` lists the CD's `SAMPLES` (inside an
-  image, or next to an installed or copied content folder).
+  being told, in this order: `--content` and `MM_CONTENT_DIR` (used as given: a wrong path
+  is an error, not a reason to look elsewhere); `content = PATH` in the settings file
+  (skipped when the path is gone); next to the programs (an `.iso`, `content/`, `3DMOVIE`,
+  `3D Movie Maker`, `Microsoft Kids`, `content-files`; the first holding content); then a
+  CD in a drive or an installed copy (drives D: to Z:, Program Files, then `C:\3DMOVIE` on
+  Windows; `/Volumes` on macOS; `/media`, `/run/media`, `/mnt`, `/cdrom` on Linux), each
+  drive or mount probed on its own thread within 1.5 s in all, so a dead network mount
+  is passed over. The GUI apps use `locate_known`, without that last step: what it finds
+  is offered in `mm_gui::content::content_picker`, not taken silently, and the choice is
+  remembered (`Settings::remember_content`). When nothing is found, the message names
+  `--content`, `MM_CONTENT_DIR` and the settings file (writing nothing to find out where
+  that is). `sample_movies` lists the CD's `SAMPLES` (inside an image, or next to an
+  installed or copied content folder).
+* The settings file is `3dmm-rs-settings.txt` next to the programs in a portable install
+  (a folder that has that file or the zip's `PORTABLE.txt`; any writable folder, such as
+  `~/.cargo/bin`, is not one), else, or when that can't be written, `settings.txt` in
+  `%APPDATA%\3dmm-rs`, `~/Library/Application Support/3dmm-rs` or `$XDG_CONFIG_HOME/3dmm-rs`
+  (`~/.config/3dmm-rs`); `MM_SETTINGS` overrides. Once written it stays there: it is read
+  from there first, even if the programs' folder becomes writable later. In it `~` is the
+  home folder, relative paths are relative to the file's folder (not the current
+  directory), and paths inside that folder are written relative, so a portable folder
+  can be moved with its content.
 * `SourceTable` holds `sid = "Long/Short"` registrations. `SourceTable::builtin()` has the
   ones listed above (2 is authoritative; 3–6 apply only when a directory of that name
   exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened

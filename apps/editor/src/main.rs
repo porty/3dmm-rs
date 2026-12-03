@@ -177,7 +177,7 @@ fn parse_args(argv: &[String]) -> Args {
 /// when nothing was found (the first-run picker asks).
 #[cfg(not(target_arch = "wasm32"))]
 fn load_library(dirs: &[PathBuf]) -> Result<Library, String> {
-    let loc = mm_content::locate::locate(dirs).map_err(|_| String::new())?;
+    let loc = mm_content::locate::locate_known(dirs).map_err(|_| String::new())?;
     loc.open()
 }
 

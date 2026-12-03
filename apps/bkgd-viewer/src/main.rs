@@ -302,7 +302,7 @@ impl App for Viewer {
         if let Some(p) = std::env::var_os("MM_BKGD_FILE") {
             v.load(Path::new(&p));
         } else {
-            let found = mm_content::locate::locate(&[]).map_err(|_| String::new());
+            let found = mm_content::locate::locate_known(&[]).map_err(|_| String::new());
             if let Err(e) = found.and_then(|l| v.load_content(&l.path)) {
                 v.picker = Some(mm_gui::content::ContentPicker::new(content_candidates(), e));
             }
