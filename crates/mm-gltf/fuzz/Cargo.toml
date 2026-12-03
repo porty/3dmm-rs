@@ -31,3 +31,10 @@ path = "fuzz_targets/room_import.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fbx_import"
+path = "fuzz_targets/fbx_import.rs"
+test = false
+doc = false
+bench = false

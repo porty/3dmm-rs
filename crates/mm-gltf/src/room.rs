@@ -629,7 +629,8 @@ fn read_scene(
                     let name = nodes[i]
                         .name()
                         .or(c.name())
-                        .map(str::to_string)
+                        .map(crate::clean_name)
+                        .filter(|n| !n.is_empty())
                         .unwrap_or_else(|| format!("Camera {}", cams.len() + 1));
                     let fov = f64::from(p.yfov());
                     if !(fov > 0.01 && fov < 3.1) {

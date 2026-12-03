@@ -28,6 +28,8 @@ const MAX_VERTICES: usize = 4 << 20;
 const MAX_EAR_CLIP: usize = 64;
 /// Most animation stacks.
 const MAX_STACKS: usize = 256;
+/// Stacks before those of one name are merged (Blender writes one per object and action).
+const MAX_RAW_STACKS: usize = 16_384;
 /// Most keys of all animation curves together.
 const MAX_KEYS: usize = 4 << 20;
 /// Most samples per stack (3D Movie Maker's cel cap, plus the first).
@@ -143,23 +145,36 @@ impl Warnings {
 /// `USP_`, `UCP_`, `SOCKET_` (any case, as Unreal compares them).
 pub fn is_unreal_helper(name: &str) -> bool {
     let n = name.rsplit(':').next().unwrap_or(name);
-    ["UCX_", "UBX_", "USP_", "UCP_", "SOCKET_"]
-        .iter()
-        .any(|p| n.len() >= p.len() && n[..p.len()].eq_ignore_ascii_case(p))
+    ["UCX_", "UBX_", "USP_", "UCP_", "SOCKET_"].iter().any(|p| {
+        n.as_bytes()
+            .get(..p.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(p.as_bytes()))
+    })
+}
+
+/// The stack name Unreal gives every exported animation sequence.
+pub const UNREAL_TAKE: &str = "Unreal Take";
+
+/// An FBX file and its name (the file name without its extension, or empty): a file
+/// whose only animation is Unreal's "Unreal Take" names it.
+#[derive(Clone, Copy, Debug)]
+pub struct Named<'a> {
+    pub name: &'a str,
+    pub data: &'a [u8],
 }
 
 /// Convert an FBX (and FBX files holding more animations for its skeleton, as Unreal
 /// exports an animation sequence per file) into a `.glb`.
 pub fn convert(
-    data: &[u8],
-    extra_animations: &[&[u8]],
+    main: Named<'_>,
+    extra_animations: &[Named<'_>],
     resolve: Option<Resolver<'_>>,
     opts: &ConvertOptions,
 ) -> Result<Converted> {
     if !(opts.fps > 0.0 && opts.fps <= 240.0) {
         return Err(bad("cel rate must be in (0, 240]"));
     }
-    let doc = super::tree::parse(data, &opts.limits)?;
+    let doc = super::tree::parse(main.data, &opts.limits)?;
     let scene = Scene::new(&doc)?;
     let mut w = Warnings::default();
     let space = Space::of(&scene, &mut w);
@@ -176,6 +191,8 @@ pub fn convert(
         material_of: HashMap::new(),
         textures: Vec::new(),
         texture_of: HashMap::new(),
+        texture_transforms: false,
+        unreal: scene.application() == Some("Unreal Engine"),
         images: Vec::new(),
         image_of: HashMap::new(),
         meshes: Vec::new(),
@@ -191,16 +208,16 @@ pub fn convert(
     let roots = cx.nodes_from_models()?;
     cx.geometry()?;
     cx.attributes();
-    cx.animations_of(&scene, &space, false)?;
-    let extra_docs: Vec<Document> = extra_animations
+    cx.animations_of(&scene, &space, false, main.name)?;
+    let extra_docs: Vec<(&str, Document)> = extra_animations
         .iter()
-        .map(|d| super::tree::parse(d, &opts.limits))
+        .map(|d| Ok((d.name, super::tree::parse(d.data, &opts.limits)?)))
         .collect::<Result<_>>()?;
-    for d in &extra_docs {
+    for (name, d) in &extra_docs {
         let s = Scene::new(d)?;
         let sp = Space::of(&s, &mut cx.w);
         let before = cx.animations.len();
-        cx.animations_of(&s, &sp, true)?;
+        cx.animations_of(&s, &sp, true, name)?;
         if cx.animations.len() == before {
             cx.w.add("an animation file without animations for this file's models");
         }
@@ -235,6 +252,10 @@ struct Cx<'s, 'a, 'r> {
     material_of: HashMap<i64, usize>,
     textures: Vec<Value>,
     texture_of: HashMap<i64, Option<usize>>,
+    /// A material uses `KHR_texture_transform`.
+    texture_transforms: bool,
+    /// Written by Unreal Engine (its cameras' focal lengths differ, see `camera`).
+    unreal: bool,
     images: Vec<Value>,
     image_of: HashMap<Vec<u8>, usize>,
     meshes: Vec<Value>,
@@ -777,18 +798,22 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 );
             }
             if let Some(sk) = &skin {
-                let mut joints = Vec::with_capacity(pr.cp.len());
-                let mut weights = Vec::with_capacity(pr.cp.len());
-                for &cp in &pr.cp {
-                    let (j, w) = sk.weights[cp];
-                    joints.push(j);
-                    weights.push(w);
+                let eight = pr.cp.iter().any(|&cp| sk.weights[cp].1[4] > 0.0);
+                for set in 0..if eight { 2 } else { 1 } {
+                    let mut joints = Vec::with_capacity(pr.cp.len());
+                    let mut weights = Vec::with_capacity(pr.cp.len());
+                    for &cp in &pr.cp {
+                        let (j, w) = &sk.weights[cp];
+                        let r = set * 4..set * 4 + 4;
+                        joints.push(<[u16; 4]>::try_from(&j[r.clone()]).expect("4"));
+                        weights.push(<[f32; 4]>::try_from(&w[r]).expect("4"));
+                    }
+                    attrs.insert(format!("JOINTS_{set}"), json!(self.u16x4(&joints)));
+                    attrs.insert(
+                        format!("WEIGHTS_{set}"),
+                        json!(self.b.floats(&weights, Some(ARRAY_BUFFER), false)),
+                    );
                 }
-                attrs.insert("JOINTS_0".into(), json!(self.u16x4(&joints)));
-                attrs.insert(
-                    "WEIGHTS_0".into(),
-                    json!(self.b.floats(&weights, Some(ARRAY_BUFFER), false)),
-                );
             }
             let mut p = json!({"attributes": attrs, "indices": self.b.indices(&pr.idx), "mode": 4});
             if let Some(m) = slot.and_then(|k| slots.get(k)) {
@@ -931,17 +956,21 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         } else {
             None
         };
+        // Up to eight influences (two JOINTS/WEIGHTS sets, as Unreal's glTF exporter
+        // writes), the largest, normalised.
         let weights = per
             .into_iter()
             .map(|mut v| {
+                let mut j = [0u16; 8];
+                let mut w = [0f32; 8];
                 if v.is_empty() {
-                    return ([own.unwrap_or(0), 0, 0, 0], [1.0, 0.0, 0.0, 0.0]);
+                    j[0] = own.unwrap_or(0);
+                    w[0] = 1.0;
+                    return (j, w);
                 }
                 v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                v.truncate(4);
+                v.truncate(8);
                 let sum: f64 = v.iter().map(|x| x.1).sum();
-                let mut j = [0u16; 4];
-                let mut w = [0f32; 4];
                 for (k, (jj, ww)) in v.iter().enumerate() {
                     j[k] = *jj;
                     w[k] = (ww / sum) as f32;
@@ -1023,6 +1052,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             Some(t) => self.texture(t)?,
             None => None,
         };
+        let uv_transform = tex.and_then(|t| self.uv_transform(t));
         let base = if texture.is_some() {
             [1.0, 1.0, 1.0]
         } else {
@@ -1035,6 +1065,10 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         });
         if let Some(t) = texture {
             pbr["baseColorTexture"] = json!({"index": t});
+            if let Some(x) = uv_transform {
+                pbr["baseColorTexture"]["extensions"] = json!({"KHR_texture_transform": x});
+                self.texture_transforms = true;
+            }
         }
         let mut mat = json!({"name": m.name, "pbrMetallicRoughness": pbr, "doubleSided": false});
         if alpha < 1.0 {
@@ -1048,6 +1082,38 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         let i = self.materials.len() - 1;
         self.material_of.insert(m.id, i);
         Ok(i)
+    }
+
+    /// A texture's UV transform as `KHR_texture_transform`. FBX keeps it as Blender's
+    /// Mapping node (scale, then rotate, then translate, in UV space with v up) with the
+    /// scale inverted and the rotation negated, which is how Blender reads and writes it;
+    /// the rotation is in degrees, as FBX has it (Blender writes radians there). In glTF
+    /// space (v down): `uv' = R(-θ)·S·uv + b`.
+    fn uv_transform(&mut self, t: &Object<'a>) -> Option<Value> {
+        let s = self.s;
+        let tr = s.vec3(t, "Translation", [0.0; 3]);
+        let sc = s.vec3(t, "Scaling", [1.0; 3]);
+        let ro = s.vec3(t, "Rotation", [0.0; 3]);
+        if tr == [0.0; 3] && sc == [1.0; 3] && ro == [0.0; 3] {
+            return None;
+        }
+        if s.i64(t, "UVSwap", 0) != 0 {
+            self.w
+                .add(format!("texture {:?}: UV swap is ignored", t.name));
+        }
+        let inv = |v: f64| if v == 0.0 { 1.0 } else { 1.0 / v };
+        let (su, sv) = (inv(sc[0]), inv(sc[1]));
+        let th = -ro[2].to_radians();
+        let b = [tr[0] - th.sin() * sv, 1.0 - tr[1] - th.cos() * sv];
+        let vals = [b[0], b[1], su, sv, th];
+        if vals.iter().any(|v| !v.is_finite()) {
+            self.w.add(format!(
+                "texture {:?}: its UV transform is not finite and is ignored",
+                t.name
+            ));
+            return None;
+        }
+        Some(json!({"offset": [b[0], b[1]], "rotation": th, "scale": [su, sv]}))
     }
 
     fn texture(&mut self, t: &Object<'a>) -> Result<Option<usize>> {
@@ -1120,13 +1186,6 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             }));
             self.textures.len() - 1
         });
-        let tr = s.vec3(t, "Translation", [0.0; 3]);
-        let sc = s.vec3(t, "Scaling", [1.0; 3]);
-        let ro = s.vec3(t, "Rotation", [0.0; 3]);
-        if out.is_some() && (tr != [0.0; 3] || sc != [1.0; 3] || ro != [0.0; 3]) {
-            self.w
-                .add(format!("texture {:?}: its UV transform is ignored", t.name));
-        }
         self.texture_of.insert(t.id, out);
         Ok(out)
     }
@@ -1252,6 +1311,14 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 let t = tan_half(s.f64(attr, "FieldOfView", 40.0));
                 (t, t / film_aspect)
             }
+            // Unreal computes the focal length for its camera's horizontal field of
+            // view against the film's height (Maya's 0.612 in), so in its files that
+            // angle runs across the picture. (UE 5.8: a 60° camera at 16:9 is written
+            // as 13.46 mm on a 1.088 × 0.612 in film; its glTF has the 36° vertical.)
+            3 if self.unreal => {
+                let t = film_h * 25.4 / 2.0 / focal;
+                (t, t / film_aspect)
+            }
             3 => (film_w * 25.4 / 2.0 / focal, film_h * 25.4 / 2.0 / focal),
             _ => {
                 let t = tan_half(s.f64(attr, "FieldOfView", 40.0));
@@ -1345,15 +1412,44 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
 
     /// Bake every animation stack of `s` (this file, or another holding animations for
     /// this file's models by name) at the cel rate.
-    fn animations_of<'b>(&mut self, s: &Scene<'b>, sp: &Space, extra: bool) -> Result<()> {
+    fn animations_of<'b>(
+        &mut self,
+        s: &Scene<'b>,
+        sp: &Space,
+        extra: bool,
+        file_name: &str,
+    ) -> Result<()> {
         let stacks: Vec<&Object<'b>> = s
             .objects
             .iter()
             .filter(|o| o.kind == "AnimationStack")
             .collect();
-        if stacks.len() > MAX_STACKS {
+        if stacks.len() > MAX_RAW_STACKS {
             return Err(Error::too_large(format!(
-                "FBX: more than {MAX_STACKS} animation stacks"
+                "FBX: more than {MAX_RAW_STACKS} animation stacks"
+            )));
+        }
+        // Stacks of one name are one animation: Blender's "all actions" export writes a
+        // stack per object and action ("Cube|Spin", "Lid|Spin"), each animating only
+        // that object.
+        let mut groups: Vec<(String, Vec<&Object<'b>>)> = Vec::new();
+        for st in stacks {
+            let name = stack_name(&st.name);
+            match groups.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, g)) => g.push(st),
+                None => groups.push((name, vec![st])),
+            }
+        }
+        // Unreal names every sequence's stack "Unreal Take": one per file, named by it.
+        if let [(name, _)] = groups.as_mut_slice()
+            && name == UNREAL_TAKE
+            && !file_name.trim().is_empty()
+        {
+            *name = file_name.trim().to_string();
+        }
+        if groups.len() > MAX_STACKS {
+            return Err(Error::too_large(format!(
+                "FBX: more than {MAX_STACKS} animations"
             )));
         }
         // Target nodes: by object (this file) or by name (another file).
@@ -1374,17 +1470,20 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             }
         };
         let mut unmatched = 0usize;
-        for stack in stacks {
-            let layers: Vec<&Object<'b>> = s
-                .children_of(stack.id, Some("AnimationLayer"))
-                .into_iter()
-                .map(|(o, _)| o)
+        for (name, group) in groups {
+            let layers: Vec<(i64, &Object<'b>)> = group
+                .iter()
+                .flat_map(|st| {
+                    s.children_of(st.id, Some("AnimationLayer"))
+                        .into_iter()
+                        .map(|(o, _)| (st.id, o))
+                })
                 .collect();
             // model id → property → [curve per axis] and curve node defaults.
             type Channels<'o> = HashMap<&'o str, ([Option<Curve>; 3], [Option<f64>; 3])>;
             let mut per_model: BTreeMap<i64, Channels<'b>> = BTreeMap::new();
-            let mut layers_used = 0;
-            for layer in &layers {
+            let mut layers_used: HashMap<i64, usize> = HashMap::new();
+            for &(stack_id, layer) in &layers {
                 let mut used = false;
                 for (cn, _) in s.children_of(layer.id, Some("AnimationCurveNode")) {
                     for (model, prop) in s.parents_of(cn.id, Some("Model")) {
@@ -1422,10 +1521,10 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     }
                 }
                 if used {
-                    layers_used += 1;
+                    *layers_used.entry(stack_id).or_default() += 1;
                 }
             }
-            if layers_used > 1 {
+            if layers_used.values().any(|&n| n > 1) {
                 self.w.add("animation layers beyond the first are not blended: each property is taken from the first layer that animates it");
             }
             // Drop models we cannot place.
@@ -1444,10 +1543,18 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 continue;
             }
             // The time span: the stack's, else its keys'.
-            let ktime = |name: &str| {
-                s.prop(stack, name)
-                    .and_then(super::scene::Property::i64)
-                    .map(|v| v as f64 / super::scene::KTIME_PER_SECOND)
+            // Over the group: the earliest start and the latest stop.
+            let ktime = |prop: &str| {
+                let vs = group.iter().filter_map(|st| {
+                    s.prop(st, prop)
+                        .and_then(super::scene::Property::i64)
+                        .map(|v| v as f64 / super::scene::KTIME_PER_SECOND)
+                });
+                if prop.ends_with("Start") {
+                    vs.reduce(f64::min)
+                } else {
+                    vs.reduce(f64::max)
+                }
             };
             let (mut k0, mut k1) = (f64::INFINITY, f64::NEG_INFINITY);
             for ch in per_model.values() {
@@ -1469,7 +1576,6 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 },
             };
             let mut n = ((t1 - t0) * self.opts.fps).round().clamp(0.0, 1e9) as usize + 1;
-            let name = stack_name(&stack.name);
             if n > MAX_STACK_SAMPLES {
                 self.w
                     .add(format!("{name}: cut to {} cels", MAX_STACK_SAMPLES - 1));
@@ -1555,7 +1661,12 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 }
             }
             let mut a = json!({"name": name, "channels": channels, "samplers": samplers});
-            let extras = user_extras(&stack.props);
+            let mut extras = Map::new();
+            for st in &group {
+                for (k, v) in user_extras(&st.props) {
+                    extras.entry(k).or_insert(v);
+                }
+            }
             if !extras.is_empty() {
                 a["extras"] = Value::Object(extras);
             }
@@ -1644,9 +1755,16 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         put(&mut doc, "skins", self.skins);
         put(&mut doc, "cameras", self.cameras);
         put(&mut doc, "animations", self.animations);
+        let mut used = Vec::new();
         if !self.lights.is_empty() {
             doc["extensions"] = json!({"KHR_lights_punctual": {"lights": self.lights}});
-            doc["extensionsUsed"] = json!(["KHR_lights_punctual"]);
+            used.push("KHR_lights_punctual");
+        }
+        if self.texture_transforms {
+            used.push("KHR_texture_transform");
+        }
+        if !used.is_empty() {
+            doc["extensionsUsed"] = json!(used);
         }
         let glb = self.b.finish(doc).map_err(bad)?;
         Ok(Converted {
@@ -1659,7 +1777,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
 struct SkinOut {
     joints: Vec<usize>,
     ibms: Vec<[f32; 16]>,
-    weights: Vec<([u16; 4], [f32; 4])>,
+    weights: Vec<([u16; 8], [f32; 8])>,
 }
 
 /// A name without its namespace (`Character1:Hips` → `Hips`).
@@ -1917,6 +2035,9 @@ mod tests {
         assert!(is_unreal_helper("ns:UBX_Box"));
         assert!(!is_unreal_helper("Crate"));
         assert!(!is_unreal_helper("UCXCrate"));
+        // Not a char boundary at the prefix length: no panic.
+        assert!(!is_unreal_helper("Mod\u{c6c5}\u{bc}air"));
+        assert!(!is_unreal_helper("é"));
     }
 
     #[test]

@@ -77,6 +77,16 @@ pub mod keys {
     pub const CELS: &str = "3dmm_cels";
 }
 
+/// A name read from a file, as 3D Movie Maker can store it: control characters (NUL
+/// among them, which its strings cannot hold) dropped, surrounding space trimmed.
+pub(crate) fn clean_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
 /// The name of the material variant for body part set `set` wearing choice `choice`.
 pub fn variant_name(set: usize, choice: usize) -> String {
     format!("set {set} costume {choice}")

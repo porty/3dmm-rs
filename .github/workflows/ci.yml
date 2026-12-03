@@ -196,6 +196,7 @@ jobs:
           - { crate: mm-audio, target: soundfont, max_len: 65536 }
           - { crate: mm-gltf, target: gltf_import, max_len: 1048576 }
           - { crate: mm-gltf, target: room_import, max_len: 1048576 }
+          - { crate: mm-gltf, target: fbx_import, max_len: 1048576 }
           - { crate: mm-iso, target: iso_image, max_len: 131072 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

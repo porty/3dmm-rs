@@ -2,6 +2,7 @@
 //! back must look the same, drawn by BRender (indexed, faithful) with the same camera,
 //! across several actions, cels and costumes. Skipped without `MM_CONTENT_DIR`.
 
+use mm_gltf::fbx::Named;
 use mm_gltf::render::{Shot, camera_for, pose_bounds, render_pose};
 use mm_gltf::{ImportOptions, export_template, import};
 use mm_model::ActorTemplate;
@@ -232,4 +233,212 @@ fn shipped_templates_survive_gltf() {
         all.0,
         all.1 as f64 * 100.0 / all.2.max(1) as f64
     );
+}
+
+/// Pixels that may differ per frame between the FBX and Blender's own glTF export of the
+/// same scene: single precision, and a frame's own axes chosen differently.
+const MAX_FBX_VS_BLENDER_GLTF: f64 = 0.005;
+
+/// How much more the FBX may differ from the shipped template, on average, than Blender's
+/// own glTF of the scene does. Blender's glTF importer loses some of the original by
+/// itself (single precision; a few sheared poses, as Gabriel's Faint), and the FBX must
+/// lose nothing more.
+const MAX_FBX_LOSS_OVER_BLENDER: f64 = 0.005;
+
+/// Rendered differences of `u` (in `fu`) from `t` (in `ft`) over cels of every action:
+/// (frames, worst fraction, mean fraction), and each frame over 1% when verbose.
+fn diff_frames(
+    label: &str,
+    ft: &mm_chunky::ChunkyFile,
+    t: &ActorTemplate,
+    fu: &mm_chunky::ChunkyFile,
+    u: &ActorTemplate,
+) -> (usize, f64, f64) {
+    let (w, h) = (160u32, 120u32);
+    let (mut frames, mut diff_all, mut px_all, mut worst) = (0, 0, 0, 0.0f64);
+    for action in 0..t.actions.len() {
+        // The same action by name (exporters may order them differently).
+        let Some(other) = u
+            .actions
+            .iter()
+            .position(|a| a.name == t.actions[action].name)
+        else {
+            panic!("{label}: no action {:?}", t.actions[action].name);
+        };
+        let n = t.actions[action]
+            .cels
+            .len()
+            .min(u.actions[other].cels.len()) as i64;
+        let mut cels = vec![0, n / 2, n - 1];
+        cels.dedup();
+        for cel in cels {
+            for yaw in [0.5f32, 2.6] {
+                let shot = Shot {
+                    action,
+                    cel,
+                    costume: 0,
+                    yaw,
+                    pitch: 0.25,
+                };
+                let Some(b) = pose_bounds(ft, t, &shot).expect("bounds") else {
+                    continue;
+                };
+                let cam = camera_for(b, &shot, w as f32 / h as f32);
+                let a = render_pose(ft, t, &shot, w, h, Some(cam)).expect("render");
+                let c = render_pose(
+                    fu,
+                    u,
+                    &Shot {
+                        action: other,
+                        ..shot
+                    },
+                    w,
+                    h,
+                    Some(cam),
+                )
+                .expect("render");
+                let (a, c) = (a.indices().expect("indexed"), c.indices().expect("indexed"));
+                let d = a.iter().zip(c).filter(|(x, y)| x != y).count();
+                if std::env::var_os("MM_FBX_VERBOSE").is_some() && d * 100 > a.len() {
+                    eprintln!(
+                        "  {label}: {:?} cel {cel} yaw {yaw}: {:.2}%",
+                        t.actions[action].name,
+                        d as f64 * 100.0 / a.len() as f64
+                    );
+                }
+                frames += 1;
+                diff_all += d;
+                px_all += a.len();
+                worst = worst.max(d as f64 / a.len() as f64);
+            }
+        }
+    }
+    (frames, worst, diff_all as f64 / px_all.max(1) as f64)
+}
+
+fn written(t: &mm_model::NewTemplate) -> (mm_chunky::ChunkyFile, ActorTemplate) {
+    let mut doc = mm_chunky::ChunkyDoc::new(mm_core::ChunkTag::new(b"CHMR"));
+    t.write(
+        &mut doc,
+        mm_core::ChunkNumber(0x1000),
+        mm_model::WriteOptions { compress: false },
+    )
+    .expect("write");
+    let file = mm_chunky::ChunkyFile::from_bytes(doc.to_bytes().expect("bytes")).expect("parse");
+    let u = ActorTemplate::load(&file, 0x1000).expect("load");
+    (file, u)
+}
+
+/// Shipped templates exported to glTF, brought through Blender into FBX with Unreal's
+/// settings and layout (`scripts/blender/gltf_to_fbx.py`: a mesh file and a file per
+/// animation) as an artist would, and imported back from the FBX. The FBX must import as
+/// Blender's own glTF export of the same scene does, and close to the original.
+/// Skipped without `MM_CONTENT_DIR` and `MM_BLENDER` (the Blender to run).
+#[test]
+fn shipped_templates_survive_blender_fbx() {
+    let (Some(lib), Some(blender)) = (library(), std::env::var_os("MM_BLENDER")) else {
+        eprintln!("MM_CONTENT_DIR or MM_BLENDER not set; skipping");
+        return;
+    };
+    let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("fbx-round-trip");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("dir");
+    let names: Vec<String> = match std::env::var("MM_FBX_RT_NAMES") {
+        Ok(v) => v.split(',').map(str::to_string).collect(),
+        Err(_) => ["Cube", "Airplane", "Gabriel", "Wanda", "Sasha the Dog"]
+            .map(String::from)
+            .to_vec(),
+    };
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let mut args: Vec<std::ffi::OsString> = Vec::new();
+    let mut found = Vec::new();
+    for name in names {
+        let Some(e) = lib.find_template(name).cloned() else {
+            continue;
+        };
+        let r = lib.open_entry(&e).expect("open");
+        let t = ActorTemplate::load(&r.file, e.tag.cno).expect("load");
+        let glb = export_template(&t, &r.file).expect("export");
+        let stem = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+        let (g, f) = (
+            dir.join(format!("{stem}.glb")),
+            dir.join(format!("{stem}.fbx")),
+        );
+        std::fs::write(&g, glb).expect("write glb");
+        args.push(g.into());
+        args.push(f.clone().into());
+        found.push((name, e, r, t, f));
+    }
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/blender/gltf_to_fbx.py");
+    let status = std::process::Command::new(blender)
+        .args(["-b", "--factory-startup", "--python"])
+        .arg(&script)
+        .arg("--")
+        .args(&args)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .expect("run Blender");
+    assert!(status.success(), "Blender failed");
+
+    for (name, _e, r, t, f) in found {
+        let fbx = std::fs::read(&f).expect("read fbx");
+        let mut anim_files: Vec<_> = std::fs::read_dir(f.with_extension("anims"))
+            .expect("animations")
+            .map(|e| e.expect("entry").path())
+            .collect();
+        anim_files.sort();
+        let anims: Vec<Vec<u8>> = anim_files
+            .iter()
+            .map(|p| std::fs::read(p).expect("read"))
+            .collect();
+        let anims: Vec<Named<'_>> = anims.iter().map(|d| Named { name: "", data: d }).collect();
+        let imp = mm_gltf::fbx::import_with_animations(
+            Named {
+                name: "",
+                data: &fbx,
+            },
+            &anims,
+            None,
+            &ImportOptions::default(),
+        )
+        .expect("import fbx");
+        // Blender's own glTF export of the scene it exported the FBX from.
+        let blender_glb = std::fs::read(f.with_extension("blender.glb")).expect("Blender's glb");
+        let bl = import(&blender_glb, None, &ImportOptions::default()).expect("import glb");
+        let (file, u) = written(&imp.template);
+        let (blfile, blu) = written(&bl.template);
+        // What Blender keeps: the hierarchy, the parts' sets, the template's custom
+        // properties, every animation with its cels. (Material variants, so costumes
+        // beyond the first, and the actions' 3dmm extras do not go through FBX.)
+        assert_eq!(u.name, t.name);
+        assert_eq!(u.header.flags, t.header.flags, "{name}: flags");
+        assert_eq!(u.part_sets, t.part_sets, "{name}: part sets");
+        assert_eq!(u.actions.len(), t.actions.len(), "{name}: actions");
+        for (a, b) in t.actions.iter().zip(&u.actions) {
+            assert_eq!(a.name, b.name, "{name}: action names");
+            assert_eq!(a.cels.len(), b.cels.len(), "{name}/{}: cels", a.name);
+        }
+        let (frames, worst_bl, _) = diff_frames(name, &blfile, &blu, &file, &u);
+        let (_, worst, mean) = diff_frames(name, &r.file, &t, &file, &u);
+        let (_, _, mean_bl_orig) = diff_frames(name, &r.file, &t, &blfile, &blu);
+        eprintln!(
+            "{name:16} {frames:3} frames: FBX vs Blender's glTF worst {:.3}%; vs the original worst {:.3}%, mean {:.3}% (Blender's glTF: mean {:.3}%)",
+            worst_bl * 100.0,
+            worst * 100.0,
+            mean * 100.0,
+            mean_bl_orig * 100.0
+        );
+        assert!(
+            worst_bl <= MAX_FBX_VS_BLENDER_GLTF,
+            "{name}: {:.3}% of pixels differ from Blender's glTF",
+            worst_bl * 100.0
+        );
+        assert!(
+            mean <= mean_bl_orig + MAX_FBX_LOSS_OVER_BLENDER,
+            "{name}: {:.3}% of pixels differ from the original, Blender's glTF {:.3}%",
+            mean * 100.0,
+            mean_bl_orig * 100.0
+        );
+    }
 }

@@ -132,6 +132,22 @@ pub fn object_name(raw: &str) -> String {
 }
 
 impl<'a> Scene<'a> {
+    /// The application that wrote the file (`SceneInfo`'s `Original|ApplicationName`,
+    /// e.g. "Unreal Engine", "Blender (stable FBX IO)").
+    pub fn application(&self) -> Option<&'a str> {
+        let props = self
+            .doc
+            .root("FBXHeaderExtension")?
+            .child("SceneInfo")?
+            .child("Properties70")?;
+        props
+            .children
+            .iter()
+            .find(|p| p.prop(0).and_then(Prop::as_str) == Some("Original|ApplicationName"))?
+            .prop(4)
+            .and_then(Prop::as_str)
+    }
+
     pub fn new(doc: &'a Document) -> Result<Scene<'a>> {
         let mut objects = Vec::new();
         let mut by_id = HashMap::new();

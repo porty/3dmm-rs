@@ -13,6 +13,7 @@ use std::path::PathBuf;
 
 use mm_chunky::{ChunkyDoc, ChunkyFile};
 use mm_core::{ChunkNumber, ChunkTag};
+use mm_gltf::fbx::Named;
 use mm_gltf::fbx::tree::{Document, Limits, Node, Prop, write_ascii, write_binary};
 use mm_gltf::render::{Shot, camera_for, pose_bounds, render_pose};
 use mm_gltf::{ImportOptions, RoomOptions, import, import_room};
@@ -289,15 +290,23 @@ fn animations_from_separate_files_as_unreal_exports_them() {
         });
         files.push(write_binary(&d, 7500, Some(64)));
     }
-    let refs: Vec<&[u8]> = files.iter().map(Vec::as_slice).collect();
+    let refs: Vec<Named<'_>> = files.iter().map(|d| Named { name: "", data: d }).collect();
     let only_mesh = import(&mesh, None, &ImportOptions::default()).expect("mesh");
     assert_eq!(
         only_mesh.template.actions.len(),
         1,
         "no animations: At Rest"
     );
-    let split = mm_gltf::fbx::import_with_animations(&mesh, &refs, None, &ImportOptions::default())
-        .expect("mesh and animations");
+    let split = mm_gltf::fbx::import_with_animations(
+        Named {
+            name: "",
+            data: &mesh,
+        },
+        &refs,
+        None,
+        &ImportOptions::default(),
+    )
+    .expect("mesh and animations");
     let whole = import(&data, None, &ImportOptions::default()).expect("whole");
     let mut a = whole.template.clone();
     let mut b = split.template.clone();
@@ -758,6 +767,169 @@ fn collision_and_socket_helpers_are_left_out() {
 }
 
 #[test]
+fn names_with_control_characters_are_cleaned() {
+    // Found by fuzzing: a NUL in the template's name made the template unwritable, and
+    // a name cut inside a multi-byte character panicked the helper check.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Ro\0b\u{7}ot\u{e9}", "Mesh", 0, &[]);
+    f.cube(m, [0.0, 0.5, 0.0], 1.0, [0.8, 0.2, 0.2]);
+    let imp = import(&f.bytes(), None, &ImportOptions::default()).expect("import");
+    assert_eq!(imp.template.name, "Robot\u{e9}");
+    load(&imp.template);
+}
+
+#[test]
+fn stacks_of_one_name_are_one_action() {
+    // Blender's "All Actions" FBX export: a stack per object and action, each animating
+    // only its object ("A|Spin", "B|Spin"), reads as one action, as the same curves in
+    // one stack do.
+    let build = |split: bool| {
+        let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+        let a = f.model("A", "Mesh", 0, &[]);
+        f.cube(a, [0.0; 3], 0.5, [0.8, 0.2, 0.2]);
+        let b = f.model(
+            "B",
+            "Mesh",
+            a,
+            &[("Lcl Translation", "Lcl Translation", d3([1.0, 0.0, 0.0]))],
+        );
+        f.cube(b, [0.0; 3], 0.5, [0.2, 0.8, 0.2]);
+        let la = f.stack(if split { "A|Spin" } else { "Spin" }, 1.0);
+        let lb = if split { f.stack("B|Spin", 1.0) } else { la };
+        f.curve(
+            la,
+            a,
+            "Lcl Rotation",
+            "d|Y",
+            &[(0.0, 0.0), (1.0, 90.0)],
+            0x4,
+            [0.0; 4],
+        );
+        f.curve(
+            lb,
+            b,
+            "Lcl Translation",
+            "d|Y",
+            &[(0.0, 0.0), (1.0, 1.0)],
+            0x4,
+            [0.0; 4],
+        );
+        import(&f.bytes(), None, &ImportOptions::default()).expect("import")
+    };
+    let (one, split) = (build(false), build(true));
+    let names = |i: &mm_gltf::Imported| {
+        i.template
+            .actions
+            .iter()
+            .map(|a| a.name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&split), ["Spin"]);
+    let (_, x) = load(&one.template);
+    let (_, y) = load(&split.template);
+    for cel in 0..x.actions[0].cels.len() as i64 {
+        let (p, q) = (x.pose(0, cel).expect("pose"), y.pose(0, cel).expect("pose"));
+        assert_eq!(
+            p.iter().map(|p| p.world.m).collect::<Vec<_>>(),
+            q.iter().map(|p| p.world.m).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn unreal_take_is_named_by_its_file() {
+    let mut f = Fbx::new(2, (1, -1), (0, 1), 1.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    f.cube(m, [0.0; 3], 50.0, [0.8, 0.2, 0.2]);
+    f.anim(
+        "Unreal Take",
+        m,
+        "Lcl Translation",
+        "d|Z",
+        &[(0.0, 0.0), (1.0, 10.0)],
+        0x4,
+        [0.0; 4],
+    );
+    let data = f.bytes();
+    let action = |name: &str| {
+        let imp = mm_gltf::fbx::import_with_animations(
+            Named { name, data: &data },
+            &[],
+            None,
+            &ImportOptions::default(),
+        )
+        .expect("import");
+        imp.template.actions[0].name.clone()
+    };
+    assert_eq!(action("MF_Unarmed_Walk_Fwd"), "MF_Unarmed_Walk_Fwd");
+    assert_eq!(action(""), "Unreal Take");
+}
+
+#[test]
+fn texture_uv_transforms_become_khr_texture_transform() {
+    // Blender writes its Mapping node: translation, the rotation negated, the scale
+    // inverted; in glTF (v down) that is uv' = S·uv + (tx, 1 - ty - sv).
+    let mut png = Vec::new();
+    image::RgbImage::from_pixel(2, 2, image::Rgb([200, 40, 40]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("png");
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+    let tex = f.id();
+    f.objects.push(n(
+        "Texture",
+        vec![Prop::I64(tex), s("t\0\u{1}Texture"), s("")],
+        vec![p70(&[
+            ("Translation", "Vector", d3([0.1, 0.2, 0.0])),
+            ("Scaling", "Vector", d3([2.0, 4.0, 1.0])),
+        ])],
+    ));
+    let video = f.id();
+    f.objects.push(n(
+        "Video",
+        vec![Prop::I64(video), s("v\0\u{1}Video"), s("Clip")],
+        vec![n("Content", vec![Prop::Raw(png)], vec![])],
+    ));
+    f.connect(video, tex, None);
+    let mat = f
+        .objects
+        .iter()
+        .find(|o| o.name == "Material")
+        .and_then(|o| o.props[0].as_i64())
+        .expect("material");
+    f.connect(tex, mat, Some("DiffuseColor"));
+    let c = mm_gltf::fbx::convert(
+        Named {
+            name: "",
+            data: &f.bytes(),
+        },
+        &[],
+        None,
+        &mm_gltf::fbx::ConvertOptions::default(),
+    )
+    .expect("converts");
+    let len = u32::from_le_bytes(c.glb[12..16].try_into().expect("4")) as usize;
+    let j: serde_json::Value = serde_json::from_slice(&c.glb[20..20 + len]).expect("json");
+    let x = &j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"];
+    let close = |v: &serde_json::Value, want: [f64; 2]| {
+        (0..2).all(|k| (v[k].as_f64().expect("number") - want[k]).abs() < 1e-9)
+    };
+    assert!(close(&x["scale"], [0.5, 0.25]), "{x}");
+    assert!(close(&x["offset"], [0.1, 0.55]), "{x}");
+    assert_eq!(
+        j["extensionsUsed"],
+        serde_json::json!(["KHR_texture_transform"])
+    );
+    let imp = import(&f.bytes(), None, &ImportOptions::default()).expect("imports");
+    assert!(
+        !imp.warnings.iter().any(|w| w.contains("UV")),
+        "{:?}",
+        imp.warnings
+    );
+}
+
+#[test]
 fn pivots_and_pre_rotation_place_geometry_as_the_fbx_sdk_does() {
     // A cube at the origin, rotated 90° about Z around a pivot at (1, 0, 0) (metres):
     // its centre goes to (1, -1, 0). A pre-rotation of 90° about Z then the same on X
@@ -977,6 +1149,134 @@ fn hostile_fbx_files_are_refused_cleanly() {
     for a in asked.borrow().iter() {
         if a.starts_with('/') || a.contains("..") {
             assert!(mm_gltf::import::read_relative(&base, a).is_err(), "{a}");
+        }
+    }
+}
+
+// --- Fuzz seeds ---------------------------------------------------------------------------
+
+/// A small file with a bit of everything the reader handles: a LOD group, pivots and a
+/// pre-rotation, a cubic curve, a camera and a spot light.
+fn seed_doc() -> Document {
+    let mut f = Fbx::new(2, (1, -1), (0, 1), 1.0);
+    let g = f.model("Chair", "LodGroup", 0, &[]);
+    let l0 = f.model(
+        "Chair_LOD0",
+        "Mesh",
+        g,
+        &[
+            ("PreRotation", "Vector3D", d3([0.0, 0.0, 30.0])),
+            ("RotationPivot", "Vector3D", d3([10.0, 0.0, 0.0])),
+            ("RotationOrder", "enum", vec![Prop::I32(4)]),
+        ],
+    );
+    f.cube(l0, [0.0, 0.0, 50.0], 100.0, [0.2, 0.2, 0.8]);
+    let l1 = f.model("Chair_LOD1", "Mesh", g, &[]);
+    f.cube(l1, [0.0, 0.0, 50.0], 80.0, [0.2, 0.8, 0.2]);
+    f.anim(
+        "Spin",
+        l0,
+        "Lcl Rotation",
+        "d|Z",
+        &[(0.0, 0.0), (0.5, 90.0), (1.0, 180.0)],
+        0x8 | 0x0100_0000,
+        [180.0, 180.0, f32::from_bits(0x0d05_1388), 0.0],
+    );
+    let cam = f.model(
+        "Shot",
+        "Camera",
+        0,
+        &[
+            (
+                "Lcl Translation",
+                "Lcl Translation",
+                d3([0.0, -500.0, 150.0]),
+            ),
+            ("Lcl Rotation", "Lcl Rotation", d3([0.0, 0.0, 90.0])),
+        ],
+    );
+    let ca = f.id();
+    f.objects.push(n(
+        "NodeAttribute",
+        vec![Prop::I64(ca), s("Shot\0\u{1}NodeAttribute"), s("Camera")],
+        vec![p70(&[
+            ("FocalLength", "double", vec![Prop::F64(35.0)]),
+            ("ApertureMode", "enum", vec![Prop::I32(3)]),
+            ("GateFit", "enum", vec![Prop::I32(2)]),
+            ("AspectWidth", "double", vec![Prop::F64(1920.0)]),
+            ("AspectHeight", "double", vec![Prop::F64(1080.0)]),
+        ])],
+    ));
+    f.connect(ca, cam, None);
+    let light = f.model(
+        "Spot",
+        "Light",
+        0,
+        &[(
+            "Lcl Translation",
+            "Lcl Translation",
+            d3([100.0, -100.0, 300.0]),
+        )],
+    );
+    let la = f.id();
+    f.objects.push(n(
+        "NodeAttribute",
+        vec![Prop::I64(la), s("Spot\0\u{1}NodeAttribute"), s("Light")],
+        vec![p70(&[
+            ("LightType", "enum", vec![Prop::I32(2)]),
+            ("OuterAngle", "Number", vec![Prop::F64(60.0)]),
+        ])],
+    ));
+    f.connect(la, light, None);
+    f.doc()
+}
+
+#[test]
+fn fuzz_seeds() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/fbx_import");
+    let doc = seed_doc();
+    let seeds: Vec<(&str, Vec<u8>)> = vec![
+        ("scene-7400.fbx", write_binary(&doc, 7400, None)),
+        ("scene-7500z.fbx", write_binary(&doc, 7500, Some(4))),
+        ("scene-ascii.fbx", write_ascii(&doc).into_bytes()),
+        ("ue_robot.fbx", fixture("ue_robot.fbx")),
+        ("ue_room.fbx", fixture("ue_room.fbx")),
+    ];
+    let regen = std::env::var_os("MM_REGEN_FIXTURES").is_some();
+    if regen {
+        std::fs::create_dir_all(&dir).unwrap();
+    }
+    for (name, bytes) in seeds {
+        // Each imports as an actor and the built one as a room too.
+        let imp = import(&bytes, None, &ImportOptions::default())
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(!imp.template.parents.is_empty());
+        if name.starts_with("scene") {
+            assert!(
+                imp.warnings.iter().any(|w| w.contains("LOD0 kept")),
+                "{name}"
+            );
+            let room = import_room(
+                &bytes,
+                None,
+                &RoomOptions {
+                    ss: 1,
+                    ..RoomOptions::default()
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(room.view_names, ["Shot"]);
+            assert_eq!(room.background.lights.len(), 1);
+        }
+        let path = dir.join(name);
+        if regen {
+            std::fs::write(&path, &bytes).unwrap();
+        } else {
+            assert_eq!(
+                std::fs::read(&path).ok().as_deref(),
+                Some(bytes.as_slice()),
+                "{name} is out of date: MM_REGEN_FIXTURES=1 rewrites it"
+            );
         }
     }
 }

@@ -252,6 +252,7 @@ version = "0.1.0"
 dependencies = [
  "mm-chunky",
  "mm-core",
+ "mm-iso",
 ]
 
 [[package]]
@@ -267,6 +268,7 @@ version = "0.1.0"
 dependencies = [
  "gltf",
  "image",
+ "miniz_oxide 0.9.1",
  "mm-bkgd",
  "mm-chunky",
  "mm-content",
@@ -297,6 +299,13 @@ dependencies = [
  "mm-chunky",
  "mm-core",
  "png",
+]
+
+[[package]]
+name = "mm-iso"
+version = "0.1.0"
+dependencies = [
+ "mm-core",
 ]
 
 [[package]]

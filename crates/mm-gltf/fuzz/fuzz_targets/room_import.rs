@@ -27,7 +27,11 @@ fuzz_target!(|d: &[u8]| {
     assert_eq!(room.thumbnails.len(), room.background.views.len());
     let mut doc = ChunkyDoc::new(ChunkTag::new(b"CHMR"));
     room.background
-        .write(&mut doc, ChunkNumber(0x1000), WriteOptions { compress: false })
+        .write(
+            &mut doc,
+            ChunkNumber(0x1000),
+            WriteOptions { compress: false },
+        )
         .expect("an imported room writes");
     let file = ChunkyFile::from_bytes(doc.to_bytes().expect("bytes")).expect("parses");
     let b = Background::load(&file, ChunkNumber(0x1000)).expect("an imported room loads");

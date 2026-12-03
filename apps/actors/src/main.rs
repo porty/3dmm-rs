@@ -466,14 +466,36 @@ fn import_into_pack(
         .iter()
         .map(|a| std::fs::read(a).map_err(|e| format!("{}: {e}", a.display())))
         .collect::<Res<_>>()?;
-    let mut imp = if anim_data.is_empty() {
+    let stem = |p: &std::path::Path| {
+        p.file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let mut imp = if mm_gltf::fbx::is_fbx(&data) {
+        if !anim_data.iter().all(|a| mm_gltf::fbx::is_fbx(a)) {
+            return Err("--anim: the animation files must be FBX".into());
+        }
+        // File names name the sequences Unreal exports as "Unreal Take".
+        let names: Vec<String> = anims.iter().map(|a| stem(a)).collect();
+        let refs: Vec<mm_gltf::fbx::Named<'_>> = anim_data
+            .iter()
+            .zip(&names)
+            .map(|(d, n)| mm_gltf::fbx::Named { name: n, data: d })
+            .collect();
+        let main = stem(input);
+        mm_gltf::fbx::import_with_animations(
+            mm_gltf::fbx::Named {
+                name: &main,
+                data: &data,
+            },
+            &refs,
+            Some(&resolve),
+            &opts,
+        )
+    } else if anim_data.is_empty() {
         mm_gltf::import(&data, Some(&resolve), &opts)
     } else {
-        if !mm_gltf::fbx::is_fbx(&data) || !anim_data.iter().all(|a| mm_gltf::fbx::is_fbx(a)) {
-            return Err("--anim: the input and the animation files must be FBX".into());
-        }
-        let refs: Vec<&[u8]> = anim_data.iter().map(Vec::as_slice).collect();
-        mm_gltf::fbx::import_with_animations(&data, &refs, Some(&resolve), &opts)
+        return Err("--anim: the input and the animation files must be FBX".into());
     }
     .map_err(|e| format!("{}: {e}", input.display()))?;
     // Nothing in the file names it: use the file's name.

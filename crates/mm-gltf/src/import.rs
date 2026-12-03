@@ -152,6 +152,8 @@ const MAX_SAMPLES: usize = 2 << 20;
 /// Most costume choices of one body part set (`3dmm_costume`, variant names).
 pub const MAX_CHOICES: usize = 256;
 const MAX_CELS: usize = 3_600;
+/// `JOINTS_n` / `WEIGHTS_n` sets read per skinned primitive (four influences each).
+const MAX_INFLUENCE_SETS: u32 = 8;
 const MAX_ANIMATIONS: usize = 256;
 const MAX_TEXTURE_PIXELS: u64 = 4096 * 4096;
 /// The template name when neither the options nor the file give one.
@@ -195,7 +197,12 @@ pub fn import(
     opts: &ImportOptions,
 ) -> Result<Imported> {
     if crate::fbx::is_fbx(data) {
-        return crate::fbx::import_with_animations(data, &[], resolve, opts);
+        return crate::fbx::import_with_animations(
+            crate::fbx::Named { name: "", data },
+            &[],
+            resolve,
+            opts,
+        );
     }
     import_gltf(data, resolve, opts)
 }
@@ -1023,17 +1030,18 @@ impl<'a> Cx<'a> {
                 root_extras
                     .get(keys::NAME)
                     .and_then(Value::as_str)
-                    .map(str::to_string)
+                    .map(crate::clean_name)
+                    .filter(|n| !n.is_empty())
             })
             .or_else(|| {
-                // A single root node's own name (Blender: the armature or top object).
-                let mut roots = scene.nodes();
+                // A single root node's own name (Blender: the armature or top object;
+                // Unreal: the mesh, its collision hulls beside it left out).
+                let keep_helpers = self.opts.keep_helpers;
+                let mut roots = scene.nodes().filter(|n| {
+                    keep_helpers || !n.name().is_some_and(crate::fbx::is_unreal_helper)
+                });
                 match (roots.next(), roots.next()) {
-                    (Some(r), None) => r
-                        .name()
-                        .map(str::trim)
-                        .filter(|n| !n.is_empty())
-                        .map(str::to_string),
+                    (Some(r), None) => r.name().map(crate::clean_name).filter(|n| !n.is_empty()),
                     _ => None,
                 }
             })
@@ -1254,8 +1262,8 @@ impl<'a> Cx<'a> {
             }
             let name = a
                 .name()
-                .map(str::to_string)
-                .filter(|s| !s.trim().is_empty())
+                .map(crate::clean_name)
+                .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("Action {}", ai + 1));
             samplers_per.push((name, extras_of(a.extras()), ss));
         }
@@ -2011,25 +2019,35 @@ impl<'a> Cx<'a> {
                 break;
             };
             gi += 1;
-            // Weights per original vertex (`Geo::orig`: flat shading unwelds vertices).
-            let (Some(ja), Some(wa)) = (
-                p.get(&gltf::Semantic::Joints(0)),
-                p.get(&gltf::Semantic::Weights(0)),
-            ) else {
-                self.warn("a skinned primitive without joints or weights is left out");
-                continue;
-            };
-            let jv = accessor_n::<4>(&self.buffers, &ja)?;
-            let wv = accessor_n::<4>(&self.buffers, &wa)?;
+            // Weights per original vertex (`Geo::orig`: flat shading unwelds vertices),
+            // over every JOINTS_n / WEIGHTS_n set (Unreal writes two, eight influences).
             let pos = accessor_n::<3>(
                 &self.buffers,
                 &p.get(&gltf::Semantic::Positions)
                     .ok_or_else(|| bad("no positions"))?,
             )?;
-            if jv.len() != pos.len() || wv.len() != pos.len() {
-                return Err(bad(
-                    "joints or weights of a different length than positions",
-                ));
+            // (joints, weights) per set.
+            type Set = (Vec<[f64; 4]>, Vec<[f64; 4]>);
+            let mut sets: Vec<Set> = Vec::new();
+            for n in 0..MAX_INFLUENCE_SETS {
+                let (Some(ja), Some(wa)) = (
+                    p.get(&gltf::Semantic::Joints(n)),
+                    p.get(&gltf::Semantic::Weights(n)),
+                ) else {
+                    break;
+                };
+                let jv = accessor_n::<4>(&self.buffers, &ja)?;
+                let wv = accessor_n::<4>(&self.buffers, &wa)?;
+                if jv.len() != pos.len() || wv.len() != pos.len() {
+                    return Err(bad(
+                        "joints or weights of a different length than positions",
+                    ));
+                }
+                sets.push((jv, wv));
+            }
+            if sets.is_empty() {
+                self.warn("a skinned primitive without joints or weights is left out");
+                continue;
             }
             let mut per_joint: BTreeMap<usize, Vec<[u32; 3]>> = BTreeMap::new();
             for t in &g.tris {
@@ -2037,10 +2055,12 @@ impl<'a> Cx<'a> {
                 for &v in t {
                     if let Some(&o) = g.orig.get(v as usize) {
                         let o = o as usize;
-                        for k in 0..4 {
-                            let j = jv[o][k] as usize;
-                            if wv[o][k] > 0.0 && j < joints.len() {
-                                *score.entry(j).or_default() += wv[o][k];
+                        for (jv, wv) in &sets {
+                            for k in 0..4 {
+                                let j = jv[o][k] as usize;
+                                if wv[o][k] > 0.0 && j < joints.len() {
+                                    *score.entry(j).or_default() += wv[o][k];
+                                }
                             }
                         }
                     }

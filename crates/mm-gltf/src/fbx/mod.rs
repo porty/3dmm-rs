@@ -19,7 +19,7 @@ pub mod convert;
 pub mod scene;
 pub mod tree;
 
-pub use convert::{ConvertOptions, Converted, convert, is_unreal_helper};
+pub use convert::{ConvertOptions, Converted, Named, UNREAL_TAKE, convert, is_unreal_helper};
 pub use tree::{Limits, is_fbx};
 
 use mm_core::Result;
@@ -27,18 +27,24 @@ use mm_core::Result;
 use crate::import::{ImportOptions, Imported, Resolver};
 use crate::room::{ImportedRoom, RoomOptions};
 
-/// Convert, then import as an actor or prop.
+/// Convert, then import as an actor or prop: `main` with the animations of the files in
+/// `animations` (each [`Named`] by its file name, which names a sequence Unreal exported
+/// as "Unreal Take").
 pub fn import_with_animations(
-    data: &[u8],
-    animations: &[&[u8]],
+    main: Named<'_>,
+    animations: &[Named<'_>],
     resolve: Option<Resolver<'_>>,
     opts: &ImportOptions,
 ) -> Result<Imported> {
-    if data.len() > crate::import::MAX_INPUT {
+    if main.data.len() > crate::import::MAX_INPUT
+        || animations
+            .iter()
+            .any(|a| a.data.len() > crate::import::MAX_INPUT)
+    {
         return Err(mm_core::Error::too_large("FBX file larger than 512 MiB"));
     }
     let c = convert(
-        data,
+        main,
         animations,
         resolve,
         &ConvertOptions {
@@ -62,7 +68,12 @@ pub(crate) fn import_room(
     if data.len() > crate::import::MAX_INPUT {
         return Err(mm_core::Error::too_large("FBX file larger than 512 MiB"));
     }
-    let c = convert(data, &[], resolve, &ConvertOptions::default())?;
+    let c = convert(
+        Named { name: "", data },
+        &[],
+        resolve,
+        &ConvertOptions::default(),
+    )?;
     let mut room = crate::room::import_room_gltf(&c.glb, None, opts)?;
     let mut w = c.warnings;
     w.append(&mut room.warnings);
