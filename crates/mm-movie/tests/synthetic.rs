@@ -434,3 +434,33 @@ fn letterboxed_render_has_bars() {
     assert_eq!((img.width, img.height), (320, 240));
     assert!(img.rgba.chunks(4).all(|p| p[3] == 255));
 }
+
+/// Retail fills a text box's background inside its 5 px border (seen in retail 1.0, see
+/// docs/retail-testing.md).
+#[test]
+fn text_box_background_stays_inside_the_border() {
+    use mm_movie::render::{FrameRenderer, RenderSettings};
+    use mm_movie::text::{Acr, RichText};
+    let r = FrameRenderer::new(movie(&[scene(0, 3)], &[]), RenderSettings::default()).unwrap();
+    let text = RichText {
+        text: String::new(),
+        default_font: "Arial".into(),
+        default_size: 12,
+        default_width: 100,
+        background: Acr::Rgb([1, 2, 3]),
+        runs: Vec::new(),
+        paragraphs: Vec::new(),
+        unknown_sprms: Vec::new(),
+    };
+    let mut img = mm_image::RgbaImage {
+        width: 544,
+        height: 306,
+        rgba: vec![0; 544 * 306 * 4],
+    };
+    r.draw_text_box(&mut img, &text, [20, 30, 120, 90], 0, &Default::default());
+    let filled = |x: usize, y: usize| img.rgba[(y * 544 + x) * 4 + 3] != 0;
+    let area = (0..306 * 544).filter(|&i| filled(i % 544, i / 544)).count();
+    assert_eq!(area, 90 * 50);
+    assert!(filled(25, 35) && filled(114, 84));
+    assert!(!filled(24, 35) && !filled(25, 34) && !filled(115, 84) && !filled(114, 85));
+}

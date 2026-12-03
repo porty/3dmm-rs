@@ -699,13 +699,14 @@ impl FrameRenderer {
         // Stay in a sane range whatever the file says.
         let [bl, bt, br, bb] = rect.map(|v| v.clamp(-4096, 4096));
         let rect = [bl, bt, br, bb];
-        // Document background.
+        // Inside the 5 px border: the text's view (`TBXG`) is that much smaller than the box,
+        // and fills only itself with the document background.
+        let clip = [px(bl + 5), py(bt + 5), px(br - 5), py(bb - 5)];
         if let Some(c) = text.background.rgb(&colors) {
-            fill(img, [px(bl), py(bt), px(br), py(bb)], c);
+            fill(img, clip, c);
         }
         let area = text_area(rect);
         let [l, t, r, b] = area;
-        let clip = [px(bl + 5), py(bt + 5), px(br - 5), py(bb - 5)];
         let lines = self.layouts.get(text, r - l);
         // Glyphs come in text order, so the run of the previous glyph (or the next one) is
         // almost always the right one: start the search there.
