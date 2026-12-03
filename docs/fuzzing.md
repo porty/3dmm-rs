@@ -31,6 +31,7 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
 | mm-audio | `soundfont` | `soundfont::validate`, then, if it accepts, rustysynth's reader and a few rendered notes under `-malloc_limit_mb` (an allocation the size of a corrupt length would crash) |
 | mm-gltf | `gltf_import` | a `.glb`/`.gltf` imported as a template (textures at most 64 px); whatever is accepted must write as a `TMPL` tree, load back and pose for every action |
+| mm-iso | `iso_image` | an ISO 9660 image (`mm_iso::IsoImage`, at most 4,096 entries, files up to 1 MB): list it and read every file; every listed path is made of safe components (no `..`, `\`, control characters) and every extent lies in the image |
 | mm-gltf | `room_import` | a `.glb`/`.gltf` imported as a room (no supersampling, textures up to 1024 px within 1 M texels, a raster budget of 1.2 M pixels, `--auto-cameras 1`); whatever is accepted must write as a `BKGD` that loads back with every 544×306 view decoding |
 
 A fuzz project may commit seeds in `fuzz/seeds/<target>/` (small files that are not
@@ -120,3 +121,9 @@ These are now bounded (see [import.md](import.md#mapping), "Resource limits").
 files are committed as seeds (`many-nodes`, `many-parts`, `shared-samplers`,
 `huge-variant`). CI runs the target with `-rss_limit_mb=2048` as well as
 `-malloc_limit_mb=1024`. A 90 s run with the new seeds peaked at 466 MB RSS.
+
+`iso_image` was run on 2026-12-04 for 300 s (nightly-2026-11-28, ASan), seeded with two
+images made by `mm_iso::write::build` (one plain, one with a Joliet tree, both read
+back by `bsdtar`): 8,330,320 runs at about 27,700 exec/s, 793 edges, 2,639 features,
+peak RSS 499 MB, no crashes, leaks or timeouts. ISO images are untrusted input (users
+point the apps at any `.iso`); the reader's limits are in `crates/mm-iso/src/lib.rs`.

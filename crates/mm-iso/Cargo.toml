@@ -1,0 +1,13 @@
+[package]
+name = "mm-iso"
+description = "Read-only ISO 9660 (and Joliet) images, for 3D Movie Maker CDs: list the files and read them, with limits for untrusted images"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+mm-core = { path = "../mm-core" }
+
+[lints]
+workspace = true

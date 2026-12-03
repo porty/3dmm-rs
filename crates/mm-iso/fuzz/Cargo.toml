@@ -1,0 +1,22 @@
+[package]
+name = "mm-iso-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: not part of the 3dmm-rs workspace.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+mm-iso = { path = ".." }
+
+[[bin]]
+name = "iso_image"
+path = "fuzz_targets/iso_image.rs"
+test = false
+doc = false
+bench = false

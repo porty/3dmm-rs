@@ -2048,6 +2048,7 @@ dependencies = [
  "clap",
  "mm-bkgd",
  "mm-chunky",
+ "mm-content",
  "mm-core",
  "mm-gltf",
  "mm-image",
@@ -2081,6 +2082,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "mm-chunky",
  "mm-core",
+ "mm-iso",
  "mm-model",
  "zip",
 ]
@@ -2160,6 +2162,13 @@ dependencies = [
  "mm-core",
  "png 0.18.1",
  "proptest",
+]
+
+[[package]]
+name = "mm-iso"
+version = "0.1.0"
+dependencies = [
+ "mm-core",
 ]
 
 [[package]]
