@@ -12,9 +12,9 @@ implemented by `crates/mm-bkgd`. Sources: `SRC/ENGINE/BKGD.CPP`, `INC/BKGD.H`,
 
 ```
 BKGD  (loner, named e.g. "MY-Street Background")
- ├── BDS  chid 0   default sound (optional)
+ ├── BDS  chid 0   default sound (required in practice, see below)
  ├── GLLT chid 0   GL of LITE (required)
- ├── GLCR chid 0   palette entries from bIndexBase (optional)
+ ├── GLCR chid 0   palette entries from bIndexBase (required in practice)
  ├── CAM  chid 0   camera view 0
  │    ├── MBMP chid 0   picture
  │    └── ZBMP chid 0   Z buffer
@@ -26,6 +26,11 @@ BKGD  (loner, named e.g. "MY-Street Background")
 views must have contiguous chids. The four chid-0 children differ only by tag (Kauai looks
 children up by `(chid, ctg)`). `BKGD::FAddTagsToTagl` / `FCacheToHD` cache the BKGD, its
 BDS, GLLT, GLCR and **only camera 0**. The other views stay on CD until used.
+`BKGD::_FInit` can do without the BDS and the GLCR, but `FAddTagsToTagl` fails without
+any of the four, and retail 1.0 then gives up on a movie using that background with **no
+message** (seen under Wine, [retail-testing.md](../retail-testing.md)). So a background
+needs a BDS even with no default sound: one whose tag has `ksidInvalid`, which
+`SCEN::FSetBkgdCore` skips (what `mm-bkgd` writes).
 
 ## Records
 
@@ -47,7 +52,8 @@ All fixed-point values are BRender `br_scalar`s in 16.16 (`BRS`). Angles are `br
 `bo, osk, vlm: i32, fLoop: i32, tagSnd: TAG`. A `TAG` (`INC/TAGMAN.H`) is
 `sid: i32, pcrf: 4 bytes (a stale pointer), ctg, cno`. Shipped backgrounds point at `MSND`
 chunks in content source 2 (`snds.3cn`) with full volume (0x10000) and looping on.
-Without a BDS, `_bds.tagSnd.sid = ksidInvalid`.
+Without a BDS, `_bds.tagSnd.sid = ksidInvalid`; a BDS with `sid = ksidInvalid` (−1)
+means the same and keeps `FAddTagsToTagl` working (see above).
 
 ### `GLLT` lights: a GL of `LITE` (56 bytes each)
 

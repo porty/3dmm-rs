@@ -4,8 +4,8 @@ Status: phase 4a (actors and props) done 2026-12-02; phase 4b (rooms as backgrou
 [Rooms](#rooms)) done 2026-12-03. `mmactor import` turns a glTF 2.0 file (`.glb`, or
 `.gltf` with its files), for example Blender's export, into an actor or prop template in a
 *content pack*. A content pack is an add-on product directory laid out like retail's.
-Our actor browser, editor, players and web apps load packs. Retail 3D Movie Maker should
-load them as an add-on product, but that has not been tried (see
+Our actor browser, editor, players and web apps load packs, and so does retail 3D Movie
+Maker 1.0, as an add-on product (tried under Wine; see
 [Retail compatibility](#retail-compatibility)).
 
 ![An imported robot walking down MY-Street](img/import-robot.png)
@@ -234,6 +234,10 @@ directory under `Microsoft Kids` by either name (`TAGM::_FBuildFniHD`). To insta
    On 64-bit Windows the 32-bit program reads the `WOW6432Node` key. The snippet writes
    both keys, and the unused one is harmless.
 
+This is what `scripts/retail/retail.py pack` does, and retail then lists the pack's actors
+and props (under Wine, [retail-testing.md](retail-testing.md)). With the folder anywhere
+else (say `C:\Robots`), movies using the pack still open, but the browsers don't list it.
+
 There is an alternative, which is how McZee's Cut installs add-ons: copy the `.3cn` and
 `.3th` into the `3D Movie Maker` folder itself, with no registry step. The templates then
 belong to sid 2, and movies made in retail refer to them as 3D Movie Maker's own. The
@@ -342,16 +346,19 @@ missing product.
   the browser enumeration from `BROWSER.CPP` (`_FBuildThd`, `_FAddGokdToThd`).
 - Movies record sources as `MOVIE.CPP` does.
 
-**Assumed, not yet tried in retail.** No retail installation was available (Wine
-without 3DMM), so these are unconfirmed:
-- that retail lists and loads a pack;
-- that it shows the thumbnails;
-- that it opens movies using a pack.
-
-The likely risks:
-- block numbers above `0x40000000` (valid `CNO`s, but no shipped file uses them);
-- prepared models with our computed normals and radius;
-- the textures' index range.
+**Seen in retail** (3D Movie Maker 1.0 under Wine, US disc, the robot fixture installed
+with the generated `.reg`; [retail-testing.md](retail-testing.md)):
+- the actor and the prop are listed in the actor and prop browsers with their thumbnails;
+- the actor is placed, its actions are listed by name and previewed, a path is recorded
+  and its costume changed; it animates and is shaded as our renderer draws it (stepped
+  frames differ in 0.02–0.17% of pixels);
+- a movie saved by retail with it names the pack (`345 "Robot Pack/Robots"`), and
+  `mmedit check` reads it without warnings; a movie made by `mmedit` with it opens and
+  plays;
+- chunk numbers above `0x40000000`, our precomputed normals and bounds, and the sid
+  registration all work;
+- without the pack installed, opening such a movie asks for the pack's "CD" by its long
+  name ("Robot Pack"); with its `.3cn` damaged, retail says it can't open the file.
 
 ## Limitations
 
@@ -574,13 +581,18 @@ byte for all 12 shipped backgrounds; the padding bytes of the shipped records
 picture rectangle, KCD2 packing; the palette layout; the depth formula (on every shipped
 word); the `BKTH`/`CATH`/`GOKD`/`MBMP` thumbnail tree (`bkgds.3th`).
 
-**Assumed, not tried in retail** (no retail installation; see above): that retail lists
-the pack's backgrounds and opens movies made in them. Retail looks backgrounds up through
-the same product numbering as templates, so the risks are those of actor packs.
+**Seen in retail** (under Wine, [retail-testing.md](retail-testing.md)): the room is
+listed in the scene browser with its scene and camera thumbnails, both views work, the
+robot is hidden behind the cube where the room's depth says so, and a movie made in it
+by `mmedit` opens, plays and is saved by retail. This needed a fix: rooms were written without
+a `BDS`, and retail then refused every movie using them **without any message**
+(`BKGD::FAddTagsToTagl` asks for `BDS`, `GLLT`, `GLCR` and `CAM` 0). Rooms now always
+have a `BDS` (with an invalid sound tag). **Packs with rooms imported before 2026-12-03
+must be imported again.**
 
 ### Limitations
 
-- No default sound (`BDS`): `--sound` would need the pack to carry an `MSND` with its
+- No default sound (the `BDS` has none): `--sound` would need the pack to carry an `MSND` with its
   own numbering and browser entry; left for later.
 - glTF light colours, intensities, ranges and spot cones are dropped (retail's lights are
   white, unattenuated, without cones). No shadows.
@@ -597,4 +609,3 @@ the same product numbering as templates, so the risks are those of actor packs.
 - Import from Unreal Engine (FBX or glTF from its exporter).
 - Skinning beyond the dominant joint: blending at joints by extra bridging parts, or
   baking per-cel models (costly in `BMDL`s).
-- Trying packs in retail 3D Movie Maker under Windows or Wine.

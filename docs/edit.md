@@ -863,8 +863,10 @@ M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
   history left (two retail boxes in the samples have such leftovers); sub- and
   superscript and character background colours (not in the Studio's UI) are kept but
   can't be set.
-- Sounds: imports are 8-bit PCM where retail stores MS ADPCM, and MIDI files are not
-  imported (both M10). `_FAddAevDefMm` passes `FSetSndCore` its arguments shifted
+- Sounds: WAVE imports are MS ADPCM as retail's (8-bit PCM with `--pcm`) and MIDI files
+  import as `MIDS` (M10); both play in retail ([retail-testing.md](retail-testing.md)).
+  A pause for a click never ends in retail's Studio (the stage is covered while playing;
+  only Stop ends it), and no shipped movie has one. `_FAddAevDefMm` passes `FSetSndCore` its arguments shifted
   (`fQueue = vlm`, `vlm = sty`, `sty = 1`); the port passes them as meant. No shipped
   action has motion-match sounds (`GLMS`), so neither ever adds an event.
 - A recording's input is world motion; turning mouse pixels into it
@@ -882,3 +884,6 @@ M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
 - The source list is the file's own. Retail writes the session's merged list
   (`TAGM::PgstSource`).
 - Only little-endian (Windows) output, as everywhere in the editor.
+- Retail opens, plays and saves what `mmedit` writes (milestone M9,
+  [retail-testing.md](retail-testing.md)); what it saves back differs only in the title
+  (retail names a movie after its file) and the session's source list.

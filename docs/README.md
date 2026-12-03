@@ -24,6 +24,9 @@ Engine:
 - [Importing actors and props](import.md) — phase 4a: glTF 2.0 (Blender) to a template in a
   content pack (an add-on product): the mapping, packs and their numbering, installing in
   retail, loading in our apps and on the web, the round-trip oracle, limitations.
+- [Checking in retail](retail-testing.md) — milestone M9: the Wine harness
+  (`scripts/retail/`) that runs the retail 3D Movie Maker on its own display, and what
+  retail does with our movies, packs and rooms.
 
 Project:
 

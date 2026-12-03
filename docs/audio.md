@@ -93,6 +93,13 @@ messages kept. Files over 8 MiB or 4 million events are refused, as is a file wi
 (retail would store an empty stream). Every one of the 299 library songs, written out by
 `to_smf` and read back, is the same stream byte for byte.
 
+**In retail** (milestone M9, [retail-testing.md](retail-testing.md)): movies with an
+imported WAVE stored as MS ADPCM and as 8-bit PCM, on the scene and on an actor, play in
+retail 3D Movie Maker under Wine with the tone heard where it should be, and an imported
+MIDI file sent exactly its notes (60 62 64 65 67 69 71 72) to the MIDI device. Wine's
+`msadpcm` decoder is Wine's own, so this shows the files are accepted and decode, not
+how Microsoft's codec would round them.
+
 ## Mixer semantics
 
 What the engine does, and what `mm-audio` does:

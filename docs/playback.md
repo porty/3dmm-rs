@@ -36,6 +36,10 @@ the new 3-D picture, and a `Text` state follows 1/6 s later if the text boxes ch
 sound cues carry their exact start times. Pauses and scrolling extend the hold of the
 picture they happen on.
 
+Seen in retail 3D Movie Maker under Wine ([retail-testing.md](retail-testing.md#text-timing)):
+a text box shown from frame 10 appears when the Studio's frame counter shows 10, while the
+3-D picture is already frame 11, and a box hidden at frame 15 goes at counter 15.
+
 When a scene ends, the next one is opened (`MVIE::FSwitchScen`: start events, then
 `FGotoFrm(first)` with pauses disabled; then `FReplayFrm` replays the first frame's sounds
 and pauses), looping wave sounds are stopped, and the old scene's transition runs at once,
@@ -133,6 +137,11 @@ playback warnings, every scene frame shown exactly once, finite poses, stored li
 mostly equal to recomputed ones. With `MM_CI_DIR` pointing at an extracted McZee's Cut CI
 run (`git archive origin/ci-results runs/<rev>/render`), it also compares poses, cameras and
 transition times with the real engine as described above.
+
+Retail 3D Movie Maker under Wine, timed by `scripts/retail/retail.py check` from the
+click on Play until the Studio is idle again (so up to about a second more), played Bongo
+in 28.0 s, The Lodge in 45.0, Graveyard in 50.3 and City Tour in 70.1
+([retail-testing.md](retail-testing.md)).
 
 Movie lengths (s) as played: Bongo 28.0, Booooo 32.0, City Tour 68.4, Graveyard 49.4,
 Haunted 83.2, Hospital 136.5, Jungle 129.4, Message 140.0, Space 202.4, Sprog 339.8,

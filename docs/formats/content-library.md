@@ -124,6 +124,12 @@ pack numbers every chunk of its template `k` in the block
 make a pack safe to copy into the `3D Movie Maker` folder itself (McZee's Cut's way of
 installing add-ons, where they become part of sid 2).
 
+Retail 1.0 under Wine ([retail-testing.md](../retail-testing.md)) lists a pack installed in
+`Microsoft Kids` with its thumbnails, and plays and saves movies with its actors, props
+and rooms, numbers above `0x40000000` included. With the pack's directory only at a
+drive's root, movies using it open (content is found on any drive) but the browsers don't
+list it: thumbnails come only from the product directory under `Microsoft Kids`.
+
 ## `mm-content`
 
 * `ContentSource` is a trait (`describe`, `list`, `read`) with three implementations:
