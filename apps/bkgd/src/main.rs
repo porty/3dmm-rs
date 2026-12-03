@@ -314,7 +314,7 @@ fn run(cli: Cli) -> Res<()> {
                 b.palette.as_ref().map_or(0, |p| p.entries.len()),
                 b.header.index_base
             );
-            if let Some(s) = &b.sound {
+            if let Some(s) = b.sound.as_ref().filter(|s| !s.is_none()) {
                 out!(
                     "sound: {} {} (sid {}), volume {:#x}, loop {}",
                     s.sound.ctg,

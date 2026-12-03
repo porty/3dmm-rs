@@ -1,7 +1,7 @@
 //! The fixed-layout records of a background (`INC/BKGD.H`): `BKGDF`, `BDS`, `CAM` (+`APOS`)
 //! and `LITE`. Every record parses and serializes losslessly, in either byte order.
 
-use mm_core::{ByteOrder, ByteReader, ByteWriter, Error, Result};
+use mm_core::{ByteOrder, ByteReader, ByteWriter, ChunkTag, Error, Result, SID_INVALID};
 use mm_math::{Angle, Fixed, FixedMat34, FixedVec3};
 
 fn order_of(data: &[u8], what: &'static str) -> Result<ByteOrder> {
@@ -83,6 +83,24 @@ pub struct DefaultSound {
 
 impl DefaultSound {
     pub const SIZE: usize = 28;
+
+    /// No sound: a `BDS` whose tag has `ksidInvalid`, which `SCEN::FSetBkgdCore` skips. The
+    /// chunk itself is needed: see [`crate::build`].
+    pub fn none(order: ByteOrder) -> Self {
+        DefaultSound {
+            order,
+            osk: 0x0303,
+            volume: 0x10000,
+            looping: 0,
+            sound: Tag::new(SID_INVALID, ChunkTag::new(b"MSND"), 0),
+            sound_pcrf: 0,
+        }
+    }
+
+    /// Whether this is the [`none`](DefaultSound::none) record.
+    pub fn is_none(&self) -> bool {
+        self.sound.sid == SID_INVALID
+    }
 
     pub fn parse(data: &[u8]) -> Result<Self> {
         exact(data, Self::SIZE, "BDS")?;

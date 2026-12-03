@@ -590,6 +590,17 @@ fn reimport_replaces_in_place() {
     let sizes = |d: &std::path::Path| {
         ["Rooms.3cn", "Rooms.3th"].map(|f| std::fs::metadata(d.join(f)).unwrap().len())
     };
+    // What `BKGD::FAddTagsToTagl` asks for when a movie with the background is opened: without
+    // any of them (even a BDS for no sound), retail 1.0 doesn't open the movie.
+    let content = mm_chunky::ChunkyFile::open(pack_dir.join("Rooms.3cn")).unwrap();
+    let id = mm_chunky::ChunkId::new(mm_bkgd::tags::BKGD, a);
+    for tag in [b"BDS ", b"GLLT", b"GLCR", b"CAM "] {
+        let tag = mm_core::ChunkTag::new(tag);
+        let kid = content.child_by_chid(id, mm_core::ChildId(0), tag);
+        assert!(kid.is_some(), "no {tag}");
+    }
+    let stored = mm_bkgd::Background::load(&content, a).unwrap();
+    assert!(stored.sound.unwrap().is_none());
     let before = sizes(&pack_dir);
     let mut pack = mm_gltf::Pack::open_or_create(&pack_dir, None, None).unwrap();
     assert_eq!(pack.add_background(&r).unwrap(), a);

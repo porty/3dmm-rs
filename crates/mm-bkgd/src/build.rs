@@ -7,13 +7,17 @@
 //!
 //! ```text
 //! BKGD (loner, named)
-//!  ├── BDS  chid 0          (if there is a default sound)
+//!  ├── BDS  chid 0          (always; its tag is invalid when there is no default sound)
 //!  ├── GLLT chid 0
-//!  ├── GLCR chid 0          (if there is a palette)
+//!  ├── GLCR chid 0
 //!  └── CAM  chid 0, 1, …    (contiguous: BKGD::_Ccam stops at the first gap)
 //!       ├── MBMP chid 0
 //!       └── ZBMP chid 0
 //! ```
+//!
+//! `BKGD::_FInit` can do without the `BDS` and the `GLCR`, but `BKGD::FAddTagsToTagl` asks for
+//! both when a movie is opened, and 3D Movie Maker then gives up on the movie without a message
+//! (seen in retail 1.0, `docs/retail-testing.md`).
 //!
 //! [`NewBackground::from_background`] decodes a stored background into this form; the
 //! shipped ones written back give the same bytes chunk by chunk (`tests/real_data.rs`).
@@ -190,9 +194,13 @@ impl NewBackground {
                 )));
             }
         }
-        if let Some(p) = &self.palette
-            && usize::from(self.header.index_base) + p.entries.len() > 256
-        {
+        let Some(p) = &self.palette else {
+            return Err(Error::invalid(format!(
+                "background {:?} has no palette (GLCR)",
+                self.name
+            )));
+        };
+        if usize::from(self.header.index_base) + p.entries.len() > 256 {
             return Err(Error::invalid(format!(
                 "a palette of {} colours from index {} passes 255",
                 p.entries.len(),
@@ -226,10 +234,11 @@ impl NewBackground {
         doc.insert(bkgd, ChunkData::Raw(self.header.to_bytes()))?;
         doc.set_name(bkgd, &self.name)?;
         doc.set_loner(bkgd, true)?;
-        if let Some(s) = &self.sound {
-            let id = doc.add(tags::BDS, ChunkData::Raw(s.to_bytes()))?;
-            doc.adopt_child(bkgd, id, 0)?;
-        }
+        let sound = self
+            .sound
+            .unwrap_or_else(|| DefaultSound::none(self.header.order));
+        let id = doc.add(tags::BDS, ChunkData::Raw(sound.to_bytes()))?;
+        doc.adopt_child(bkgd, id, 0)?;
         let gllt = Light::write_gllt(self.header.order, self.lights_osk, &self.lights)?;
         let id = doc.add(tags::GLLT, packed(gllt))?;
         doc.adopt_child(bkgd, id, 0)?;
