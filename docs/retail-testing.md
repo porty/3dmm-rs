@@ -18,7 +18,8 @@ hides its legs.*
 server, in a Wine prefix of its own. It reads screenshots straight from the display's
 memory and sends input through XTEST, so it needs no window manager, and nothing shows on
 the desktop. Only the Python standard library is used, plus `wine`, `Xvfb`, `bsdtar` and
-libX11/libXtst and `xauth`; `pipewire` and `wireplumber` for sound; `aseqdump` and
+libX11/libXtst (the cookie file is written by the harness itself; `xauth` isn't needed);
+`pipewire` and `wireplumber` for sound; `aseqdump` and
 `aconnect` (alsa-utils) for MIDI (required when the host has an ALSA sequencer: see
 [isolation](#isolation-and-wine-settings)).
 
@@ -47,7 +48,7 @@ repository.
 | `pack DIR REG` | Installs a content pack as [import.md](import.md#installing-in-retail) says: the directory beside 3D Movie Maker's, the `.reg` imported. |
 | `start [MOVIE]` | Starts the display, the sound server, the MIDI recorder and `3DMOVIE.EXE /M` in a 640×480 Wine desktop. A movie given is copied to `C:\m` and opened in the Studio. |
 | `status` | `idle` (a movie open in the Studio, with the scene and frame read off its counters), `playing`, `balloon` (a message), or `other` (anything else, such as an empty Studio). |
-| `check [--save] [--no-play] [--expect-refused] MOVIE…` | For each movie: start, wait until it is open, play it from the first scene until it stops, for at most 4 minutes (clicking the stage after 4 s without change), recording a picture a second, the stage's distinct pictures per frame, the sound (`.wav`, loudness per second) and the MIDI notes; with `--save`, save it with the Studio's portfolio and keep the file. Writes `OUT/NAME.json` (with `problems`, and the file's SHA-256 before and after a save) and prints it. It fails (exit 1) unless the movie opened, playing ended with the Studio idle on the last scene's last frame as `mmmovie dump` gives it, and a save changed the file; with `--expect-refused`, unless retail refused to open it. `exited` in the JSON means the game had gone. |
+| `check [--save] [--no-play] [--expect-refused] MOVIE…` | For each movie: start, wait until it is open, play it from the first scene until it stops, for at most 4 minutes (clicking the stage after 4 s without change), recording a picture a second, the stage's distinct pictures per frame, the sound (`.wav`, loudness per second) and the MIDI notes; with `--save`, save it with the Studio's portfolio and keep the file. Writes `OUT/NAME.json` (with `problems`, and the file's SHA-256 before and after a save) and prints it. It fails (exit 1) unless the movie opened, playing ended with the Studio idle on the last scene's last frame as `mmmovie dump` gives it, and a save changed the file; with `--expect-refused`, unless retail refused to open it with a message (a balloon; the game quitting or anything else fails). `exited` in the JSON means the game had gone. |
 | `compare MOVIE SCENE:FRAMES…` | Steps the Studio to each frame with the frame controls and compares the 544×306 stage with `mmmovie render`'s frame: the share of pixels differing by more than 1 and by more than 32, and a diff picture. |
 | `save OUT` | Saves the open movie (portfolio, Save) and copies it out; prints the hashes before and after and fails if retail left the file unchanged. |
 | `timing N` | Plays scene 1 of the open movie and prints, for N frames, when the 3-D picture and the text box change against the frame counter (for `text-timing.3mm`; [Text timing](#text-timing)). |
@@ -73,8 +74,10 @@ original); and broken copies of `paths` (`bad-*.3mm`).
 - Drives: only C: and the disc as D:. Wine's mount manager learns the host's disks from
   UDisks over the system D-Bus and gives them letters (an `e::` link to a loop device came
   back that way); `DBUS_SYSTEM_BUS_ADDRESS` and `DBUS_SESSION_BUS_ADDRESS` point at no
-  socket, and every `start` removes any other drive link again. Wine re-adds its `com1`
-  to `com32` serial port links each time; they are not drives and are left. Wine's shell
+  socket. Every `start` first brings the prefix up to date (`wineboot -u`, so an update
+  for a newer Wine can't add links afterwards), then removes every link in `dosdevices`
+  but `c:` and `d:`: other drives, and the `com1` to `com32` serial port links Wine
+  re-adds for the host's ports. Wine's shell
   also lists the host's root as "/" in file dialogs; its namespace keys are deleted at
   setup (and again at `start` if a prefix update restored them), so the game's Open and
   Save dialogs show only C: and D:.
@@ -99,9 +102,11 @@ original); and broken copies of `paths` (`bad-*.3mm`).
 - MIDI: the ALSA sequencer is the host's, not private: Wine offers each writable port
   on it as a MIDI device, the user's synthesizers included. `aseqdump` (started before
   the game) is a port that only writes the notes down, and the prefix's MIDI mapper is
-  pinned to it (`MIDIMap`: `UseScheme` 0, `CurrentInstrument` "aseqdump - aseqdump").
-  After playing, `check`, `timing` and `theater` read `aconnect -l` and stop the game and
-  fail if a Wine client of this prefix is connected to any other port (seen working by
+  pinned to it (`MIDIMap`: `UseScheme` 0, `CurrentInstrument` "aseqdump - aseqdump"), at
+  setup and again at every `start`. `check` (before and after playing), `timing` and
+  `theater` (after playing) read `aconnect -l` and stop the game and fail unless our `aseqdump` is still
+  running (the process started, by PID and start time) and no Wine client of this prefix
+  is connected to any other port; failing to run `aconnect` fails too (seen working by
   pinning the mapper to "Midi Through Port-0": "Wine's MIDI went to sequencer client 14,
   not our recorder: stopped"). Without `aseqdump` or `aconnect` on a host with a
   sequencer, `start` refuses.

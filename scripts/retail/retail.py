@@ -53,6 +53,7 @@ import zlib
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 WIDTH, HEIGHT = 640, 480
+SEQUENCER = pathlib.Path("/proc/asound/seq/clients")  # the host's ALSA sequencer
 STAGE = 48, 100  # the 544x306 stage's corner on the Studio's screen
 
 
@@ -194,7 +195,7 @@ class Retail:
             time.sleep(0.5)
         else:
             print("warning: no pipewire and wireplumber: no sound device", file=sys.stderr)
-        seq = pathlib.Path("/proc/asound/seq/clients").exists()
+        seq = SEQUENCER.exists()
         if seq and not (shutil.which("aseqdump") and shutil.which("aconnect")):
             # Without the recorder Wine's MIDI mapper would pick another port of the host's
             # sequencer, perhaps the user's synthesizer.
@@ -210,9 +211,12 @@ class Retail:
 
     def stop(self):
         if self.prefix.exists():
-            subprocess.run(["wineserver", "-k"], env=self.env(), stderr=subprocess.DEVNULL)
-            subprocess.run(["wineserver", "-w"], env=self.env(), stderr=subprocess.DEVNULL,
-                           timeout=30)
+            # A wineserver that won't finish must not keep our other processes running.
+            for cmd in (["wineserver", "-k"], ["wineserver", "-w"]):
+                try:
+                    subprocess.run(cmd, env=self.env(), stderr=subprocess.DEVNULL, timeout=30)
+                except (subprocess.TimeoutExpired, OSError) as e:
+                    print(f"warning: {cmd[0]} {cmd[1]}: {e}", file=sys.stderr)
         for name in ("game", "aseqdump", "wireplumber", "pipewire", "xvfb"):
             pid = self.ours(name)
             if pid:
@@ -258,6 +262,13 @@ class Retail:
         self.wine("regedit", "/S", r"C:\setup.reg")
         subprocess.run(["wineserver", "-w"], env=self.env())
 
+    def pin_midi(self):
+        """The MIDI mapper's device: our recorder, every time the game starts."""
+        reg = self.prefix / "drive_c/midi.reg"
+        reg.write_text("Windows Registry Editor Version 5.00\n\n" + MIDIMAP_REG)
+        self.wine("regedit", "/S", r"C:\midi.reg")
+        subprocess.run(["wineserver", "-w"], env=self.env(), timeout=120)
+
     def prune_drives(self):
         """C: and the disc as D: only. Wine adds links for the host's devices when the prefix
         is updated (com1..com32, and e:: for a block device); they go each time."""
@@ -279,27 +290,24 @@ class Retail:
         subprocess.run(["wineserver", "-w"], env=self.env())
 
     def midi_safe(self):
-        """Checks that Wine's ALSA sequencer client sends to nothing but our aseqdump. The
-        sequencer is the host's, so anything else could be the user's synthesizer: then the
-        game is stopped and the check fails."""
-        rec = self.ours("aseqdump")
-        clients, me = {}, None
+        """Checks that Wine's ALSA sequencer clients send to nothing but our live aseqdump.
+        The sequencer is the host's, so anything else could be the user's synthesizer: then
+        the game is stopped and the check fails. Without our recorder running, any
+        connection of Wine's fails it too (and so does not being able to look)."""
+        if not SEQUENCER.exists():
+            return True  # no sequencer: Wine has no MIDI port to reach
+        rec = self.ours("aseqdump")  # None unless it is still the process we started
         try:
-            text = subprocess.run(["aconnect", "-l"], stdout=subprocess.PIPE, text=True).stdout
-        except OSError:
-            if rec:
-                self.stop()
-                sys.exit("can't list the sequencer's connections (aconnect): stopped")
-            return True
-        for line in text.splitlines():
-            if line.startswith("client "):
-                me = int(line.split()[1].rstrip(":"))
-                pid = line.split("pid=")[1].rstrip("]") if "pid=" in line else None
-                clients[me] = {"pid": int(pid) if pid else None, "to": []}
-            elif "Connecting To:" in line and me is not None:
-                for target in line.split(":", 1)[1].split(","):
-                    clients[me]["to"].append(int(target.strip().split(":")[0].split("[")[0]))
-        recorder = [c for c, v in clients.items() if v["pid"] == rec]
+            text = subprocess.run(["aconnect", "-l"], stdout=subprocess.PIPE, text=True,
+                                  timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            self.stop()
+            sys.exit("can't list the sequencer's connections (aconnect): stopped")
+        clients = sequencer_clients(text)
+        recorder = {c for c, v in clients.items() if rec is not None and v["pid"] == rec}
+        if not recorder:
+            self.stop()
+            sys.exit("our MIDI recorder (aseqdump) is not running: stopped")
         wine = [c for c, v in clients.items() if v["pid"] and self.in_prefix(v["pid"])]
         bad = [t for c in wine for t in clients[c]["to"] if t not in recorder]
         if bad:
@@ -338,6 +346,11 @@ class Retail:
                 shutil.copyfile(movie, dest)
             cmd.append("C:\\m\\" + dest.name)
             self.save_state(movie=dest.name)
+        # Bring the prefix up to date now, so an update for a new Wine can't add drive and
+        # port links after they are pruned, or reset the MIDI mapper while the game runs.
+        self.wine("wineboot", "-u", timeout=600)
+        subprocess.run(["wineserver", "-w"], env=self.env(), timeout=120)
+        self.pin_midi()
         self.prune_drives()
         self.hide_unix_root()
         self.track("game", self.spawn(cmd, "game.log", cwd=self.prefix / "drive_c").pid)
@@ -820,6 +833,29 @@ def owns_display(n, pid):
         return False
 
 
+def open_problems(state, expect_refused):
+    """What's wrong with how `check` found a movie it started (wait_open's state). Refused
+    means retail said so in a message: quitting or showing something else is not."""
+    if expect_refused:
+        return [] if state == "balloon" else [f"not refused with a message: {state}"]
+    return [] if state == "idle" else [f"not open: {state}"]
+
+
+def sequencer_clients(text):
+    """`aconnect -l`'s clients: {number: {"pid": PID or None (kernel clients), "to": [client
+    numbers it sends to]}}."""
+    clients, me = {}, None
+    for line in text.splitlines():
+        if line.startswith("client "):
+            me = int(line.split()[1].rstrip(":"))
+            pid = line.split("pid=")[1].split("]")[0].split(",")[0] if "pid=" in line else None
+            clients[me] = {"pid": int(pid) if pid else None, "to": []}
+        elif "Connecting To:" in line and me is not None:
+            for target in line.split(":", 1)[1].split(","):
+                clients[me]["to"].append(int(target.strip().split(":")[0].split("[")[0]))
+    return clients
+
+
 def reap(pid):
     """Collects our own child if it has exited, so that it doesn't linger as a zombie."""
     try:
@@ -879,6 +915,12 @@ HIDE_UNIX_REG = "".join(
     f"\\Desktop\\Namespace\\{UNIX_FOLDER}]\n\n"
     for node in ("", "WOW6432Node\\"))
 
+MIDIMAP_REG = """[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Multimedia\\MIDIMap]
+"UseScheme"=dword:00000000
+"CurrentInstrument"="aseqdump - aseqdump"
+"AutoScheme"=dword:00000000
+"""
+
 SETUP_REG = """Windows Registry Editor Version 5.00
 
 [HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\Microsoft Kids\\3D Movie Maker]
@@ -901,11 +943,7 @@ SETUP_REG = """Windows Registry Editor Version 5.00
 [HKEY_LOCAL_MACHINE\\SOFTWARE\\Wine\\Drives]
 "d:"="cdrom"
 
-[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Multimedia\\MIDIMap]
-"UseScheme"=dword:00000000
-"CurrentInstrument"="aseqdump - aseqdump"
-"AutoScheme"=dword:00000000
-
+""" + MIDIMAP_REG + """
 [HKEY_CURRENT_USER\\SOFTWARE\\Wine\\Drivers]
 "Audio"="pulse"
 """ + "\n" + HIDE_UNIX_REG
@@ -929,7 +967,7 @@ def main():
     p = sub.add_parser("check"); p.add_argument("movies", nargs="+"); p.add_argument("--out", default=None)
     p.add_argument("--no-play", action="store_true")
     p.add_argument("--save", action="store_true", help="also save it in retail, as OUT/NAME-retail.3mm")
-    p.add_argument("--expect-refused", action="store_true", help="pass when retail does NOT open it")
+    p.add_argument("--expect-refused", action="store_true", help="pass only when retail refuses it with a message")
     p.add_argument("--tools", default=str(REPO / "target/release"))
     p = sub.add_parser("compare"); p.add_argument("movie"); p.add_argument("frames", nargs="+", help="SCENE:FRAME or SCENE:A-B[/STEP], from 1")
     p.add_argument("--out", default=None); p.add_argument("--tools", default=str(REPO / "target/release"))
@@ -974,13 +1012,8 @@ def main():
             r.start(m)
             result = {"movie": pathlib.Path(m).name, "open": r.wait_open()}
             r.shot(f"{out}-open.png")
-            problems = []
-            if a.expect_refused:
-                if result["open"]["state"] == "idle":
-                    problems.append("opened, but should have been refused")
-            elif result["open"]["state"] != "idle":
-                problems.append(f"not open: {result['open']['state']}")
-            elif not a.no_play:
+            problems = open_problems(result["open"]["state"], a.expect_refused)
+            if not problems and not a.expect_refused and not a.no_play:
                 r.midi_safe()
                 result["play"] = r.play(out)
                 r.midi_safe()

@@ -43,6 +43,8 @@ jobs:
         run: ./.github/rustup.sh
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
+      - name: retail harness's safety checks (mocked, nothing started)
+        run: python3 -m unittest scripts/retail/test_retail.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: clippy (wasm32 libraries and web apps)
         run: >
