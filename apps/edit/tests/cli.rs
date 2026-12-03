@@ -1126,6 +1126,77 @@ fn imported_room_hosts_a_movie() {
     assert!(!o.status.success());
 }
 
+/// The Unreal-style FBX fixtures (`scripts/blender/unreal_fixtures.py`): the robot
+/// placed in the room, walking, through a pack made from both FBX files.
+#[test]
+fn unreal_fbx_robot_walks_in_the_unreal_fbx_room() {
+    let Some(c) = content() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let fixtures =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../crates/mm-gltf/tests/fixtures");
+    let pack_dir = dir.path().join("Unreal");
+    let mut pack =
+        mm_gltf::Pack::open_or_create(&pack_dir, Some("Unreal Pack"), Some(347)).unwrap();
+    let room = std::fs::read(fixtures.join("ue_room.fbx")).unwrap();
+    let room = mm_gltf::import_room(
+        &room,
+        None,
+        &mm_gltf::RoomOptions {
+            name: Some("UE Room".into()),
+            ss: 1,
+            ..mm_gltf::RoomOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(room.view_names, ["Corner", "Front"]);
+    pack.add_background(&room).unwrap();
+    let robot = std::fs::read(fixtures.join("ue_robot.fbx")).unwrap();
+    let robot = mm_gltf::import(&robot, None, &mm_gltf::ImportOptions::default()).unwrap();
+    assert_eq!(robot.template.name, "UE Robot");
+    pack.add(&robot.template, robot.kind).unwrap();
+    pack.save().unwrap();
+
+    let with = || {
+        let mut cmd = bin();
+        cmd.args(["--content", &c, "--content"]).arg(&pack_dir);
+        cmd
+    };
+    let out = dir.path().join("ue.3mm");
+    ok(with()
+        .args([
+            "new",
+            "--title",
+            "UE",
+            "--bkgd",
+            "UE Room Background",
+            "--cam",
+            "1",
+        ])
+        .arg(&out));
+    ok(with().arg("actor").arg(&out).args(["add", "0", "UE Robot"]));
+    ok(with()
+        .arg("actor")
+        .arg(&out)
+        .args(["action", "0", "0", "Walk"]));
+    ok(with().arg("actor").arg(&out).args([
+        "path",
+        "record",
+        "0",
+        "0",
+        "--relative",
+        "--to",
+        "25,0",
+    ]));
+    let m = parse(&out);
+    assert!(
+        m.sources.contains(&(347, "Unreal Pack/Unreal".to_string())),
+        "{:?}",
+        m.sources
+    );
+    let check = ok(with().arg("check").arg(&out));
+    assert!(check.contains(" 0 warnings"), "{check}");
+}
+
 #[test]
 fn renamed_and_unregistered_packs() {
     let Some(c) = content() else { return };

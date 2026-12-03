@@ -133,9 +133,10 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = PaletteKind::Studio)]
         palette: PaletteKind,
     },
-    /// Import a glTF 2.0 room (.glb, or .gltf with its files) into a content pack as a
-    /// background: each camera becomes a view, rendered with its depth buffer; replaces
-    /// the background of that name
+    /// Import a glTF 2.0 (.glb, or .gltf with its files) or FBX (e.g. an Unreal level)
+    /// room into a content pack as a background: each camera becomes a view, rendered
+    /// with its depth buffer; replaces the background of that name. The format is told by
+    /// the file's contents
     Import(ImportArgs),
     /// List a content pack's backgrounds, or remove one
     Pack {
@@ -149,8 +150,12 @@ enum Cmd {
 
 #[derive(clap::Args)]
 struct ImportArgs {
-    /// The .glb or .gltf file
+    /// The .glb, .gltf or .fbx file
     input: PathBuf,
+    /// Keep Unreal's collision and socket helpers (UCX_, UBX_, USP_, UCP_, SOCKET_
+    /// nodes), left out by default
+    #[arg(long)]
+    keep_helpers: bool,
     /// The pack's directory (its name is the product's short name; made if missing)
     #[arg(long, value_name = "DIR")]
     pack: PathBuf,
@@ -167,11 +172,11 @@ struct ImportArgs {
     /// Place this many cameras around the room when the file has none
     #[arg(long, value_name = "N")]
     auto_cameras: Option<usize>,
-    /// The floor's height in glTF metres (default: a node named floor/ground, else the
+    /// The floor's height in metres (default: a node named floor/ground, else the
     /// largest upward-facing surface)
     #[arg(long)]
     floor: Option<f64>,
-    /// 3DMM units per glTF metre (default 10, the actor importer's)
+    /// 3DMM units per metre (default 10, the actor importer's)
     #[arg(long)]
     scale: Option<f64>,
     /// Colour where nothing is drawn, as RRGGBB
@@ -516,6 +521,7 @@ fn import(a: &ImportArgs) -> Res<()> {
         max_texture: a.max_texture,
         sky: parse_rgb(&a.sky)?,
         ambient: a.ambient,
+        keep_helpers: a.keep_helpers,
         ..mm_gltf::RoomOptions::default()
     };
     let mut room = mm_gltf::import_room(&data, Some(&resolve), &opts)

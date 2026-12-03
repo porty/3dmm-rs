@@ -33,7 +33,7 @@ macro_rules! out {
 #[command(
     name = "mmactor",
     version,
-    about = "3D Movie Maker actors and props: list, inspect, export, import from glTF"
+    about = "3D Movie Maker actors and props: list, inspect, export, import from glTF or FBX"
 )]
 struct Cli {
     /// The 3D Movie Maker content: the CD (its drive or mount point), an ISO image of it,
@@ -91,11 +91,20 @@ enum Cmd {
         #[arg(long)]
         template: bool,
     },
-    /// Import a glTF 2.0 actor or prop (.glb, or .gltf with its files) into a content
-    /// pack, adding or replacing the template of that name
+    /// Import a glTF 2.0 (.glb, or .gltf with its files) or FBX (binary or ASCII, e.g.
+    /// from Unreal Engine or Blender) actor or prop into a content pack, adding or
+    /// replacing the template of that name. The format is told by the file's contents.
     Import {
-        /// The .glb or .gltf file
+        /// The .glb, .gltf or .fbx file
         input: PathBuf,
+        /// An FBX file with more animations of the same skeleton (Unreal exports one
+        /// animation sequence per file); repeatable. Matched to the input's bones by name
+        #[arg(long = "anim", value_name = "FBX")]
+        anims: Vec<PathBuf>,
+        /// Keep Unreal's collision and socket helpers (UCX_, UBX_, USP_, UCP_, SOCKET_
+        /// nodes), left out by default
+        #[arg(long)]
+        keep_helpers: bool,
         /// The pack's directory (its name is the product's short name; made if missing)
         #[arg(long, value_name = "DIR")]
         pack: PathBuf,
@@ -111,7 +120,8 @@ enum Cmd {
         /// The pack's long product name (new packs; default: the short name)
         #[arg(long)]
         long_name: Option<String>,
-        /// 3DMM units per glTF metre (default: the file's, else 10; actors are 15-19 tall)
+        /// 3DMM units per metre (default: the file's, else 10; actors are 15-19 tall). FBX
+        /// units (Unreal's cm) are converted to metres first
         #[arg(long)]
         scale: Option<f64>,
         /// Scale so the first pose is this many units tall (overrides --scale)
@@ -207,6 +217,8 @@ fn run(cli: Cli) -> Res<()> {
     let cmd = match cli.cmd {
         Cmd::Import {
             input,
+            anims,
+            keep_helpers,
             pack,
             name,
             kind,
@@ -233,8 +245,9 @@ fn run(cli: Cli) -> Res<()> {
                 dither,
                 max_texture,
                 scene,
+                keep_helpers,
             };
-            return import_into_pack(&input, &pack, opts, sid, long_name.as_deref());
+            return import_into_pack(&input, &anims, &pack, opts, sid, long_name.as_deref());
         }
         Cmd::Pack { dir, remove, reg } => return pack_cmd(&dir, remove.as_deref(), reg.as_deref()),
         cmd => cmd,
@@ -431,9 +444,10 @@ fn run(cli: Cli) -> Res<()> {
     Ok(())
 }
 
-/// `mmactor import`: a glTF file into a pack.
+/// `mmactor import`: a glTF or FBX file (and FBX animation files) into a pack.
 fn import_into_pack(
     input: &std::path::Path,
+    anims: &[PathBuf],
     pack_dir: &std::path::Path,
     opts: mm_gltf::ImportOptions,
     sid: Option<i32>,
@@ -448,8 +462,20 @@ fn import_into_pack(
     let mut pack =
         mm_gltf::Pack::open_or_create(pack_dir, long_name, sid).map_err(|e| e.to_string())?;
     let named = opts.name.is_some();
-    let mut imp = mm_gltf::import(&data, Some(&resolve), &opts)
-        .map_err(|e| format!("{}: {e}", input.display()))?;
+    let anim_data: Vec<Vec<u8>> = anims
+        .iter()
+        .map(|a| std::fs::read(a).map_err(|e| format!("{}: {e}", a.display())))
+        .collect::<Res<_>>()?;
+    let mut imp = if anim_data.is_empty() {
+        mm_gltf::import(&data, Some(&resolve), &opts)
+    } else {
+        if !mm_gltf::fbx::is_fbx(&data) || !anim_data.iter().all(|a| mm_gltf::fbx::is_fbx(a)) {
+            return Err("--anim: the input and the animation files must be FBX".into());
+        }
+        let refs: Vec<&[u8]> = anim_data.iter().map(Vec::as_slice).collect();
+        mm_gltf::fbx::import_with_animations(&data, &refs, Some(&resolve), &opts)
+    }
+    .map_err(|e| format!("{}: {e}", input.display()))?;
     // Nothing in the file names it: use the file's name.
     if !named
         && imp.template.name == mm_gltf::import::DEFAULT_NAME
