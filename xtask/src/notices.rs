@@ -30,10 +30,11 @@ struct Pkg {
 }
 
 /// Standard licence texts for crates that ship none, by SPDX identifier.
-const STANDARD_TEXTS: [(&str, &str); 3] = [
+const STANDARD_TEXTS: [(&str, &str); 4] = [
     ("MIT", include_str!("../licenses/MIT.txt")),
     ("Apache-2.0", include_str!("../licenses/Apache-2.0.txt")),
     ("MPL-2.0", include_str!("../licenses/MPL-2.0.txt")),
+    ("BSL-1.0", include_str!("../licenses/BSL-1.0.txt")),
 ];
 
 /// Licence files of assets compiled into a crate (fonts, pictures), relative to the
@@ -508,6 +509,23 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert!(t[0].1.contains("Copyright (c) 2026 Anomaly"));
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Every target a release is built for finds a licence text for every crate (a crate
+    /// only Windows links once failed the Windows zips alone).
+    #[test]
+    fn every_release_target_has_its_licences() {
+        let root = crate::workspace_root();
+        let release = std::fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap();
+        let targets: BTreeSet<&str> = release
+            .lines()
+            .filter_map(|l| l.split_once("targets: ").map(|t| t.1))
+            .flat_map(|t| t.trim_end_matches('}').split_whitespace())
+            .collect();
+        assert!(targets.len() >= 7, "{targets:?}");
+        for t in targets {
+            third_party_notices(&root, &[t], true, None).unwrap_or_else(|e| panic!("{t}: {e}"));
+        }
     }
 
     /// The real thing, for this machine's target: Rune's licence (from its checkout's
