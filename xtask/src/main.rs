@@ -1,17 +1,35 @@
 //! Repository tasks, run as `cargo xtask <task>` (alias in `.cargo/config.toml`).
 //!
-//! `cargo xtask dist [--target TRIPLE] [--label NAME] [--out DIR]`
+//! `cargo xtask dist [--target TRIPLE] [--label NAME] [--out DIR] [--soundfont FILE
+//! --soundfont-license FILE]`
 //!
 //! Builds every app's binaries with the `dist` profile (release, symbols stripped) for
-//! `TRIPLE` (default: the host) and bundles them into `DIR/3dmm-rs-<version>-<NAME>.zip`
-//! (default `target/zips`; `NAME` defaults to the triple): one folder holding the executables, `README.md`, `LICENSE` and a
-//! short `PORTABLE.txt`. Nothing is installed; unzip anywhere and run. The zip is
-//! reproducible: entries are sorted and carry a fixed timestamp.
+//! `TRIPLE` (default: the host; `universal-apple-darwin` builds both Mac architectures and
+//! joins them with `lipo`) and bundles them into `DIR/3dmm-rs-<version>-<NAME>.zip`
+//! (default `target/zips`; `NAME` defaults to the triple): one folder holding the programs,
+//! `README.md`, `LICENSE`, `THIRD-PARTY-NOTICES.txt` (every bundled crate's licence, from
+//! `cargo metadata`), `PORTABLE.txt` and the SoundFont scripts, plus
+//!
+//! * the SoundFont and its licence in `soundfonts/` when `--soundfont` is given;
+//! * on macOS, the GUI apps as `.app` bundles (Info.plist, icon), ad-hoc signed when
+//!   built on a Mac;
+//! * on Linux, `linux/`: `.desktop` files, the icon and a script that installs them for
+//!   the user (run by hand; nothing is installed otherwise).
+//!
+//! Nothing is installed; unzip anywhere and run. The zip is reproducible: entries are
+//! sorted and carry a fixed timestamp.
 //!
 //! For `*-windows-msvc` the C runtime is linked statically (`.cargo/config.toml`), so the
 //! zips run without the Visual C++ redistributable: `dist` refuses `RUSTFLAGS` that
 //! would replace that setting, and checks that no executable imports the runtime DLLs
-//! (`VCRUNTIME*.dll`, `MSVCP*.dll`, `ucrtbase.dll`, `api-ms-win-crt-*.dll`).
+//! (`VCRUNTIME*.dll`, `MSVCP*.dll`, `ucrtbase.dll`, `api-ms-win-crt-*.dll`). The GUI
+//! executables carry the icon and version information (`crates/mm-winres`) and use the
+//! GUI subsystem. 32-bit Windows (`i686-pc-windows-msvc`) gets the command-line tools only:
+//! the GUI framework does not build there yet.
+
+mod bundle;
+mod notices;
+mod portable;
 
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,13 +38,58 @@ use std::process::{Command, Stdio};
 type Result<T> = std::result::Result<T, String>;
 
 /// Packages left out of release bundles.
-const EXCLUDED: [&str; 2] = ["xtask", "gui-demo"];
+pub const EXCLUDED: [&str; 2] = ["xtask", "gui-demo"];
+
+/// The GUI apps: (package, executable, display name, what it does).
+pub const GUI_APPS: [(&str, &str, &str, &str); 4] = [
+    (
+        "movie-player",
+        "movie-player",
+        "3DMM Movie Player",
+        "play movies with sound and music; export video",
+    ),
+    (
+        "movie-editor",
+        "movie-editor",
+        "3DMM Movie Editor",
+        "make and edit movies",
+    ),
+    (
+        "actor-viewer",
+        "actor-viewer",
+        "3DMM Actor Viewer",
+        "actors and props: actions, costumes",
+    ),
+    (
+        "bkgd-viewer",
+        "bkgd-viewer",
+        "3DMM Background Viewer",
+        "rooms (backgrounds) from every camera",
+    ),
+];
+
+/// The command-line tools and what they do.
+pub const CLI_TOOLS: [(&str, &str); 6] = [
+    (
+        "mmmovie",
+        "movie info; render to video (ffmpeg), PNG or WAVE",
+    ),
+    ("mmedit", "make and edit movies from a script"),
+    ("mmactor", "actors and props: render, export, import glTF"),
+    ("mmbkgd", "backgrounds: render, export, import glTF rooms"),
+    ("mmscene", "render actors over a background to PNG"),
+    ("mmchunk", "inspect, extract, rebuild chunky files"),
+];
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let res = match args.first().map(String::as_str) {
         Some("dist") => dist(&args[1..]),
-        _ => Err("usage: cargo xtask dist [--target TRIPLE] [--label NAME] [--out DIR]".into()),
+        _ => Err(
+            "usage: cargo xtask dist [--target TRIPLE] [--label NAME] [--out DIR] \
+                  [--soundfont FILE --soundfont-license FILE]"
+                .into(),
+        ),
     };
     if let Err(e) = res {
         eprintln!("xtask: {e}");
@@ -58,8 +121,28 @@ fn host_triple() -> Result<String> {
         .ok_or_else(|| "rustc -vV printed no host".into())
 }
 
+/// The zip's files, staged: (path in the zip, bytes, executable).
+#[derive(Default)]
+pub struct Entries(pub Vec<(String, Vec<u8>, bool)>);
+
+impl Entries {
+    pub fn add(&mut self, path: impl Into<String>, data: Vec<u8>, exe: bool) {
+        self.0.push((path.into(), data, exe));
+    }
+
+    pub fn add_file(&mut self, path: impl Into<String>, file: &Path, exe: bool) -> Result<()> {
+        let data = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
+        self.add(path, data, exe);
+        Ok(())
+    }
+}
+
+/// The Universal macOS "triple" (both architectures, joined with `lipo`).
+const UNIVERSAL_MAC: &str = "universal-apple-darwin";
+
 fn dist(args: &[String]) -> Result<()> {
     let (mut target, mut label, mut out) = (None, None, None);
+    let (mut soundfont, mut soundfont_license) = (None, None);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().ok_or(format!("{a} needs a value"));
@@ -67,8 +150,13 @@ fn dist(args: &[String]) -> Result<()> {
             "--target" => target = Some(value()?),
             "--label" => label = Some(value()?),
             "--out" => out = Some(PathBuf::from(value()?)),
+            "--soundfont" => soundfont = Some(PathBuf::from(value()?)),
+            "--soundfont-license" => soundfont_license = Some(PathBuf::from(value()?)),
             _ => return Err(format!("unknown argument {a:?}")),
         }
+    }
+    if soundfont.is_some() != soundfont_license.is_some() {
+        return Err("--soundfont and --soundfont-license go together".into());
     }
     let root = workspace_root();
     let target = match target {
@@ -78,6 +166,11 @@ fn dist(args: &[String]) -> Result<()> {
     let label = label.unwrap_or_else(|| target.clone());
     let out = out.unwrap_or_else(|| root.join("target").join("zips"));
     let name = format!("3dmm-rs-{}-{label}", env!("CARGO_PKG_VERSION"));
+    let mac = target.ends_with("-apple-darwin");
+    let windows = target.contains("-windows-");
+    let linux = target.contains("-linux-");
+    // Rune's win32 code does not build for 32-bit Windows: command-line tools only.
+    let gui = target != "i686-pc-windows-msvc";
 
     let msvc = target.ends_with("-windows-msvc");
     if msvc {
@@ -86,7 +179,11 @@ fn dist(args: &[String]) -> Result<()> {
             std::env::var("CARGO_ENCODED_RUSTFLAGS").ok().as_deref(),
         )?;
     }
-    let exes = build_release(&root, &target)?;
+    let exes = if target == UNIVERSAL_MAC {
+        universal_mac(&root, gui)?
+    } else {
+        build_release(&root, &target, gui)?
+    };
     if exes.is_empty() {
         return Err("the build produced no executables".into());
     }
@@ -103,31 +200,71 @@ fn dist(args: &[String]) -> Result<()> {
         }
     }
 
-    let mut entries: Vec<(String, Vec<u8>, bool)> = Vec::new();
+    let mut entries = Entries::default();
+    let mut names: Vec<String> = Vec::new();
     for exe in &exes {
         let file = exe.file_name().unwrap().to_string_lossy().into_owned();
-        let data = std::fs::read(exe).map_err(|e| format!("{}: {e}", exe.display()))?;
-        entries.push((format!("{name}/{file}"), data, true));
+        let stem = file.trim_end_matches(".exe");
+        let gui_app = GUI_APPS.iter().find(|g| g.1 == stem);
+        match gui_app {
+            Some(app) if mac => bundle::mac_app(&mut entries, &name, &root, exe, app)?,
+            _ => entries.add_file(format!("{name}/{file}"), exe, true)?,
+        }
+        names.push(file);
+    }
+    if mac && std::env::consts::OS == "macos" {
+        bundle::codesign_staged(&mut entries, &name, &root)?;
+    } else if mac {
+        eprintln!("xtask: not on a Mac: the app bundles are not signed");
+    }
+    if linux && gui {
+        bundle::linux_desktop(&mut entries, &name, &root)?;
     }
     for doc in ["README.md", "LICENSE"] {
-        let data = std::fs::read(root.join(doc)).map_err(|e| format!("{doc}: {e}"))?;
-        entries.push((format!("{name}/{doc}"), data, false));
+        entries.add_file(format!("{name}/{doc}"), &root.join(doc), false)?;
     }
     // The opt-in SoundFont download for the MIDI music (see PORTABLE.txt).
     for (script, exe) in [("get-soundfont.sh", true), ("get-soundfont.ps1", false)] {
-        let path = root.join("scripts").join(script);
-        let data = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        entries.push((format!("{name}/{script}"), data, exe));
+        entries.add_file(
+            format!("{name}/{script}"),
+            &root.join("scripts").join(script),
+            exe,
+        )?;
     }
-    let names: Vec<String> = exes
-        .iter()
-        .map(|e| e.file_name().unwrap().to_string_lossy().into_owned())
-        .collect();
-    entries.push((
-        format!("{name}/PORTABLE.txt"),
-        portable_txt(&target, &names).into_bytes(),
+    let font = match (&soundfont, &soundfont_license) {
+        (Some(sf), Some(lic)) => {
+            let file = sf.file_name().unwrap().to_string_lossy().into_owned();
+            entries.add_file(format!("{name}/soundfonts/{file}"), sf, false)?;
+            let stem = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s);
+            entries.add_file(format!("{name}/soundfonts/{stem}-LICENSE.txt"), lic, false)?;
+            Some(file)
+        }
+        _ => None,
+    };
+    let notices_target = if target == UNIVERSAL_MAC {
+        "aarch64-apple-darwin"
+    } else {
+        &target
+    };
+    let notices = notices::third_party_notices(&root, notices_target, gui, font.as_deref())?;
+    entries.add(
+        format!("{name}/THIRD-PARTY-NOTICES.txt"),
+        notices.into_bytes(),
         false,
-    ));
+    );
+    let platform = if windows {
+        portable::Platform::Windows
+    } else if mac {
+        portable::Platform::Mac
+    } else {
+        portable::Platform::Linux
+    };
+    entries.add(
+        format!("{name}/PORTABLE.txt"),
+        portable::portable_txt(&target, platform, &names, gui, font.as_deref()).into_bytes(),
+        false,
+    );
+    let mut entries = entries.0;
     entries.sort_by(|a, b| a.0.cmp(&b.0));
 
     std::fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -141,6 +278,36 @@ fn dist(args: &[String]) -> Result<()> {
         zip.len() as f64 / 1e6
     );
     Ok(())
+}
+
+/// Both Mac architectures, each executable joined into a universal one with `lipo`.
+fn universal_mac(root: &Path, gui: bool) -> Result<Vec<PathBuf>> {
+    let arm = build_release(root, "aarch64-apple-darwin", gui)?;
+    let x64 = build_release(root, "x86_64-apple-darwin", gui)?;
+    let dir = root.join("target").join(UNIVERSAL_MAC).join("dist");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut out = Vec::new();
+    for a in &arm {
+        let file = a.file_name().unwrap();
+        let x = x64
+            .iter()
+            .find(|x| x.file_name() == Some(file))
+            .ok_or_else(|| format!("{} was not built for x86_64", file.to_string_lossy()))?;
+        let joined = dir.join(file);
+        let status = Command::new("lipo")
+            .arg("-create")
+            .arg("-output")
+            .arg(&joined)
+            .arg(a)
+            .arg(x)
+            .status()
+            .map_err(|e| format!("lipo: {e}"))?;
+        if !status.success() {
+            return Err(format!("lipo failed for {}", file.to_string_lossy()));
+        }
+        out.push(joined);
+    }
+    Ok(out)
 }
 
 /// `RUSTFLAGS` (or `CARGO_ENCODED_RUSTFLAGS`, separated by 0x1f), when set at all (even
@@ -260,7 +427,7 @@ fn pe_imports(b: &[u8]) -> Result<Vec<String>> {
 }
 
 /// `cargo build --profile dist` of every app's binaries; returns the executables it produced.
-fn build_release(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
+fn build_release(root: &Path, target: &str, gui: bool) -> Result<Vec<PathBuf>> {
     let mut cmd = cargo();
     cmd.current_dir(root)
         .args([
@@ -278,6 +445,11 @@ fn build_release(root: &Path, target: &str) -> Result<Vec<PathBuf>> {
         ]);
     for p in EXCLUDED {
         cmd.args(["--exclude", p]);
+    }
+    if !gui {
+        for (p, ..) in GUI_APPS {
+            cmd.args(["--exclude", p]);
+        }
     }
     eprintln!("running {cmd:?}");
     let output = cmd
@@ -322,38 +494,6 @@ fn json_string_field(line: &str, key: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn portable_txt(target: &str, exes: &[String]) -> String {
-    let list: String = exes.iter().map(|e| format!("  {e}\n")).collect();
-    format!(
-        "3dmm-rs {version} for {target}: portable build, nothing to install.\n\
-         \n\
-         Programs:\n{list}\
-         \n\
-         The tools need the original 3D Movie Maker content files (*.3cn, *.3th, *.chk),\n\
-         for example the content-files folder of https://github.com/foone/3DMMForever\n\
-         (MIT licensed). Point at them with the MM_CONTENT_DIR environment variable or the\n\
-         --content DIR option; MM_MOVIES_DIR is where the players look for .3mm movies.\n\
-         \n\
-         MIDI music needs a General MIDI SoundFont (.sf2), which is not included\n\
-         (licenses: docs/audio.md in the source repository); without one the movies play with their sound effects\n\
-         and voices only. To get GeneralUser GS (31 MB, free to use), run, from this folder:\n\
-         \x20 Windows:      powershell -ExecutionPolicy Bypass -File get-soundfont.ps1 soundfonts\n\
-         \x20 macOS, Linux: sh get-soundfont.sh soundfonts\n\
-         It goes into a \"soundfonts\" folder next to the programs, where it is found by\n\
-         itself. Any other GM SoundFont works too: put it there, set MM_SOUNDFONT=FILE, pass\n\
-         --soundfont FILE, or pick it with movie-player's \"SoundFont...\" button. Both\n\
-         scripts check the download against a pinned SHA-256.\n\
-         \n\
-         Examples:\n\
-         \x20 mmmovie info MOVIE.3mm\n\
-         \x20 mmmovie video MOVIE.3mm -o movie.mp4      (needs ffmpeg on PATH)\n\
-         \x20 movie-player\n\
-         \n\
-         See README.md; source: the 3dmm-rs repository. MIT licensed (LICENSE).\n",
-        version = env!("CARGO_PKG_VERSION"),
-    )
 }
 
 /// A zip archive (deflate, no zip64) of `entries` (`path`, data, executable), with
@@ -458,13 +598,6 @@ mod tests {
             json_string_field(r#"{"executable":null}"#, "executable"),
             None
         );
-    }
-
-    #[test]
-    fn portable_txt_explains_midi() {
-        let t = portable_txt("x86_64-pc-windows-msvc", &["mmmovie.exe".into()]);
-        assert!(t.contains("SoundFont") && t.contains("get-soundfont.ps1"));
-        assert!(t.contains("get-soundfont.sh") && t.contains("MM_SOUNDFONT"));
     }
 
     #[test]

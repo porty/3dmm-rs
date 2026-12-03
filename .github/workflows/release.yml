@@ -60,14 +60,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc }
+          - { label: windows-x64, os: windows-latest, target: x86_64-pc-windows-msvc, targets: x86_64-pc-windows-msvc }
           # Cross-compiled with the MSVC ARM64 build tools on the x64 image.
-          - { label: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc }
-          - { label: macos-arm64, os: macos-latest, target: aarch64-apple-darwin }
-          - { label: macos-x64, os: macos-latest, target: x86_64-apple-darwin }
-          # The oldest supported Ubuntu, for an older glibc baseline.
-          - { label: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { label: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { label: windows-arm64, os: windows-latest, target: aarch64-pc-windows-msvc, targets: aarch64-pc-windows-msvc }
+          # 32-bit: the command-line tools only (Rune's win32 code doesn't build for i686).
+          - { label: windows-x86, os: windows-latest, target: i686-pc-windows-msvc, targets: i686-pc-windows-msvc }
+          # One universal zip (arm64 + x86_64, joined with lipo) instead of one per Mac.
+          - { label: macos-universal, os: macos-latest, target: universal-apple-darwin, targets: aarch64-apple-darwin x86_64-apple-darwin }
+          # The oldest supported Ubuntu, for an older glibc baseline (2.35).
+          - { label: linux-x64, os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, targets: x86_64-unknown-linux-gnu }
+          - { label: linux-arm64, os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, targets: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,17 +80,64 @@ jobs:
         run: ./.github/linux-deps.sh
       - name: Toolchain
         shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
         run: |
           ./.github/rustup.sh
-          rustup target add ${{ matrix.target }}
+          # shellcheck disable=SC2086 # a word list
+          rustup target add $TARGETS
+      # GeneralUser GS (pinned commit and SHA-256, checked by the script) and its licence,
+      # bundled in soundfonts/ (licence v2.0 allows it; see docs/audio.md).
+      - name: SoundFont
+        shell: bash
+        run: |
+          sh scripts/get-soundfont.sh "$RUNNER_TEMP/soundfont"
+          curl -fsSL --proto '=https' -o "$RUNNER_TEMP/soundfont/LICENSE.txt" \
+            "https://raw.githubusercontent.com/mrbumpy409/GeneralUser-GS/97049183643d5fc5a9322a69c5b09efb667c6c3a/documentation/LICENSE.txt"
+          echo "7b32efefdf95ce38a043799f0659853ddc00fbaa14d8c50f0aca16b9b8b405be  $RUNNER_TEMP/soundfont/LICENSE.txt" > "$RUNNER_TEMP/license.sha256"
+          if command -v sha256sum > /dev/null; then sha256sum -c "$RUNNER_TEMP/license.sha256"; else shasum -a 256 -c "$RUNNER_TEMP/license.sha256"; fi
       - name: cargo xtask dist
         shell: bash
-        run: cargo xtask dist --target ${{ matrix.target }} --label ${{ matrix.label }} --out dist
+        run: >
+          cargo xtask dist --target ${{ matrix.target }} --label ${{ matrix.label }} --out dist
+          --soundfont "$RUNNER_TEMP/soundfont/GeneralUser-GS.sf2"
+          --soundfont-license "$RUNNER_TEMP/soundfont/LICENSE.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.label }}
           path: dist/*.zip
           if-no-files-found: error
+
+  # Each zip unzipped on a runner of its platform, as a user gets it: the files are there,
+  # every command-line tool runs (--version, --help, the no-content message), the GUI apps
+  # are there (app bundles signed and universal on macOS), and on Linux one real operation
+  # (a synthetic chunky file packed and read back). On tags and by hand.
+  smoke:
+    name: smoke test (${{ matrix.label }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { label: windows-x64, os: windows-latest, real: "--real" }
+          - { label: windows-x86, os: windows-latest, real: "--real" }
+          - { label: windows-arm64, os: windows-11-arm, real: "--real" }
+          - { label: macos-universal, os: macos-latest, real: "--real" }
+          - { label: linux-x64, os: ubuntu-22.04, real: "--real" }
+          - { label: linux-arm64, os: ubuntu-22.04-arm, real: "--real" }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ matrix.label }}
+          path: dist
+      - name: Smoke test
+        shell: bash
+        run: bash scripts/smoke-test-zip.sh dist/*.zip ${{ matrix.real }}
 
   attest:
     name: build provenance
@@ -110,7 +159,7 @@ jobs:
   release:
     name: draft release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, attest]
+    needs: [build, smoke, attest]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -119,9 +168,21 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            CHANGELOG.md
+            .github/release-notes.sh
+          sparse-checkout-cone-mode: false
+          path: src
       - name: Checksums
         working-directory: dist
         run: sha256sum -- *.zip | tee SHA256SUMS.txt
+      - name: Release notes (this version's CHANGELOG section and how to start)
+        env:
+          TAG: ${{ github.ref_name }}
+        run: bash src/.github/release-notes.sh "$TAG" src/CHANGELOG.md > CHANGELOG-release.md
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -129,7 +190,4 @@ jobs:
         run: >
           gh release create "$TAG" dist/*.zip dist/SHA256SUMS.txt
           --repo "$GITHUB_REPOSITORY" --draft --verify-tag --title "3dmm-rs $TAG"
-          --notes "Portable builds: unzip and run. See PORTABLE.txt inside each zip.
-          macOS builds are not signed or notarized (right-click > Open, or
-          xattr -d com.apple.quarantine). Provenance: gh attestation verify ZIP
-          --repo $GITHUB_REPOSITORY."
+          --notes-file CHANGELOG-release.md
