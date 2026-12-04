@@ -147,8 +147,9 @@ Every zip has one folder `3dmm-rs-<version>-<label>/` with:
   shipped programs (from `cargo metadata --filter-platform`, normal dependencies only;
   for the universal macOS zip, the union of both architectures), its licence, where its
   source is (for a git dependency such as Rune, the pinned commit) and the licence texts
-  it ships, verbatim and each printed once. A crate without licence files takes those at
-  the root of the workspace it comes from (Rune's `LICENSE`), else the standard text of
+  it ships, verbatim and each printed once. A crate without a licence file (`LICENSE*`,
+  `LICENCE*`, `COPYING*`, `UNLICENSE*`; a NOTICE, AUTHORS or COPYRIGHT file alone is
+  printed but is not one) takes those at the root of the workspace it comes from (Rune's `LICENSE`), else the standard text of
   the licence its metadata names (`xtask/licenses/`); if neither exists, packaging fails.
   The licences of the fonts built in (Inter in mm-movie and Rune, IBM Plex Mono) and
   Rune's own `THIRD_PARTY_NOTICES.md` follow;

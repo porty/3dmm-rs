@@ -5,7 +5,8 @@
 //!
 //! A crate's licence texts are the `LICENSE`-like files in its own folder, else (for a
 //! crate in a git checkout or another workspace, such as Rune's) those at the root of the
-//! workspace it belongs to. A crate with neither gets the standard text of the licence
+//! workspace it belongs to. NOTICE, AUTHORS and COPYRIGHT files are printed too, but
+//! don't count as the licence. A crate with neither gets the standard text of the licence
 //! its metadata names (`xtask/licenses/`); one whose licence can't be found that way fails
 //! the packaging.
 
@@ -117,14 +118,31 @@ fn workspace_root_of(dir: &Path) -> Option<PathBuf> {
 }
 
 /// A crate's licence texts: its own, else its workspace root's.
-fn license_texts(p: &Pkg) -> Vec<(String, String)> {
-    let own = license_texts_in(&p.dir, p.license_file.as_deref());
-    if !own.is_empty() {
-        return own;
+/// A file that is a licence itself (not only a NOTICE, AUTHORS or COPYRIGHT list).
+fn is_licence_proper(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    ["LICENSE", "LICENCE", "COPYING", "UNLICENSE"]
+        .iter()
+        .any(|p| n.starts_with(p))
+}
+
+/// A crate's licence texts: its own, then (if it has no licence proper) its workspace
+/// root's; and whether a licence proper is among them. NOTICE, AUTHORS and COPYRIGHT
+/// files are kept with them, but alone they don't count as the licence.
+fn license_texts(p: &Pkg) -> (Vec<(String, String)>, bool) {
+    let proper = |t: &[(String, String)], extra: Option<&str>| {
+        t.iter()
+            .any(|(n, _)| is_licence_proper(n) || Some(n.as_str()) == extra)
+    };
+    let mut texts = license_texts_in(&p.dir, p.license_file.as_deref());
+    if proper(&texts, p.license_file.as_deref()) {
+        return (texts, true);
     }
-    workspace_root_of(&p.dir)
-        .map(|root| license_texts_in(&root, None))
-        .unwrap_or_default()
+    if let Some(root) = workspace_root_of(&p.dir) {
+        texts.extend(license_texts_in(&root, None));
+    }
+    let ok = proper(&texts, p.license_file.as_deref());
+    (texts, ok)
 }
 
 /// Where a crate's source is, for the list: the pinned git source for a git dependency,
@@ -343,13 +361,14 @@ pub fn third_party_notices(
             p.license.clone()
         };
         out += &format!("  {id:<40} {lic}  ({})\n", source_url(p));
-        let found = license_texts(p);
-        if !found.is_empty() {
-            for (_, t) in found {
-                texts.entry(t).or_default().push(id.clone());
-            }
+        let (found, has_licence) = license_texts(p);
+        for (_, t) in found {
+            texts.entry(t).or_default().push(id.clone());
+        }
+        if has_licence {
             continue;
         }
+        // No licence file (perhaps only a NOTICE or AUTHORS): the standard text too.
         match standard_texts(&p.license) {
             Some(ids) => {
                 let who = if p.authors.is_empty() {
@@ -505,9 +524,23 @@ mod tests {
             dir: d.join("crates/inner"),
             license_file: None,
         };
-        let t = license_texts(&p);
+        let (t, ok) = license_texts(&p);
+        assert!(ok);
         assert_eq!(t.len(), 1);
         assert!(t[0].1.contains("Copyright (c) 2026 Anomaly"));
+        // A NOTICE alone in the crate is kept, but the root's licence is still taken.
+        std::fs::write(d.join("crates/inner/NOTICE"), "Some notice\n").unwrap();
+        let (t, ok) = license_texts(&p);
+        assert!(ok);
+        assert_eq!(t.len(), 2);
+        // With only AUTHORS anywhere, there is no licence: the standard text is needed.
+        std::fs::remove_file(d.join("LICENSE")).unwrap();
+        std::fs::write(d.join("AUTHORS"), "Someone\n").unwrap();
+        let (t, ok) = license_texts(&p);
+        assert!(!ok);
+        assert_eq!(t.len(), 2);
+        assert!(!is_licence_proper("NOTICE") && !is_licence_proper("COPYRIGHT"));
+        assert!(is_licence_proper("LICENSE-MIT") && is_licence_proper("copying.txt"));
         std::fs::remove_dir_all(&d).unwrap();
     }
 
