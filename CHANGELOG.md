@@ -6,28 +6,20 @@ may break things).
 
 ## [Unreleased]
 
-### Added
-
-- **Import from Unreal Engine (FBX).** `mmactor import` and `mmbkgd import` read FBX
-  (binary 7.x with 32- or 64-bit offsets and zlib arrays, and ASCII), told by the file's
-  contents. Static meshes become props, skeletal meshes actors (with their LODs reduced
-  to `LOD0`), animation sequences actions (`--anim FILE`, one sequence per file, named
-  after the file), and levels rooms (their cameras as views, by the camera actors'
-  names). Unreal's collision hulls and sockets (`UCX_`, `UBX_`, `USP_`, `UCP_`,
-  `SOCKET_`) are left out unless `--keep-helpers` is given; root motion becomes the
-  action's travel. Checked against Unreal Engine 5.8.4's exports and Blender's; see
-  [docs/import.md](docs/import.md#unreal-engine) and [docs/formats/fbx.md](docs/formats/fbx.md).
-- glTF import reads every `JOINTS_n`/`WEIGHTS_n` set (Unreal's glTF has eight
-  influences).
-- `scripts/unreal/export_samples.sh`: re-exports Unreal sample assets headless for
-  checking the importer against a new engine version (the exports stay in `target/`).
-- `scripts/blender/unreal_fixtures.py` and `gltf_to_fbx.py`: the FBX test fixtures and
-  the Blender round trip of shipped templates.
-- An `fbx_import` fuzz target.
-
 ### Fixed
 
-- Imported names drop control characters (a NUL made the template unwritable).
+- Hostile ISO images: the paths listed have a budget (16 MiB), and a directory overlapping
+  one already read is not read again (a 4 MB image could take 1.4 GB to open); the web
+  apps' *Zip or ISO…* leaves out files whose bytes overlap another's, so what comes out
+  is never more than the image.
+- Settings: on Windows, `content = C:foo` (relative to the current folder on drive C:)
+  is refused with a message instead of resolved against whatever that folder is; `D:`
+  alone means the drive's root.
+- Linux `install-desktop-entries.sh`: folders whose names contain `@DIR@`, a tab, a
+  carriage return or a leading space, and a `CDPATH` in the environment, gave broken
+  menu entries; a name with a line break is refused rather than mis-installed.
+- `THIRD-PARTY-NOTICES.txt`: a crate with only a NOTICE, AUTHORS or COPYRIGHT file also
+  gets its licence's text.
 - FBX import, from the reviews:
   - small hostile files can no longer take gigabytes or minutes: a skin cluster linked
     many times counts once (16 Mi entries at most), scalar properties count against the
@@ -62,6 +54,26 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
   (actors and props, glTF/OBJ export, glTF import into content packs), `mmscene`
   (scenes to PNG), `mmmovie` (movie info, PNG frames, video through ffmpeg, WAVE audio,
   diff), `mmedit` (scripted movie editing).
+
+### Import
+
+- **Import from Unreal Engine (FBX).** `mmactor import` and `mmbkgd import` read FBX
+  (binary 7.x with 32- or 64-bit offsets and zlib arrays, and ASCII), told by the file's
+  contents. Static meshes become props, skeletal meshes actors (with their LODs reduced
+  to `LOD0`), animation sequences actions (`--anim FILE`, one sequence per file, named
+  after the file), and levels rooms (their cameras as views, by the camera actors'
+  names). Unreal's collision hulls and sockets (`UCX_`, `UBX_`, `USP_`, `UCP_`,
+  `SOCKET_`) are left out unless `--keep-helpers` is given; root motion becomes the
+  action's travel. Checked against Unreal Engine 5.8.4's exports and Blender's; see
+  [docs/import.md](docs/import.md#unreal-engine) and [docs/formats/fbx.md](docs/formats/fbx.md).
+- glTF import reads every `JOINTS_n`/`WEIGHTS_n` set (Unreal's glTF has eight
+  influences).
+- `scripts/unreal/export_samples.sh`: re-exports Unreal sample assets headless for
+  checking the importer against a new engine version (the exports stay in `target/`).
+- `scripts/blender/unreal_fixtures.py` and `gltf_to_fbx.py`: the FBX test fixtures and
+  the Blender round trip of shipped templates.
+- An `fbx_import` fuzz target.
+- Imported names drop control characters (a NUL made the template unwritable).
 
 ### Getting started
 
