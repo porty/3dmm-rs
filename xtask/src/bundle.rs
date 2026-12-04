@@ -186,8 +186,12 @@ const INSTALL_SCRIPT: &str = r##"#!/bin/sh
 # the icon to ~/.local/share/icons. Run it again after moving the folder; remove with
 #   sh install-desktop-entries.sh --uninstall
 set -eu
-here="$(cd "$(dirname "$0")" && pwd)"
-dir="$(dirname "$here")"
+# This folder, exactly (a trailing line break in a name would be lost by $(...) alone).
+here="$(CDPATH= cd -- "$(dirname -- "$0")" >/dev/null && pwd && echo x)"
+here="${here%x}"
+here="${here%?}"
+dir="${here%/*}"
+[ -n "$dir" ] || dir=/
 apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/256x256/apps"
 if [ "${1:-}" = "--uninstall" ]; then
@@ -200,19 +204,33 @@ case "$dir" in
     *'
 '*) echo "The folder's path contains a line break; move it elsewhere first." >&2; exit 1 ;;
 esac
-# The path as a desktop entry string (Path=): a backslash doubled. As a quoted Exec
-# argument: the string escape applied to the quoting rules (\ " ` $ after a backslash),
-# so \ is four backslashes and " is \\", and % is %%.
-path_value="$(printf '%s\n' "$dir" | sed -e 's/\\/\\\\/g')"
-exec_value="$(printf '%s\n' "$dir" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' -e 's/%/%%/g')"
-# Then escaped for sed's replacement text: \, & and the | delimiter.
-for_sed() { printf '%s\n' "$1" | sed -e 's/[\\&|]/\\&/g'; }
-path_sed="$(for_sed "$path_value")"
-exec_sed="$(for_sed "$exec_value")"
+tab="$(printf '\t')"
+cr="$(printf '\r')"
+# The path as a desktop entry string (Path=): \ doubled, and space, tab and carriage
+# return as \s, \t and \r. As a quoted Exec argument: the string escapes applied over
+# the quoting rules (\ " ` $ after a backslash), so \ is four backslashes and " is \\",
+# tab and carriage return \t and \r, and % is %%.
+path_value="$(printf '%s\n' "$dir" | sed -e 's/\\/\\\\/g' -e 's/ /\\s/g' \
+    -e "s/$tab/\\\\t/g" -e "s/$cr/\\\\r/g")"
+exec_value="$(printf '%s\n' "$dir" | sed -e 's/\\/\\\\\\\\/g' -e 's/["`$]/\\\\&/g' \
+    -e 's/%/%%/g' -e "s/$tab/\\\\t/g" -e "s/$cr/\\\\r/g")"
 mkdir -p "$apps" "$icons"
 cp "$here/3dmm-rs.png" "$icons/3dmm-rs.png"
 for f in "$here"/*.desktop; do
-    sed -e "s|@EXEC_DIR@|$exec_sed|g" -e "s|@DIR@|$path_sed|g" "$f" > "$apps/$(basename "$f")"
+    # One pass over the template: text put in is never searched again.
+    ENTRY_EXEC="$exec_value" ENTRY_PATH="$path_value" awk '{
+        out = ""; s = $0
+        while (1) {
+            i = index(s, "@EXEC_DIR@"); j = index(s, "@DIR@")
+            if (i == 0 && j == 0) break
+            if (i > 0 && (j == 0 || i < j)) {
+                out = out substr(s, 1, i - 1) ENVIRON["ENTRY_EXEC"]; s = substr(s, i + 10)
+            } else {
+                out = out substr(s, 1, j - 1) ENVIRON["ENTRY_PATH"]; s = substr(s, j + 5)
+            }
+        }
+        print out s
+    }' "$f" > "$apps/$(basename "$f")"
     chmod 644 "$apps/$(basename "$f")"
 done
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$apps" || true
@@ -305,44 +323,79 @@ mod tests {
         panic!("unterminated quote in {exec}")
     }
 
-    /// Installing from a folder whose path has every character special to sed, to the
-    /// shell or to desktop entries: Exec and Path still name that folder.
+    /// Runs the install script from `<base>/<name>/linux` as `sh linux/install…` in
+    /// `<name>`, with a CDPATH naming a decoy folder that also has a `linux`; returns the
+    /// installed movie-player entry, or None if the script failed.
     #[cfg(unix)]
-    #[test]
-    fn the_install_script_escapes_awkward_paths() {
-        let base = crate::workspace_root().join("target/tmp/desktop-install");
-        let _ = std::fs::remove_dir_all(&base);
-        let dir = base.join(r#"a&b\c"d$e%f|g `h' 100%%"#);
+    fn install_from(base: &Path, name: &str) -> Option<String> {
+        let _ = std::fs::remove_dir_all(base);
+        let dir = base.join(name);
         let linux = dir.join("linux");
         std::fs::create_dir_all(&linux).unwrap();
+        std::fs::create_dir_all(base.join("decoy/linux")).unwrap();
         std::fs::write(linux.join("install-desktop-entries.sh"), INSTALL_SCRIPT).unwrap();
         std::fs::write(linux.join("3dmm-rs.png"), b"png").unwrap();
         let entry = desktop_entry("movie-player", "3DMM Movie Player", "Play");
         std::fs::write(linux.join("3dmm-rs-movie-player.desktop"), &entry).unwrap();
         let data = base.join("data");
         let st = std::process::Command::new("sh")
-            .arg(linux.join("install-desktop-entries.sh"))
+            .arg("linux/install-desktop-entries.sh")
+            .current_dir(&dir)
             .env("XDG_DATA_HOME", &data)
+            .env("CDPATH", base.join("decoy"))
             .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .unwrap();
-        assert!(st.success());
-        let got = std::fs::read_to_string(data.join("applications/3dmm-rs-movie-player.desktop"))
-            .unwrap();
-        let line = |k: &str| {
-            got.lines()
-                .find_map(|l| l.strip_prefix(k))
-                .unwrap()
-                .to_string()
-        };
-        let want = dir.to_str().unwrap();
-        assert_eq!(unescape_string(&line("Path=")), want);
-        let exec = line("Exec=");
-        assert!(exec.ends_with(" %f"), "{exec}");
-        let arg = first_exec_arg(exec.strip_suffix(" %f").unwrap());
-        assert_eq!(arg, format!("{want}/movie-player"));
-        // No lone % in Exec besides the field code.
-        assert!(!exec.replace("%%", "").replace(" %f", "").contains('%'));
+        let out = data.join("applications/3dmm-rs-movie-player.desktop");
+        let got = st.success().then(|| std::fs::read_to_string(&out).unwrap());
+        if !st.success() {
+            assert!(!out.exists(), "{name:?}: failed but wrote an entry");
+        }
+        got
+    }
+
+    /// Installing from folders whose paths have characters special to sed, the shell,
+    /// awk or desktop entries, or the template's own placeholders: Exec and Path still
+    /// name that folder exactly. A line break can't be written; the script refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn the_install_script_escapes_awkward_paths() {
+        let base = crate::workspace_root().join("target/tmp/desktop-install");
+        for name in [
+            r#"a&b\c"d$e%f|g `h' 100%%"#,
+            "has@DIR@inside",
+            "x@EXEC_DIR@y@DIR@",
+            " leading space",
+            "trailing space ",
+            "tab\there",
+            "cr\rhere",
+            "back\\slash\\",
+            "ünïcödé 日本語",
+        ] {
+            let got = install_from(&base, name).unwrap_or_else(|| panic!("{name:?} refused"));
+            let line = |k: &str| {
+                got.lines()
+                    .find_map(|l| l.strip_prefix(k))
+                    .unwrap()
+                    .to_string()
+            };
+            let want = base.join(name);
+            let want = want.to_str().unwrap();
+            let path = line("Path=");
+            assert!(!path.starts_with([' ', '\t']), "{name:?}: {path}");
+            assert_eq!(unescape_string(&path), want, "{name:?}");
+            let exec = line("Exec=");
+            assert!(!exec.contains(['\t', '\r']), "{name:?}: raw tab or CR");
+            assert!(exec.ends_with(" %f"), "{exec}");
+            let arg = first_exec_arg(exec.strip_suffix(" %f").unwrap());
+            assert_eq!(arg, format!("{want}/movie-player"), "{name:?}");
+            // No lone % in Exec besides the field code.
+            assert!(!exec.replace("%%", "").replace(" %f", "").contains('%'));
+        }
+        for name in ["trailing newline\n", "new\nline"] {
+            assert!(install_from(&base, name).is_none(), "{name:?} installed");
+        }
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
