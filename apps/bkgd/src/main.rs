@@ -153,7 +153,7 @@ struct ImportArgs {
     /// The .glb, .gltf or .fbx file
     input: PathBuf,
     /// Keep Unreal's collision and socket helpers (UCX_, UBX_, USP_, UCP_, SOCKET_
-    /// nodes), left out by default
+    /// nodes), left out of an FBX by default
     #[arg(long)]
     keep_helpers: bool,
     /// The pack's directory (its name is the product's short name; made if missing)

@@ -49,6 +49,7 @@ pub fn import_with_animations(
         resolve,
         &ConvertOptions {
             fps: opts.fps,
+            keep_helpers: opts.keep_helpers,
             ..ConvertOptions::default()
         },
     )?;
@@ -72,7 +73,10 @@ pub(crate) fn import_room(
         Named { name: "", data },
         &[],
         resolve,
-        &ConvertOptions::default(),
+        &ConvertOptions {
+            keep_helpers: opts.keep_helpers,
+            ..ConvertOptions::default()
+        },
     )?;
     let mut room = crate::room::import_room_gltf(&c.glb, None, opts)?;
     let mut w = c.warnings;

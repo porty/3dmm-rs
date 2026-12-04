@@ -104,8 +104,9 @@ pub struct ImportOptions {
     pub max_texture: u32,
     /// The scene to import (default: the file's default scene, else the first).
     pub scene: Option<usize>,
-    /// Keep nodes named as Unreal's collision hulls and sockets (`UCX_`, `UBX_`, `USP_`,
-    /// `UCP_`, `SOCKET_`); by default they and their children are left out.
+    /// FBX: keep models named as Unreal's collision hulls and sockets (`UCX_`, `UBX_`,
+    /// `USP_`, `UCP_`, `SOCKET_`); by default they and their children are left out. (A
+    /// glTF's nodes are all kept: the names are Unreal's FBX convention.)
     pub keep_helpers: bool,
 }
 
@@ -919,17 +920,12 @@ impl<'a> Cx<'a> {
         let mut stack: Vec<(usize, Option<usize>)> =
             scene.nodes().map(|n| (n.index(), None)).collect();
         stack.reverse();
-        let mut helpers = 0usize;
         while let Some((i, parent)) = stack.pop() {
             if seen[i] {
                 return Err(bad(format!("node {i} appears twice in the scene")));
             }
             seen[i] = true;
             let node = doc.nodes().nth(i).ok_or_else(|| bad("missing node"))?;
-            if !self.opts.keep_helpers && node.name().is_some_and(crate::fbx::is_unreal_helper) {
-                helpers += 1;
-                continue;
-            }
             info[i].parent = parent;
             order.push(i);
             for c in node.children().collect::<Vec<_>>().into_iter().rev() {
@@ -944,11 +940,6 @@ impl<'a> Cx<'a> {
             }
             v
         };
-        if helpers > 0 {
-            self.warn(format!(
-                "{helpers} collision or socket helper node(s) (UCX_, UBX_, USP_, UCP_, SOCKET_) left out"
-            ));
-        }
         if order.is_empty() {
             return Err(bad("the scene has no nodes"));
         }
@@ -1035,11 +1026,9 @@ impl<'a> Cx<'a> {
             })
             .or_else(|| {
                 // A single root node's own name (Blender: the armature or top object;
-                // Unreal: the mesh, its collision hulls beside it left out).
-                let keep_helpers = self.opts.keep_helpers;
-                let mut roots = scene.nodes().filter(|n| {
-                    keep_helpers || !n.name().is_some_and(crate::fbx::is_unreal_helper)
-                });
+                // Unreal: the mesh, its collision hulls beside it left out by the FBX
+                // reader).
+                let mut roots = scene.nodes();
                 match (roots.next(), roots.next()) {
                     (Some(r), None) => r.name().map(crate::clean_name).filter(|n| !n.is_empty()),
                     _ => None,

@@ -22,6 +22,7 @@ Objects:  {
 			P: "PreRotation","Vector3D","","A",0.0,0.0,30.0
 			P: "RotationPivot","Vector3D","","A",10.0,0.0,0.0
 			P: "RotationOrder","enum","","A",4
+			P: "RotationActive","bool","","A",1
 		}
 	}
 	Geometry: 1003,"Geometry::Box","Mesh" {

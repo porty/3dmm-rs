@@ -324,7 +324,18 @@ fn unreal_style_room_fbx_matches_its_gltf() {
         ss: 1,
         ..RoomOptions::default()
     };
-    let fbx = import_room(&fixture("ue_room.fbx"), None, &opts).expect("fbx room");
+    // The glTF twin keeps its `UCX_Crate` hull (only an FBX's helpers are left out):
+    // compared with the FBX read with its hull kept.
+    let fbx_default = import_room(&fixture("ue_room.fbx"), None, &opts).expect("fbx room");
+    let fbx = import_room(
+        &fixture("ue_room.fbx"),
+        None,
+        &RoomOptions {
+            keep_helpers: true,
+            ..opts.clone()
+        },
+    )
+    .expect("fbx room with its hull");
     let glb = import_room(
         &fixture("ue_room.glb"),
         None,
@@ -341,10 +352,14 @@ fn unreal_style_room_fbx_matches_its_gltf() {
     assert_eq!(names_a, ["Corner", "Front"]);
     assert_eq!(names_a, names_b);
     assert!(
-        fbx.warnings.iter().any(|w| w.contains("helper node")),
+        fbx_default
+            .warnings
+            .iter()
+            .any(|w| w.contains("helper node")),
         "the UCX_ hull is left out: {:?}",
-        fbx.warnings
+        fbx_default.warnings
     );
+    assert!(!glb.warnings.iter().any(|w| w.contains("helper node")));
     assert!((fbx.floor - 0.0).abs() < 1e-6);
     assert_eq!(fbx.background.lights.len(), 1);
     // Lights: same type and direction.
@@ -404,17 +419,8 @@ fn unreal_style_room_fbx_matches_its_gltf() {
         // Placement points on the floor.
         assert!(va.camera.place.y.to_f64().abs() < 1e-3);
     }
-    // With the hull kept, the crate is hidden in a grey box: the pictures change.
-    let kept = import_room(
-        &fixture("ue_room.fbx"),
-        None,
-        &RoomOptions {
-            keep_helpers: true,
-            ..opts
-        },
-    )
-    .expect("kept");
-    assert_ne!(kept.truecolor[0].rgba, fbx.truecolor[0].rgba);
+    // Without the hull the crate is no longer hidden in a grey box: the pictures change.
+    assert_ne!(fbx_default.truecolor[0].rgba, fbx.truecolor[0].rgba);
     let _ = (worst_rgb, worst_z);
 }
 
@@ -764,6 +770,25 @@ fn collision_and_socket_helpers_are_left_out() {
     )
     .expect("import");
     assert_eq!(kept.template.parents.len(), 6);
+    // Review: the names are Unreal's FBX convention; a glTF's "Socket_Wrench" is a
+    // body part like any other.
+    let glb = mm_gltf::fbx::convert(
+        Named {
+            name: "",
+            data: &f.bytes(),
+        },
+        &[],
+        None,
+        &mm_gltf::fbx::ConvertOptions {
+            keep_helpers: true,
+            ..mm_gltf::fbx::ConvertOptions::default()
+        },
+    )
+    .expect("converts")
+    .glb;
+    let gltf = import(&glb, None, &ImportOptions::default()).expect("glTF import");
+    assert_eq!(gltf.template.parents.len(), 6);
+    assert!(!gltf.warnings.iter().any(|w| w.contains("helper")));
 }
 
 #[test]
@@ -865,10 +890,9 @@ fn unreal_take_is_named_by_its_file() {
     assert_eq!(action(""), "Unreal Take");
 }
 
-#[test]
-fn texture_uv_transforms_become_khr_texture_transform() {
-    // Blender writes its Mapping node: translation, the rotation negated, the scale
-    // inverted; in glTF (v down) that is uv' = S·uv + (tx, 1 - ty - sv).
+/// A box whose material's texture has the placement `props`, converted: the
+/// glTF's first material. `app` names the writer (`SceneInfo`).
+fn textured(props: &[(&str, &str, Vec<Prop>)], app: Option<&str>) -> serde_json::Value {
     let mut png = Vec::new();
     image::RgbImage::from_pixel(2, 2, image::Rgb([200, 40, 40]))
         .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
@@ -880,10 +904,7 @@ fn texture_uv_transforms_become_khr_texture_transform() {
     f.objects.push(n(
         "Texture",
         vec![Prop::I64(tex), s("t\0\u{1}Texture"), s("")],
-        vec![p70(&[
-            ("Translation", "Vector", d3([0.1, 0.2, 0.0])),
-            ("Scaling", "Vector", d3([2.0, 4.0, 1.0])),
-        ])],
+        vec![p70(props)],
     ));
     let video = f.id();
     f.objects.push(n(
@@ -899,10 +920,30 @@ fn texture_uv_transforms_become_khr_texture_transform() {
         .and_then(|o| o.props[0].as_i64())
         .expect("material");
     f.connect(tex, mat, Some("DiffuseColor"));
+    let mut doc = f.doc();
+    if let Some(app) = app {
+        doc.roots.insert(
+            0,
+            n(
+                "FBXHeaderExtension",
+                vec![],
+                vec![n(
+                    "SceneInfo",
+                    vec![],
+                    vec![p70(&[(
+                        "Original|ApplicationName",
+                        "KString",
+                        vec![s(app)],
+                    )])],
+                )],
+            ),
+        );
+    }
+    let bytes = write_binary(&doc, 7400, None);
     let c = mm_gltf::fbx::convert(
         Named {
             name: "",
-            data: &f.bytes(),
+            data: &bytes,
         },
         &[],
         None,
@@ -911,21 +952,113 @@ fn texture_uv_transforms_become_khr_texture_transform() {
     .expect("converts");
     let len = u32::from_le_bytes(c.glb[12..16].try_into().expect("4")) as usize;
     let j: serde_json::Value = serde_json::from_slice(&c.glb[20..20 + len]).expect("json");
-    let x = &j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"];
-    let close = |v: &serde_json::Value, want: [f64; 2]| {
-        (0..2).all(|k| (v[k].as_f64().expect("number") - want[k]).abs() < 1e-9)
-    };
-    assert!(close(&x["scale"], [0.5, 0.25]), "{x}");
-    assert!(close(&x["offset"], [0.1, 0.55]), "{x}");
-    assert_eq!(
-        j["extensionsUsed"],
-        serde_json::json!(["KHR_texture_transform"])
-    );
-    let imp = import(&f.bytes(), None, &ImportOptions::default()).expect("imports");
+    let imp = import(&bytes, None, &ImportOptions::default()).expect("imports");
     assert!(
         !imp.warnings.iter().any(|w| w.contains("UV")),
         "{:?}",
         imp.warnings
+    );
+    assert_eq!(
+        j["extensionsUsed"],
+        serde_json::json!(["KHR_texture_transform"])
+    );
+    j["materials"][0].clone()
+}
+
+fn khr(mat: &serde_json::Value) -> &serde_json::Value {
+    &mat["pbrMetallicRoughness"]["baseColorTexture"]["extensions"]["KHR_texture_transform"]
+}
+
+fn close(v: &serde_json::Value, want: &[f64]) -> bool {
+    (0..want.len()).all(|k| (v[k].as_f64().expect("number") - want[k]).abs() < 1e-6)
+}
+
+#[test]
+fn texture_uv_transforms_become_khr_texture_transform() {
+    // FBX placement is the inverse ("Texture") mapping: uv' = S·R(θ)·(uv − t) with v
+    // up, so a scaling of 2 repeats the texture twice (the FBX SDK: "a scale value
+    // greater than 1 compresses the texture"). Expected values are Blender's: its FBX
+    // importer and glTF exporter on the same placement (Blender 5.2).
+    let m = textured(
+        &[
+            ("Translation", "Vector", d3([0.1, 0.2, 0.0])),
+            ("Scaling", "Vector", d3([2.0, 4.0, 1.0])),
+        ],
+        None,
+    );
+    let x = khr(&m);
+    assert!(close(&x["scale"], &[2.0, 4.0]), "{x}");
+    assert!(close(&x["offset"], &[-0.2, -2.2]), "{x}");
+    assert_eq!(x["rotation"].as_f64(), Some(0.0));
+}
+
+#[test]
+fn texture_rotations_turn_the_way_blender_reads_them() {
+    // Review: the rotation's sign was the wrong way round. 0.5 rad about W (written in
+    // degrees, as the FBX SDK has it): Blender gives rotation 0.5 and these offsets.
+    let deg = 0.5f64.to_degrees();
+    let m = textured(&[("Rotation", "Vector", d3([0.0, 0.0, deg]))], None);
+    let x = khr(&m);
+    assert!(
+        (x["rotation"].as_f64().expect("r") - 0.5).abs() < 1e-9,
+        "{x}"
+    );
+    assert!(
+        close(
+            &x["offset"],
+            &[-0.479_425_538_604_203, 0.122_417_438_109_627_24]
+        ),
+        "{x}"
+    );
+    let m = textured(
+        &[
+            ("Translation", "Vector", d3([0.1, 0.2, 0.0])),
+            ("Rotation", "Vector", d3([0.0, 0.0, deg])),
+            ("Scaling", "Vector", d3([2.0, 2.0, 1.0])),
+        ],
+        None,
+    );
+    let x = khr(&m);
+    assert!(
+        close(
+            &x["offset"],
+            &[-0.942_597_367_415_315_2, -0.308_246_993_859_786]
+        ),
+        "{x}"
+    );
+    assert!(close(&x["scale"], &[2.0, 2.0]), "{x}");
+    // Blender writes (and reads) radians there.
+    let m = textured(
+        &[("Rotation", "Vector", d3([0.0, 0.0, 0.5]))],
+        Some("Blender (stable FBX IO)"),
+    );
+    assert!((khr(&m)["rotation"].as_f64().expect("r") - 0.5).abs() < 1e-9);
+    // A non-uniform scale with a rotation, which KHR_texture_transform cannot hold:
+    // the exact matrix goes in the material's 3dmm_txxf (rows of uv' = uv · M).
+    let m = textured(
+        &[
+            ("Rotation", "Vector", d3([0.0, 0.0, 90.0])),
+            ("Scaling", "Vector", d3([2.0, 4.0, 1.0])),
+        ],
+        None,
+    );
+    let t = &m["extras"]["3dmm_txxf"];
+    let rows: Vec<f64> = t
+        .as_array()
+        .expect("rows")
+        .iter()
+        .flat_map(|r| {
+            r.as_array()
+                .expect("row")
+                .iter()
+                .map(|v| v.as_f64().expect("n"))
+        })
+        .collect();
+    // S·R(−90°) = [[0, 2], [−4, 0]]: uv' = (2v, −4u) + b, b = (0,1) + F·S·R(90°)·(0, 1).
+    let want = [0.0, -4.0, 2.0, 0.0, -2.0, 1.0];
+    assert!(
+        rows.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
+        "{rows:?}"
     );
 }
 
@@ -1008,6 +1141,682 @@ fn curve_interpolation_modes() {
         "{cubic:?}"
     );
     assert!((y(&linear, 1) - 2.5).abs() < 1e-3);
+}
+
+// --- Review regressions ---------------------------------------------------------------------
+
+/// Convert with the default options: the glTF JSON, the warnings.
+fn converted(bytes: &[u8]) -> (serde_json::Value, Vec<String>) {
+    let c = mm_gltf::fbx::convert(
+        Named {
+            name: "",
+            data: bytes,
+        },
+        &[],
+        None,
+        &mm_gltf::fbx::ConvertOptions::default(),
+    )
+    .expect("converts");
+    let len = u32::from_le_bytes(c.glb[12..16].try_into().expect("4")) as usize;
+    (
+        serde_json::from_slice(&c.glb[20..20 + len]).expect("json"),
+        c.warnings,
+    )
+}
+
+fn node_named<'j>(j: &'j serde_json::Value, name: &str) -> &'j serde_json::Value {
+    j["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["name"] == name)
+        .unwrap_or_else(|| panic!("no node {name}"))
+}
+
+fn f3(v: &serde_json::Value) -> [f64; 3] {
+    std::array::from_fn(|k| v[k].as_f64().expect("number"))
+}
+
+/// A skin on `geo` with one cluster on `bone`: `indexes` all point 0, weight 1.
+fn skin(f: &mut Fbx, geo: i64, bone: i64, indexes: usize) -> (i64, i64) {
+    let skin = f.id();
+    f.objects.push(n(
+        "Deformer",
+        vec![Prop::I64(skin), s("S\0\u{1}Deformer"), s("Skin")],
+        vec![],
+    ));
+    f.connect(skin, geo, None);
+    let cl = f.id();
+    f.objects.push(n(
+        "Deformer",
+        vec![Prop::I64(cl), s("C\0\u{1}SubDeformer"), s("Cluster")],
+        vec![
+            n("Indexes", vec![Prop::I32Array(vec![0; indexes])], vec![]),
+            n("Weights", vec![Prop::F64Array(vec![1.0; indexes])], vec![]),
+        ],
+    ));
+    f.connect(cl, skin, None);
+    f.connect(bone, cl, None);
+    (skin, cl)
+}
+
+/// A 55 KB file: a million skin entries for one point, the cluster linked to its skin
+/// 129 times (the same link again, and under other property names).
+fn skin_links_doc() -> Document {
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    let g = f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+    let bone = f.model("Bone", "LimbNode", 0, &[]);
+    let (skin_id, cl) = skin(&mut f, g, bone, 1 << 20);
+    for k in 0..64 {
+        f.connect(cl, skin_id, None);
+        f.connect(cl, skin_id, Some(&format!("p{k}")));
+    }
+    f.doc()
+}
+
+/// A box skinned to two bones (four corners each), the second one turning.
+fn skinned_doc() -> Document {
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    let g = f.cube(m, [0.0; 3], 1.0, [0.8, 0.6, 0.2]);
+    let root = f.model("Root", "LimbNode", 0, &[]);
+    let tip = f.model(
+        "Tip",
+        "LimbNode",
+        root,
+        &[("Lcl Translation", "Lcl Translation", d3([0.0, 0.0, 0.5]))],
+    );
+    let sk = f.id();
+    f.objects.push(n(
+        "Deformer",
+        vec![Prop::I64(sk), s("S\0\u{1}Deformer"), s("Skin")],
+        vec![],
+    ));
+    f.connect(sk, g, None);
+    for (bone, idx) in [(root, [0, 1, 2, 3]), (tip, [4, 5, 6, 7])] {
+        let cl = f.id();
+        f.objects.push(n(
+            "Deformer",
+            vec![Prop::I64(cl), s("C\0\u{1}SubDeformer"), s("Cluster")],
+            vec![
+                n("Indexes", vec![Prop::I32Array(idx.to_vec())], vec![]),
+                n("Weights", vec![Prop::F64Array(vec![1.0; 4])], vec![]),
+            ],
+        ));
+        f.connect(cl, sk, None);
+        f.connect(bone, cl, None);
+    }
+    f.anim(
+        "Bend",
+        tip,
+        "Lcl Rotation",
+        "d|X",
+        &[(0.0, 0.0), (1.0, 45.0)],
+        0x4,
+        [0.0; 4],
+    );
+    f.doc()
+}
+
+#[test]
+fn a_cluster_linked_many_times_is_read_once() {
+    // Review: this made the skin take gigabytes: links are now one per connection, a
+    // cluster is read once per skin, and a point keeps at most eight influences.
+    let bytes = write_binary(&skin_links_doc(), 7400, Some(32));
+    assert!(bytes.len() < 64 << 10, "{}", bytes.len());
+    let t = std::time::Instant::now();
+    let (j, _) = converted(&bytes);
+    assert_eq!(j["skins"][0]["joints"].as_array().expect("joints").len(), 2);
+    assert!(t.elapsed().as_secs() < 20, "{:?}", t.elapsed());
+}
+
+#[test]
+fn skin_cluster_entries_are_budgeted() {
+    // Review: a cluster shared by many skins was read again for each. 20 skins sharing
+    // one cluster of a million entries: 20 M entries read, over the 16 M budget.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    let bone = f.model("Bone", "LimbNode", 0, &[]);
+    let g0 = f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+    let (_, cl) = skin(&mut f, g0, bone, 1 << 20);
+    for _ in 1..20 {
+        let g = f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+        let sk = f.id();
+        f.objects.push(n(
+            "Deformer",
+            vec![Prop::I64(sk), s("S\0\u{1}Deformer"), s("Skin")],
+            vec![],
+        ));
+        f.connect(sk, g, None);
+        f.connect(cl, sk, None);
+    }
+    let e = refused(&write_binary(&f.doc(), 7400, Some(32)));
+    assert!(e.contains("skin cluster entries"), "{e}");
+}
+
+#[test]
+fn bind_poses_and_shared_videos_are_read_once() {
+    // Review: the bind pose was read again for every skinned geometry, and a Video
+    // shared by many textures copied, decoded and hashed again for each (also when it
+    // is not an image). Both now once: these files took minutes.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    let bone = f.model("Bone", "LimbNode", 0, &[]);
+    for _ in 0..1_000 {
+        let g = f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+        skin(&mut f, g, bone, 8);
+    }
+    let pose = f.id();
+    let identity = vec![
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ];
+    let nodes = (0..60_000)
+        .map(|_| {
+            n(
+                "PoseNode",
+                vec![],
+                vec![
+                    n("Node", vec![Prop::I64(bone)], vec![]),
+                    n("Matrix", vec![Prop::F64Array(identity.clone())], vec![]),
+                ],
+            )
+        })
+        .collect();
+    f.objects.push(n(
+        "Pose",
+        vec![Prop::I64(pose), s("P\0\u{1}Pose"), s("BindPose")],
+        nodes,
+    ));
+    // 1,000 materials, each with a texture of one shared 8 MiB Video that is no image.
+    let video = f.id();
+    let mut content = vec![0x55u8; 8 << 20];
+    content[0] = 0;
+    f.objects.push(n(
+        "Video",
+        vec![Prop::I64(video), s("V\0\u{1}Video"), s("Clip")],
+        vec![n("Content", vec![Prop::Raw(content)], vec![])],
+    ));
+    let g = f.id();
+    let mut idx = Vec::new();
+    for _ in 0..1_000 {
+        idx.extend([0, 1, !2]);
+    }
+    f.objects.push(n(
+        "Geometry",
+        vec![Prop::I64(g), s("G\0\u{1}Geometry"), s("Mesh")],
+        vec![
+            n(
+                "Vertices",
+                vec![Prop::F64Array(vec![
+                    0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                ])],
+                vec![],
+            ),
+            n("PolygonVertexIndex", vec![Prop::I32Array(idx)], vec![]),
+            n(
+                "LayerElementMaterial",
+                vec![Prop::I32(0)],
+                vec![
+                    n("MappingInformationType", vec![s("ByPolygon")], vec![]),
+                    n("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
+                    n(
+                        "Materials",
+                        vec![Prop::I32Array((0..1_000).collect())],
+                        vec![],
+                    ),
+                ],
+            ),
+        ],
+    ));
+    let tm = f.model("Textured", "Mesh", 0, &[]);
+    f.connect(g, tm, None);
+    for _ in 0..1_000 {
+        let mat = f.id();
+        f.objects.push(n(
+            "Material",
+            vec![Prop::I64(mat), s("M\0\u{1}Material"), s("")],
+            vec![],
+        ));
+        f.connect(mat, tm, None);
+        let tex = f.id();
+        f.objects.push(n(
+            "Texture",
+            vec![Prop::I64(tex), s("T\0\u{1}Texture"), s("")],
+            vec![],
+        ));
+        f.connect(tex, mat, Some("DiffuseColor"));
+        f.connect(video, tex, None);
+    }
+    let bytes = write_binary(&f.doc(), 7400, Some(32));
+    let t = std::time::Instant::now();
+    let (j, w) = converted(&bytes);
+    assert!(t.elapsed().as_secs() < 10, "{:?}", t.elapsed());
+    assert_eq!(j["skins"].as_array().expect("skins").len(), 1_000);
+    assert!(w.iter().any(|w| w.contains("not a PNG")), "{w:?}");
+}
+
+#[test]
+fn a_curve_shared_by_many_models_is_read_once() {
+    // Review: a curve node animating many models had its curves read again for each
+    // (300 × 100 k keys went over the 4 M key budget).
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let root = f.model("Root", "Mesh", 0, &[]);
+    f.cube(root, [0.0; 3], 1.0, [1.0; 3]);
+    let ids: Vec<i64> = (0..300)
+        .map(|i| f.model(&format!("N{i}"), "Null", root, &[]))
+        .collect();
+    let keys: Vec<(f64, f64)> = (0..100_000)
+        .map(|k| (f64::from(k) / 100_000.0, f64::from(k)))
+        .collect();
+    let layer = f.stack("Shake", 1.0);
+    f.curve(
+        layer,
+        ids[0],
+        "Lcl Translation",
+        "d|Y",
+        &keys,
+        0x4,
+        [0.0; 4],
+    );
+    let cn = f
+        .objects
+        .iter()
+        .rev()
+        .find(|o| o.name == "AnimationCurveNode")
+        .and_then(|o| o.props[0].as_i64())
+        .expect("curve node");
+    for &id in &ids[1..] {
+        f.connect(cn, id, Some("Lcl Translation"));
+    }
+    let (j, _) = converted(&f.bytes());
+    // Every model moves (three channels each).
+    assert_eq!(
+        j["animations"][0]["channels"]
+            .as_array()
+            .expect("channels")
+            .len(),
+        900
+    );
+}
+
+#[test]
+fn inherit_types_place_children_as_the_fbx_sdk_does() {
+    // Review: RrSs (Unreal's, and the default) was read as RSrs, and Rrs dropped the
+    // parent's scale from the child's position too.
+    let build = |inherit: i32| {
+        let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+        let p = f.model(
+            "Parent",
+            "Null",
+            0,
+            &[("Lcl Scaling", "Lcl Scaling", d3([3.0, 1.0, 1.0]))],
+        );
+        let c = f.model(
+            "Child",
+            "Mesh",
+            p,
+            &[
+                ("InheritType", "enum", vec![Prop::I32(inherit)]),
+                ("Lcl Translation", "Lcl Translation", d3([1.0, 0.0, 0.0])),
+                ("Lcl Rotation", "Lcl Rotation", d3([0.0, 0.0, 45.0])),
+            ],
+        );
+        f.cube(c, [0.0; 3], 0.5, [1.0; 3]);
+        let (j, _) = converted(&f.bytes());
+        let child = node_named(&j, "Child");
+        let m: Vec<f64> = match child.get("matrix") {
+            Some(m) => m
+                .as_array()
+                .expect("matrix")
+                .iter()
+                .map(|v| v.as_f64().expect("n"))
+                .collect(),
+            None => {
+                // TRS: translation only matters here (and the axes, from rotation/scale).
+                let (t, r, s) = (
+                    f3(&child["translation"]),
+                    child["rotation"].clone(),
+                    f3(&child["scale"]),
+                );
+                let q: Vec<f64> = r
+                    .as_array()
+                    .expect("q")
+                    .iter()
+                    .map(|v| v.as_f64().expect("n"))
+                    .collect();
+                let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+                let rot = [
+                    [
+                        1.0 - 2.0 * (y * y + z * z),
+                        2.0 * (x * y + z * w),
+                        2.0 * (x * z - y * w),
+                    ],
+                    [
+                        2.0 * (x * y - z * w),
+                        1.0 - 2.0 * (x * x + z * z),
+                        2.0 * (y * z + x * w),
+                    ],
+                    [
+                        2.0 * (x * z + y * w),
+                        2.0 * (y * z - x * w),
+                        1.0 - 2.0 * (x * x + y * y),
+                    ],
+                ];
+                let mut m = vec![0.0; 16];
+                for c in 0..3 {
+                    for r in 0..3 {
+                        m[c * 4 + r] = rot[c][r] * s[c];
+                    }
+                }
+                m[12..15].copy_from_slice(&t);
+                m[15] = 1.0;
+                m
+            }
+        };
+        // World (the parent is a plain scale): columns times (3, 1, 1).
+        let ps = f3(&node_named(&j, "Parent")["scale"]);
+        let axis = |c: usize| [m[c * 4] * ps[0], m[c * 4 + 1] * ps[1], m[c * 4 + 2] * ps[2]];
+        let pos = [m[12] * ps[0], m[13] * ps[1], m[14] * ps[2]];
+        (axis(0), axis(1), pos)
+    };
+    let h = 0.5f64.sqrt();
+    let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|k| (a[k] - b[k]).abs() < 1e-5);
+    // RSrs: the parent's scale shears the turned child.
+    let (x, y, pos) = build(1);
+    assert!(
+        near(x, [3.0 * h, h, 0.0]) && near(y, [-3.0 * h, h, 0.0]),
+        "{x:?} {y:?}"
+    );
+    assert!(near(pos, [3.0, 0.0, 0.0]));
+    // RrSs: the child's x stretched 3 times, then turned; its axes stay square.
+    let (x, y, pos) = build(0);
+    assert!(
+        near(x, [3.0 * h, 3.0 * h, 0.0]) && near(y, [-h, h, 0.0]),
+        "{x:?} {y:?}"
+    );
+    assert!(near(pos, [3.0, 0.0, 0.0]));
+    // Rrs: no parent scale on the child's axes, but on its position.
+    let (x, y, pos) = build(2);
+    assert!(near(x, [h, h, 0.0]) && near(y, [-h, h, 0.0]), "{x:?} {y:?}");
+    assert!(near(pos, [3.0, 0.0, 0.0]), "{pos:?}");
+}
+
+#[test]
+fn rrs_children_of_an_animated_scale_keep_their_size() {
+    // Review: baking used the parent's rest scale, not its sampled one. The parent
+    // grows from 1 to 2; an Rrs child keeps its size and moves out with the scale.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let p = f.model("Parent", "Mesh", 0, &[]);
+    f.cube(p, [0.0; 3], 0.2, [1.0, 0.0, 0.0]);
+    let c = f.model(
+        "Child",
+        "Mesh",
+        p,
+        &[
+            ("InheritType", "enum", vec![Prop::I32(2)]),
+            ("Lcl Translation", "Lcl Translation", d3([1.0, 0.0, 0.0])),
+        ],
+    );
+    f.cube(c, [0.0; 3], 0.5, [0.0, 0.0, 1.0]);
+    let layer = f.stack("Grow", 1.0);
+    for axis in ["d|X", "d|Y", "d|Z"] {
+        f.curve(
+            layer,
+            p,
+            "Lcl Scaling",
+            axis,
+            &[(0.0, 1.0), (1.0, 2.0)],
+            0x4,
+            [0.0; 4],
+        );
+    }
+    let imp = import(&f.bytes(), None, &ImportOptions::default()).expect("import");
+    let (_, t) = load(&imp.template);
+    let a = t
+        .actions
+        .iter()
+        .position(|a| a.name == "Grow")
+        .expect("Grow");
+    let last = t.actions[a].cels.len() as i64 - 1;
+    let at = |pp: &mm_model::PosedPart<'_>, x: f32| {
+        let v = pp.world.transform_point(mm_math::Vec3::new(x, 0.0, 0.0));
+        [f64::from(v.x), f64::from(v.y), f64::from(v.z)]
+    };
+    let dist = |a: [f64; 3], b: [f64; 3]| (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
+    let size = |pp: &mm_model::PosedPart<'_>| dist(at(pp, 1.0), at(pp, 0.0));
+    let (p0, p1) = (t.pose(a, 0).expect("pose"), t.pose(a, last).expect("pose"));
+    // Part 0 the parent, part 1 the child.
+    assert!((size(&p1[0]) / size(&p0[0]) - 2.0).abs() < 1e-3);
+    assert!((size(&p1[1]) / size(&p0[1]) - 1.0).abs() < 1e-3);
+    let d = |p: &[mm_model::PosedPart<'_>]| dist(at(&p[0], 0.0), at(&p[1], 0.0));
+    assert!(
+        (d(&p1) / d(&p0) - 2.0).abs() < 1e-3,
+        "{} {}",
+        d(&p0),
+        d(&p1)
+    );
+}
+
+#[test]
+fn instances_keep_their_own_materials() {
+    // Review: a geometry used by two models took the first one's materials for both.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let a = f.model("A", "Mesh", 0, &[]);
+    let g = f.cube(a, [0.0; 3], 1.0, [1.0, 0.0, 0.0]);
+    let b = f.model(
+        "B",
+        "Mesh",
+        0,
+        &[("Lcl Translation", "Lcl Translation", d3([3.0, 0.0, 0.0]))],
+    );
+    f.connect(g, b, None);
+    let m = f.id();
+    f.objects.push(n(
+        "Material",
+        vec![Prop::I64(m), s("Blue\0\u{1}Material"), s("")],
+        vec![p70(&[("DiffuseColor", "Color", d3([0.0, 0.0, 1.0]))])],
+    ));
+    f.connect(m, b, None);
+    let (j, _) = converted(&f.bytes());
+    let mat_of = |name: &str| {
+        let mesh = node_named(&j, name)["mesh"].as_u64().expect("mesh") as usize;
+        let mi = j["meshes"][mesh]["primitives"][0]["material"]
+            .as_u64()
+            .expect("material") as usize;
+        j["materials"][mi]["name"]
+            .as_str()
+            .expect("name")
+            .to_string()
+    };
+    assert_eq!(mat_of("A"), "Paint");
+    assert_eq!(mat_of("B"), "Blue");
+}
+
+#[test]
+fn huge_concave_polygons_are_left_out_not_fanned() {
+    // Beyond 1,024 corners: a convex polygon is fanned, a concave one left out.
+    let ngon = |concave: bool| {
+        let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+        let m = f.model("P", "Mesh", 0, &[]);
+        let g = f.id();
+        let k = 1_500;
+        let pts: Vec<f64> = (0..k)
+            .flat_map(|i| {
+                let a = f64::from(i) / f64::from(k) * std::f64::consts::TAU;
+                let r = if concave && i % 2 == 1 { 0.5 } else { 1.0 };
+                [r * a.cos(), r * a.sin(), 0.0]
+            })
+            .collect();
+        let mut idx: Vec<i32> = (0..k).collect();
+        idx[k as usize - 1] = !(k - 1);
+        f.objects.push(n(
+            "Geometry",
+            vec![Prop::I64(g), s("G\0\u{1}Geometry"), s("Mesh")],
+            vec![
+                n("Vertices", vec![Prop::F64Array(pts)], vec![]),
+                n("PolygonVertexIndex", vec![Prop::I32Array(idx)], vec![]),
+            ],
+        ));
+        f.connect(g, m, None);
+        // A triangle beside it, so the mesh is not empty.
+        let g2 = f.id();
+        f.objects.push(n(
+            "Geometry",
+            vec![Prop::I64(g2), s("T\0\u{1}Geometry"), s("Mesh")],
+            vec![
+                n(
+                    "Vertices",
+                    vec![Prop::F64Array(vec![
+                        5.0, 0.0, 0.0, 6.0, 0.0, 0.0, 5.0, 1.0, 0.0,
+                    ])],
+                    vec![],
+                ),
+                n(
+                    "PolygonVertexIndex",
+                    vec![Prop::I32Array(vec![0, 1, -3])],
+                    vec![],
+                ),
+            ],
+        ));
+        let m2 = f.model("T", "Mesh", 0, &[]);
+        f.connect(g2, m2, None);
+        converted(&f.bytes())
+    };
+    let (j, w) = ngon(false);
+    assert_eq!(j["meshes"].as_array().expect("meshes").len(), 2);
+    assert!(!w.iter().any(|w| w.contains("left out")), "{w:?}");
+    let (j, w) = ngon(true);
+    assert_eq!(j["meshes"].as_array().expect("meshes").len(), 1, "{w:?}");
+    assert!(w.iter().any(|w| w.contains("concave polygons")), "{w:?}");
+}
+
+#[test]
+fn ortho_cameras_take_orthozoom_as_the_larger_side() {
+    // An orthographic camera: OrthoZoom is the larger side, as Blender writes it
+    // (ortho_scale 4 at 16:9 is Blender's glTF xmag 2, ymag 1.125).
+    for (w, h, want) in [
+        (1920.0, 1080.0, [2.0, 1.125]),
+        (1080.0, 1920.0, [1.125, 2.0]),
+    ] {
+        let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+        let m = f.model("Box", "Mesh", 0, &[]);
+        f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+        let cam = f.model("Ortho", "Camera", 0, &[]);
+        let ca = f.id();
+        f.objects.push(n(
+            "NodeAttribute",
+            vec![Prop::I64(ca), s("Ortho\0\u{1}NodeAttribute"), s("Camera")],
+            vec![p70(&[
+                ("CameraProjectionType", "enum", vec![Prop::I32(1)]),
+                ("OrthoZoom", "double", vec![Prop::F64(4.0)]),
+                ("AspectWidth", "double", vec![Prop::F64(w)]),
+                ("AspectHeight", "double", vec![Prop::F64(h)]),
+            ])],
+        ));
+        f.connect(ca, cam, None);
+        let (j, _) = converted(&f.bytes());
+        let o = &j["cameras"][0]["orthographic"];
+        assert!(
+            (o["xmag"].as_f64().expect("x") - want[0]).abs() < 1e-9
+                && (o["ymag"].as_f64().expect("y") - want[1]).abs() < 1e-9,
+            "{o}"
+        );
+    }
+}
+
+#[test]
+fn normals_indexed_minus_one_are_the_face_normal() {
+    // Normals indexed -1 have no data: the polygon's own normal, not a zero one.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Tri", "Mesh", 0, &[]);
+    let g = f.id();
+    f.objects.push(n(
+        "Geometry",
+        vec![Prop::I64(g), s("G\0\u{1}Geometry"), s("Mesh")],
+        vec![
+            n(
+                "Vertices",
+                vec![Prop::F64Array(vec![
+                    0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                ])],
+                vec![],
+            ),
+            n(
+                "PolygonVertexIndex",
+                vec![Prop::I32Array(vec![0, 1, -3])],
+                vec![],
+            ),
+            n(
+                "LayerElementNormal",
+                vec![Prop::I32(0)],
+                vec![
+                    n("MappingInformationType", vec![s("ByPolygonVertex")], vec![]),
+                    n("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
+                    n("Normals", vec![Prop::F64Array(vec![0.0, 0.0, 1.0])], vec![]),
+                    n(
+                        "NormalsIndex",
+                        vec![Prop::I32Array(vec![0, -1, -1])],
+                        vec![],
+                    ),
+                ],
+            ),
+        ],
+    ));
+    f.connect(g, m, None);
+    let c = mm_gltf::fbx::convert(
+        Named {
+            name: "",
+            data: &f.bytes(),
+        },
+        &[],
+        None,
+        &mm_gltf::fbx::ConvertOptions::default(),
+    )
+    .expect("converts");
+    let len = u32::from_le_bytes(c.glb[12..16].try_into().expect("4")) as usize;
+    let j: serde_json::Value = serde_json::from_slice(&c.glb[20..20 + len]).expect("json");
+    let acc = &j["accessors"][j["meshes"][0]["primitives"][0]["attributes"]["NORMAL"]
+        .as_u64()
+        .expect("normals") as usize];
+    let view = &j["bufferViews"][acc["bufferView"].as_u64().expect("view") as usize];
+    let off = 20 + len + 8 + view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let normals: Vec<f32> = (0..acc["count"].as_u64().expect("count") as usize * 3)
+        .map(|k| f32::from_le_bytes(c.glb[off + 4 * k..off + 4 * k + 4].try_into().expect("4")))
+        .collect();
+    for v in normals.chunks(3) {
+        assert_eq!(v, [0.0, 0.0, 1.0], "{normals:?}");
+    }
+}
+
+#[test]
+fn layered_textures_are_reported() {
+    // A layered texture on the diffuse colour: not read, and said so.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    f.cube(m, [0.0; 3], 1.0, [0.5, 0.5, 0.5]);
+    let mat = f
+        .objects
+        .iter()
+        .find(|o| o.name == "Material")
+        .and_then(|o| o.props[0].as_i64())
+        .expect("material");
+    let lt = f.id();
+    f.objects.push(n(
+        "LayeredTexture",
+        vec![Prop::I64(lt), s("L\0\u{1}LayeredTexture"), s("")],
+        vec![],
+    ));
+    f.connect(lt, mat, Some("DiffuseColor"));
+    let (_, w) = converted(&f.bytes());
+    assert!(w.iter().any(|w| w.contains("layered texture")), "{w:?}");
+}
+
+#[test]
+fn ascii_layer_indices_that_overflow_are_no_data() {
+    // An ASCII file whose normals index is i64::MAX: no data, no overflow.
+    let text = "; FBX 7.4.0 project file\nObjects: { Model: 1, \"Model::mesh\", \"Mesh\" {} Geometry: 2, \"Geometry::g\", \"Mesh\" { Vertices: *9 { a: 0,0,0,1,0,0,0,1,0 } PolygonVertexIndex: *3 { a: 0,1,-3 } LayerElementNormal: 0 { MappingInformationType: \"AllSame\" ReferenceInformationType: \"IndexToDirect\" Normals: *3 { a: 0,0,1 } NormalsIndex: *1 { a: 9223372036854775807 } } } } Connections: { C: \"OO\",2,1 }";
+    converted(text.as_bytes());
 }
 
 // --- Hostile files ----------------------------------------------------------------------------
@@ -1168,6 +1977,8 @@ fn seed_doc() -> Document {
             ("PreRotation", "Vector3D", d3([0.0, 0.0, 30.0])),
             ("RotationPivot", "Vector3D", d3([10.0, 0.0, 0.0])),
             ("RotationOrder", "enum", vec![Prop::I32(4)]),
+            // Without it, the SDK ignores the order and the pre-rotation.
+            ("RotationActive", "bool", vec![Prop::I32(1)]),
         ],
     );
     f.cube(l0, [0.0, 0.0, 50.0], 100.0, [0.2, 0.2, 0.8]);
@@ -1241,6 +2052,11 @@ fn fuzz_seeds() {
         ("scene-ascii.fbx", write_ascii(&doc).into_bytes()),
         ("ue_robot.fbx", fixture("ue_robot.fbx")),
         ("ue_room.fbx", fixture("ue_room.fbx")),
+        ("skin.fbx", write_binary(&skinned_doc(), 7400, None)),
+        (
+            "skin-links.fbx",
+            write_binary(&skin_links_doc(), 7400, Some(32)),
+        ),
     ];
     let regen = std::env::var_os("MM_REGEN_FIXTURES").is_some();
     if regen {

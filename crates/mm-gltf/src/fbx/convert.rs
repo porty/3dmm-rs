@@ -4,6 +4,7 @@
 //! animations, cameras and `KHR_lights_punctual`). See `docs/formats/fbx.md`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use mm_core::{Error, Result};
 use serde_json::{Map, Value, json};
@@ -24,8 +25,12 @@ const MAX_MODELS: usize = 65_536;
 const MAX_CORNERS: usize = 8 << 20;
 /// Most vertices written (after splitting by normal and UV).
 const MAX_VERTICES: usize = 4 << 20;
-/// Polygons with more corners are fanned instead of ear-clipped.
-const MAX_EAR_CLIP: usize = 64;
+/// Polygons with more corners are not ear-clipped: fanned when convex, else left out.
+const MAX_EAR_CLIP: usize = 1_024;
+/// Point-in-triangle tests ear clipping may do in all.
+const MAX_EAR_WORK: usize = 1 << 30;
+/// Skin cluster entries (`Indexes`) read in all, over every skin.
+const MAX_SKIN_ENTRIES: usize = 16 << 20;
 /// Most animation stacks.
 const MAX_STACKS: usize = 256;
 /// Stacks before those of one name are merged (Blender writes one per object and action).
@@ -46,6 +51,9 @@ pub struct ConvertOptions {
     /// fall exactly on ours).
     pub fps: f64,
     pub limits: Limits,
+    /// Keep models named as Unreal's collision hulls and sockets (`UCX_`, `UBX_`, `USP_`,
+    /// `UCP_`, `SOCKET_`); by default they and their children are left out.
+    pub keep_helpers: bool,
 }
 
 impl Default for ConvertOptions {
@@ -53,6 +61,7 @@ impl Default for ConvertOptions {
         ConvertOptions {
             fps: crate::CELS_PER_SECOND,
             limits: Limits::default(),
+            keep_helpers: false,
         }
     }
 }
@@ -193,8 +202,14 @@ pub fn convert(
         texture_of: HashMap::new(),
         texture_transforms: false,
         unreal: scene.application() == Some("Unreal Engine"),
+        blender: scene
+            .application()
+            .is_some_and(|a| a.starts_with("Blender")),
         images: Vec::new(),
         image_of: HashMap::new(),
+        video_image: HashMap::new(),
+        file_image: HashMap::new(),
+        bind_pose: bind_pose(&scene),
         meshes: Vec::new(),
         skins: Vec::new(),
         cameras: Vec::new(),
@@ -204,6 +219,8 @@ pub fn convert(
         corners: 0,
         vertices: 0,
         keys: 0,
+        skin_entries: 0,
+        ear_work: 0,
     };
     let roots = cx.nodes_from_models()?;
     cx.geometry()?;
@@ -232,6 +249,10 @@ struct NodeOut {
     parent: Option<usize>,
     /// Local transform at rest, glTF space.
     rest: Xf,
+    /// The model's transform inputs at rest (FBX space).
+    local: Local,
+    /// The FBX parent (the node tree's parent, before skinned meshes move).
+    fbx_parent: Option<usize>,
     extras: Map<String, Value>,
     mesh: Option<usize>,
     skin: Option<usize>,
@@ -256,8 +277,16 @@ struct Cx<'s, 'a, 'r> {
     texture_transforms: bool,
     /// Written by Unreal Engine (its cameras' focal lengths differ, see `camera`).
     unreal: bool,
+    /// Written by Blender (texture rotations in radians, see `uv_transform`).
+    blender: bool,
     images: Vec<Value>,
-    image_of: HashMap<Vec<u8>, usize>,
+    /// Images by content; `None` for content that does not decode (not tried again).
+    image_of: HashMap<Vec<u8>, Option<usize>>,
+    /// Images by `Video` object, and by file name beside the FBX: each read once.
+    video_image: HashMap<i64, Option<usize>>,
+    file_image: HashMap<String, Option<usize>>,
+    /// `BindPose` matrices by model id (FBX space, world), read once.
+    bind_pose: HashMap<i64, Xf>,
     meshes: Vec<Value>,
     skins: Vec<Value>,
     cameras: Vec<Value>,
@@ -267,6 +296,8 @@ struct Cx<'s, 'a, 'r> {
     corners: usize,
     vertices: usize,
     keys: usize,
+    skin_entries: usize,
+    ear_work: usize,
 }
 
 /// User properties (`P` flagged `U`) as glTF extras: Blender writes its custom
@@ -307,6 +338,81 @@ fn user_extras(props: &super::scene::Props<'_>) -> Map<String, Value> {
     m
 }
 
+/// The linear part of a transform (no translation).
+fn linear(x: &Xf) -> Xf {
+    Xf {
+        m: [x.m[0], x.m[1], x.m[2], [0.0; 3]],
+    }
+}
+
+fn transpose3(x: &Xf) -> Xf {
+    let m = &x.m;
+    Xf {
+        m: [
+            [m[0][0], m[1][0], m[2][0]],
+            [m[0][1], m[1][1], m[2][1]],
+            [m[0][2], m[1][2], m[2][2]],
+            [0.0; 3],
+        ],
+    }
+}
+
+/// Is a linear part a uniform scale (within rounding)?
+fn is_uniform_scale(x: &Xf) -> bool {
+    let k = x.m[0][0];
+    let tol = 1e-12 * k.abs().max(1.0);
+    (0..3).all(|r| (0..3).all(|c| (x.m[r][c] - if r == c { k } else { 0.0 }).abs() <= tol))
+}
+
+/// A model's local transform relative to its parent's world, and its own world linear
+/// part (both FBX space), by its inheritance type, as the FBX SDK's
+/// `CalculateGlobalTransform` evaluates them (column vectors, `PR`/`PS` the rotation
+/// and scale-shear of the parent's world, `Lr` = `Rpre·R·Rpost⁻¹` and `Ls` the child's):
+///
+/// * `RSrs` (1): `PR·PS·Lr·Ls`, the plain product;
+/// * `RrSs` (0, the default and Unreal's): `PR·Lr·PS·Ls`, the parent's scale applied
+///   after the child's rotation (a non-uniform parent scale does not shear the child);
+/// * `Rrs` (2): `PR·Lr·(PS·Spl⁻¹)·Ls`, without the parent's own `Lcl Scaling` `Spl`.
+///
+/// In every type the child's translation (with its pivots and offsets) is a point in
+/// the parent's full space, so the local translation is the file's. `parent` is the
+/// parent's world linear part and its `Lcl Scaling`.
+fn inherit(l: &Local, m: &Xf, parent: Option<(&Xf, [f64; 3])>) -> (Xf, Xf) {
+    let ml = linear(m);
+    let Some((pw, spl)) = parent else {
+        return (*m, ml);
+    };
+    if l.inherit == 1 {
+        return (*m, ml.then(pw));
+    }
+    let pr = rotation_part(pw);
+    let mut ps = pw.then(&transpose3(&pr));
+    if l.inherit == 2 {
+        if spl.iter().any(|v| v.abs() <= 1e-12) {
+            return (*m, ml.then(pw));
+        }
+        let mut inv = Xf::IDENTITY;
+        for k in 0..3 {
+            inv.m[k][k] = 1.0 / spl[k];
+        }
+        ps = inv.then(&ps);
+    } else if is_uniform_scale(&ps) {
+        // A uniform parent scale commutes with the child's rotation: the plain product.
+        return (*m, ml.then(pw));
+    }
+    let mut ls = Xf::IDENTITY;
+    for k in 0..3 {
+        ls.m[k][k] = l.s[k];
+    }
+    let world = ls.then(&ps).then(&l.rotation()).then(&pr);
+    let Some(pinv) = pw.inverse() else {
+        return (*m, ml.then(pw));
+    };
+    let mut local = world.then(&pinv);
+    local.m[3] = m.m[3];
+    (local, world)
+}
+
 fn trs_json(t: &Trs) -> (Value, Value, Value) {
     (
         json!(t.t.map(|v| v as f32)),
@@ -315,15 +421,10 @@ fn trs_json(t: &Trs) -> (Value, Value, Value) {
     )
 }
 
-/// TRS of a matrix, or (for a shear, which a glTF node cannot hold) the nearest
-/// rotation and per-axis scale.
-fn trs_or_nearest(x: &Xf) -> Trs {
-    if let Some(t) = x.to_trs() {
-        return t;
-    }
-    let mut s = [1.0; 3];
+/// The rotation of a linear part (row form): its rows Gram–Schmidt orthonormalised in
+/// order, the last turned round for a mirror (the scale then takes the sign).
+fn rotation_part(x: &Xf) -> Xf {
     let mut r = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-    // Gram–Schmidt on the rows.
     for i in 0..3 {
         let mut v = x.m[i];
         for rj in r.iter().take(i) {
@@ -333,23 +434,34 @@ fn trs_or_nearest(x: &Xf) -> Trs {
             }
         }
         let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-        s[i] = (x.m[i][0].powi(2) + x.m[i][1].powi(2) + x.m[i][2].powi(2)).sqrt();
         if l > 1e-12 {
             r[i] = v.map(|c| c / l);
         }
     }
-    if (Xf {
+    let mut out = Xf {
         m: [r[0], r[1], r[2], [0.0; 3]],
-    })
-    .determinant()
-        < 0.0
-    {
-        r[2] = r[2].map(|c| -c);
+    };
+    if out.determinant() < 0.0 {
+        out.m[2] = out.m[2].map(|c| -c);
+    }
+    out
+}
+
+/// TRS of a matrix, or (for a shear, which a glTF node cannot hold) the nearest
+/// rotation and per-axis scale.
+fn trs_or_nearest(x: &Xf) -> Trs {
+    if let Some(t) = x.to_trs() {
+        return t;
+    }
+    let r = rotation_part(x);
+    let mut s: [f64; 3] =
+        std::array::from_fn(|i| (x.m[i][0].powi(2) + x.m[i][1].powi(2) + x.m[i][2].powi(2)).sqrt());
+    if linear(x).determinant() < 0.0 {
         s[2] = -s[2];
     }
     Trs {
         t: x.m[3],
-        r: rows_to_quat(&r),
+        r: rows_to_quat(&[r.m[0], r.m[1], r.m[2]]),
         s,
     }
 }
@@ -364,34 +476,6 @@ fn col_major(x: &Xf) -> [f32; 16] {
 }
 
 impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
-    fn local_of(&self, o: &Object<'a>) -> Local {
-        self.s.local(o)
-    }
-
-    /// The local matrix of a model in FBX space, with its inheritance (`Rrs` drops the
-    /// parent's own scale).
-    fn local_matrix<'b>(
-        s: &Scene<'b>,
-        l: &Local,
-        parent: Option<&Object<'b>>,
-        parent_scale: Option<[f64; 3]>,
-    ) -> Xf {
-        let m = l.matrix();
-        if l.inherit == 2
-            && let Some(p) = parent
-        {
-            let ps = parent_scale.unwrap_or_else(|| s.vec3(p, "Lcl Scaling", [1.0; 3]));
-            if ps.iter().all(|v| v.abs() > 1e-12) {
-                let mut inv = Xf::IDENTITY;
-                for k in 0..3 {
-                    inv.m[k][k] = 1.0 / ps[k];
-                }
-                return m.then(&inv);
-            }
-        }
-        m
-    }
-
     /// The model tree as glTF nodes, preorder. Returns the root node indices.
     fn nodes_from_models(&mut self) -> Result<Vec<usize>> {
         let s = self.s;
@@ -429,22 +513,36 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         let mut seen = HashSet::new();
         let mut stack: Vec<(i64, Option<usize>)> = roots.iter().rev().map(|&r| (r, None)).collect();
         let mut dropped_lods = 0usize;
+        let mut helpers = 0usize;
+        // World linear parts at rest (FBX space), for the inheritance types.
+        let mut worlds: Vec<Xf> = Vec::new();
         while let Some((id, parent)) = stack.pop() {
             if !seen.insert(id) {
                 continue;
             }
             let o = s.object(id).expect("a model");
-            let parent_obj = parent.and_then(|p| s.object(self.nodes[p].model));
-            let local = Self::local_matrix(s, &self.local_of(o), parent_obj, None);
-            if !local.is_finite() {
+            // Unreal's collision hulls and sockets: not geometry (FBX only; a glTF has
+            // no such convention).
+            if !self.opts.keep_helpers && is_unreal_helper(&o.name) {
+                helpers += 1;
+                continue;
+            }
+            let l = s.local(o);
+            let m = l.matrix();
+            let (local, world) =
+                inherit(&l, &m, parent.map(|p| (&worlds[p], self.nodes[p].local.s)));
+            if !local.is_finite() || !world.is_finite() {
                 return Err(bad(format!("{}: a transform that is not finite", o.name)));
             }
             let idx = self.nodes.len();
+            worlds.push(world);
             self.nodes.push(NodeOut {
                 model: id,
                 name: o.name.clone(),
                 children: Vec::new(),
                 parent,
+                fbx_parent: parent,
+                local: l,
                 rest: self.space.conj(&local),
                 extras: user_extras(&o.props),
                 mesh: None,
@@ -480,6 +578,11 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 "LOD groups: LOD0 kept, {dropped_lods} other level(s) of detail left out"
             ));
         }
+        if helpers > 0 {
+            self.w.add(format!(
+                "{helpers} collision or socket helper node(s) (UCX_, UBX_, USP_, UCP_, SOCKET_) left out"
+            ));
+        }
         Ok(out_roots)
     }
 
@@ -498,8 +601,11 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
 
     fn geometry(&mut self) -> Result<()> {
         let s = self.s;
-        // One glTF mesh per (geometry, geometric transform); instances share it.
-        let mut made: HashMap<(i64, [u64; 12]), (usize, Option<usize>)> = HashMap::new();
+        // One glTF mesh per (geometry, geometric transform, the model's materials);
+        // instances with the same share it. A skinned one is the model's own (its
+        // unweighted points follow its node).
+        type Key = (i64, [u64; 12], Vec<i64>, Option<usize>);
+        let mut made: HashMap<Key, (usize, Option<usize>)> = HashMap::new();
         for ni in 0..self.nodes.len() {
             let model = s.object(self.nodes[ni].model).expect("model");
             let geos: Vec<&Object<'a>> = s
@@ -512,6 +618,11 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             }
             let g = s.geometric(model);
             let gkey: [u64; 12] = std::array::from_fn(|k| g.m[k / 3][k % 3].to_bits());
+            let slots: Vec<i64> = s
+                .children_of(model.id, Some("Material"))
+                .into_iter()
+                .map(|(o, _)| o.id)
+                .collect();
             let mut extra_children = Vec::new();
             for (gi, geo) in geos.iter().enumerate() {
                 if geo.sub != "Mesh" {
@@ -521,7 +632,11 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     ));
                     continue;
                 }
-                let key = (geo.id, gkey);
+                let skinned = s
+                    .children_of(geo.id, Some("Deformer"))
+                    .iter()
+                    .any(|(d, _)| d.sub == "Skin");
+                let key = (geo.id, gkey, slots.clone(), skinned.then_some(ni));
                 let (mesh, skin) = match made.get(&key) {
                     Some(&v) => v,
                     None => {
@@ -706,6 +821,24 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 seen: HashMap::new(),
             });
             let mut corner_vertex = Vec::with_capacity(count);
+            // Corners the normals layer has no normal for (an index of -1) take the
+            // polygon's own (its Newell normal, glTF space).
+            let face_normal = normals.as_ref().map(|_| {
+                let pts: Vec<[f64; 3]> = cp_of[a..b]
+                    .iter()
+                    .map(|&cp| self.space.m.point(g.point(cps[cp])))
+                    .collect();
+                let mut nn = newell(&pts);
+                if self.space.mirrored {
+                    nn = nn.map(|v| -v);
+                }
+                let l = (nn[0] * nn[0] + nn[1] * nn[1] + nn[2] * nn[2]).sqrt();
+                if l > 1e-20 {
+                    nn.map(|v| v / l)
+                } else {
+                    [0.0, 1.0, 0.0]
+                }
+            });
             for (c, &cp) in cp_of.iter().enumerate().take(b).skip(a) {
                 let p = g.point(cps[cp]);
                 let p = self.space.m.point(p);
@@ -721,6 +854,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                         [0.0, 1.0, 0.0]
                     }
                 });
+                let nr = nr.or(face_normal);
                 let uv = uvs
                     .as_ref()
                     .and_then(|l| l.get(c, cp, pi))
@@ -748,22 +882,31 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 };
                 corner_vertex.push((vi, p));
             }
+            let fan = || (2..count).map(|k| [0, k - 1, k]).collect::<Vec<_>>();
             let tris = if count == 3 {
                 vec![[0, 1, 2]]
-            } else if count > MAX_EAR_CLIP {
-                if !warned_ngon {
-                    self.w.add(format!(
-                        "{}: polygons of more than {MAX_EAR_CLIP} corners are fanned",
-                        geo.name
-                    ));
-                    warned_ngon = true;
-                }
-                (2..count).map(|k| [0, k - 1, k]).collect()
             } else {
                 let pts: Vec<[f64; 3]> = corner_vertex.iter().map(|c| c.1).collect();
-                // Ear clipping works on the polygon as the file winds it (in glTF
-                // space a mirror reverses it, which `ear_clip` handles by its normal).
-                ear_clip(&pts)
+                if count > MAX_EAR_CLIP {
+                    // Too many corners to ear-clip: a fan is right only when convex.
+                    if is_convex(&pts) {
+                        fan()
+                    } else {
+                        if !warned_ngon {
+                            self.w.add(format!(
+                                "{}: concave polygons of more than {MAX_EAR_CLIP} corners are left out",
+                                geo.name
+                            ));
+                            warned_ngon = true;
+                        }
+                        Vec::new()
+                    }
+                } else {
+                    // Ear clipping works on the polygon as the file winds it (in glTF
+                    // space a mirror reverses it, which `ear_clip` handles by its
+                    // normal); a polygon it cannot cut (self-intersecting) is fanned.
+                    ear_clip(&pts, &mut self.ear_work)?.unwrap_or_else(fan)
+                }
             };
             for t in tris {
                 let mut t = t.map(|k| corner_vertex[k].0);
@@ -854,7 +997,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         self.b.accessors.len() - 1
     }
 
-    /// A geometry's skin: per control point the four largest weights (normalised), the
+    /// A geometry's skin: per control point the eight largest weights (normalised), the
     /// joints (glTF nodes) and inverse bind matrices. Points no cluster weights stay
     /// with the mesh's own node (a joint of its own, at the identity).
     fn skin_of(&mut self, geo: &Object<'a>, n: usize, mesh_node: usize) -> Result<Option<SkinOut>> {
@@ -869,12 +1012,14 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             return Ok(None);
         };
         let mesh_model = s.object(self.nodes[mesh_node].model).expect("model");
+        // At most eight influences per point, kept as they come: a cluster listing one
+        // point a million times cannot grow this.
         let mut per: Vec<Vec<(u16, f64)>> = vec![Vec::new(); n];
         let mut joints: Vec<usize> = Vec::new();
         let mut ibms: Vec<[f32; 16]> = Vec::new();
-        let bind_pose = self.bind_pose();
+        let mut clusters_seen = HashSet::new();
         for (cl, _) in s.children_of(skin.id, Some("Deformer")) {
-            if cl.sub != "Cluster" {
+            if cl.sub != "Cluster" || !clusters_seen.insert(cl.id) {
                 continue;
             }
             let Some((bone, _)) = s.children_of(cl.id, Some("Model")).into_iter().next() else {
@@ -884,6 +1029,15 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 continue;
             };
             let arr = |name: &str| cl.node.child(name).and_then(|c| c.prop(0));
+            // Every cluster entry read counts, also a cluster shared by many skins.
+            self.skin_entries = self
+                .skin_entries
+                .saturating_add(arr("Indexes").and_then(Prop::array_len).unwrap_or(0));
+            if self.skin_entries > MAX_SKIN_ENTRIES {
+                return Err(Error::too_large(format!(
+                    "FBX: more than {MAX_SKIN_ENTRIES} skin cluster entries"
+                )));
+            }
             let idx = arr("Indexes").and_then(Prop::to_i64s).unwrap_or_default();
             let wts = arr("Weights").and_then(Prop::to_f64s).unwrap_or_default();
             // The file's `Transform` is the mesh's space in the bone's at bind time (the
@@ -899,19 +1053,23 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     let link = arr("TransformLink")
                         .and_then(Prop::to_f64s)
                         .and_then(|v| matrix16(&v))
-                        .or_else(|| bind_pose.get(&bone.id).copied())
+                        .or_else(|| self.bind_pose.get(&bone.id).copied())
                         .unwrap_or_else(|| {
                             self.space
                                 .m
                                 .then(&self.rest_world(bi))
                                 .then(&self.space.inv)
                         });
-                    let mesh_world = bind_pose.get(&mesh_model.id).copied().unwrap_or_else(|| {
-                        self.space
-                            .m
-                            .then(&self.rest_world(mesh_node))
-                            .then(&self.space.inv)
-                    });
+                    let mesh_world =
+                        self.bind_pose
+                            .get(&mesh_model.id)
+                            .copied()
+                            .unwrap_or_else(|| {
+                                self.space
+                                    .m
+                                    .then(&self.rest_world(mesh_node))
+                                    .then(&self.space.inv)
+                            });
                     link.inverse().map(|li| mesh_world.then(&li))
                 }
             };
@@ -936,7 +1094,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     && wt.is_finite()
                     && wt > 0.0
                 {
-                    v.push((j, wt));
+                    add_influence(v, j, wt);
                 }
             }
         }
@@ -969,7 +1127,6 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     return (j, w);
                 }
                 v.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
-                v.truncate(8);
                 let sum: f64 = v.iter().map(|x| x.1).sum();
                 for (k, (jj, ww)) in v.iter().enumerate() {
                     j[k] = *jj;
@@ -983,33 +1140,6 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             ibms,
             weights,
         }))
-    }
-
-    /// `BindPose` matrices by model id (FBX space, world).
-    fn bind_pose(&self) -> HashMap<i64, Xf> {
-        let mut out = HashMap::new();
-        for o in self
-            .s
-            .objects
-            .iter()
-            .filter(|o| o.kind == "Pose" && o.sub == "BindPose")
-        {
-            for pn in o.node.children_named("PoseNode") {
-                let id = pn
-                    .child("Node")
-                    .and_then(|c| c.prop(0))
-                    .and_then(Prop::as_i64);
-                let m = pn
-                    .child("Matrix")
-                    .and_then(|c| c.prop(0))
-                    .and_then(Prop::to_f64s)
-                    .and_then(|v| matrix16(&v));
-                if let (Some(id), Some(m)) = (id, m) {
-                    out.entry(id).or_insert(m);
-                }
-            }
-        }
-        out
     }
 
     // --- Materials and textures ----------------------------------------------------------
@@ -1052,6 +1182,16 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             Some(t) => self.texture(t)?,
             None => None,
         };
+        if tex.is_none()
+            && s.children_of(m.id, Some("LayeredTexture"))
+                .iter()
+                .any(|(_, p)| p.is_some_and(|p| p.to_ascii_lowercase().contains("diffuse")))
+        {
+            self.w.add(format!(
+                "material {:?}: a layered texture is not read; its colour is used",
+                m.name
+            ));
+        }
         let uv_transform = tex.and_then(|t| self.uv_transform(t));
         let base = if texture.is_some() {
             [1.0, 1.0, 1.0]
@@ -1063,18 +1203,26 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             "metallicFactor": 0.0,
             "roughnessFactor": 1.0,
         });
+        let mut exact_uv = None;
         if let Some(t) = texture {
             pbr["baseColorTexture"] = json!({"index": t});
-            if let Some(x) = uv_transform {
+            if let Some((x, exact)) = uv_transform {
                 pbr["baseColorTexture"]["extensions"] = json!({"KHR_texture_transform": x});
                 self.texture_transforms = true;
+                exact_uv = exact;
             }
         }
         let mut mat = json!({"name": m.name, "pbrMetallicRoughness": pbr, "doubleSided": false});
         if alpha < 1.0 {
             mat["alphaMode"] = json!("BLEND");
         }
-        let extras = user_extras(&m.props);
+        let mut extras = user_extras(&m.props);
+        // A non-uniform scale with a rotation, which KHR_texture_transform cannot hold.
+        if let Some(x) = exact_uv {
+            extras
+                .entry(crate::keys::TXXF.to_string())
+                .or_insert_with(|| json!(x));
+        }
         if !extras.is_empty() {
             mat["extras"] = Value::Object(extras);
         }
@@ -1084,12 +1232,19 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         Ok(i)
     }
 
-    /// A texture's UV transform as `KHR_texture_transform`. FBX keeps it as Blender's
-    /// Mapping node (scale, then rotate, then translate, in UV space with v up) with the
-    /// scale inverted and the rotation negated, which is how Blender reads and writes it;
-    /// the rotation is in degrees, as FBX has it (Blender writes radians there). In glTF
-    /// space (v down): `uv' = R(-θ)·S·uv + b`.
-    fn uv_transform(&mut self, t: &Object<'a>) -> Option<Value> {
+    /// A texture's UV transform as `KHR_texture_transform`, and the exact matrix (the
+    /// `3dmm_txxf` extra) when that cannot hold it.
+    ///
+    /// FBX texture placement is read as Blender's importer reads it, as the inverse
+    /// ("Texture") mapping of its translation `t`, rotation `θ` (about W) and scaling
+    /// `S`: in UV space with v up, `uv' = S · R(θ) · (uv − t)`, so a scaling above 1
+    /// compresses the texture, as the FBX SDK documents. In glTF's space (v down) that
+    /// is `uv' = S · R(−θ) · uv + b` with `b = (0, 1) + F·S·R(θ)·((0, 1) − t)`, `F`
+    /// turning v round. `KHR_texture_transform` (`T · R(−r) · S`) holds it exactly with
+    /// `r = θ` when the scale is uniform or the rotation zero. The rotation is in
+    /// degrees, as the SDK has it, except in Blender's files, whose exporter (and
+    /// importer) put radians there.
+    fn uv_transform(&mut self, t: &Object<'a>) -> Option<(Value, Option<[[f64; 2]; 3]>)> {
         let s = self.s;
         let tr = s.vec3(t, "Translation", [0.0; 3]);
         let sc = s.vec3(t, "Scaling", [1.0; 3]);
@@ -1101,19 +1256,36 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             self.w
                 .add(format!("texture {:?}: UV swap is ignored", t.name));
         }
-        let inv = |v: f64| if v == 0.0 { 1.0 } else { 1.0 / v };
-        let (su, sv) = (inv(sc[0]), inv(sc[1]));
-        let th = -ro[2].to_radians();
-        let b = [tr[0] - th.sin() * sv, 1.0 - tr[1] - th.cos() * sv];
-        let vals = [b[0], b[1], su, sv, th];
-        if vals.iter().any(|v| !v.is_finite()) {
+        if ro[0] != 0.0 || ro[1] != 0.0 {
+            self.w.add(format!(
+                "texture {:?}: rotations about U and V are ignored",
+                t.name
+            ));
+        }
+        // A zero scale is taken as 1, as Blender takes it.
+        let one = |v: f64| if v == 0.0 { 1.0 } else { v };
+        let (sx, sy) = (one(sc[0]), one(sc[1]));
+        let th = if self.blender {
+            ro[2]
+        } else {
+            ro[2].to_radians()
+        };
+        let (sn, cs) = th.sin_cos();
+        // R(θ)·((0, 1) − t), then S, then into v-down space.
+        let (px, py) = (-tr[0], 1.0 - tr[1]);
+        let w = [cs * px - sn * py, sn * px + cs * py];
+        let b = [sx * w[0], 1.0 - sy * w[1]];
+        if [b[0], b[1], sx, sy, th].iter().any(|v| !v.is_finite()) {
             self.w.add(format!(
                 "texture {:?}: its UV transform is not finite and is ignored",
                 t.name
             ));
             return None;
         }
-        Some(json!({"offset": [b[0], b[1]], "rotation": th, "scale": [su, sv]}))
+        let khr = json!({"offset": [b[0], b[1]], "rotation": th, "scale": [sx, sy]});
+        // The linear part S·R(−θ), as rows of `uv' = uv · M` (the TXXF's form).
+        let exact = (sx != sy && sn != 0.0).then_some([[sx * cs, -sy * sn], [sx * sn, sy * cs], b]);
+        Some((khr, exact))
     }
 
     fn texture(&mut self, t: &Object<'a>) -> Result<Option<usize>> {
@@ -1126,8 +1298,21 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             .into_iter()
             .next()
             .map(|(v, _)| v);
-        let mut bytes = video.and_then(|v| video_content(v.node));
-        if bytes.is_none() {
+        // An embedded image is read (and decoded) once per Video, however many
+        // textures share it; a file beside the FBX once per name.
+        let mut image = None;
+        let mut found = false;
+        if let Some(v) = video {
+            if let Some(&cached) = self.video_image.get(&v.id) {
+                image = cached;
+                found = true;
+            } else if let Some(bytes) = video_content(v.node) {
+                image = self.image(&t.name, bytes)?;
+                self.video_image.insert(v.id, image);
+                found = true;
+            }
+        }
+        if !found {
             // A file beside the FBX: its relative name, else its base name. Absolute
             // paths and `..` are refused (the resolver confines reads to the folder).
             let mut names: Vec<String> = Vec::new();
@@ -1158,26 +1343,33 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     tries.push(base.to_string());
                 }
             }
-            if let Some(resolve) = self.resolve {
-                for n in &tries {
-                    if let Ok(b) = resolve(n) {
-                        bytes = Some(b);
-                        break;
+            let key = tries.join("\n");
+            if let Some(&cached) = self.file_image.get(&key) {
+                image = cached;
+            } else {
+                let mut bytes = None;
+                if let Some(resolve) = self.resolve {
+                    for n in &tries {
+                        if let Ok(b) = resolve(n) {
+                            bytes = Some(b);
+                            break;
+                        }
                     }
                 }
-            }
-            if bytes.is_none() {
-                self.w.add(format!(
-                    "texture {:?}: not embedded and not found beside the file ({}); its material's colour is used",
-                    t.name,
-                    tries.first().map_or("no file name", String::as_str)
-                ));
+                image = match bytes {
+                    Some(b) => self.image(&t.name, b)?,
+                    None => {
+                        self.w.add(format!(
+                            "texture {:?}: not embedded and not found beside the file ({}); its material's colour is used",
+                            t.name,
+                            tries.first().map_or("no file name", String::as_str)
+                        ));
+                        None
+                    }
+                };
+                self.file_image.insert(key, image);
             }
         }
-        let image = match bytes {
-            Some(b) => self.image(&t.name, b)?,
-            None => None,
-        };
         let out = image.map(|img| {
             let wrap = |name: &str| if s.i64(t, name, 0) == 1 { 33071 } else { 10497 };
             self.textures.push(json!({
@@ -1199,7 +1391,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
     /// re-encoded as PNG. Deduplicated by content.
     fn image(&mut self, name: &str, bytes: Vec<u8>) -> Result<Option<usize>> {
         if let Some(&i) = self.image_of.get(&bytes) {
-            return Ok(Some(i));
+            return Ok(i);
         }
         let (data, mime) = if bytes.starts_with(b"\x89PNG") {
             (bytes.clone(), "image/png")
@@ -1225,6 +1417,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 self.w.add(format!(
                     "texture {name:?}: not a PNG, JPEG, TGA or BMP image (or too large); its material's colour is used"
                 ));
+                self.image_of.insert(bytes, None);
                 return Ok(None);
             };
             let mut png = Vec::new();
@@ -1242,7 +1435,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         self.images
             .push(json!({"bufferView": view, "mimeType": mime, "name": name}));
         let i = self.images.len() - 1;
-        self.image_of.insert(bytes, i);
+        self.image_of.insert(bytes, Some(i));
         Ok(Some(i))
     }
 
@@ -1347,8 +1540,15 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         let near = (s.f64(attr, "NearPlane", 10.0) * unit).max(1e-4);
         let far = (s.f64(attr, "FarPlane", 4000.0) * unit).max(near * 2.0);
         let cam = if ortho {
-            let half = s.f64(attr, "OrthoZoom", 1.0).max(1e-3) * unit;
-            json!({"type": "orthographic", "name": attr.name, "orthographic": {"xmag": half * aspect, "ymag": half, "znear": near, "zfar": far}})
+            // `OrthoZoom` is the view's larger side, as Blender writes and reads it (its
+            // `ortho_scale`, in scene units, which no unit scale touches).
+            let half = s.f64(attr, "OrthoZoom", 1.0).max(1e-6) / 2.0;
+            let (xmag, ymag) = if aspect >= 1.0 {
+                (half, half / aspect)
+            } else {
+                (half * aspect, half)
+            };
+            json!({"type": "orthographic", "name": attr.name, "orthographic": {"xmag": xmag, "ymag": ymag, "znear": near, "zfar": far}})
         } else {
             json!({"type": "perspective", "name": attr.name, "perspective": {"yfov": yfov, "aspectRatio": aspect, "znear": near, "zfar": far}})
         };
@@ -1470,6 +1670,8 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             }
         };
         let mut unmatched = 0usize;
+        // Curves by id, read once however many curve nodes and models share them.
+        let mut curve_cache: HashMap<i64, Rc<Curve>> = HashMap::new();
         for (name, group) in groups {
             let layers: Vec<(i64, &Object<'b>)> = group
                 .iter()
@@ -1480,12 +1682,14 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 })
                 .collect();
             // model id → property → [curve per axis] and curve node defaults.
-            type Channels<'o> = HashMap<&'o str, ([Option<Curve>; 3], [Option<f64>; 3])>;
             let mut per_model: BTreeMap<i64, Channels<'b>> = BTreeMap::new();
             let mut layers_used: HashMap<i64, usize> = HashMap::new();
             for &(stack_id, layer) in &layers {
                 let mut used = false;
                 for (cn, _) in s.children_of(layer.id, Some("AnimationCurveNode")) {
+                    // The curve node's curves, read when a model first needs them (once
+                    // for all the models it animates).
+                    let mut read: Option<CurveNode> = None;
                     for (model, prop) in s.parents_of(cn.id, Some("Model")) {
                         let Some(prop) = prop else { continue };
                         if !matches!(prop, "Lcl Translation" | "Lcl Rotation" | "Lcl Scaling") {
@@ -1495,28 +1699,44 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                         if entry.contains_key(prop) {
                             continue; // the first layer wins
                         }
-                        let mut curves: [Option<Curve>; 3] = [None, None, None];
-                        let mut defaults = [None; 3];
-                        for (k, axis) in ["d|X", "d|Y", "d|Z"].iter().enumerate() {
-                            defaults[k] = cn.props.get(axis).and_then(super::scene::Property::f64);
-                        }
-                        for (c, p) in s.children_of(cn.id, Some("AnimationCurve")) {
-                            let k = match p {
-                                Some("d|X") => 0,
-                                Some("d|Y") => 1,
-                                Some("d|Z") => 2,
-                                _ => continue,
-                            };
-                            let curve = Curve::read(c.node, MAX_KEYS)?;
-                            self.keys = self.keys.saturating_add(curve.times.len());
-                            if self.keys > MAX_KEYS {
-                                return Err(Error::too_large(format!(
-                                    "FBX: more than {MAX_KEYS} animation keys"
-                                )));
+                        let data = match &read {
+                            Some(d) => d.clone(),
+                            None => {
+                                let mut curves: [Option<Rc<Curve>>; 3] = [None, None, None];
+                                let mut defaults = [None; 3];
+                                for (k, axis) in ["d|X", "d|Y", "d|Z"].iter().enumerate() {
+                                    defaults[k] =
+                                        cn.props.get(axis).and_then(super::scene::Property::f64);
+                                }
+                                for (c, p) in s.children_of(cn.id, Some("AnimationCurve")) {
+                                    let k = match p {
+                                        Some("d|X") => 0,
+                                        Some("d|Y") => 1,
+                                        Some("d|Z") => 2,
+                                        _ => continue,
+                                    };
+                                    let curve = match curve_cache.get(&c.id) {
+                                        Some(c) => c.clone(),
+                                        None => {
+                                            let curve = Rc::new(Curve::read(c.node, MAX_KEYS)?);
+                                            self.keys = self.keys.saturating_add(curve.times.len());
+                                            if self.keys > MAX_KEYS {
+                                                return Err(Error::too_large(format!(
+                                                    "FBX: more than {MAX_KEYS} animation keys"
+                                                )));
+                                            }
+                                            curve_cache.insert(c.id, curve.clone());
+                                            curve
+                                        }
+                                    };
+                                    curves[k] = Some(curve);
+                                }
+                                read = Some((curves, defaults));
+                                read.clone().expect("just read")
                             }
-                            curves[k] = Some(curve);
-                        }
-                        entry.insert(prop, (curves, defaults));
+                        };
+                        let entry = per_model.entry(model.id).or_default();
+                        entry.insert(prop, data);
                         used = true;
                     }
                 }
@@ -1527,18 +1747,22 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             if layers_used.values().any(|&n| n > 1) {
                 self.w.add("animation layers beyond the first are not blended: each property is taken from the first layer that animates it");
             }
-            // Drop models we cannot place.
-            let animated: Vec<(i64, usize)> = per_model
+            // Drop models we cannot place (an animation file's models that match none of
+            // ours by name; this file's helpers, which are left out).
+            let mut animated: Vec<(i64, usize)> = per_model
                 .keys()
                 .filter_map(|&id| {
                     let o = s.object(id)?;
                     let t = target(o);
-                    if t.is_none() {
+                    if t.is_none() && extra {
                         unmatched += 1;
                     }
                     Some((id, t?))
                 })
                 .collect();
+            // One model per node (an animation file may name two models alike).
+            let mut taken = HashSet::new();
+            animated.retain(|&(_, node)| taken.insert(node));
             if animated.is_empty() {
                 continue;
             }
@@ -1581,79 +1805,151 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     .add(format!("{name}: cut to {} cels", MAX_STACK_SAMPLES - 1));
                 n = MAX_STACK_SAMPLES;
             }
-            self.baked = self.baked.saturating_add(n.saturating_mul(animated.len()));
-            if self.baked > MAX_BAKED {
+            // Nodes whose local transform depends on their parent's world (RrSs and Rrs
+            // inheritance) move when an ancestor does, though not animated themselves.
+            let animated_nodes: HashSet<usize> = animated.iter().map(|&(_, n)| n).collect();
+            let mut moved = vec![false; self.nodes.len()];
+            let mut inheriting = Vec::new();
+            for i in 0..self.nodes.len() {
+                let p = self.nodes[i].fbx_parent;
+                moved[i] = animated_nodes.contains(&i) || p.is_some_and(|p| moved[p]);
+                if !animated_nodes.contains(&i)
+                    && self.nodes[i].local.inherit != 1
+                    && p.is_some_and(|p| moved[p])
+                {
+                    inheriting.push(i);
+                }
+            }
+            let worlds_needed = animated
+                .iter()
+                .map(|&(_, n)| n)
+                .chain(inheriting.iter().copied())
+                .any(|i| self.nodes[i].local.inherit != 1 && self.nodes[i].fbx_parent.is_some());
+            // The nodes to evaluate per cel: the baked ones and (for inheritance) their
+            // ancestors, in preorder (parents first).
+            let mut eval: Vec<usize> = animated
+                .iter()
+                .map(|&(_, n)| n)
+                .chain(inheriting.iter().copied())
+                .collect();
+            if worlds_needed {
+                let mut all: HashSet<usize> = HashSet::new();
+                for &i in &eval {
+                    let mut j = Some(i);
+                    while let Some(k) = j {
+                        if !all.insert(k) {
+                            break;
+                        }
+                        j = self.nodes[k].fbx_parent;
+                    }
+                }
+                eval = all.into_iter().collect();
+            }
+            eval.sort_unstable();
+            // Inputs per evaluated node: the animated ones' model (in `s`) and channels.
+            let inputs: HashMap<usize, (Local, &Channels<'b>)> = animated
+                .iter()
+                .map(|&(id, node)| {
+                    let o = s.object(id).expect("model");
+                    (node, (s.local(o), &per_model[&id]))
+                })
+                .collect();
+            let baked_nodes: Vec<usize> = animated
+                .iter()
+                .map(|&(_, n)| n)
+                .chain(inheriting.iter().copied())
+                .collect();
+            // Bounded before sampling (those found not to move are then not counted).
+            if self
+                .baked
+                .saturating_add(n.saturating_mul(baked_nodes.len()))
+                > MAX_BAKED
+            {
                 return Err(Error::too_large(format!(
                     "FBX: {} animated models over these stacks' cels are too many transforms (at most {MAX_BAKED})",
-                    animated.len()
+                    baked_nodes.len()
                 )));
             }
+            let mut out: HashMap<usize, Baked> = baked_nodes
+                .iter()
+                .map(|&i| {
+                    let rest = (!animated_nodes.contains(&i)).then_some(self.nodes[i].rest);
+                    (i, Baked::new(n, rest))
+                })
+                .collect();
+            let mut worlds: Vec<Xf> = vec![Xf::IDENTITY; self.nodes.len()];
+            let mut locals: Vec<Local> = self.nodes.iter().map(|nd| nd.local).collect();
+            for k in 0..n {
+                let t = t0 + k as f64 / self.opts.fps;
+                for &i in &eval {
+                    let l = match inputs.get(&i) {
+                        Some((base, ch)) => {
+                            let value = |prop: &str, a: usize, rest: f64| -> f64 {
+                                match ch.get(prop) {
+                                    Some((curves, defaults)) => match &curves[a] {
+                                        Some(c) => c.eval(t),
+                                        None => defaults[a].unwrap_or(rest),
+                                    },
+                                    None => rest,
+                                }
+                            };
+                            let mut l = *base;
+                            for a in 0..3 {
+                                l.t[a] = value("Lcl Translation", a, base.t[a]);
+                                l.r[a] = value("Lcl Rotation", a, base.r[a]);
+                                l.s[a] = value("Lcl Scaling", a, base.s[a]);
+                            }
+                            l
+                        }
+                        None => self.nodes[i].local,
+                    };
+                    locals[i] = l;
+                    let m = l.matrix();
+                    let parent = if worlds_needed {
+                        self.nodes[i].fbx_parent.map(|p| (&worlds[p], locals[p].s))
+                    } else {
+                        None
+                    };
+                    let (local, world) = if worlds_needed {
+                        inherit(&l, &m, parent)
+                    } else {
+                        (m, Xf::IDENTITY)
+                    };
+                    worlds[i] = world;
+                    if let Some(b) = out.get_mut(&i) {
+                        b.push(&sp.conj(&local));
+                    }
+                }
+            }
+            // An inheriting node that never leaves its rest is not animated.
+            out.retain(|_, b| b.moves);
+            self.baked = self.baked.saturating_add(n.saturating_mul(out.len()));
             let times: Vec<[f32; 1]> = (0..n)
                 .map(|k| [(k as f64 / self.opts.fps) as f32])
                 .collect();
             let time_acc = self.b.floats(&times, None, true);
             let mut channels = Vec::new();
             let mut samplers = Vec::new();
-            for (id, node) in animated {
-                let o = s.object(id).expect("model");
-                let base = s.local(o);
-                let ch = &per_model[&id];
-                // The parent (for Rrs inheritance): its own scale, static here.
-                let parent_obj =
-                    s.up.get(&id)
-                        .and_then(|ls| ls.iter().find(|l| l.property.is_none() && l.parent != 0))
-                        .and_then(|l| s.object(l.parent))
-                        .filter(|p| p.kind == "Model");
-                let value = |prop: &str, k: usize, t: f64, rest: f64| -> f64 {
-                    match ch.get(prop) {
-                        Some((curves, defaults)) => match &curves[k] {
-                            Some(c) => c.eval(t),
-                            None => defaults[k].unwrap_or(rest),
-                        },
-                        None => rest,
-                    }
+            for node in baked_nodes {
+                let Some(b) = out.get(&node) else {
+                    continue;
                 };
-                let mut tr = Vec::with_capacity(n);
-                let mut rot: Vec<[f32; 4]> = Vec::with_capacity(n);
-                let mut sc = Vec::with_capacity(n);
-                let mut prev: Option<[f64; 4]> = None;
-                for k in 0..n {
-                    let t = t0 + k as f64 / self.opts.fps;
-                    let mut l = base;
-                    for a in 0..3 {
-                        l.t[a] = value("Lcl Translation", a, t, base.t[a]);
-                        l.r[a] = value("Lcl Rotation", a, t, base.r[a]);
-                        l.s[a] = value("Lcl Scaling", a, t, base.s[a]);
-                    }
-                    let m = Self::local_matrix(s, &l, parent_obj, None);
-                    let x = sp.conj(&m);
-                    let mut trs = trs_or_nearest(&x);
-                    if let Some(p) = prev
-                        && p.iter().zip(&trs.r).map(|(a, b)| a * b).sum::<f64>() < 0.0
-                    {
-                        trs.r = trs.r.map(|v| -v);
-                    }
-                    prev = Some(trs.r);
-                    tr.push(trs.t.map(|v| v as f32));
-                    rot.push(trs.r.map(|v| v as f32));
-                    sc.push(trs.s.map(|v| v as f32));
-                }
-                if tr
+                if b.tr
                     .iter()
                     .flatten()
-                    .chain(rot.iter().flatten())
-                    .chain(sc.iter().flatten())
+                    .chain(b.rot.iter().flatten())
+                    .chain(b.sc.iter().flatten())
                     .any(|v| !v.is_finite())
                 {
                     return Err(bad(format!(
                         "{name}: {} animates to a transform that is not finite",
-                        o.name
+                        self.nodes[node].name
                     )));
                 }
                 for (path, acc) in [
-                    ("translation", self.b.floats(&tr, None, false)),
-                    ("rotation", self.b.floats(&rot, None, false)),
-                    ("scale", self.b.floats(&sc, None, false)),
+                    ("translation", self.b.floats(&b.tr, None, false)),
+                    ("rotation", self.b.floats(&b.rot, None, false)),
+                    ("scale", self.b.floats(&b.sc, None, false)),
                 ] {
                     samplers
                         .push(json!({"input": time_acc, "output": acc, "interpolation": "LINEAR"}));
@@ -1778,6 +2074,107 @@ struct SkinOut {
     joints: Vec<usize>,
     ibms: Vec<[f32; 16]>,
     weights: Vec<([u16; 8], [f32; 8])>,
+}
+
+/// A curve node's curves per axis and its default values.
+type CurveNode = ([Option<Rc<Curve>>; 3], [Option<f64>; 3]);
+/// A model's animated properties.
+type Channels<'o> = HashMap<&'o str, CurveNode>;
+
+/// A node's sampled transforms.
+struct Baked {
+    tr: Vec<[f32; 3]>,
+    rot: Vec<[f32; 4]>,
+    sc: Vec<[f32; 3]>,
+    prev: Option<[f64; 4]>,
+    /// For a node not animated itself: its rest, and whether a sample left it.
+    rest: Option<Xf>,
+    moves: bool,
+}
+
+impl Baked {
+    fn new(n: usize, rest: Option<Xf>) -> Baked {
+        Baked {
+            tr: Vec::with_capacity(n),
+            rot: Vec::with_capacity(n),
+            sc: Vec::with_capacity(n),
+            prev: None,
+            rest,
+            moves: rest.is_none(),
+        }
+    }
+
+    /// A sample: its TRS (the quaternion kept on the previous one's side).
+    fn push(&mut self, x: &Xf) {
+        let mut trs = trs_or_nearest(x);
+        if let Some(p) = self.prev
+            && p.iter().zip(&trs.r).map(|(a, b)| a * b).sum::<f64>() < 0.0
+        {
+            trs.r = trs.r.map(|v| -v);
+        }
+        self.prev = Some(trs.r);
+        self.tr.push(trs.t.map(|v| v as f32));
+        self.rot.push(trs.r.map(|v| v as f32));
+        self.sc.push(trs.s.map(|v| v as f32));
+        if let Some(rest) = &self.rest
+            && !self.moves
+        {
+            self.moves =
+                !x.m.iter()
+                    .flatten()
+                    .zip(rest.m.iter().flatten())
+                    .all(|(a, b)| (a - b).abs() <= 1e-9 * b.abs().max(1.0));
+        }
+    }
+}
+
+/// One influence of joint `j` on a point that keeps its eight largest: the same joint
+/// again keeps its larger weight; a ninth replaces the smallest when larger (on ties
+/// the later joint goes, as sorting by weight then joint would leave it out).
+fn add_influence(v: &mut Vec<(u16, f64)>, j: u16, w: f64) {
+    if let Some(e) = v.iter_mut().find(|e| e.0 == j) {
+        e.1 = e.1.max(w);
+        return;
+    }
+    if v.len() < 8 {
+        v.push((j, w));
+        return;
+    }
+    let (k, min) = v
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.1.total_cmp(&b.1.1).then(b.1.0.cmp(&a.1.0)))
+        .map(|(k, e)| (k, *e))
+        .expect("eight");
+    if w > min.1 || (w == min.1 && j < min.0) {
+        v[k] = (j, w);
+    }
+}
+
+/// `BindPose` matrices by model id (FBX space, world).
+fn bind_pose(s: &Scene<'_>) -> HashMap<i64, Xf> {
+    let mut out = HashMap::new();
+    for o in s
+        .objects
+        .iter()
+        .filter(|o| o.kind == "Pose" && o.sub == "BindPose")
+    {
+        for pn in o.node.children_named("PoseNode") {
+            let id = pn
+                .child("Node")
+                .and_then(|c| c.prop(0))
+                .and_then(Prop::as_i64);
+            let m = pn
+                .child("Matrix")
+                .and_then(|c| c.prop(0))
+                .and_then(Prop::to_f64s)
+                .and_then(|v| matrix16(&v));
+            if let (Some(id), Some(m)) = (id, m) {
+                out.entry(id).or_insert(m);
+            }
+        }
+    }
+    out
 }
 
 /// A name without its namespace (`Character1:Hips` → `Hips`).
@@ -1915,9 +2312,8 @@ impl Layer {
             Some(ix) => usize::try_from(*ix.get(i)?).ok()?,
             None => i,
         };
-        let v = self
-            .values
-            .get(i * self.width..i * self.width + self.width)?;
+        let start = i.checked_mul(self.width)?;
+        let v = self.values.get(start..start.checked_add(self.width)?)?;
         if v.iter().any(|x| !x.is_finite()) {
             return None;
         }
@@ -1927,12 +2323,9 @@ impl Layer {
     }
 }
 
-/// Triangulate a polygon (≥ 4 corners) by ear clipping in the plane of its Newell
-/// normal; falls back to a fan for degenerate polygons. Triangles keep the polygon's
-/// winding.
-fn ear_clip(p: &[[f64; 3]]) -> Vec<[usize; 3]> {
+/// A polygon's Newell normal (not normalised).
+fn newell(p: &[[f64; 3]]) -> [f64; 3] {
     let n = p.len();
-    let fan = || (2..n).map(|k| [0, k - 1, k]).collect::<Vec<_>>();
     let mut nrm = [0.0; 3];
     for i in 0..n {
         let (a, b) = (p[i], p[(i + 1) % n]);
@@ -1940,11 +2333,18 @@ fn ear_clip(p: &[[f64; 3]]) -> Vec<[usize; 3]> {
         nrm[1] += (a[2] - b[2]) * (a[0] + b[0]);
         nrm[2] += (a[0] - b[0]) * (a[1] + b[1]);
     }
+    nrm
+}
+
+/// A polygon in the plane of its Newell normal, counter-clockwise (2D), or `None` when
+/// degenerate.
+fn project(p: &[[f64; 3]]) -> Option<Vec<[f64; 2]>> {
+    let nrm = newell(p);
     let len = (nrm[0] * nrm[0] + nrm[1] * nrm[1] + nrm[2] * nrm[2]).sqrt();
     if len.is_nan() || len <= 1e-20 {
-        return fan();
+        return None;
     }
-    // Project to 2D on the two axes other than the normal's largest.
+    // The two axes other than the normal's largest.
     let ax = (0..3)
         .max_by(|&a, &b| nrm[a].abs().total_cmp(&nrm[b].abs()))
         .unwrap_or(2);
@@ -1954,49 +2354,91 @@ fn ear_clip(p: &[[f64; 3]]) -> Vec<[usize; 3]> {
         _ => (0, 1),
     };
     let flip = nrm[ax] < 0.0;
-    let q: Vec<[f64; 2]> = p
-        .iter()
-        .map(|c| if flip { [c[v], c[u]] } else { [c[u], c[v]] })
-        .collect();
-    let cross = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
-        (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    Some(
+        p.iter()
+            .map(|c| if flip { [c[v], c[u]] } else { [c[u], c[v]] })
+            .collect(),
+    )
+}
+
+fn cross2(a: [f64; 2], b: [f64; 2], c: [f64; 2]) -> f64 {
+    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+}
+
+/// No corner turns the wrong way (a fan then covers the polygon exactly).
+fn is_convex(p: &[[f64; 3]]) -> bool {
+    let Some(q) = project(p) else {
+        return true;
+    };
+    let n = q.len();
+    (0..n).all(|i| cross2(q[(i + n - 1) % n], q[i], q[(i + 1) % n]) >= 0.0)
+}
+
+/// Triangulate a polygon (≥ 4 corners) by ear clipping in the plane of its Newell
+/// normal; triangles keep the polygon's winding. A corner at the same place as one of
+/// an ear's (the two ends of the bridge edge a face with a hole is written with) does
+/// not block it, nor does a convex one (an ear holding any corner holds a reflex one).
+/// `Ok(None)` when it cannot cut the polygon (degenerate or self-intersecting); `work`
+/// counts point tests against [`MAX_EAR_WORK`].
+fn ear_clip(p: &[[f64; 3]], work: &mut usize) -> Result<Option<Vec<[usize; 3]>>> {
+    let n = p.len();
+    let Some(q) = project(p) else {
+        return Ok(None);
     };
     let inside = |pt: [f64; 2], a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
-        cross(a, b, pt) >= 0.0 && cross(b, c, pt) >= 0.0 && cross(c, a, pt) >= 0.0
+        cross2(a, b, pt) >= 0.0 && cross2(b, c, pt) >= 0.0 && cross2(c, a, pt) >= 0.0
     };
     let mut idx: Vec<usize> = (0..n).collect();
     let mut out = Vec::with_capacity(n - 2);
-    let mut guard = 0;
-    while idx.len() > 3 && guard < n * n {
-        guard += 1;
+    while idx.len() > 3 {
         let m = idx.len();
-        let mut clipped = false;
+        let corner = |j: usize| q[idx[j % m]];
+        let reflex = |j: usize| cross2(corner(j + m - 1), corner(j), corner(j + 1)) <= 0.0;
+        let mut ear = None;
         // Ears from the second corner on, so a convex polygon comes out as the fan
         // from its first corner (what other triangulators do with quads).
         for i in (1..=m).map(|i| i % m) {
-            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
-            if cross(q[a], q[b], q[c]) <= 0.0 {
+            let (a, b, c) = (corner(i + m - 1), corner(i), corner(i + 1));
+            if cross2(a, b, c) <= 0.0 {
                 continue;
             }
-            let blocked = idx
-                .iter()
-                .any(|&k| k != a && k != b && k != c && inside(q[k], q[a], q[b], q[c]));
-            if blocked {
-                continue;
+            *work = work.saturating_add(m);
+            if *work > MAX_EAR_WORK {
+                return Err(Error::too_large("FBX: polygons too complex to triangulate"));
             }
-            out.push([a, b, c]);
-            idx.remove(i);
-            clipped = true;
-            break;
+            let blocked = (0..m).any(|j| {
+                let x = q[idx[j]];
+                j != i
+                    && j != (i + m - 1) % m
+                    && j != (i + 1) % m
+                    && x != a
+                    && x != b
+                    && x != c
+                    && reflex(j)
+                    && inside(x, a, b, c)
+            });
+            if !blocked {
+                ear = Some(i);
+                break;
+            }
         }
-        if !clipped {
-            return fan();
-        }
+        // None: drop a corner on a straight line or a spike (no area lost), if any.
+        let Some(i) = ear else {
+            match (0..m).find(|&j| cross2(corner(j + m - 1), corner(j), corner(j + 1)) == 0.0) {
+                Some(j) => {
+                    idx.remove(j);
+                    continue;
+                }
+                None => return Ok(None),
+            }
+        };
+        out.push([idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]]);
+        idx.remove(i);
     }
-    if idx.len() == 3 {
+    if idx.len() == 3 && cross2(q[idx[0]], q[idx[1]], q[idx[2]]) != 0.0 {
         out.push([idx[0], idx[1], idx[2]]);
     }
-    out
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -2014,7 +2456,7 @@ mod tests {
             [1.0, 2.0, 0.0],
             [0.0, 2.0, 0.0],
         ];
-        let t = ear_clip(&p);
+        let t = ear_clip(&p, &mut 0).expect("work").expect("cut");
         assert_eq!(t.len(), 4);
         // Every triangle winds counter-clockwise and the areas add up to 3.
         let mut area = 0.0;
@@ -2044,5 +2486,184 @@ mod tests {
     fn stack_names_drop_the_object() {
         assert_eq!(stack_name("Armature|Walk"), "Walk");
         assert_eq!(stack_name("Take 001"), "Take 001");
+    }
+
+    fn area(p: &[[f64; 3]], t: &[[usize; 3]]) -> f64 {
+        t.iter()
+            .map(|&[a, b, c]| {
+                let cr = (p[b][0] - p[a][0]) * (p[c][1] - p[a][1])
+                    - (p[b][1] - p[a][1]) * (p[c][0] - p[a][0]);
+                assert!(cr >= 0.0, "a triangle turned over");
+                cr / 2.0
+            })
+            .sum()
+    }
+
+    fn poly(pts: &[[f64; 2]]) -> Vec<[f64; 3]> {
+        pts.iter().map(|p| [p[0], p[1], 0.0]).collect()
+    }
+
+    #[test]
+    fn ear_clipping_leaves_a_keyhole_open() {
+        // Review: a face with a hole, written as one polygon with a bridge edge (its two
+        // ends at the same place twice), was filled: the duplicated corners blocked
+        // every ear and the fan covered the hole. A 4×4 square less a 2×2 hole: 12.
+        let p = poly(&[
+            [0.0, 0.0],
+            [4.0, 0.0],
+            [4.0, 4.0],
+            [0.0, 4.0],
+            [0.0, 0.0],
+            [1.0, 1.0],
+            [1.0, 3.0],
+            [3.0, 3.0],
+            [3.0, 1.0],
+            [1.0, 1.0],
+        ]);
+        let t = ear_clip(&p, &mut 0).expect("work").expect("cut");
+        assert!((area(&p, &t) - 12.0).abs() < 1e-9, "{t:?}");
+        // A U, clockwise in the file (its normal faces −Z): 7.
+        let u = poly(&[
+            [0.0, 0.0],
+            [0.0, 3.0],
+            [1.0, 3.0],
+            [1.0, 1.0],
+            [2.0, 1.0],
+            [2.0, 3.0],
+            [3.0, 3.0],
+            [3.0, 0.0],
+        ]);
+        let t = ear_clip(&u, &mut 0).expect("work").expect("cut");
+        assert_eq!(t.len(), 6);
+        let flipped: Vec<[f64; 3]> = u.iter().map(|p| [p[1], p[0], 0.0]).collect();
+        assert!((area(&flipped, &t) - 7.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn large_concave_polygons_are_ear_clipped_not_fanned() {
+        // Review: polygons over 64 corners were fanned, wrong for concave ones. A
+        // 70-point star is now cut exactly.
+        let star: Vec<[f64; 2]> = (0..70)
+            .map(|i| {
+                let a = f64::from(i) / 70.0 * std::f64::consts::TAU;
+                let r = if i % 2 == 0 { 2.0 } else { 0.5 };
+                [r * a.cos(), r * a.sin()]
+            })
+            .collect();
+        let want: f64 = (0..70)
+            .map(|i| {
+                let (a, b) = (star[i], star[(i + 1) % 70]);
+                0.5 * (a[0] * b[1] - a[1] * b[0])
+            })
+            .sum();
+        let p = poly(&star);
+        let t = ear_clip(&p, &mut 0).expect("work").expect("cut");
+        assert_eq!(t.len(), 68);
+        assert!((area(&p, &t) - want).abs() < 1e-9);
+        assert!(!is_convex(&p));
+        // The work is bounded.
+        let mut work = MAX_EAR_WORK;
+        assert!(ear_clip(&p, &mut work).is_err());
+    }
+
+    #[test]
+    fn layer_indices_that_overflow_are_no_data() {
+        // Review: an index times the width overflowed (a panic in debug builds).
+        let l = Layer {
+            values: vec![0.0, 0.0, 1.0],
+            index: Some(vec![i64::MAX, -1, 0]),
+            mapping: Mapping::PolygonVertex,
+            width: 3,
+        };
+        assert_eq!(l.get(0, 0, 0), None);
+        assert_eq!(l.get(1, 0, 0), None);
+        assert_eq!(l.get(2, 0, 0), Some([0.0, 0.0, 1.0]));
+        let l = Layer {
+            values: vec![0.0; 6],
+            index: Some(vec![(usize::MAX / 2) as i64]),
+            mapping: Mapping::AllSame,
+            width: 2,
+        };
+        assert_eq!(l.get(0, 0, 0), None);
+    }
+
+    #[test]
+    fn influences_keep_the_eight_largest() {
+        let mut v = Vec::new();
+        // One joint listed a million times stays one influence.
+        for _ in 0..1_000_000 {
+            add_influence(&mut v, 3, 0.5);
+        }
+        assert_eq!(v, [(3, 0.5)]);
+        for j in 0..20u16 {
+            add_influence(&mut v, j + 10, f64::from(j));
+        }
+        assert_eq!(v.len(), 8);
+        let mut w: Vec<f64> = v.iter().map(|e| e.1).collect();
+        w.sort_by(f64::total_cmp);
+        assert_eq!(w, [12.0, 13.0, 14.0, 15.0, 16.0, 17.0, 18.0, 19.0]);
+    }
+
+    fn local(inherit: i64, t: [f64; 3], r: [f64; 3], s: [f64; 3]) -> Local {
+        Local {
+            t,
+            r,
+            s,
+            order: 0,
+            pre: [0.0; 3],
+            post: [0.0; 3],
+            r_offset: [0.0; 3],
+            r_pivot: [0.0; 3],
+            s_offset: [0.0; 3],
+            s_pivot: [0.0; 3],
+            inherit,
+        }
+    }
+
+    fn close(a: &Xf, b: &Xf) -> bool {
+        a.m.iter()
+            .flatten()
+            .zip(b.m.iter().flatten())
+            .all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    #[test]
+    fn inheritance_types_follow_the_fbx_sdk() {
+        // A parent scaled (3, 1, 1) and a child turned 45° about Z, 1 along X.
+        let parent = local(1, [0.0; 3], [0.0; 3], [3.0, 1.0, 1.0]);
+        let pm = parent.matrix();
+        let (_, pw) = inherit(&parent, &pm, None);
+        let world = |l: &Local| {
+            let (loc, w) = inherit(l, &l.matrix(), Some((&pw, parent.s)));
+            // The local over the parent's world is the child's world.
+            assert!(close(&linear(&loc.then(&pm)), &w));
+            (loc, w)
+        };
+        let (sq, cq) = (0.5f64.sqrt(), 0.5f64.sqrt());
+        // RSrs: the plain product (the parent's scale shears the turned child).
+        let (loc, w) = world(&local(1, [1.0, 0.0, 0.0], [0.0, 0.0, 45.0], [1.0; 3]));
+        assert!(close(
+            &loc,
+            &local(1, [1.0, 0.0, 0.0], [0.0, 0.0, 45.0], [1.0; 3]).matrix()
+        ));
+        assert!((w.m[0][0] - 3.0 * cq).abs() < 1e-12 && (w.m[0][1] - sq).abs() < 1e-12);
+        // RrSs (review): the parent's scale after the child's rotation, PR·Lr·PS·Ls:
+        // the child's axes stay square, x stretched 3 times before it turns.
+        let (loc, w) = world(&local(0, [1.0, 0.0, 0.0], [0.0, 0.0, 45.0], [1.0; 3]));
+        assert!((w.m[0][0] - 3.0 * cq).abs() < 1e-12 && (w.m[0][1] - 3.0 * sq).abs() < 1e-12);
+        assert!((w.m[1][0] + sq).abs() < 1e-12 && (w.m[1][1] - cq).abs() < 1e-12);
+        // Its translation is still in the parent's (scaled) space.
+        assert_eq!(loc.m[3], [1.0, 0.0, 0.0]);
+        // Rrs (review): no parent scale on the child's own axes, but its translation
+        // still scaled by it (1 along X is 3 in the world).
+        let (loc, w) = world(&local(2, [1.0, 0.0, 0.0], [0.0, 0.0, 45.0], [1.0; 3]));
+        assert!(close(&w, &super::super::scene::euler([0.0, 0.0, 45.0], 0)));
+        assert_eq!(loc.m[3], [1.0, 0.0, 0.0]);
+        assert_eq!(loc.then(&pm).m[3], [3.0, 0.0, 0.0]);
+        // A uniform parent scale: RrSs is the plain product, exactly.
+        let up = local(1, [0.0; 3], [0.0; 3], [2.0; 3]);
+        let (_, upw) = inherit(&up, &up.matrix(), None);
+        let c = local(0, [1.0, 2.0, 3.0], [10.0, 20.0, 30.0], [1.0, 2.0, 3.0]);
+        assert_eq!(inherit(&c, &c.matrix(), Some((&upw, up.s))).0, c.matrix());
     }
 }

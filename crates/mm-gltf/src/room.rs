@@ -103,8 +103,9 @@ pub struct RoomOptions {
     /// a pixel shaded 1 per light, and each view's buffers count in full. A bound for
     /// hostile files.
     pub max_raster: u64,
-    /// Keep nodes named as Unreal's collision hulls and sockets (`UCX_`, `UBX_`, `USP_`,
-    /// `UCP_`, `SOCKET_`); by default they and their children are left out.
+    /// FBX: keep models named as Unreal's collision hulls and sockets (`UCX_`, `UBX_`,
+    /// `USP_`, `UCP_`, `SOCKET_`); by default they and their children are left out. (A
+    /// glTF's nodes are all kept: the names are Unreal's FBX convention.)
     pub keep_helpers: bool,
 }
 
@@ -371,7 +372,6 @@ fn read_scene(
     let nodes: Vec<gltf::Node<'_>> = doc.nodes().collect();
     let mut world: Vec<Option<Xf>> = vec![None; n];
     let mut order = Vec::new();
-    let mut helpers = 0usize;
     let mut stack: Vec<(usize, Xf)> = scene.nodes().map(|nd| (nd.index(), Xf::IDENTITY)).collect();
     stack.reverse();
     while let Some((i, parent)) = stack.pop() {
@@ -385,20 +385,10 @@ fn read_scene(
             return Err(bad(format!("node {i}: a transform that is not finite")));
         }
         world[i] = Some(w);
-        if !opts.keep_helpers && nodes[i].name().is_some_and(crate::fbx::is_unreal_helper) {
-            helpers += 1;
-            continue;
-        }
         order.push(i);
         for ch in nodes[i].children().collect::<Vec<_>>().into_iter().rev() {
             stack.push((ch.index(), w));
         }
-    }
-
-    if helpers > 0 {
-        warnings.push(format!(
-            "{helpers} collision or socket helper node(s) (UCX_, UBX_, USP_, UCP_, SOCKET_) left out"
-        ));
     }
 
     // Geometry, in metres (world space).
