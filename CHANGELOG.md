@@ -6,38 +6,6 @@ may break things).
 
 ## [Unreleased]
 
-### Fixed
-
-- Hostile ISO images: the paths listed have a budget (16 MiB), and a directory overlapping
-  one already read is not read again (a 4 MB image could take 1.4 GB to open); the web
-  apps' *Zip or ISO…* leaves out files whose bytes overlap another's, so what comes out
-  is never more than the image.
-- Settings: on Windows, `content = C:foo` (relative to the current folder on drive C:)
-  is refused with a message instead of resolved against whatever that folder is; `D:`
-  alone means the drive's root.
-- Linux `install-desktop-entries.sh`: folders whose names contain `@DIR@`, a tab, a
-  carriage return or a leading space, and a `CDPATH` in the environment, gave broken
-  menu entries; a name with a line break is refused rather than mis-installed.
-- `THIRD-PARTY-NOTICES.txt`: a crate with only a NOTICE, AUTHORS or COPYRIGHT file also
-  gets its licence's text.
-- FBX import, from the reviews:
-  - small hostile files can no longer take gigabytes or minutes: a skin cluster linked
-    many times counts once (16 Mi entries at most), scalar properties count against the
-    decoded-data budget, and bind poses, shared videos, shared curves and duplicate
-    connections are read once;
-  - `InheritType` 0 (`RrSs`, Unreal's and the default) and 2 (`Rrs`) place children as
-    the FBX SDK does, also when the parent's scale is animated;
-  - `RotationOrder`, `PreRotation` and `PostRotation` count only with `RotationActive`;
-  - a geometry used by several models keeps each model's materials;
-  - concave polygons up to 1,024 corners are ear clipped (keyholes filled), and larger
-    concave ones are left out with a warning rather than fanned;
-  - texture rotation turns the way Blender reads it, in radians in Blender's files, with
-    the exact matrix kept when `KHR_texture_transform` cannot hold it;
-  - checked arithmetic for layer indices, key attribute counts and the ASCII version;
-  - an orthographic camera's size, ASCII files told by their content, normals indexed
-    −1, a warning for layered textures, and an image that fails to decode tried once;
-  - collision and socket names are left out of FBX only, not glTF.
-
 ## [0.1.0] - 2026-12-04
 
 The first release: portable zips for Windows, macOS and Linux, and the web apps on
@@ -66,6 +34,26 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
   `SOCKET_`) are left out unless `--keep-helpers` is given; root motion becomes the
   action's travel. Checked against Unreal Engine 5.8.4's exports and Blender's; see
   [docs/import.md](docs/import.md#unreal-engine) and [docs/formats/fbx.md](docs/formats/fbx.md).
+  - Transforms as the FBX SDK computes them: every `InheritType` (0 `RrSs`, Unreal's
+    and the default; 1 `RSrs`; 2 `Rrs`), also under animated scale; `RotationOrder`,
+    `PreRotation` and `PostRotation` when `RotationActive` is set.
+  - Geometry: every layer mapping, indices of −1 as "no data", and polygons ear clipped
+    in their own plane up to 1,024 corners (keyholes filled, spikes and repeated
+    corners dropped, the triangles checked to cover the polygon); a self-intersecting
+    polygon is fanned, and a larger concave one left out, each with a warning.
+  - Materials: a geometry shared by several models keeps each model's materials, and a
+    material linked more than once fills separate slots; texture placement (including
+    rotation) as Blender reads it, the exact matrix kept when `KHR_texture_transform`
+    can't hold it.
+  - Skins: each cluster's `Indexes` and `Weights` must match; skins, animations (sampled
+    at most 3,601 times each), cameras (orthographic size too) and lights.
+  - Bounded work: the reader and converter check documented budgets before allocating
+    (decoded data, including ASCII names and words; records; models; polygon corners;
+    skin entries, weights and matrices per instance; connections walked; keys and
+    sampled transforms), and read shared data (geometry arrays, bind poses, videos,
+    curves, connections) once. See
+    [Converter budgets](docs/formats/fbx.md#converter-budgets).
+  - Collision and socket names are left out of FBX imports only, not glTF.
 - glTF import reads every `JOINTS_n`/`WEIGHTS_n` set (Unreal's glTF has eight
   influences).
 - `scripts/unreal/export_samples.sh`: re-exports Unreal sample assets headless for
@@ -73,7 +61,7 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
 - `scripts/blender/unreal_fixtures.py` and `gltf_to_fbx.py`: the FBX test fixtures and
   the Blender round trip of shipped templates.
 - An `fbx_import` fuzz target.
-- Imported names drop control characters (a NUL made the template unwritable).
+- Imported names drop control characters, so the templates written are always valid.
 
 ### Getting started
 
@@ -89,6 +77,12 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
 - The CD is read directly, as a drive or as an `.iso` image (ISO 9660 and Joliet, pure
   Rust, fuzzed): the US and UK discs, installed copies and McZee's Cut's content-files.
   The movie player lists the CD's sample movies. The web apps take an `.iso` too.
+  Reading an image is bounded by documented budgets (directory bytes, records and path
+  bytes, each directory byte read once; extraction within the zip limits, never more
+  than the image): see [content-library.md](docs/formats/content-library.md).
+- On Windows a drive letter alone in the settings file (`content = D:`) means the
+  drive's root; a drive-relative path (`C:foo`) is refused with a message saying what
+  to write instead.
 - The command-line tools say how to point them at the content when they can't find it.
 
 ### Packaging
@@ -101,8 +95,9 @@ The first release: portable zips for Windows, macOS and Linux, and the web apps 
 - Windows: icons and version information in the GUI programs, no console window, no
   Visual C++ runtime needed. macOS: `.app` bundles with icons, ad-hoc signed, not
   notarized: remove the download quarantine first (`xattr -dr com.apple.quarantine`, see
-  `PORTABLE.txt`). Linux:
-  `.desktop` files and an optional script adding them to the application menu.
+  `PORTABLE.txt`). Linux: `.desktop` files and an optional script adding them to the
+  application menu, from a folder of any name (one with a line break is refused).
 - `PORTABLE.txt` in each zip explains how to start; `THIRD-PARTY-NOTICES.txt` lists every
-  bundled library and its licence, and the licences of the built-in fonts.
+  bundled library with its licence text (a NOTICE or AUTHORS file alone doesn't count
+  as one), and the licences of the built-in fonts.
 - The GUI movie editor's program is now called `movie-editor` (was `mmeditor`).
