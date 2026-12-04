@@ -1317,7 +1317,12 @@ mod tests {
         ] {
             assert!(is_fbx(text.as_bytes()), "{text:.60}");
         }
-        for text in ["; just a comment\n", "solid cube\n", "{\"asset\": 1}", "Foo: 1\n"] {
+        for text in [
+            "; just a comment\n",
+            "solid cube\n",
+            "{\"asset\": 1}",
+            "Foo: 1\n",
+        ] {
             assert!(!is_fbx(text.as_bytes()), "{text}");
         }
     }

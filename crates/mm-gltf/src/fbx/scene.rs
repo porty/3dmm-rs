@@ -377,6 +377,14 @@ fn neg(v: [f64; 3]) -> [f64; 3] {
 }
 
 impl Local {
+    /// The rotation `Rpre · R · Rpost⁻¹` (column vectors), in row form.
+    pub fn rotation(&self) -> Xf {
+        let post_inv = euler(self.post, 0).inverse().unwrap_or(Xf::IDENTITY);
+        post_inv
+            .then(&euler(self.r, self.order))
+            .then(&euler(self.pre, 0))
+    }
+
     /// The local matrix: `T · Roff · Rp · Rpre · R · Rpost⁻¹ · Rp⁻¹ · Soff · Sp · S · Sp⁻¹`
     /// (column vectors, as the FBX SDK writes it), in row form.
     pub fn matrix(&self) -> Xf {
@@ -540,15 +548,17 @@ impl Curve {
             .unwrap_or_default();
         // Attribute runs: attribute a holds for refs[a] keys. The runs must cover every
         // key (none: all keys share the first attribute).
-        let refs: Vec<usize> = refs
+        // Counted in u64 (they are i64 in the file) on every target; a run longer than
+        // usize holds is as good as endless.
+        let refs: Vec<u64> = refs
             .into_iter()
-            .map(|r| usize::try_from(r).map_err(|_| bad("a negative key attribute count")))
+            .map(|r| u64::try_from(r).map_err(|_| bad("a negative key attribute count")))
             .collect::<Result<_>>()?;
         let covered = refs
             .iter()
-            .try_fold(0usize, |a, &r| a.checked_add(r))
+            .try_fold(0u64, |a, &r| a.checked_add(r))
             .ok_or_else(|| bad("key attribute counts overflow"))?;
-        if !refs.is_empty() && covered < times.len() {
+        if !refs.is_empty() && covered < times.len() as u64 {
             return Err(bad(format!(
                 "key attributes cover {covered} of {} keys",
                 times.len()
@@ -556,7 +566,7 @@ impl Curve {
         }
         let mut keys = Vec::with_capacity(times.len());
         let mut a = 0usize;
-        let mut left = refs.first().copied().unwrap_or(usize::MAX);
+        let mut left = refs.first().copied().unwrap_or(u64::MAX);
         for _ in 0..times.len() {
             while left == 0 && a + 1 < refs.len() {
                 a += 1;
@@ -796,7 +806,11 @@ mod tests {
                 node("KeyTime", vec![Prop::I64Array(vec![0, 1, 2])], vec![]),
                 node("KeyValueFloat", vec![Prop::F32Array(vec![0.0; 3])], vec![]),
                 node("KeyAttrFlags", vec![Prop::I32Array(vec![4; 4])], vec![]),
-                node("KeyAttrDataFloat", vec![Prop::F32Array(vec![0.0; 16])], vec![]),
+                node(
+                    "KeyAttrDataFloat",
+                    vec![Prop::F32Array(vec![0.0; 16])],
+                    vec![],
+                ),
                 node("KeyAttrRefCount", vec![Prop::I64Array(refs)], vec![]),
             ],
         )
