@@ -231,23 +231,35 @@ impl Default for ExtractLimits {
 }
 
 /// The files of an image held in memory that `want` accepts, as `(path, bytes)` pairs
-/// for [`Library::from_files`] (the web apps' "open an ISO"), within `limits`. Files
-/// whose data is another wanted file's (the same extent, under another name) are left
-/// out: an image can't multiply its size that way.
+/// for [`Library::from_files`] (the web apps' "open an ISO"), within `limits`. A file
+/// whose bytes overlap a wanted file's that starts before it (the same extent under
+/// another name, or one shifted by a sector) is left out, so the files taken never add up
+/// to more than the image: an image can't multiply its size that way.
 pub fn extract(
     bytes: Vec<u8>,
     want: impl Fn(&str) -> bool,
     limits: ExtractLimits,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let mut img = IsoImage::open(std::io::Cursor::new(bytes))?;
-    let mut extents = std::collections::HashSet::new();
-    let wanted: Vec<_> = img
+    let mut wanted: Vec<_> = img
         .entries()
         .iter()
         .filter(|e| !e.is_dir && want(&e.path))
-        .filter(|e| e.size == 0 || extents.insert(e.offset))
         .cloned()
         .collect();
+    wanted.sort_by_key(|e| (e.offset, std::cmp::Reverse(e.size)));
+    let mut end = 0u64;
+    wanted.retain(|e| {
+        if e.size == 0 {
+            return true;
+        }
+        if e.offset < end {
+            return false;
+        }
+        end = e.offset + u64::from(e.size);
+        true
+    });
+    wanted.sort_by(|a, b| a.path.cmp(&b.path));
     if wanted.len() > limits.entries {
         return Err(Error::too_large(format!(
             "ISO image: more than {} wanted files",
@@ -401,6 +413,43 @@ mod tests {
             extract(two, |_| true, small(10, 6000, 3000)).unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn shifted_extents_come_out_once() {
+        // 64 records, each 1 MiB starting one sector after the last (the second review's
+        // reproduction): 64 MiB out of a ~1.1 MiB image with only same-extent checks.
+        let names: Vec<String> = (0..64).map(|i| format!("F{i:04}.3CN")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.as_str(), if i == 0 { vec![42; 1 << 20] } else { vec![] }))
+            .collect();
+        let mut b = mm_iso::write::build("X", &files, false);
+        let recs = file_records(&b);
+        let first = u32::from_le_bytes(b[recs[0] + 2..recs[0] + 6].try_into().unwrap());
+        for (i, o) in recs.into_iter().enumerate() {
+            let e = first + i as u32;
+            b[o + 2..o + 6].copy_from_slice(&e.to_le_bytes());
+            b[o + 6..o + 10].copy_from_slice(&e.to_be_bytes());
+            b[o + 10..o + 14].copy_from_slice(&(1u32 << 20).to_le_bytes());
+            b[o + 14..o + 18].copy_from_slice(&(1u32 << 20).to_be_bytes());
+        }
+        b.resize(b.len().max((first as usize + 64) * 2048 + (1 << 20)), 0);
+        let len = b.len();
+        let got = extract(b, |_| true, ExtractLimits::default()).unwrap();
+        let total: usize = got.iter().map(|f| f.1.len()).sum();
+        assert!(total <= len, "{total} bytes out of a {len}-byte image");
+        assert_eq!(got.len(), 1);
+        // Files side by side all come out, in path order.
+        let two = mm_iso::write::build(
+            "X",
+            &[("B.3CN", vec![2; 3000]), ("A.3CN", vec![1; 3000])],
+            false,
+        );
+        let got = extract(two, |_| true, ExtractLimits::default()).unwrap();
+        assert_eq!(got[0].0, "A.3CN");
+        assert_eq!(got[1].1, vec![2; 3000]);
     }
 
     #[test]

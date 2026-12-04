@@ -149,8 +149,9 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
 * `iso::IsoSource` reads content straight from an ISO 9660 image of the CD (`mm-iso`: a
   pure-Rust ISO 9660 + Joliet reader, no `unsafe`, limits on directory size, entry count,
   depth and file size, loops refused, and an overall budget for opening: 64 MiB of
-  directory bytes read and a million records parsed, skipped ones included, shared by the
-  Joliet tree and the primary tree it falls back to; lookups by path and by directory are
+  directory bytes read, a million records parsed, skipped ones included, and 16 MiB of
+  paths, shared by the Joliet tree and the primary tree it falls back to; a directory
+  overlapping one already read is listed but not read again; lookups by path and by directory are
   indexed; fuzzed by `iso_image`, see `docs/fuzzing.md`).
   `Library::open_iso(path)` / `from_iso` find the product directories inside the image as
   `find_product_dirs` does on disk (the US and UK discs: `3DMOVIE/`), sharing one open
@@ -158,7 +159,8 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
   `from_env`, `--content` and `open_dirs` use. `iso::extract` pulls the wanted files out of
   an image held in memory (the web apps' *Zip or ISO…*), within the zip archives' limits
   (`iso::ExtractLimits`: wanted files, total and per-file bytes); records naming a wanted
-  file's extent again are left out.
+  file's bytes again (the same extent, or one shifted into it) are left out, so what comes
+  out is never more than the image.
 * `locate` (not on `wasm32-unknown-unknown`) is how the programs find the content without
   being told, in this order: `--content` and `MM_CONTENT_DIR` (used as given: a wrong path
   is an error, not a reason to look elsewhere); `content = PATH` in the settings file
