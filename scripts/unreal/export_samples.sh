@@ -48,6 +48,10 @@ DataRouterUrl=""
 [Analytics]
 bSendUsageData=False
 J
+# UE 5.8 crashes while shutting down (see below): no core dump (150-650 MB each, kept by
+# systemd-coredump under /var/lib/systemd/coredump, which only root can delete).
+# shellcheck disable=SC3045 # dash, bash and busybox sh all have it
+ulimit -c 0
 # Skeletal mesh export needs a skinned mesh's render object, which neither a commandlet
 # nor -nullrhi creates: run the editor itself, rendering off screen (no window, no
 # display), and let the script quit it.
@@ -57,7 +61,12 @@ env -u DISPLAY -u WAYLAND_DISPLAY \
     "$UE/Engine/Binaries/Linux/UnrealEditor-Cmd" "$P/Proj.uproject" \
     -ExecutePythonScript="$REPO/scripts/unreal/export_samples.py" \
     -RenderOffScreen -unattended -nosplash -nopause -NoSound -ddc=NoShared -stdout -FullStdOutLogOutput \
-    > "$U/export.log" 2>&1 || true
+    > "$U/export.log" 2>&1 &
+pid=$!
+wait "$pid" || true
+# What the editor leaves in /tmp whatever TMPDIR says: its Zen server's startup marker
+# and its lock file.
+rm -f "/tmp/Zen_${pid}_Startup" /tmp/UnrealEditor-Cmd
 # UE 5.8 may crash while shutting down after the script finished; judge by the log.
 grep -a MMEXPORT "$U/export.log" | sed 's/.*MMEXPORT /  /'
 grep -aq "MMEXPORT done" "$U/export.log" || { tail -40 "$U/export.log"; exit 1; }

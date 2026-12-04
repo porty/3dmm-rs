@@ -67,7 +67,8 @@ mmactor import <in.glb|in.gltf|in.fbx> --pack <DIR> [--name NAME] [--kind actor|
   skeleton, as Unreal exports one animation sequence per file. Each file's animation is
   named after the file when Unreal called it "Unreal Take".
 - **`--keep-helpers`** keeps nodes named as Unreal's collision hulls and sockets (`UCX_`,
-  `UBX_`, `USP_`, `UCP_`, `SOCKET_`), which are left out by default, in glTF too.
+  `UBX_`, `USP_`, `UCP_`, `SOCKET_`), which are left out of an FBX by default. (A
+  glTF's nodes are all kept, whatever their names.)
 
 - **A `.gltf`'s other files** (buffers, images) are read from its own directory only
   (`mm_gltf::import::read_relative`): URIs with `..`, an absolute path or a drive are
@@ -449,7 +450,7 @@ reader and the pack. Options:
 | `--max-texture N` | 1024 | larger textures are scaled down |
 | `--scene N`, `--sid`, `--long-name` | | as for `mmactor import` |
 | `--preview DIR` | | also write PNGs of every view, depth buffer and thumbnail |
-| `--keep-helpers` | off | keep Unreal's collision hulls and sockets (`UCX_`…, `SOCKET_`), which are left out |
+| `--keep-helpers` | off | keep Unreal's collision hulls and sockets (`UCX_`…, `SOCKET_`), which are left out of an FBX |
 
 ### Mapping
 
@@ -654,7 +655,8 @@ Unreal's conventions are read as Unreal means them:
 - **Axes and units.** Z up, centimetres, from `GlobalSettings`. A 180 cm mannequin
   becomes 18 units, like a shipped actor.
 - **Collision and sockets.** `UCX_`, `UBX_`, `USP_`, `UCP_` and `SOCKET_` nodes are left
-  out, with a warning, unless `--keep-helpers` is given. This applies to glTF too.
+  out, with a warning, unless `--keep-helpers` is given. This is for FBX only: in a glTF
+  such names are ordinary nodes.
 - **Levels of detail.** `LOD0` is kept and the other levels are left out.
 - **The skeleton.** Bones are parts: each triangle goes to its most weighted bone, over
   all eight influences. A mesh beside its skeleton is attached to it.
@@ -683,7 +685,8 @@ Three things are worth knowing:
   object moves like the first. Export an armature instead, or one file per action as
   `scripts/blender/gltf_to_fbx.py` does.
 - **Texture rotation.** Blender writes a texture's rotation in radians where FBX means
-  degrees, so a rotated texture comes out turned. Translation and scale are right.
+  degrees. The reader knows Blender's files by their creator and reads radians there,
+  as Blender's own importer does.
 
 ### Checked against Unreal Engine 5.8
 
@@ -697,10 +700,14 @@ meshes. It runs `UnrealEditor-Cmd` with `-RenderOffScreen` and no display:
 - the asset files;
 - `~/.zen/History` and `~/.zen/States`, which Unreal's Zen server keeps in the real home
   whatever `HOME` says;
-- `Engine/Intermediate` inside the engine.
+- `Engine/Intermediate` inside the engine;
+- `/tmp/Zen_<pid>_Startup` and `/tmp/UnrealEditor-Cmd`, which the script deletes
+  afterwards, and `/tmp/UnrealBuildTool`, which it leaves for Unreal's other users.
 
 The editor may crash while shutting down after the script has finished, so the script
-judges the run by its log. `crates/mm-gltf/tests/unreal_exports.rs` (`MM_UE_EXPORTS=
+judges the run by its log. It turns core dumps off (`ulimit -c 0`) for the editor:
+otherwise each run leaves a 150–650 MB core with systemd-coredump, which only root can
+delete. `crates/mm-gltf/tests/unreal_exports.rs` (`MM_UE_EXPORTS=
 target/unreal/out`) imports each FBX and compares it with Unreal's glTF export of the
 same asset.
 
@@ -711,7 +718,7 @@ same asset.
 | Static meshes (LevelPrototyping cube, chamfered cube, cylinder, ramp, plane) | The same as Unreal's glTF, pixel for pixel. Each `UCX_` hull is left out, and the prop is named after the mesh. |
 | Skeletal meshes (SKM_Manny_Simple, SKM_Quinn_Simple) | 79 and 81 parts, as in the glTF. At rest, within 0.016% of the glTF's pixels. `LOD1` and `LOD2` are left out. |
 | A mesh file plus a sequence file, and the sequence exported with its preview mesh | Identical. The action is named after the file. |
-| MF_Unarmed_Walk_Fwd (Quinn's) | Within 0.07% of the glTF at every cel compared. |
+| MF_Unarmed_Walk_Fwd (Quinn's) | Within 0.07% of the glTF at every cel compared. Its root motion (4.5 m forward on `root`) becomes the action's travel, about 50 units; Unreal's glTF has the root locked, and its 25 units come from the rest of the skeleton. |
 | MF_Unarmed_Jog_Fwd | Its root motion (10.6 m forward on `root`) becomes the action's travel, 115.6 units over 12 cels. Unreal's glTF has the root locked, so poses away from the start differ by that offset. |
 | MM_Idle (Manny's, previewed on Quinn) | The FBX keeps the track as authored. Unreal's glTF evaluates it on Quinn, with the pelvis translation retargeted ×1.029 (Quinn's pelvis height over Manny's), so they differ by 3–4% of pixels. |
 | A level: floor, two walls, a crate, two cameras, a point light | The views are named after the camera actors ("Front", "Corner"; Unreal's glTF calls both "CameraComponent"). Camera matrices and fields of view are the same as the glTF's, the light is in the same place, and the four hulls of the placed meshes are left out. The pictures differ by 14–20%, because Unreal writes its procedural grid material as 0.8 grey in FBX and white in glTF. |

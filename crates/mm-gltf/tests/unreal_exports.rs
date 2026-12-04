@@ -204,8 +204,14 @@ fn unreal_fbx_matches_unreal_gltf() {
             travel(&g.template)
         );
         match stem {
-            // Quinn's own sequence without root motion: the same.
-            "MF_Unarmed_Walk_Fwd" => assert!(worst <= 0.002, "{stem}: {worst}"),
+            // Quinn's own sequence: the same pictures (the actor is drawn at its root).
+            // The FBX's `root` moves 4.5 m forward, which becomes the action's travel
+            // (about 50 units); the glTF's is locked (its 25 are the pelvis's sway).
+            "MF_Unarmed_Walk_Fwd" => {
+                assert!(worst <= 0.002, "{stem}: {worst}");
+                let t = travel(&with_mesh.template);
+                assert!((45.0..55.0).contains(&t), "{stem}: travel {t}");
+            }
             // Root motion (10.6 m forward on `root` in the FBX; locked in the glTF):
             // the FBX's becomes the action's travel.
             "MF_Unarmed_Jog_Fwd" => assert!(travel(&with_mesh.template) > 100.0),

@@ -28,6 +28,23 @@ may break things).
 ### Fixed
 
 - Imported names drop control characters (a NUL made the template unwritable).
+- FBX import, from the reviews:
+  - small hostile files can no longer take gigabytes or minutes: a skin cluster linked
+    many times counts once (16 Mi entries at most), scalar properties count against the
+    decoded-data budget, and bind poses, shared videos, shared curves and duplicate
+    connections are read once;
+  - `InheritType` 0 (`RrSs`, Unreal's and the default) and 2 (`Rrs`) place children as
+    the FBX SDK does, also when the parent's scale is animated;
+  - `RotationOrder`, `PreRotation` and `PostRotation` count only with `RotationActive`;
+  - a geometry used by several models keeps each model's materials;
+  - concave polygons up to 1,024 corners are ear clipped (keyholes filled), and larger
+    concave ones are left out with a warning rather than fanned;
+  - texture rotation turns the way Blender reads it, in radians in Blender's files, with
+    the exact matrix kept when `KHR_texture_transform` cannot hold it;
+  - checked arithmetic for layer indices, key attribute counts and the ASCII version;
+  - an orthographic camera's size, ASCII files told by their content, normals indexed
+    −1, a warning for layered textures, and an image that fails to decode tried once;
+  - collision and socket names are left out of FBX only, not glTF.
 
 ## [0.1.0] - 2026-12-04
 

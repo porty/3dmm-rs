@@ -29,7 +29,6 @@ import tempfile
 import bpy
 
 
-
 def floats_for_int_vectors():
     """Blender's FBX exporter writes a 3-element custom property as a vector of doubles
     and asserts if its elements are integers (3dmm_rest is [xa, ya, za]); store such
@@ -47,6 +46,36 @@ def floats_for_int_vectors():
                     lst = getattr(v, "to_list", lambda: None)()
                     if lst and len(lst) == 3 and all(isinstance(x, int) for x in lst):
                         h[k] = [float(x) for x in lst]
+
+
+def texture_mappings():
+    """Blender's FBX exporter writes a texture's Mapping node inputs as they are, and FBX
+    (like Blender's FBX importer) reads them as the inverse, "Texture", mapping. The glTF
+    importer makes "Point" mappings (uv' = T + R(phi) S uv): turn each into the
+    "Texture" one that maps the same, uv' = S'^-1 R(-phi') (uv - T'), with S' = 1/S,
+    phi' = -phi and T' = -S^-1 R(-phi) T (exact with a uniform scale or no rotation,
+    which is all KHR_texture_transform from 3D Movie Maker holds)."""
+    import math
+
+    for mat in bpy.data.materials:
+        if not mat.node_tree:
+            continue
+        for node in mat.node_tree.nodes:
+            if node.type != "MAPPING" or node.vector_type != "POINT":
+                continue
+            loc = node.inputs["Location"].default_value
+            rot = node.inputs["Rotation"].default_value
+            sc = node.inputs["Scale"].default_value
+            sx, sy = sc[0] or 1.0, sc[1] or 1.0
+            phi = rot[2]
+            c, s = math.cos(-phi), math.sin(-phi)
+            tx, ty = loc[0], loc[1]
+            # R(-phi) T, then S^-1, negated.
+            rx, ry = c * tx - s * ty, s * tx + c * ty
+            node.vector_type = "TEXTURE"
+            node.inputs["Location"].default_value = (-rx / sx, -ry / sy, loc[2])
+            node.inputs["Rotation"].default_value = (rot[0], rot[1], -phi)
+            node.inputs["Scale"].default_value = (1.0 / sx, 1.0 / sy, sc[2])
 
 
 COMMON = dict(
@@ -102,6 +131,7 @@ for src, dst in zip(args[0::2], args[1::2]):
         export_animation_mode="ACTIONS",
         export_force_sampling=True,
     )
+    texture_mappings()
     names = animations()
     animated = [ob for ob in bpy.data.objects if ob.animation_data]
     for ob in animated:

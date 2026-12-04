@@ -80,9 +80,25 @@ A `Model`'s local matrix is the FBX SDK's chain, from `Lcl Translation`, `Lcl Ro
 `T · Roff · Rp · Rpre · R · Rpost⁻¹ · Rp⁻¹ · Soff · Sp · S · Sp⁻¹`
 
 Rotations are Euler angles in degrees. `RotationOrder` 0–5 (`eEulerXYZ` applies X
-first) applies to `R`; `PreRotation` and `PostRotation` are always XYZ. `InheritType` 2
-(`Rrs`) leaves out the parent's own scale. The other modes compose as full matrices, and
-that is what Blender and Unreal write (1).
+first) applies to `R`; `PreRotation` and `PostRotation` are always XYZ. As in the FBX
+SDK, `RotationOrder`, `PreRotation` and `PostRotation` count only when `RotationActive`
+is 1 (Blender writes it with them); otherwise `R` is XYZ and the others are left out.
+
+`InheritType` says how a child takes its parent's rotation (`PR`) and scale (`PS`), with
+the child's own rotation `Lr` and scale `Ls` (column vectors, the SDK's
+`CalculateGlobalTransform`):
+
+| `InheritType` | World rotation and scale | Written by |
+|---|---|---|
+| 0, `RrSs` (the default) | `PR · Lr · PS · Ls`: the parent's scale applies in the child's own axes, so a turned child of a non-uniformly scaled parent is not sheared | Unreal (every node) |
+| 1, `RSrs` | `PR · PS · Lr · Ls`: full matrices | Blender |
+| 2, `Rrs` | `PR · Lr · Ls`: the parent's scale is left out | Maya's segment scale compensation |
+
+In all three the child's translation is a point in its parent's full space, so the parent's
+scale moves it. With a uniform parent scale, or none, the three are the same. glTF has
+only `RSrs`, so the converter gives such a child the local matrix that puts it where
+the SDK would (a matrix, if it is not a plain TRS), and an animation samples it from the
+parent's own animated scale.
 
 The geometric transform (`GeometricTranslation`, `GeometricRotation`, `GeometricScaling`)
 applies to the node's own geometry only, so it is baked into the vertices.
@@ -97,14 +113,23 @@ A `Geometry::Mesh` record holds:
 Each layer element has a `MappingInformationType` (`ByPolygonVertex`, `ByControlPoint`
 or `ByVertice`, `ByPolygon`, `AllSame`) and a `ReferenceInformationType` (`Direct`,
 `IndexToDirect`), and the reader handles every combination. Only the first UV set is used
-(with a warning), and V is flipped for glTF. Polygons are triangulated by ear clipping, up
-to 64 corners (larger ones are fanned). The clipping starts at the second corner, so a
-convex quad splits along 0–2 as Blender's triangulation does. Corners are welded by
+(with a warning), and V is flipped for glTF. An index of −1 means no data: a normal
+falls back to the polygon's own. Polygons are triangulated by ear clipping, in the plane
+of their Newell normal, up to 1,024 corners. A corner at the same place as one of the
+ear's does not block it (a keyhole, where a hole is joined to the outline, is filled),
+and when no ear is left a collinear corner is dropped. Larger polygons are fanned when
+convex and left out, with a warning, when not; a self-intersecting one is fanned. The
+clipping starts at the second corner, so a convex quad splits along 0–2 as Blender's
+triangulation does. A geometry shared by several models is converted once per set of
+material slots, since each model brings its own materials. Corners are welded by
 (control point, normal, UV, material), and a mesh with several materials becomes one
 glTF primitive per material.
 
 Blend shapes (`Shape`, `BlendShape`) and vertex colours are left out. LOD groups
-(`LodGroup`, Unreal's `LOD0`…) keep their first child.
+(`LodGroup`, Unreal's `LOD0`…) keep their first child. Nodes named as Unreal's
+collision hulls and sockets (`UCX_`, `UBX_`, `USP_`, `UCP_`, `SOCKET_`) are left out,
+with a warning, unless `keep_helpers` is set. That is an FBX convention: a glTF's
+nodes are all kept.
 
 ## Materials and textures
 
@@ -115,20 +140,26 @@ A `Material` (Phong or Lambert) gives:
   `TransparentColor`.
 
 A texture is taken from the `DiffuseColor` or `Diffuse` connection, or else from any
-property whose name contains "basecolor". The image is the `Video`'s embedded `Content`.
+property whose name contains "basecolor". A `LayeredTexture` there is not read: the
+material's colour is used, with a warning. The image is the `Video`'s embedded `Content`.
 Failing that, it is the file at `RelativeFilename` or `FileName`, read through the
 importer's resolver: first the relative name, then the base name, both confined to the
 FBX's own directory. An absolute path or `..` is never followed. PNG and JPEG pass
 through; TGA and BMP are re-encoded as PNG. Images are deduplicated by content, up to
-1,024 of them.
+1,024 of them. Each `Video` and each file is read once, however many textures use it,
+and one that does not decode is not tried again.
 
-The texture's `Translation`, `Rotation` and `Scaling` become `KHR_texture_transform`.
-FBX stores the transform the way Blender's Mapping node does (scale, then rotate, then
-translate, in UV space with V up), with the scale inverted and the rotation negated. In
-glTF's V-down space that is `uv' = R(−θ) · S · uv + (tx − sin θ · sv, 1 − ty − cos θ · sv)`,
-with `S = 1/Scaling` and `θ = −Rotation.z`. The rotation is read in degrees, as FBX
-defines it; Blender writes radians there (its importer reads them back the same way).
-`UVSwap` is left out, with a warning. `WrapModeU`/`V` 1 is clamp.
+The texture's `Translation` `t`, `Rotation` `θ` (about W) and `Scaling` `S` become
+`KHR_texture_transform`. They are the inverse ("Texture") mapping, as Blender's importer
+reads them: in UV space with V up, `uv' = S · R(θ) · (uv − t)`, so a scaling above 1
+compresses the texture, as the SDK documents. In glTF's V-down space that is
+`uv' = S · R(−θ) · uv + b`, which `KHR_texture_transform` holds exactly (`rotation` θ,
+`scale` S) when the scale is uniform or the rotation zero. Otherwise the exact 3×2
+matrix goes in the material's `3dmm_txxf` extra, which the importer prefers. The
+rotation is in degrees, as FBX defines it, except in files Blender wrote (the `Creator`
+or application name starts with "Blender"), whose exporter and importer use radians
+there. A rotation about U or V and `UVSwap` are left out, with a warning.
+`WrapModeU`/`V` 1 is clamp.
 
 ## Skins
 
@@ -142,9 +173,11 @@ The file's `Transform` is already the inverse bind matrix, i.e. mesh space to bo
 space. (The FBX SDK's `GetTransformMatrix` returns `TransformLink · Transform`, the
 mesh's world matrix.) When `Transform` is missing, the converter uses
 `TransformLink⁻¹ · mesh world`, taking the mesh's world matrix from the `BindPose`, else
-the rest pose. Control points no cluster weights follow the mesh's own node (an extra
-joint with the identity). The eight largest weights per vertex are kept and normalised
-(`JOINTS_0/1`, `WEIGHTS_0/1`).
+the rest pose (the bind pose is read once per file). Control points no cluster weights
+follow the mesh's own node (an extra joint with the identity). A cluster linked to a skin
+more than once counts once. The eight largest weights per control point are kept as
+they come and normalised (`JOINTS_0/1`, `WEIGHTS_0/1`). The clusters' `Indexes`, summed
+over every skin that uses them, may hold at most 16 Mi entries.
 
 A skinned mesh at the top level beside its skeleton, as Blender writes it, is moved under
 the skeleton's top `Null` (the armature). The template then has one root, and is named
@@ -170,6 +203,9 @@ else `FilmAspectRatio`). Unreal's files (`SceneInfo`'s `Original|ApplicationName
 "Unreal Engine") use mode 3 with the focal length computed for the camera's *horizontal*
 field of view against the film's height. The converter reads them that way: a 60°
 Unreal camera at 16:9 becomes 60° across and 36° up, as in Unreal's glTF.
+
+An orthographic camera (`CameraProjectionType` 1) is `OrthoZoom` wide along its longer
+side, as Blender writes it (`ortho_scale`): 4 at 16:9 is `xmag` 2, `ymag` 1.125.
 
 Lights:
 - `LightType` 0 is point, 1 directional, 2 spot (`OuterAngle`, `InnerAngle`);

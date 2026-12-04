@@ -137,3 +137,14 @@ timeouts. Its first runs found two panics:
   for Unreal's helper prefixes (`UCX_`, `SOCKET_`, ...), now a byte comparison;
 - a NUL in a node name, which made the template unwritable; names now lose control
   characters (`names_with_control_characters_are_cleaned`).
+
+The phase 4c reviews then found what libFuzzer had not reached, because no seed had a
+skin: a 55 KB file whose one skin cluster, linked to its skin 129 times, made the skin
+take gigabytes; scalar properties taking 16 times their size in memory, outside the
+decoded-data budget; and work quadratic in the file (the bind pose read for every skin,
+a shared `Video` for every texture, a shared curve node for every model). These are now
+bounded or read once ([formats/fbx.md](formats/fbx.md)), `crates/mm-gltf/tests/fbx.rs`
+checks each, and a skinned seed (`skin.fbx`) and the hostile one (`skin-links.fbx`) are
+committed. The target's `-malloc_limit_mb=1024` turns such an allocation into a crash.
+A 300 s run on 2026-12-04 with the seven seeds, on top of the earlier corpus: 108,516
+runs at about 360 exec/s, peak RSS 962 MB, no crashes, leaks or timeouts.
