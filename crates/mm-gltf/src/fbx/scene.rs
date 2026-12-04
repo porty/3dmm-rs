@@ -2,7 +2,7 @@
 //! with the `Definitions` templates' defaults, node transforms (the FBX SDK's pivot and
 //! pre/post-rotation chain) and animation curves.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use mm_core::{Error, Result};
 
@@ -173,9 +173,9 @@ impl<'a> Scene<'a> {
         }
         let mut up: HashMap<i64, Vec<Link<'a>>> = HashMap::new();
         let mut down: HashMap<i64, Vec<Link<'a>>> = HashMap::new();
-        // A connection written twice is one: repeated links would otherwise make every
-        // walk over them (skin clusters, curve nodes) do its work again per copy.
-        let mut seen: HashSet<(i64, i64, Option<&'a str>)> = HashSet::new();
+        // Every connection is kept, also one written again: a material connected twice
+        // to a model is two of its slots. The walks that must not do their work again
+        // per copy (skin clusters, curve nodes) skip repeats themselves.
         if let Some(conns) = doc.root("Connections") {
             for c in conns.children_named("C") {
                 let kind = c.prop(0).and_then(Prop::as_str).unwrap_or("");
@@ -189,9 +189,6 @@ impl<'a> Scene<'a> {
                     "OP" | "PP" => c.prop(3).and_then(Prop::as_str),
                     _ => None,
                 };
-                if !seen.insert((child, parent, property)) {
-                    continue;
-                }
                 let l = Link {
                     child,
                     parent,
@@ -267,6 +264,24 @@ impl<'a> Scene<'a> {
             .filter_map(|l| self.object(l.child).map(|o| (o, l.property)))
             .filter(|(o, _)| kind.is_none_or(|k| o.kind == k))
             .collect()
+    }
+
+    /// The number of links below `id` (what a walk over its children visits).
+    pub fn child_links(&self, id: i64) -> usize {
+        self.down.get(&id).map_or(0, Vec::len)
+    }
+
+    /// The first object connected below `id` of one record kind, and the number of
+    /// links visited to find it.
+    pub fn first_child_of(&self, id: i64, kind: &str) -> (Option<&Object<'a>>, usize) {
+        let mut visited = 0;
+        for l in self.down.get(&id).into_iter().flatten() {
+            visited += 1;
+            if let Some(o) = self.object(l.child).filter(|o| o.kind == kind) {
+                return (Some(o), visited);
+            }
+        }
+        (None, visited)
     }
 
     /// Objects `id` is connected to (its parents), optionally of one record kind.
@@ -909,8 +924,8 @@ mod tests {
         let s = Scene::new(&active).expect("scene");
         let l = s.local(&s.objects[0]);
         assert_eq!((l.order, l.pre), (5, [10.0, 20.0, 30.0]));
-        // The connection written three times is one link.
-        assert_eq!(s.up[&7].len(), 1);
-        assert_eq!(s.down[&0].len(), 1);
+        // Every connection is kept, also one written again (a material connected
+        // twice is two slots).
+        assert_eq!(s.up[&7].len(), 3);
     }
 }

@@ -29,8 +29,17 @@ const MAX_VERTICES: usize = 4 << 20;
 const MAX_EAR_CLIP: usize = 1_024;
 /// Point-in-triangle tests ear clipping may do in all.
 const MAX_EAR_WORK: usize = 1 << 30;
-/// Skin cluster entries (`Indexes`) read in all, over every skin.
+/// Skin data read in all, over every skin and every mesh instance: each cluster's
+/// `Indexes` and `Weights` entries and matrix elements, and each skinned instance's
+/// control points.
 const MAX_SKIN_ENTRIES: usize = 16 << 20;
+/// Control points of all geometry together (each geometry's read once).
+const MAX_CONTROL_POINTS: usize = 8 << 20;
+/// Connections visited in all by the walks over a model's, geometry's or skin's
+/// children.
+const MAX_LINK_WORK: usize = 64 << 20;
+/// Node transforms evaluated in all while sampling animations (cels × nodes).
+const MAX_ANIM_EVAL: usize = 16 << 20;
 /// Most animation stacks.
 const MAX_STACKS: usize = 256;
 /// Stacks before those of one name are merged (Blender writes one per object and action).
@@ -221,6 +230,11 @@ pub fn convert(
         keys: 0,
         skin_entries: 0,
         ear_work: 0,
+        control_points: 0,
+        link_work: 0,
+        anim_eval: 0,
+        geo_data: HashMap::new(),
+        cluster_bone: HashMap::new(),
     };
     let roots = cx.nodes_from_models()?;
     cx.geometry()?;
@@ -253,6 +267,8 @@ struct NodeOut {
     local: Local,
     /// The FBX parent (the node tree's parent, before skinned meshes move).
     fbx_parent: Option<usize>,
+    /// World transform at rest (FBX space), as the inheritance type has it.
+    world: Xf,
     extras: Map<String, Value>,
     mesh: Option<usize>,
     skin: Option<usize>,
@@ -298,6 +314,13 @@ struct Cx<'s, 'a, 'r> {
     keys: usize,
     skin_entries: usize,
     ear_work: usize,
+    control_points: usize,
+    link_work: usize,
+    anim_eval: usize,
+    /// Geometry arrays by object id, read once however many models use them.
+    geo_data: HashMap<i64, Rc<GeoData>>,
+    /// The bone (glTF node) of each skin cluster, found once.
+    cluster_bone: HashMap<i64, Option<(i64, usize)>>,
 }
 
 /// User properties (`P` flagged `U`) as glTF extras: Blender writes its custom
@@ -542,6 +565,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 children: Vec::new(),
                 parent,
                 fbx_parent: parent,
+                world,
                 local: l,
                 rest: self.space.conj(&local),
                 extras: user_extras(&o.props),
@@ -586,6 +610,106 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         Ok(out_roots)
     }
 
+    /// The objects connected below `id` (of one record kind), the links visited counted
+    /// against [`MAX_LINK_WORK`].
+    fn children(&mut self, id: i64, kind: &str) -> Result<Vec<(&'s Object<'a>, Option<&'a str>)>> {
+        self.charge_links(self.s.child_links(id))?;
+        Ok(self.s.children_of(id, Some(kind)))
+    }
+
+    fn charge_links(&mut self, n: usize) -> Result<()> {
+        self.link_work = self.link_work.saturating_add(n);
+        if self.link_work > MAX_LINK_WORK {
+            return Err(Error::too_large(format!(
+                "FBX: more than {MAX_LINK_WORK} connections visited"
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge_skin(&mut self, n: usize) -> Result<()> {
+        self.skin_entries = self.skin_entries.saturating_add(n);
+        if self.skin_entries > MAX_SKIN_ENTRIES {
+            return Err(Error::too_large(format!(
+                "FBX: more than {MAX_SKIN_ENTRIES} skin cluster entries"
+            )));
+        }
+        Ok(())
+    }
+
+    /// A geometry's arrays (control points, polygons, layers), read once.
+    fn geo_data(&mut self, geo: &Object<'a>) -> Result<Rc<GeoData>> {
+        if let Some(d) = self.geo_data.get(&geo.id) {
+            return Ok(d.clone());
+        }
+        let n = geo.node;
+        let arr = |name: &str| n.child(name).and_then(|c| c.prop(0));
+        let nverts = arr("Vertices").and_then(Prop::array_len).unwrap_or(0);
+        if nverts % 3 != 0 {
+            return Err(bad(format!("{}: vertices not in threes", geo.name)));
+        }
+        self.control_points = self.control_points.saturating_add(nverts / 3);
+        if self.control_points > MAX_CONTROL_POINTS {
+            return Err(Error::too_large(format!(
+                "FBX: more than {MAX_CONTROL_POINTS} control points"
+            )));
+        }
+        let verts = arr("Vertices").and_then(Prop::to_f64s).unwrap_or_default();
+        let cps: Vec<[f64; 3]> = verts.as_chunks::<3>().0.to_vec();
+        drop(verts);
+        if cps.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(bad(format!("{}: a vertex that is not finite", geo.name)));
+        }
+        let poly = arr("PolygonVertexIndex")
+            .and_then(Prop::to_i64s)
+            .unwrap_or_default();
+        // Polygons: corner index ranges; a negative index (bitwise not) ends one.
+        let mut polys: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0;
+        let mut cp_of = Vec::with_capacity(poly.len());
+        if !cps.is_empty() {
+            for (k, &v) in poly.iter().enumerate() {
+                let (p, end) = if v < 0 { (!v, true) } else { (v, false) };
+                let p = usize::try_from(p)
+                    .ok()
+                    .filter(|&p| p < cps.len())
+                    .ok_or_else(|| bad(format!("{}: polygon vertex {p} out of range", geo.name)))?;
+                cp_of.push(p);
+                if end {
+                    polys.push((start, k + 1));
+                    start = k + 1;
+                }
+            }
+            if start < poly.len() {
+                polys.push((start, poly.len()));
+            }
+        }
+        let mats = n.children_named("LayerElementMaterial").next().map(|l| {
+            let mapping = l
+                .child("MappingInformationType")
+                .and_then(|c| c.prop(0))
+                .and_then(Prop::as_str)
+                .unwrap_or("AllSame")
+                .to_string();
+            let ids = l
+                .child("Materials")
+                .and_then(|c| c.prop(0))
+                .and_then(Prop::to_i64s)
+                .unwrap_or_default();
+            (mapping, ids)
+        });
+        let d = Rc::new(GeoData {
+            cps,
+            cp_of,
+            polys,
+            normals: layer(n, "LayerElementNormal", "Normals", 3),
+            uvs: layer(n, "LayerElementUV", "UV", 2),
+            mats,
+        });
+        self.geo_data.insert(geo.id, d.clone());
+        Ok(d)
+    }
+
     /// The world matrix (glTF space) of a node at rest.
     fn rest_world(&self, i: usize) -> Xf {
         let mut w = self.nodes[i].rest;
@@ -608,8 +732,8 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         let mut made: HashMap<Key, (usize, Option<usize>)> = HashMap::new();
         for ni in 0..self.nodes.len() {
             let model = s.object(self.nodes[ni].model).expect("model");
-            let geos: Vec<&Object<'a>> = s
-                .children_of(model.id, Some("Geometry"))
+            let geos: Vec<&Object<'a>> = self
+                .children(model.id, "Geometry")?
                 .into_iter()
                 .map(|(o, _)| o)
                 .collect();
@@ -618,8 +742,8 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             }
             let g = s.geometric(model);
             let gkey: [u64; 12] = std::array::from_fn(|k| g.m[k / 3][k % 3].to_bits());
-            let slots: Vec<i64> = s
-                .children_of(model.id, Some("Material"))
+            let slots: Vec<i64> = self
+                .children(model.id, "Material")?
                 .into_iter()
                 .map(|(o, _)| o.id)
                 .collect();
@@ -632,8 +756,8 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     ));
                     continue;
                 }
-                let skinned = s
-                    .children_of(geo.id, Some("Deformer"))
+                let skinned = self
+                    .children(geo.id, "Deformer")?
                     .iter()
                     .any(|(d, _)| d.sub == "Skin");
                 let key = (geo.id, gkey, slots.clone(), skinned.then_some(ni));
@@ -714,67 +838,28 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         g: &Xf,
         node: usize,
     ) -> Result<Option<(usize, Option<usize>)>> {
-        let s = self.s;
         let n = geo.node;
-        let arr = |name: &str| n.child(name).and_then(|c| c.prop(0));
-        let verts = arr("Vertices").and_then(Prop::to_f64s).unwrap_or_default();
-        let poly = arr("PolygonVertexIndex")
-            .and_then(Prop::to_i64s)
-            .unwrap_or_default();
-        if verts.len() % 3 != 0 {
-            return Err(bad(format!("{}: vertices not in threes", geo.name)));
-        }
-        let cps: Vec<[f64; 3]> = verts.as_chunks::<3>().0.to_vec();
-        if cps.iter().flatten().any(|v| !v.is_finite()) {
-            return Err(bad(format!("{}: a vertex that is not finite", geo.name)));
-        }
-        if poly.is_empty() || cps.is_empty() {
+        let data = self.geo_data(geo)?;
+        let GeoData {
+            cps,
+            cp_of,
+            polys,
+            normals,
+            uvs,
+            mats,
+        } = &*data;
+        if cp_of.is_empty() || cps.is_empty() {
             return Ok(None);
         }
-        self.corners = self.corners.saturating_add(poly.len());
+        // Each instance's polygons are triangulated again: counted per instance.
+        self.corners = self.corners.saturating_add(cp_of.len());
         if self.corners > MAX_CORNERS {
             return Err(Error::too_large(format!(
                 "FBX: more than {MAX_CORNERS} polygon corners"
             )));
         }
-        // Polygons: corner index ranges; a negative index (bitwise not) ends one.
-        let mut polys: Vec<(usize, usize)> = Vec::new();
-        let mut start = 0;
-        let mut cp_of = Vec::with_capacity(poly.len());
-        for (k, &v) in poly.iter().enumerate() {
-            let (p, end) = if v < 0 { (!v, true) } else { (v, false) };
-            let p = usize::try_from(p)
-                .ok()
-                .filter(|&p| p < cps.len())
-                .ok_or_else(|| bad(format!("{}: polygon vertex {p} out of range", geo.name)))?;
-            cp_of.push(p);
-            if end {
-                polys.push((start, k + 1));
-                start = k + 1;
-            }
-        }
-        if start < poly.len() {
-            polys.push((start, poly.len()));
-        }
-
-        let normals = layer(n, "LayerElementNormal", "Normals", 3);
-        let uvs = layer(n, "LayerElementUV", "UV", 2);
-        let mats = n.children_named("LayerElementMaterial").next().map(|l| {
-            let mapping = l
-                .child("MappingInformationType")
-                .and_then(|c| c.prop(0))
-                .and_then(Prop::as_str)
-                .unwrap_or("AllSame")
-                .to_string();
-            let ids = l
-                .child("Materials")
-                .and_then(|c| c.prop(0))
-                .and_then(Prop::to_i64s)
-                .unwrap_or_default();
-            (mapping, ids)
-        });
-        let slots: Vec<&Object<'a>> = s
-            .children_of(model.id, Some("Material"))
+        let slots: Vec<&Object<'a>> = self
+            .children(model.id, "Material")?
             .into_iter()
             .map(|(o, _)| o)
             .collect();
@@ -806,6 +891,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         }
         let mut prims: BTreeMap<Option<usize>, Prim> = BTreeMap::new();
         let mut warned_ngon = false;
+        let mut warned_cut = false;
         for (pi, &(a, b)) in polys.iter().enumerate() {
             let count = b - a;
             if count < 3 {
@@ -905,7 +991,19 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     // Ear clipping works on the polygon as the file winds it (in glTF
                     // space a mirror reverses it, which `ear_clip` handles by its
                     // normal); a polygon it cannot cut (self-intersecting) is fanned.
-                    ear_clip(&pts, &mut self.ear_work)?.unwrap_or_else(fan)
+                    match ear_clip(&pts, &mut self.ear_work)? {
+                        Some(t) => t,
+                        None => {
+                            if !warned_cut && project(&pts).is_some() {
+                                self.w.add(format!(
+                                    "{}: polygons that could not be cut into triangles exactly (self-intersecting) are fanned",
+                                    geo.name
+                                ));
+                                warned_cut = true;
+                            }
+                            fan()
+                        }
+                    }
                 }
             };
             for t in tris {
@@ -971,7 +1069,8 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         if n.children_named("LayerElementUV").count() > 1 {
             self.w.add("only the first UV set of a mesh is used");
         }
-        if s.children_of(geo.id, Some("Deformer"))
+        if self
+            .children(geo.id, "Deformer")?
             .iter()
             .any(|(d, _)| d.sub == "BlendShape")
         {
@@ -1002,74 +1101,74 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
     /// with the mesh's own node (a joint of its own, at the identity).
     fn skin_of(&mut self, geo: &Object<'a>, n: usize, mesh_node: usize) -> Result<Option<SkinOut>> {
         let s = self.s;
-        let skins: Vec<&Object<'a>> = s
-            .children_of(geo.id, Some("Deformer"))
+        let skin = self
+            .children(geo.id, "Deformer")?
             .into_iter()
             .map(|(o, _)| o)
-            .filter(|o| o.sub == "Skin")
-            .collect();
-        let Some(skin) = skins.first() else {
+            .find(|o| o.sub == "Skin");
+        let Some(skin) = skin else {
             return Ok(None);
         };
         let mesh_model = s.object(self.nodes[mesh_node].model).expect("model");
         // At most eight influences per point, kept as they come: a cluster listing one
-        // point a million times cannot grow this.
+        // point a million times cannot grow this. Each instance's points count.
+        self.charge_skin(n)?;
         let mut per: Vec<Vec<(u16, f64)>> = vec![Vec::new(); n];
         let mut joints: Vec<usize> = Vec::new();
         let mut ibms: Vec<[f32; 16]> = Vec::new();
         let mut clusters_seen = HashSet::new();
-        for (cl, _) in s.children_of(skin.id, Some("Deformer")) {
+        for (cl, _) in self.children(skin.id, "Deformer")? {
             if cl.sub != "Cluster" || !clusters_seen.insert(cl.id) {
                 continue;
             }
-            let Some((bone, _)) = s.children_of(cl.id, Some("Model")).into_iter().next() else {
+            // The cluster's bone, found once however many skins share the cluster.
+            let bone = match self.cluster_bone.get(&cl.id) {
+                Some(&b) => b,
+                None => {
+                    let (bone, visited) = s.first_child_of(cl.id, "Model");
+                    self.charge_links(visited)?;
+                    let b = bone.and_then(|b| self.node_of.get(&b.id).map(|&bi| (b.id, bi)));
+                    self.cluster_bone.insert(cl.id, b);
+                    b
+                }
+            };
+            let Some((bone_id, bi)) = bone else {
                 continue;
             };
-            let Some(&bi) = self.node_of.get(&bone.id) else {
-                continue;
-            };
+            let bone = s.object(bone_id).expect("a model");
             let arr = |name: &str| cl.node.child(name).and_then(|c| c.prop(0));
-            // Every cluster entry read counts, also a cluster shared by many skins.
-            self.skin_entries = self
-                .skin_entries
-                .saturating_add(arr("Indexes").and_then(Prop::array_len).unwrap_or(0));
-            if self.skin_entries > MAX_SKIN_ENTRIES {
-                return Err(Error::too_large(format!(
-                    "FBX: more than {MAX_SKIN_ENTRIES} skin cluster entries"
+            let len = |name: &str| arr(name).and_then(Prop::array_len).unwrap_or(0);
+            // Every entry read counts, also a cluster shared by many skins or meshes:
+            // the indexes, the weights and the matrices.
+            let (ni, nw) = (len("Indexes"), len("Weights"));
+            if ni != nw {
+                return Err(bad(format!(
+                    "skin cluster {}: {ni} indexes but {nw} weights",
+                    cl.name
                 )));
             }
+            self.charge_skin(
+                ni.saturating_add(nw)
+                    .saturating_add(len("Transform").min(16))
+                    .saturating_add(len("TransformLink").min(16)),
+            )?;
             let idx = arr("Indexes").and_then(Prop::to_i64s).unwrap_or_default();
             let wts = arr("Weights").and_then(Prop::to_f64s).unwrap_or_default();
             // The file's `Transform` is the mesh's space in the bone's at bind time (the
             // FBX SDK's GetTransformMatrix returns TransformLink · Transform, the mesh's
             // world): that is the inverse bind matrix. Without it, the bone's world at
             // bind (`TransformLink`, else the bind pose, else its rest) and the mesh's.
-            let mesh_to_bone = match arr("Transform")
-                .and_then(Prop::to_f64s)
-                .and_then(|v| matrix16(&v))
-            {
+            let mesh_to_bone = match matrix_prop(arr("Transform")) {
                 Some(t) => Some(t),
                 None => {
-                    let link = arr("TransformLink")
-                        .and_then(Prop::to_f64s)
-                        .and_then(|v| matrix16(&v))
+                    let link = matrix_prop(arr("TransformLink"))
                         .or_else(|| self.bind_pose.get(&bone.id).copied())
-                        .unwrap_or_else(|| {
-                            self.space
-                                .m
-                                .then(&self.rest_world(bi))
-                                .then(&self.space.inv)
-                        });
-                    let mesh_world =
-                        self.bind_pose
-                            .get(&mesh_model.id)
-                            .copied()
-                            .unwrap_or_else(|| {
-                                self.space
-                                    .m
-                                    .then(&self.rest_world(mesh_node))
-                                    .then(&self.space.inv)
-                            });
+                        .unwrap_or(self.nodes[bi].world);
+                    let mesh_world = self
+                        .bind_pose
+                        .get(&mesh_model.id)
+                        .copied()
+                        .unwrap_or(self.nodes[mesh_node].world);
                     link.inverse().map(|li| mesh_world.then(&li))
                 }
             };
@@ -1673,6 +1772,9 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         // Curves by id, read once however many curve nodes and models share them.
         let mut curve_cache: HashMap<i64, Rc<Curve>> = HashMap::new();
         for (name, group) in groups {
+            // Each layer once, and each of its curve nodes once (a connection written
+            // again must not read them again).
+            let mut layers_seen = HashSet::new();
             let layers: Vec<(i64, &Object<'b>)> = group
                 .iter()
                 .flat_map(|st| {
@@ -1680,13 +1782,18 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                         .into_iter()
                         .map(|(o, _)| (st.id, o))
                 })
+                .filter(|(_, o)| layers_seen.insert(o.id))
                 .collect();
             // model id → property → [curve per axis] and curve node defaults.
             let mut per_model: BTreeMap<i64, Channels<'b>> = BTreeMap::new();
             let mut layers_used: HashMap<i64, usize> = HashMap::new();
             for &(stack_id, layer) in &layers {
                 let mut used = false;
+                let mut nodes_seen = HashSet::new();
                 for (cn, _) in s.children_of(layer.id, Some("AnimationCurveNode")) {
+                    if !nodes_seen.insert(cn.id) {
+                        continue;
+                    }
                     // The curve node's curves, read when a model first needs them (once
                     // for all the models it animates).
                     let mut read: Option<CurveNode> = None;
@@ -1826,7 +1933,8 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 .chain(inheriting.iter().copied())
                 .any(|i| self.nodes[i].local.inherit != 1 && self.nodes[i].fbx_parent.is_some());
             // The nodes to evaluate per cel: the baked ones and (for inheritance) their
-            // ancestors, in preorder (parents first).
+            // ancestors that move, in preorder (parents first). An ancestor that does not
+            // move keeps its rest world, computed once.
             let mut eval: Vec<usize> = animated
                 .iter()
                 .map(|&(_, n)| n)
@@ -1837,15 +1945,25 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                 for &i in &eval {
                     let mut j = Some(i);
                     while let Some(k) = j {
-                        if !all.insert(k) {
+                        if !moved[k] || !all.insert(k) {
                             break;
                         }
                         j = self.nodes[k].fbx_parent;
                     }
                 }
-                eval = all.into_iter().collect();
+                eval.extend(all);
+                eval.sort_unstable();
+                eval.dedup();
+            } else {
+                eval.sort_unstable();
             }
-            eval.sort_unstable();
+            self.anim_eval = self.anim_eval.saturating_add(n.saturating_mul(eval.len()));
+            if self.anim_eval > MAX_ANIM_EVAL {
+                return Err(Error::too_large(format!(
+                    "FBX: {} moving models over these stacks' cels are too many transforms to evaluate (at most {MAX_ANIM_EVAL})",
+                    eval.len()
+                )));
+            }
             // Inputs per evaluated node: the animated ones' model (in `s`) and channels.
             let inputs: HashMap<usize, (Local, &Channels<'b>)> = animated
                 .iter()
@@ -1877,7 +1995,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     (i, Baked::new(n, rest))
                 })
                 .collect();
-            let mut worlds: Vec<Xf> = vec![Xf::IDENTITY; self.nodes.len()];
+            let mut worlds: Vec<Xf> = self.nodes.iter().map(|nd| nd.world).collect();
             let mut locals: Vec<Local> = self.nodes.iter().map(|nd| nd.local).collect();
             for k in 0..n {
                 let t = t0 + k as f64 / self.opts.fps;
@@ -2070,6 +2188,26 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
     }
 }
 
+/// A geometry's arrays, read once.
+struct GeoData {
+    cps: Vec<[f64; 3]>,
+    /// Each polygon corner's control point.
+    cp_of: Vec<usize>,
+    /// Polygons as corner ranges.
+    polys: Vec<(usize, usize)>,
+    normals: Option<Layer>,
+    uvs: Option<Layer>,
+    /// `LayerElementMaterial`: its mapping and material indices.
+    mats: Option<(String, Vec<i64>)>,
+}
+
+/// A 4×4 matrix property, its length checked before it is copied.
+fn matrix_prop(p: Option<&Prop>) -> Option<Xf> {
+    p.filter(|p| p.array_len() == Some(16))
+        .and_then(Prop::to_f64s)
+        .and_then(|v| matrix16(&v))
+}
+
 struct SkinOut {
     joints: Vec<usize>,
     ibms: Vec<[f32; 16]>,
@@ -2164,11 +2302,7 @@ fn bind_pose(s: &Scene<'_>) -> HashMap<i64, Xf> {
                 .child("Node")
                 .and_then(|c| c.prop(0))
                 .and_then(Prop::as_i64);
-            let m = pn
-                .child("Matrix")
-                .and_then(|c| c.prop(0))
-                .and_then(Prop::to_f64s)
-                .and_then(|v| matrix16(&v));
+            let m = matrix_prop(pn.child("Matrix").and_then(|c| c.prop(0)));
             if let (Some(id), Some(m)) = (id, m) {
                 out.entry(id).or_insert(m);
             }
@@ -2374,12 +2508,49 @@ fn is_convex(p: &[[f64; 3]]) -> bool {
     (0..n).all(|i| cross2(q[(i + n - 1) % n], q[i], q[(i + 1) % n]) >= 0.0)
 }
 
+/// Drop corners that add no area and would leave slivers: a repeated corner (an edge
+/// of no length) and the tip of a spike (an edge walked out and straight back). Each
+/// pass is counted in `work`.
+fn drop_spikes(q: &[[f64; 2]], idx: &mut Vec<usize>, work: &mut usize) -> Result<()> {
+    loop {
+        let m = idx.len();
+        if m < 3 {
+            return Ok(());
+        }
+        *work = work.saturating_add(m);
+        if *work > MAX_EAR_WORK {
+            return Err(Error::too_large("FBX: polygons too complex to triangulate"));
+        }
+        let found = (0..m).find(|&j| {
+            let (a, b, c) = (q[idx[(j + m - 1) % m]], q[idx[j]], q[idx[(j + 1) % m]]);
+            let back = (b[0] - a[0]) * (c[0] - b[0]) + (b[1] - a[1]) * (c[1] - b[1]);
+            a == b || (cross2(a, b, c) == 0.0 && back < 0.0)
+        });
+        match found {
+            Some(j) => {
+                idx.remove(j);
+            }
+            None => return Ok(()),
+        }
+    }
+}
+
+/// Twice a polygon's signed area (counter-clockwise positive), about its first corner.
+fn area2(q: &[[f64; 2]]) -> f64 {
+    let o = q[0];
+    (1..q.len().saturating_sub(1))
+        .map(|i| cross2(o, q[i], q[i + 1]))
+        .sum()
+}
+
 /// Triangulate a polygon (≥ 4 corners) by ear clipping in the plane of its Newell
 /// normal; triangles keep the polygon's winding. A corner at the same place as one of
 /// an ear's (the two ends of the bridge edge a face with a hole is written with) does
 /// not block it, nor does a convex one (an ear holding any corner holds a reflex one).
-/// `Ok(None)` when it cannot cut the polygon (degenerate or self-intersecting); `work`
-/// counts point tests against [`MAX_EAR_WORK`].
+/// Repeated corners and spikes are dropped first and after each ear. The triangles'
+/// areas must add up to the polygon's. `Ok(None)` when it cannot cut the polygon
+/// (degenerate, self-intersecting, or the areas differ); `work` counts point tests
+/// against [`MAX_EAR_WORK`].
 fn ear_clip(p: &[[f64; 3]], work: &mut usize) -> Result<Option<Vec<[usize; 3]>>> {
     let n = p.len();
     let Some(q) = project(p) else {
@@ -2390,6 +2561,7 @@ fn ear_clip(p: &[[f64; 3]], work: &mut usize) -> Result<Option<Vec<[usize; 3]>>>
     };
     let mut idx: Vec<usize> = (0..n).collect();
     let mut out = Vec::with_capacity(n - 2);
+    drop_spikes(&q, &mut idx, work)?;
     while idx.len() > 3 {
         let m = idx.len();
         let corner = |j: usize| q[idx[j % m]];
@@ -2422,11 +2594,12 @@ fn ear_clip(p: &[[f64; 3]], work: &mut usize) -> Result<Option<Vec<[usize; 3]>>>
                 break;
             }
         }
-        // None: drop a corner on a straight line or a spike (no area lost), if any.
+        // None: drop a corner on a straight line (no area lost), if any.
         let Some(i) = ear else {
             match (0..m).find(|&j| cross2(corner(j + m - 1), corner(j), corner(j + 1)) == 0.0) {
                 Some(j) => {
                     idx.remove(j);
+                    drop_spikes(&q, &mut idx, work)?;
                     continue;
                 }
                 None => return Ok(None),
@@ -2434,9 +2607,22 @@ fn ear_clip(p: &[[f64; 3]], work: &mut usize) -> Result<Option<Vec<[usize; 3]>>>
         };
         out.push([idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]]);
         idx.remove(i);
+        drop_spikes(&q, &mut idx, work)?;
     }
-    if idx.len() == 3 && cross2(q[idx[0]], q[idx[1]], q[idx[2]]) != 0.0 {
+    if idx.len() == 3 && cross2(q[idx[0]], q[idx[1]], q[idx[2]]) > 0.0 {
         out.push([idx[0], idx[1], idx[2]]);
+    }
+    // The triangles must cover the polygon exactly: a pinch or overlap the clipping
+    // misread shows as a difference in area.
+    let want = area2(&q);
+    let got: f64 = out.iter().map(|t| cross2(q[t[0]], q[t[1]], q[t[2]])).sum();
+    let scale: f64 = out
+        .iter()
+        .map(|t| cross2(q[t[0]], q[t[1]], q[t[2]]).abs())
+        .sum::<f64>()
+        .max(want.abs());
+    if (got - want).abs() > 1e-9 * scale {
+        return Ok(None);
     }
     Ok(Some(out))
 }

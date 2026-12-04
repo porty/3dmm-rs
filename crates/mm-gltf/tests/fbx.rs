@@ -1819,6 +1819,435 @@ fn ascii_layer_indices_that_overflow_are_no_data() {
     converted(text.as_bytes());
 }
 
+// --- Second review round -------------------------------------------------------------------
+
+/// Convert with the default options, expecting a refusal: its message.
+fn convert_refused(bytes: &[u8]) -> String {
+    match mm_gltf::fbx::convert(
+        Named {
+            name: "",
+            data: bytes,
+        },
+        &[],
+        None,
+        &mm_gltf::fbx::ConvertOptions::default(),
+    ) {
+        Ok(_) => panic!("accepted"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// A chain of `d` nodes (inheriting 1, plain products) under `parent`: the last one.
+fn chain(f: &mut Fbx, parent: i64, d: usize) -> i64 {
+    let mut p = parent;
+    for i in 0..d {
+        p = f.model(
+            &format!("c{i}"),
+            "Null",
+            p,
+            &[("InheritType", "enum", vec![Prop::I32(1)])],
+        );
+    }
+    p
+}
+
+#[test]
+fn skin_weights_and_indexes_must_match() {
+    // Review: one index and a million weights, shared by many instances, had every
+    // weight copied for each while one entry was counted.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    let g = f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+    let bone = f.model("Bone", "LimbNode", 0, &[]);
+    let (_, cl) = skin(&mut f, g, bone, 1);
+    let c = f
+        .objects
+        .iter_mut()
+        .find(|o| o.props[0].as_i64() == Some(cl))
+        .expect("cluster");
+    c.children[1].props[0] = Prop::F64Array(vec![1.0; 1 << 20]);
+    let e = convert_refused(&write_binary(&f.doc(), 7400, Some(32)));
+    assert!(e.contains("1 indexes but 1048576 weights"), "{e}");
+
+    // Matching lengths: each instance's read counts (weights too), so 20 instances of
+    // a geometry whose cluster has 512 Ki entries go over the 16 Mi budget.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Box", "Mesh", 0, &[]);
+    let g = f.cube(m, [0.0; 3], 1.0, [1.0; 3]);
+    let bone = f.model("Bone", "LimbNode", 0, &[]);
+    skin(&mut f, g, bone, 512 << 10);
+    let one = write_binary(&f.doc(), 7400, Some(32));
+    assert_eq!(
+        converted(&one).0["skins"].as_array().expect("skins").len(),
+        1
+    );
+    for k in 0..20 {
+        let mk = f.model(&format!("Box{k}"), "Mesh", 0, &[]);
+        f.connect(g, mk, None);
+    }
+    let e = convert_refused(&write_binary(&f.doc(), 7400, Some(32)));
+    assert!(e.contains("skin cluster entries"), "{e}");
+}
+
+#[test]
+fn animation_sampling_is_budgeted() {
+    // Review: an animated RrSs node under a long chain had every ancestor evaluated per
+    // cel (a 3.9 MB file took 98 s). Ancestors that do not move are evaluated once: 20,000
+    // of them over 3,601 cels (10 minutes at 6 per second) would be 72 M evaluations, over the 16 M budget.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let root = f.model("Root", "Mesh", 0, &[]);
+    f.cube(root, [0.0; 3], 1.0, [1.0; 3]);
+    let p = chain(&mut f, root, 20_000);
+    let leaf = f.model(
+        "Leaf",
+        "Null",
+        p,
+        &[("InheritType", "enum", vec![Prop::I32(0)])],
+    );
+    let layer = f.stack("Long", 600.0);
+    f.curve(
+        layer,
+        leaf,
+        "Lcl Translation",
+        "d|X",
+        &[(0.0, 0.0), (600.0, 1.0)],
+        0x4,
+        [0.0; 4],
+    );
+    let (j, _) = converted(&f.bytes());
+    assert_eq!(j["animations"].as_array().expect("animations").len(), 1);
+
+    // When they do move, they count: the same chain under an animated root.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let root = f.model("Root", "Mesh", 0, &[]);
+    f.cube(root, [0.0; 3], 1.0, [1.0; 3]);
+    let p = chain(&mut f, root, 5_000);
+    let leaf = f.model(
+        "Leaf",
+        "Null",
+        p,
+        &[("InheritType", "enum", vec![Prop::I32(0)])],
+    );
+    let layer = f.stack("Long", 600.0);
+    for id in [root, leaf] {
+        f.curve(
+            layer,
+            id,
+            "Lcl Translation",
+            "d|X",
+            &[(0.0, 0.0), (600.0, 1.0)],
+            0x4,
+            [0.0; 4],
+        );
+    }
+    let e = convert_refused(&f.bytes());
+    assert!(e.contains("too many transforms to evaluate"), "{e}");
+}
+
+#[test]
+fn a_material_connected_twice_is_two_slots() {
+    // Review: removing repeated connections also merged a model's repeated material
+    // slots ([Red, Blue, Red]), so the third polygon lost its material and later slots
+    // moved up one.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Obj", "Mesh", 0, &[]);
+    let g = f.id();
+    let mut v = Vec::new();
+    let mut idx = Vec::new();
+    for k in 0..3 {
+        for (x, y) in [(0., 0.), (1., 0.), (1., 1.), (0., 1.)] {
+            v.extend([f64::from(k) * 2.0 + x, y, 0.0]);
+        }
+        idx.extend([k * 4, k * 4 + 1, k * 4 + 2, !(k * 4 + 3)]);
+    }
+    f.objects.push(n(
+        "Geometry",
+        vec![Prop::I64(g), s("G\0\u{1}Geometry"), s("Mesh")],
+        vec![
+            n("Vertices", vec![Prop::F64Array(v)], vec![]),
+            n("PolygonVertexIndex", vec![Prop::I32Array(idx)], vec![]),
+            n(
+                "LayerElementMaterial",
+                vec![Prop::I32(0)],
+                vec![
+                    n("MappingInformationType", vec![s("ByPolygon")], vec![]),
+                    n("ReferenceInformationType", vec![s("IndexToDirect")], vec![]),
+                    n("Materials", vec![Prop::I32Array(vec![0, 1, 3])], vec![]),
+                ],
+            ),
+        ],
+    ));
+    f.connect(g, m, None);
+    let mut mat = |name: &str| {
+        let id = f.id();
+        f.objects.push(n(
+            "Material",
+            vec![Prop::I64(id), s(&format!("{name}\0\u{1}Material")), s("")],
+            vec![],
+        ));
+        id
+    };
+    let (red, blue, green) = (mat("Red"), mat("Blue"), mat("Green"));
+    for id in [red, blue, red, green] {
+        f.connect(id, m, None);
+    }
+    let (j, w) = converted(&f.bytes());
+    let names: Vec<&str> = j["meshes"][0]["primitives"]
+        .as_array()
+        .expect("primitives")
+        .iter()
+        .map(|p| {
+            j["materials"][p["material"].as_u64().expect("material") as usize]["name"]
+                .as_str()
+                .expect("name")
+        })
+        .collect();
+    assert_eq!(names, ["Red", "Blue", "Green"], "{w:?}");
+}
+
+#[test]
+fn a_geometry_is_read_once_for_all_its_instances() {
+    // Review: each instance copied and scanned the whole Vertices array again (this
+    // took 40 s). A million control points used by 1,000 models count once (8 Mi at
+    // most).
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let g = f.id();
+    let mut v = vec![0.0f64; 3 << 20];
+    v[3] = 1.0;
+    v[7] = 1.0;
+    f.objects.push(n(
+        "Geometry",
+        vec![Prop::I64(g), s("G\0\u{1}Geometry"), s("Mesh")],
+        vec![
+            n("Vertices", vec![Prop::F64Array(v)], vec![]),
+            n(
+                "PolygonVertexIndex",
+                vec![Prop::I32Array(vec![0, 1, -3])],
+                vec![],
+            ),
+        ],
+    ));
+    for k in 0..1_000 {
+        let m = f.model(
+            &format!("m{k}"),
+            "Mesh",
+            0,
+            &[(
+                "GeometricTranslation",
+                "Vector3D",
+                d3([f64::from(k), 0.0, 0.0]),
+            )],
+        );
+        f.connect(g, m, None);
+    }
+    let bytes = write_binary(&f.doc(), 7400, Some(32));
+    let t = std::time::Instant::now();
+    let (j, _) = converted(&bytes);
+    assert!(t.elapsed().as_secs() < 15, "{:?}", t.elapsed());
+    assert_eq!(j["meshes"].as_array().expect("meshes").len(), 1_000);
+}
+
+#[test]
+fn a_clusters_bone_is_found_once() {
+    // Review: each skin sharing a cluster walked all the cluster's connections again to
+    // find its bone (2,000 skins × 200,000 links before it: 400 M visits, over the
+    // 64 M budget, and 50 s); empty clusters without matrices took each bone's rest world
+    // anew.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let bone = f.model("bone", "LimbNode", 0, &[]);
+    let m = f.model("mesh", "Mesh", 0, &[]);
+    let cl = f.id();
+    f.objects.push(n(
+        "Deformer",
+        vec![Prop::I64(cl), s("C\0\u{1}SubDeformer"), s("Cluster")],
+        vec![],
+    ));
+    for k in 0..200_000 {
+        f.connect(5_000_000 + k, cl, None);
+    }
+    f.connect(bone, cl, None);
+    for _ in 0..2_000 {
+        let g = f.id();
+        f.objects.push(n(
+            "Geometry",
+            vec![Prop::I64(g), s("G\0\u{1}Geometry"), s("Mesh")],
+            vec![
+                n(
+                    "Vertices",
+                    vec![Prop::F64Array(vec![
+                        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+                    ])],
+                    vec![],
+                ),
+                n(
+                    "PolygonVertexIndex",
+                    vec![Prop::I32Array(vec![0, 1, -3])],
+                    vec![],
+                ),
+            ],
+        ));
+        f.connect(g, m, None);
+        let sk = f.id();
+        f.objects.push(n(
+            "Deformer",
+            vec![Prop::I64(sk), s("S\0\u{1}Deformer"), s("Skin")],
+            vec![],
+        ));
+        f.connect(sk, g, None);
+        f.connect(cl, sk, None);
+    }
+    let bytes = f.bytes();
+    let t = std::time::Instant::now();
+    let (j, _) = converted(&bytes);
+    assert!(t.elapsed().as_secs() < 15, "{:?}", t.elapsed());
+    assert_eq!(j["skins"].as_array().expect("skins").len(), 2_000);
+}
+
+#[test]
+fn spikes_add_no_triangles_and_crossings_are_reported() {
+    // Review: a spike (an edge walked out and back) or a run of repeated corners gave
+    // extra, overlapping triangles. Areas now add up to the polygon's; a polygon that
+    // cannot be cut so is fanned with a warning.
+    let area = |pts: &[[f64; 2]]| -> (f64, Vec<String>) {
+        let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+        let m = f.model("P", "Mesh", 0, &[]);
+        let g = f.id();
+        let mut idx: Vec<i32> = (0..pts.len() as i32).collect();
+        let l = idx.len() - 1;
+        idx[l] = !idx[l];
+        f.objects.push(n(
+            "Geometry",
+            vec![Prop::I64(g), s("G\0\u{1}Geometry"), s("Mesh")],
+            vec![
+                n(
+                    "Vertices",
+                    vec![Prop::F64Array(
+                        pts.iter().flat_map(|p| [p[0], p[1], 0.0]).collect(),
+                    )],
+                    vec![],
+                ),
+                n("PolygonVertexIndex", vec![Prop::I32Array(idx)], vec![]),
+            ],
+        ));
+        f.connect(g, m, None);
+        let c = mm_gltf::fbx::convert(
+            Named {
+                name: "",
+                data: &f.bytes(),
+            },
+            &[],
+            None,
+            &mm_gltf::fbx::ConvertOptions::default(),
+        )
+        .expect("converts");
+        let len = u32::from_le_bytes(c.glb[12..16].try_into().expect("4")) as usize;
+        let j: serde_json::Value = serde_json::from_slice(&c.glb[20..20 + len]).expect("json");
+        let bin = &c.glb[20 + len + 8..];
+        let p = &j["meshes"][0]["primitives"][0];
+        let view = |a: &serde_json::Value| {
+            let v = &j["bufferViews"][a["bufferView"].as_u64().expect("view") as usize];
+            v["byteOffset"].as_u64().unwrap_or(0) as usize
+        };
+        let pa = &j["accessors"][p["attributes"]["POSITION"].as_u64().expect("p") as usize];
+        let ia = &j["accessors"][p["indices"].as_u64().expect("i") as usize];
+        let (po, io) = (view(pa), view(ia));
+        let pos = |k: usize| -> [f64; 3] {
+            std::array::from_fn(|c| {
+                f64::from(f32::from_le_bytes(
+                    bin[po + k * 12 + c * 4..][..4].try_into().expect("4"),
+                ))
+            })
+        };
+        let wide = ia["componentType"] == 5125;
+        let index = |k: usize| -> usize {
+            if wide {
+                u32::from_le_bytes(bin[io + 4 * k..][..4].try_into().expect("4")) as usize
+            } else {
+                usize::from(u16::from_le_bytes(
+                    bin[io + 2 * k..][..2].try_into().expect("2"),
+                ))
+            }
+        };
+        let mut total = 0.0;
+        for t in 0..ia["count"].as_u64().expect("count") as usize / 3 {
+            let (a, b, c) = (
+                pos(index(3 * t)),
+                pos(index(3 * t + 1)),
+                pos(index(3 * t + 2)),
+            );
+            let u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+            let v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+            let x = [
+                u[1] * v[2] - u[2] * v[1],
+                u[2] * v[0] - u[0] * v[2],
+                u[0] * v[1] - u[1] * v[0],
+            ];
+            total += 0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+        }
+        (total, c.warnings)
+    };
+    for (pts, want) in [
+        // An outward spike, an inward one, an antenna, a repeated run.
+        (
+            vec![
+                [0., 0.],
+                [4., 0.],
+                [4., 2.],
+                [6., 2.],
+                [4., 2.],
+                [4., 4.],
+                [0., 4.],
+            ],
+            16.0,
+        ),
+        (
+            vec![
+                [0., 0.],
+                [4., 0.],
+                [4., 2.],
+                [2., 2.],
+                [4., 2.],
+                [4., 4.],
+                [0., 4.],
+            ],
+            16.0,
+        ),
+        (
+            vec![
+                [0., 0.],
+                [4., 0.],
+                [4., 4.],
+                [0., 4.],
+                [0., 2.],
+                [2., 2.],
+                [0., 2.],
+            ],
+            16.0,
+        ),
+        (
+            vec![
+                [0., 0.],
+                [4., 0.],
+                [4., 0.],
+                [4., 4.],
+                [0., 4.],
+                [0., 4.],
+                [0., 4.],
+            ],
+            16.0,
+        ),
+    ] {
+        for p in [pts.clone(), pts.iter().rev().copied().collect()] {
+            let (a, w) = area(&p);
+            assert!((a - want).abs() < 1e-9, "{p:?}: area {a}, {w:?}");
+            assert!(w.is_empty(), "{w:?}");
+        }
+    }
+    // A bow tie crossing itself: fanned, and said so.
+    let (_, w) = area(&[[0., 0.], [2., 2.], [3., 1.], [2., 0.], [0., 2.]]);
+    assert!(w.iter().any(|w| w.contains("could not be cut")), "{w:?}");
+}
+
 // --- Hostile files ----------------------------------------------------------------------------
 
 fn refused(bytes: &[u8]) -> String {
