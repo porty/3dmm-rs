@@ -34,7 +34,8 @@ and fuzz seeds).
 - 2 Mi records;
 - 64 levels of nesting;
 - 64 Mi elements per array;
-- 768 MiB decoded in all.
+- 768 MiB decoded in all: arrays, strings, record names and every property and record's
+  own memory (an ASCII token longer than what is left is refused before it is copied).
 
 A zlib array inflates into at most its declared size plus one byte, and must decode to
 exactly that size, so a zip bomb fails after its first extra byte. Every offset and
@@ -50,7 +51,9 @@ length is checked against the file, and anything inconsistent is refused.
 - **`Connections`** link them. `C: "OO", child, parent` connects object to object, and
   `C: "OP", child, parent, "property"` connects an object to a parent's property (a
   texture to `DiffuseColor`, a curve node to `Lcl Rotation`, a curve to `d|X`). Parent 0
-  is the scene root.
+  is the scene root. Every connection counts, also one written again: a material
+  connected twice to a model is two of its material slots. The walks that must do their
+  work once (skin clusters, animation layers and curve nodes) skip repeats.
 - **`Properties70`** records are `P: name, type, label, flags, values…`. Missing
   properties take their value from `Definitions` (the property templates per object
   class), then from the FBX SDK default. A `U` in the flags marks a user property:
@@ -84,21 +87,23 @@ first) applies to `R`; `PreRotation` and `PostRotation` are always XYZ. As in th
 SDK, `RotationOrder`, `PreRotation` and `PostRotation` count only when `RotationActive`
 is 1 (Blender writes it with them); otherwise `R` is XYZ and the others are left out.
 
-`InheritType` says how a child takes its parent's rotation (`PR`) and scale (`PS`), with
-the child's own rotation `Lr` and scale `Ls` (column vectors, the SDK's
-`CalculateGlobalTransform`):
+`InheritType` says how a child takes its parent's world rotation (`PR`) and world scale
+(`PS`, which may shear), with the child's own rotation `Lr` and scale `Ls` (column
+vectors, the SDK's `CalculateGlobalTransform`):
 
 | `InheritType` | World rotation and scale | Written by |
 |---|---|---|
 | 0, `RrSs` (the default) | `PR · Lr · PS · Ls`: the parent's scale applies in the child's own axes, so a turned child of a non-uniformly scaled parent is not sheared | Unreal (every node) |
 | 1, `RSrs` | `PR · PS · Lr · Ls`: full matrices | Blender |
-| 2, `Rrs` | `PR · Lr · Ls`: the parent's scale is left out | Maya's segment scale compensation |
+| 2, `Rrs` | `PR · Lr · (PS · Spl⁻¹) · Ls`: the parent's own `Lcl Scaling` (`Spl`) is left out, but the scale it inherits from its ancestors is not | Maya's segment scale compensation |
 
 In all three the child's translation is a point in its parent's full space, so the parent's
-scale moves it. With a uniform parent scale, or none, the three are the same. glTF has
-only `RSrs`, so the converter gives such a child the local matrix that puts it where
-the SDK would (a matrix, if it is not a plain TRS), and an animation samples it from the
-parent's own animated scale.
+scale moves it. When the parent's world scale is uniform, `RrSs` and `RSrs` agree (a
+uniform scale commutes with a rotation); `Rrs` still differs whenever the parent's own
+`Lcl Scaling` is not 1. glTF has only `RSrs`, so the converter gives such a child the
+local matrix that puts it where the SDK would (a matrix, if it is not a plain TRS), and
+an animation samples it from its ancestors' animated transforms (an ancestor that does
+not move is evaluated once).
 
 The geometric transform (`GeometricTranslation`, `GeometricRotation`, `GeometricScaling`)
 applies to the node's own geometry only, so it is baked into the vertices.
@@ -116,12 +121,16 @@ or `ByVertice`, `ByPolygon`, `AllSame`) and a `ReferenceInformationType` (`Direc
 (with a warning), and V is flipped for glTF. An index of −1 means no data: a normal
 falls back to the polygon's own. Polygons are triangulated by ear clipping, in the plane
 of their Newell normal, up to 1,024 corners. A corner at the same place as one of the
-ear's does not block it (a keyhole, where a hole is joined to the outline, is filled),
-and when no ear is left a collinear corner is dropped. Larger polygons are fanned when
-convex and left out, with a warning, when not; a self-intersecting one is fanned. The
+ear's does not block it (a keyhole, where a hole is joined to the outline, is filled).
+Repeated corners and spikes (an edge walked out and straight back) are dropped, and
+when no ear is left a collinear corner is dropped. The triangles' areas must add up to
+the polygon's; a polygon that cannot be cut so (a self-intersecting one) is fanned, with
+a warning. Larger polygons are fanned when convex and left out, with a warning, when
+not. The
 clipping starts at the second corner, so a convex quad splits along 0–2 as Blender's
-triangulation does. A geometry shared by several models is converted once per set of
-material slots, since each model brings its own materials. Corners are welded by
+triangulation does. A geometry's arrays are read once; a geometry shared by several
+models is converted once per set of material slots, since each model brings its own
+materials. Corners are welded by
 (control point, normal, UV, material), and a mesh with several materials becomes one
 glTF primitive per material.
 
@@ -175,9 +184,12 @@ mesh's world matrix.) When `Transform` is missing, the converter uses
 `TransformLink⁻¹ · mesh world`, taking the mesh's world matrix from the `BindPose`, else
 the rest pose (the bind pose is read once per file). Control points no cluster weights
 follow the mesh's own node (an extra joint with the identity). A cluster linked to a skin
-more than once counts once. The eight largest weights per control point are kept as
-they come and normalised (`JOINTS_0/1`, `WEIGHTS_0/1`). The clusters' `Indexes`, summed
-over every skin that uses them, may hold at most 16 Mi entries.
+more than once counts once, and its bone is found once. A cluster's `Indexes` and
+`Weights` must be as long as each other, and `Transform` and `TransformLink` 16
+elements. The eight largest weights per control point are kept as they come and
+normalised (`JOINTS_0/1`, `WEIGHTS_0/1`). The skin data read, over every skin and
+every mesh instance that uses it, may hold at most 16 Mi entries
+([Converter budgets](#converter-budgets)).
 
 A skinned mesh at the top level beside its skeleton, as Blender writes it, is moved under
 the skeleton's top `Null` (the armature). The template then has one root, and is named
@@ -261,13 +273,19 @@ Besides the record limits above, the converter checks these before allocating:
 | Item | Maximum |
 |---|---|
 | Models | 65,536 |
-| Polygon corners | 8 Mi |
+| Polygon corners (counted again for each instance of a geometry) | 8 Mi |
+| Control points (each geometry's, read once) | 8 Mi |
 | Welded vertices | 4 Mi |
+| Corners of a polygon that is ear clipped (a larger one is fanned if convex, else left out) | 1,024 |
+| Ear-clipping point tests, in all | 1 Gi |
+| Skin data read (clusters' `Indexes`, `Weights` and matrices, and each skinned instance's control points), over every skin and instance | 16 Mi |
+| Connections visited by the walks over models', geometries' and skins' children | 64 Mi |
 | Animations, after merging | 256 |
 | Stacks in a file | 16,384 |
 | Keys | 4 Mi |
 | Samples per animation | 3,601 (a warning cuts longer ones) |
 | Sampled transforms (animated models × samples, all stacks) | 2 Mi |
+| Evaluated transforms (moving models, with the ancestors an inheritance type needs, × samples, all stacks) | 16 Mi |
 | Images | 1,024 |
 
 The glTF importer's own budgets apply after that ([import.md](../import.md#mapping)).
