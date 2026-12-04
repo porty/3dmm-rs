@@ -183,7 +183,9 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
   from there first, even if the programs' folder becomes writable later. In it `~` is the
   home folder, relative paths are relative to the file's folder (not the current
   directory), and paths inside that folder are written relative, so a portable folder
-  can be moved with its content.
+  can be moved with its content. On Windows a drive letter alone (`D:`) means that
+  drive's root, and a drive-relative path (`C:foo`, which Windows takes from the current
+  folder on that drive) is left out, with the reason in the not-found message.
 * `SourceTable` holds `sid = "Long/Short"` registrations. `SourceTable::builtin()` has the
   ones listed above (2 is authoritative; 3–6 apply only when a directory of that name
   exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened

@@ -108,6 +108,20 @@ fn resolve(value: &Path, base: Option<&Path>) -> PathBuf {
     }
 }
 
+/// A Windows drive-relative path: a drive letter and `:` with no separator after it.
+/// `Some(true)` for the drive alone (`D:`), `Some(false)` with more (`C:foo`).
+fn drive_relative(text: &str) -> Option<bool> {
+    let b = text.as_bytes();
+    if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+        return None;
+    }
+    match b.get(2) {
+        None => Some(true),
+        Some(b'\\' | b'/') => None,
+        Some(_) => Some(false),
+    }
+}
+
 /// A path as the settings file in folder `base` writes it: relative when it is inside
 /// `base`, as given otherwise.
 fn relative_to(p: &Path, base: Option<&Path>) -> PathBuf {
@@ -134,6 +148,8 @@ pub struct Settings {
     other: Vec<String>,
     /// The file these came from (and are saved to), if any.
     file: Option<PathBuf>,
+    /// Values left out when read, and why.
+    problems: Vec<String>,
 }
 
 impl Settings {
@@ -215,15 +231,48 @@ impl Settings {
 
     /// These settings as read from `file`: `~` is the home folder, and relative paths
     /// are relative to `file`'s folder (not to the current directory).
-    pub fn resolved(mut self, file: &Path) -> Settings {
+    ///
+    /// On Windows a drive letter alone (`D:`) is that drive's root (`D:\\`), and a drive
+    /// letter with a relative path (`C:foo`, relative to the current directory on that
+    /// drive) is left out as an error (see [`problems`](Self::problems)).
+    pub fn resolved(self, file: &Path) -> Settings {
+        self.resolved_as(file, cfg!(windows))
+    }
+
+    fn resolved_as(mut self, file: &Path, windows: bool) -> Settings {
         let base = file.parent().map(absolute);
-        for v in [&mut self.content, &mut self.movies, &mut self.soundfont] {
-            if let Some(p) = v.as_mut() {
-                *p = resolve(p, base.as_deref());
-            }
+        let mut problems = Vec::new();
+        for (key, v) in [
+            ("content", &mut self.content),
+            ("movies", &mut self.movies),
+            ("soundfont", &mut self.soundfont),
+        ] {
+            let Some(p) = v.take() else { continue };
+            let text = p.to_string_lossy().into_owned();
+            *v = match windows.then(|| drive_relative(&text)).flatten() {
+                Some(true) => Some(PathBuf::from(format!("{text}\\"))),
+                Some(false) => {
+                    problems.push(format!(
+                        "{key} = {text} in {} is relative to the current folder on drive {}; \
+                         write the whole path ({}\\{}) instead.",
+                        file.display(),
+                        &text[..2],
+                        &text[..2],
+                        &text[2..],
+                    ));
+                    None
+                }
+                None => Some(resolve(&p, base.as_deref())),
+            };
         }
+        self.problems = problems;
         self.file = Some(file.to_path_buf());
         self
+    }
+
+    /// Values of the settings file that were left out when it was read, and why.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
     }
 
     /// The file these were read from, if any.
@@ -619,6 +668,10 @@ pub fn not_found_message(settings: &Settings) -> String {
             )
         })
         .unwrap_or_default();
+    let stale = settings
+        .problems()
+        .iter()
+        .fold(stale, |acc, p| acc + p + "\n");
     format!(
         "3D Movie Maker's content was not found. {stale}These programs need the files from \
          the original 3D Movie Maker CD: the CD itself, an ISO image of it, or an installed \
@@ -848,6 +901,32 @@ mod tests {
         assert_eq!(sample_movies(&d.join("content")).len(), 1);
         assert_eq!(sample_movies(&d.join("content/3DMOVIE")).len(), 1);
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn drive_relative_paths_are_not_taken_from_the_current_directory() {
+        assert_eq!(drive_relative("D:"), Some(true));
+        assert_eq!(drive_relative("C:foo"), Some(false));
+        assert_eq!(drive_relative("c:3DMOVIE.ISO"), Some(false));
+        assert_eq!(drive_relative("D:\\"), None);
+        assert_eq!(drive_relative("C:/x"), None);
+        assert_eq!(drive_relative("relative"), None);
+        assert_eq!(drive_relative("\\\\server\\share"), None);
+        let file = Path::new("settings/3dmm-rs.txt");
+        let s = Settings::parse("content = C:foo\nmovies = D:\nsoundfont = C:\\gm.sf2\n");
+        let r = s.clone().resolved_as(file, true);
+        assert_eq!(r.content, None);
+        assert_eq!(r.movies.as_deref(), Some(Path::new("D:\\")));
+        // (A whole path is kept; this host may not call it absolute.)
+        let sf = r.soundfont.clone().unwrap();
+        assert!(sf.to_string_lossy().ends_with("C:\\gm.sf2"), "{sf:?}");
+        assert_eq!(r.problems().len(), 1);
+        assert!(r.problems()[0].contains("C:\\foo"), "{:?}", r.problems());
+        assert!(not_found_message(&r).contains("content = C:foo"));
+        // Elsewhere `C:foo` is just a relative name.
+        let r = s.resolved_as(file, false);
+        assert!(r.problems().is_empty());
+        assert!(r.content.unwrap().ends_with("C:foo"));
     }
 
     #[test]
