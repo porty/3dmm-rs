@@ -11,11 +11,14 @@
 //! directories are visited at most once (no loops), and [`Limits`] caps the directory
 //! sizes, the depth, the number of entries and the size of a file read. Names are checked
 //! to be single path components (no `/`, `\`, `..`, control characters); entries with
-//! other names are left out. Opening has an overall work budget, shared by the Joliet tree
-//! and the primary tree it falls back to: directory bytes read in all
-//! ([`Limits::max_total_dir_bytes`], however often directories overlap) and directory
-//! records parsed, skipped ones included ([`Limits::max_records`]), so a hostile image
-//! costs at most a fraction of a second to open. Lookups ([`IsoImage::list`],
+//! other names are left out. A directory whose bytes overlap a directory already read is
+//! listed but not read again, so each byte of directory data is parsed at most once per
+//! tree. Opening has an overall budget, shared by the Joliet tree and the primary tree it
+//! falls back to: directory bytes read ([`Limits::max_total_dir_bytes`]), directory
+//! records parsed, skipped ones included ([`Limits::max_records`]), and the bytes of the
+//! paths listed ([`Limits::max_path_bytes`]). The default limits bound a hostile image to
+//! about a second of work and a few hundred megabytes of memory (the listing and its
+//! index; 16 MiB of paths at most). Lookups ([`IsoImage::list`],
 //! [`IsoImage::find`]) use an index made during the walk. Nothing panics on malformed
 //! input (`fuzz/`).
 //!
@@ -50,11 +53,12 @@ pub struct Limits {
     pub max_depth: usize,
     /// Largest file [`IsoImage::read`] returns.
     pub max_file_bytes: u64,
-    /// Most directory bytes read while opening, in all (both trees, overlaps counted
-    /// each time they are read).
+    /// Most directory bytes read while opening, in all (both trees).
     pub max_total_dir_bytes: u64,
     /// Most directory records parsed while opening, skipped ones included.
     pub max_records: usize,
+    /// Most bytes of paths listed while opening, in all (both trees).
+    pub max_path_bytes: u64,
 }
 
 impl Default for Limits {
@@ -66,6 +70,7 @@ impl Default for Limits {
             max_file_bytes: 1 << 30,
             max_total_dir_bytes: 64 << 20,
             max_records: 1_000_000,
+            max_path_bytes: 16 << 20,
         }
     }
 }
@@ -115,6 +120,7 @@ pub struct IsoImage<R> {
 struct Budget {
     dir_bytes: u64,
     records: usize,
+    path_bytes: u64,
 }
 
 /// Whether `r` holds an ISO 9660 image (`CD001` at the first volume descriptor). Leaves
@@ -272,6 +278,7 @@ impl<R: Read + Seek> IsoImage<R> {
         let mut budget = Budget {
             dir_bytes: limits.max_total_dir_bytes,
             records: limits.max_records,
+            path_bytes: limits.max_path_bytes,
         };
         let mut last_err = None;
         for (vol, is_joliet) in [(joliet, true), (primary, false)] {
@@ -351,12 +358,32 @@ impl<R: Read + Seek> IsoImage<R> {
         let mut queue = std::collections::VecDeque::new();
         queue.push_back((vol.root.extent, vol.root.size, String::new(), 0usize));
         seen.insert(vol.root.extent);
+        // The byte ranges of the directories read, disjoint: start -> end.
+        let mut read: std::collections::BTreeMap<u64, u64> = std::collections::BTreeMap::new();
         let mut buf = Vec::new();
         while let Some((extent, size, path, depth)) = queue.pop_front() {
             if size > self.limits.max_dir_bytes {
                 return Err(Error::too_large(format!(
                     "ISO directory /{path} is {size} bytes"
                 )));
+            }
+            let start = self
+                .span(extent, vol.block, u64::from(size))
+                .ok_or_else(|| {
+                    Error::invalid(format!("ISO directory /{path} lies outside the image"))
+                })?;
+            // Directories don't share bytes in real images; one that overlaps another
+            // (shifted by a sector, say) would list the same records again.
+            let end = start + u64::from(size);
+            if size > 0 {
+                if read
+                    .range(..end)
+                    .next_back()
+                    .is_some_and(|(_, &e)| e > start)
+                {
+                    continue;
+                }
+                read.insert(start, end);
             }
             budget.dir_bytes = budget
                 .dir_bytes
@@ -366,11 +393,6 @@ impl<R: Read + Seek> IsoImage<R> {
                         "ISO image's directories add up to more than {} bytes",
                         self.limits.max_total_dir_bytes
                     ))
-                })?;
-            let start = self
-                .span(extent, vol.block, u64::from(size))
-                .ok_or_else(|| {
-                    Error::invalid(format!("ISO directory /{path} lies outside the image"))
                 })?;
             buf.resize(size as usize, 0);
             self.reader.seek(SeekFrom::Start(start))?;
@@ -416,6 +438,15 @@ impl<R: Read + Seek> IsoImage<R> {
                 } else {
                     format!("{path}/{name}")
                 };
+                budget.path_bytes = budget
+                    .path_bytes
+                    .checked_sub(child.len() as u64)
+                    .ok_or_else(|| {
+                        Error::too_large(format!(
+                            "ISO image's paths add up to more than {} bytes",
+                            self.limits.max_path_bytes
+                        ))
+                    })?;
                 if out.len() >= self.limits.max_entries {
                     return Err(Error::too_large(format!(
                         "ISO image has more than {} entries",
@@ -690,9 +721,9 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_directories_cost_at_most_the_budget() {
-        // 64 directories, each a 4 MiB directory over the same zero-filled sectors: read
-        // in full, 256 MiB for a 5 MiB image (the review's reproduction).
+    fn overlapping_directories_are_read_once() {
+        // 64 directories, each a 4 MiB directory over the same zero-filled sectors, one
+        // sector apart: 256 MiB to read for a 5 MiB image if each were read in full.
         let names: Vec<String> = (0..64).map(|i| format!("D{i:04}/X")).collect();
         let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![])).collect();
         let mut b = write::build("X", &files, false);
@@ -703,21 +734,55 @@ mod tests {
         b.resize(5 << 20, 0);
         b[128 * 2048..].fill(0);
         let t = std::time::Instant::now();
-        let r = IsoImage::open(Counting(Cursor::new(b), 0));
-        assert!(r.is_err(), "the budget runs out");
+        let img = IsoImage::open(Counting(Cursor::new(b), 0)).unwrap();
         assert!(t.elapsed().as_secs() < 5);
-        // Within the budget it opens, and reads no more than the budget allows.
+        assert_eq!(img.list("").count(), 64, "all are listed");
+        // The first one is read; the rest overlap it.
+        assert!(img.into_inner().1 < (4 << 20) + (1 << 20));
+    }
+
+    #[test]
+    fn total_directory_bytes_have_a_budget() {
+        // 8 directories of 1 MiB each, apart: more than a 4 MiB budget.
         let names: Vec<String> = (0..8).map(|i| format!("D{i:04}/X")).collect();
         let files: Vec<(&str, Vec<u8>)> = names.iter().map(|n| (n.as_str(), vec![])).collect();
         let mut b = write::build("X", &files, false);
         for (i, o) in root_records(&b).into_iter().enumerate() {
-            b[o + 2..o + 6].copy_from_slice(&(128 + i as u32).to_le_bytes());
-            b[o + 10..o + 14].copy_from_slice(&(4u32 << 20).to_le_bytes());
+            b[o + 2..o + 6].copy_from_slice(&(128 + 512 * i as u32).to_le_bytes());
+            b[o + 10..o + 14].copy_from_slice(&(1u32 << 20).to_le_bytes());
         }
-        b.resize(5 << 20, 0);
+        b.resize((128 + 512 * 8) * 2048, 0);
         b[128 * 2048..].fill(0);
-        let img = IsoImage::open(Counting(Cursor::new(b), 0)).unwrap();
-        assert!(img.into_inner().1 <= Limits::default().max_total_dir_bytes + (1 << 20));
+        let small = Limits {
+            max_total_dir_bytes: 4 << 20,
+            ..Limits::default()
+        };
+        assert!(IsoImage::with_limits(Cursor::new(b.clone()), small).is_err());
+        assert!(IsoImage::open(Cursor::new(b)).is_ok());
+    }
+
+    #[test]
+    fn path_bytes_have_a_budget() {
+        // Long names, deep: each entry's path repeats its parents'.
+        let deep: Vec<String> = (1..=8)
+            .map(|d| vec!["N".repeat(60); d].join("/") + "/F")
+            .collect();
+        let files: Vec<(&str, Vec<u8>)> = deep.iter().map(|n| (n.as_str(), vec![])).collect();
+        let b = write::build("X", &files, true);
+        let img = IsoImage::open(Cursor::new(b.clone())).unwrap();
+        let total: usize = img.entries().iter().map(|e| e.path.len()).sum();
+        let tight = Limits {
+            max_path_bytes: total as u64 - 1,
+            ..Limits::default()
+        };
+        // Both trees are over it (the primary tree's 8.3 names are shorter, but not
+        // enough once the Joliet walk has spent its share).
+        assert!(IsoImage::with_limits(Cursor::new(b.clone()), tight).is_err());
+        let enough = Limits {
+            max_path_bytes: total as u64,
+            ..Limits::default()
+        };
+        assert!(IsoImage::with_limits(Cursor::new(b), enough).is_ok());
     }
 
     #[test]
