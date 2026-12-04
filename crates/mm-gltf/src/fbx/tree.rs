@@ -249,6 +249,11 @@ impl Budget {
         self.bytes(n.saturating_mul(std::mem::size_of::<Prop>()))
     }
 
+    /// What is left of the decoded budget.
+    fn room(&self) -> usize {
+        self.limits.max_decoded.saturating_sub(self.decoded)
+    }
+
     fn bytes(&mut self, n: usize) -> Result<()> {
         self.decoded = self.decoded.saturating_add(n);
         if self.decoded > self.limits.max_decoded {
@@ -548,7 +553,14 @@ struct Lexer<'a> {
 }
 
 impl Lexer<'_> {
-    fn next(&mut self) -> Result<Option<Tok>> {
+    /// The next token; one longer than `room` bytes (what is left of the decoded
+    /// budget) is refused before it is copied.
+    fn next(&mut self, room: usize) -> Result<Option<Tok>> {
+        let too_long = |n: usize| {
+            Error::too_large(format!(
+                "FBX: an ASCII token of {n} bytes, more than the decoded data left"
+            ))
+        };
         let s = self.s;
         loop {
             while self.at < s.len() && s[self.at].is_ascii_whitespace() {
@@ -578,6 +590,9 @@ impl Lexer<'_> {
                 if self.at >= s.len() {
                     return Err(bad("ASCII: unterminated string"));
                 }
+                if self.at - start > room {
+                    return Err(too_long(self.at - start));
+                }
                 let raw = String::from_utf8_lossy(&s[start..self.at]).into_owned();
                 self.at += 1;
                 Tok::Str(unescape(&raw))
@@ -589,6 +604,9 @@ impl Lexer<'_> {
                     && !matches!(s[self.at], b',' | b'{' | b'}' | b'"' | b';' | b':')
                 {
                     self.at += 1;
+                }
+                if self.at - start > room {
+                    return Err(too_long(self.at - start));
                 }
                 let w = String::from_utf8_lossy(&s[start..self.at]).into_owned();
                 if s.get(self.at) == Some(&b':') {
@@ -616,19 +634,20 @@ fn unescape(s: &str) -> String {
 struct Tokens<'a> {
     lx: Lexer<'a>,
     peeked: Option<Option<Tok>>,
+    b: Budget,
 }
 
 impl Tokens<'_> {
     fn peek(&mut self) -> Result<Option<&Tok>> {
         if self.peeked.is_none() {
-            self.peeked = Some(self.lx.next()?);
+            self.peeked = Some(self.lx.next(self.b.room())?);
         }
         Ok(self.peeked.as_ref().and_then(Option::as_ref))
     }
     fn next(&mut self) -> Result<Option<Tok>> {
         match self.peeked.take() {
             Some(t) => Ok(t),
-            None => self.lx.next(),
+            None => self.lx.next(self.b.room()),
         }
     }
 }
@@ -641,15 +660,15 @@ fn parse_ascii(data: &[u8], limits: &Limits) -> Result<Document> {
     let mut toks = Tokens {
         lx: Lexer { s: text, at: 0 },
         peeked: None,
-    };
-    let mut budget = Budget {
-        limits: *limits,
-        records: 0,
-        decoded: 0,
+        b: Budget {
+            limits: *limits,
+            records: 0,
+            decoded: 0,
+        },
     };
     let mut roots = Vec::new();
     while toks.peek()?.is_some() {
-        roots.push(ascii_record(&mut toks, 0, &mut budget)?);
+        roots.push(ascii_record(&mut toks, 0)?);
     }
     let version = roots
         .iter()
@@ -690,7 +709,7 @@ fn parse_ascii(data: &[u8], limits: &Limits) -> Result<Document> {
     })
 }
 
-fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node> {
+fn ascii_record(t: &mut Tokens<'_>, depth: usize) -> Result<Node> {
     let name = match t.next()? {
         Some(Tok::Key(k)) => k,
         other => {
@@ -699,11 +718,12 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
             )));
         }
     };
-    b.record()?;
-    if depth >= b.limits.max_depth {
+    t.b.record()?;
+    t.b.bytes(name.len())?;
+    if depth >= t.b.limits.max_depth {
         return Err(Error::too_large(format!(
             "FBX: records nested more than {} deep",
-            b.limits.max_depth
+            t.b.limits.max_depth
         )));
     }
     let mut props = Vec::new();
@@ -713,9 +733,9 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
     loop {
         match t.peek()? {
             Some(Tok::Str(_)) => {
-                b.props(1)?;
+                t.b.props(1)?;
                 if let Some(Tok::Str(s)) = t.next()? {
-                    b.bytes(s.len())?;
+                    t.b.bytes(s.len())?;
                     props.push(Prop::Str(s));
                 }
             }
@@ -723,8 +743,8 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
                 let count: usize = w[1..]
                     .parse()
                     .map_err(|_| bad(format!("ASCII: bad array length {w:?}")))?;
-                b.props(1)?;
-                b.array(count, 8)?;
+                t.b.props(1)?;
+                t.b.array(count, 8)?;
                 t.next()?;
                 if t.next()? != Some(Tok::Open) {
                     return Err(bad("ASCII: '{' expected after an array length"));
@@ -773,9 +793,13 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
                 });
             }
             Some(Tok::Word(_)) => {
-                b.props(1)?;
+                t.b.props(1)?;
                 if let Some(Tok::Word(w)) = t.next()? {
-                    props.push(ascii_value(&w));
+                    let v = ascii_value(&w);
+                    if let Prop::Str(s) = &v {
+                        t.b.bytes(s.len())?;
+                    }
+                    props.push(v);
                 }
             }
             _ => {}
@@ -793,7 +817,7 @@ fn ascii_record(t: &mut Tokens<'_>, depth: usize, b: &mut Budget) -> Result<Node
                             t.next()?;
                             break;
                         }
-                        Some(Tok::Key(_)) => children.push(ascii_record(t, depth + 1, b)?),
+                        Some(Tok::Key(_)) => children.push(ascii_record(t, depth + 1)?),
                         None => return Err(bad(format!("ASCII: {name}: '}}' missing"))),
                         Some(other) => {
                             return Err(bad(format!("ASCII: {name}: unexpected {other:?}")));
@@ -1304,6 +1328,30 @@ mod tests {
                 .to_string();
             assert!(e.contains("7.x"), "{head}: {e}");
         }
+    }
+
+    #[test]
+    fn ascii_names_and_words_count_against_the_decoded_budget() {
+        // Review: a record name or an unquoted value of a megabyte was copied, and kept,
+        // whatever the budget.
+        let limits = Limits {
+            max_decoded: 4 << 10,
+            ..Limits::default()
+        };
+        let long = "a".repeat(1 << 20);
+        for text in [
+            format!("Objects: {long}\n"),
+            format!("{long}: 1\n"),
+            format!("Objects: \"{long}\"\n"),
+        ] {
+            let e = parse(text.as_bytes(), &limits).unwrap_err().to_string();
+            assert!(e.contains("decoded data"), "{e}");
+        }
+        // Many short ones add up.
+        let words = "Objects: ".to_string() + &vec!["abcdefgh"; 2048].join(", ") + "\n";
+        let e = parse(words.as_bytes(), &limits).unwrap_err().to_string();
+        assert!(e.contains("decoded data"), "{e}");
+        assert!(parse(b"Objects: abc, \"def\"\n", &limits).is_ok());
     }
 
     #[test]
