@@ -99,7 +99,13 @@ pub trait App: Sized + 'static {
 
 fn view_tramp<A: App>(s: &A, cx: &mut Cx<A>) -> El {
     let theme = Theme::new(s.dark());
-    s.view(cx, &theme)
+    // Framebuffer views' overlays (web, CPU canvas) that this view no longer places hide.
+    #[cfg(target_arch = "wasm32")]
+    crate::web::overlays_begin();
+    let el = s.view(cx, &theme);
+    #[cfg(target_arch = "wasm32")]
+    crate::web::overlays_end();
+    el
 }
 
 fn poll_tramp<A: App>(s: &mut A, clock: f64, tx: &mut Tx) -> bool {

@@ -104,6 +104,13 @@ pub struct ViewInput {
 pub struct ViewOptions {
     pub scaling: Scaling,
     pub filter: Filter,
+    /// On the web, while Rune draws the page on its CPU canvas (the browser has neither
+    /// WebGPU nor WebGL2 on a GPU), show the frames in a canvas of their own laid over the
+    /// view and scaled by the browser, instead of having Rune repaint every scaled pixel of
+    /// each frame in wasm (tens of milliseconds a frame for a large view). For views with
+    /// nothing drawn over the image: the overlay covers whatever Rune draws there. Ignored
+    /// elsewhere.
+    pub overlay: bool,
 }
 
 /// Owns the GPU-facing image handle for one framebuffer view. Keep it in app state; it is
@@ -116,6 +123,35 @@ pub struct FramebufferView {
     /// middle). Lives here, not in the handler closure, because the view (and so the closure)
     /// is rebuilt after every drag event.
     drag_reported: Rc<[Cell<(f32, f32)>; 3]>,
+    /// The web overlay ([`ViewOptions::overlay`]).
+    overlay: Rc<Overlay>,
+}
+
+/// The state of a view's web overlay, shared by its clones.
+#[derive(Default)]
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+struct Overlay {
+    /// The overlay's id in `web.js`, 0 before it is first needed.
+    id: Cell<u32>,
+    /// The last element allowed an overlay ...
+    wanted: Cell<bool>,
+    /// ... and was built to use one (no image drawn by Rune).
+    active: Cell<bool>,
+    /// `frames` when the overlay was last given the shown frame.
+    put: Cell<u64>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Overlay {
+    fn id(&self) -> u32 {
+        thread_local! {
+            static NEXT: Cell<u32> = const { Cell::new(1) };
+        }
+        if self.id.get() == 0 {
+            self.id.set(NEXT.with(|n| n.replace(n.get() + 1)));
+        }
+        self.id.get()
+    }
 }
 
 fn button_slot(b: MouseButton) -> usize {
@@ -160,7 +196,38 @@ impl FramebufferView {
         let recycled = self.pixels.replace(w, h, shown);
         fb.swap_rgba(recycled);
         self.frames += 1;
-        before != (w, h)
+        let switch = self.update_overlay();
+        before != (w, h) || switch
+    }
+
+    /// After a new frame: gives it to the web overlay when one shows the frames. Returns
+    /// true when the view should be rebuilt to start or stop using the overlay (Rune went
+    /// to or from its CPU canvas).
+    fn update_overlay(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let o = &self.overlay;
+            if !o.wanted.get() {
+                return false;
+            }
+            let cpu = crate::web::cpu_canvas();
+            if cpu && o.active.get() {
+                self.put_overlay();
+            }
+            cpu != o.active.get()
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        false
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn put_overlay(&self) {
+        let o = &self.overlay;
+        if o.put.get() != self.frames {
+            o.put.set(self.frames);
+            self.pixels
+                .with_rgba(|w, h, rgba| crate::web::overlay_put(o.id(), w, h, rgba));
+        }
     }
 
     /// Shows a copy of `fb` (one `memcpy` of the frame plus the upload). Returns true when the
@@ -169,7 +236,8 @@ impl FramebufferView {
         let before = self.size();
         self.pixels.set(fb.width(), fb.height(), fb.rgba().to_vec());
         self.frames += 1;
-        before != fb.size()
+        let switch = self.update_overlay();
+        before != fb.size() || switch
     }
 
     /// Size of the frame currently shown, `(0, 0)` before the first present.
@@ -244,7 +312,29 @@ impl FramebufferView {
             .filter(|&[w, h]| w > 0.0 && h > 0.0)
             .map(|[w, h]| (w, h))
             .unwrap_or((iw, ih));
-        let mut image = el().key(&image_key).pixels(&self.pixels);
+        // The web overlay instead of Rune's image while Rune draws on the CPU.
+        #[cfg(target_arch = "wasm32")]
+        let overlaid = options.overlay && crate::web::cpu_canvas();
+        #[cfg(not(target_arch = "wasm32"))]
+        let overlaid = false;
+        self.overlay.wanted.set(options.overlay);
+        self.overlay.active.set(overlaid);
+        #[cfg(target_arch = "wasm32")]
+        if overlaid {
+            // Where the image was laid out last (reading it rebuilds the view when it moves).
+            if let Some(rect) = cx.window_layout(&image_key) {
+                crate::web::overlay_place(
+                    self.overlay.id(),
+                    rect,
+                    options.filter == Filter::Linear,
+                );
+                self.put_overlay();
+            }
+        }
+        let mut image = el().key(&image_key);
+        if !overlaid {
+            image = image.pixels(&self.pixels);
+        }
         image = if iw > 0.0 {
             image.size(iw, ih)
         } else {

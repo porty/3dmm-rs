@@ -846,6 +846,8 @@ impl App for Viewer {
             "stage",
             ViewOptions {
                 scaling: Scaling::Fit,
+                // Nothing is drawn over the stage.
+                overlay: true,
                 ..Default::default()
             },
             theme.stage,

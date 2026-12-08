@@ -682,3 +682,74 @@ globalThis.addEventListener?.("beforeunload", event => {
 export function setLeaveWarning(on) {
     warnOnLeave = !!on;
 }
+
+// --- Framebuffer views over Rune's CPU canvas -------------------------------------------
+//
+// Where the browser offers neither WebGPU nor WebGL2 on a real GPU, Rune paints the whole
+// page on the CPU, every pixel of an image in wasm: a movie picture scaled up to a large
+// stage costs tens of milliseconds per frame (100+ at 2x DPI). A view that allows it shows
+// its frames in a canvas of its own instead, the frame's size, laid over its place in the
+// page and scaled by the browser's compositor (`mm_gui::FramebufferView`). It takes no
+// input (`pointer-events: none`): the stage under it, which Rune draws empty, keeps it.
+
+// Whether Rune draws the page on its CPU canvas right now.
+export function cpuCanvas() {
+    return !!globalThis.document?.querySelector("canvas[data-rune-cpu]");
+}
+
+const overlays = new Map();
+
+function overlay(id) {
+    let o = overlays.get(id);
+    if (!o) {
+        const canvas = document.createElement("canvas");
+        canvas.dataset.mmStage = String(id);
+        canvas.setAttribute("aria-hidden", "true");
+        canvas.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;" +
+            "pointer-events:none;z-index:1;display:none";
+        document.body.append(canvas);
+        o = { canvas, ctx: canvas.getContext("2d", { alpha: false }), image: null, seen: false };
+        overlays.set(id, o);
+    }
+    return o;
+}
+
+// A view build starts: overlays not placed during it are hidden at its end.
+export function overlaysBegin() {
+    for (const o of overlays.values()) o.seen = false;
+}
+
+export function overlaysEnd() {
+    for (const o of overlays.values()) {
+        if (!o.seen) o.canvas.style.display = "none";
+    }
+}
+
+// Show overlay `id` over the rectangle `x, y, w, h` (CSS pixels, relative to Rune's canvas).
+export function overlayPlace(id, x, y, w, h, smooth) {
+    const o = overlay(id);
+    o.seen = true;
+    const at = document.querySelector("canvas[data-rune-canvas]")?.getBoundingClientRect();
+    const s = o.canvas.style;
+    s.left = `${(at?.left ?? 0) + x}px`;
+    s.top = `${(at?.top ?? 0) + y}px`;
+    s.width = `${w}px`;
+    s.height = `${h}px`;
+    s.imageRendering = smooth ? "auto" : "pixelated";
+    s.display = "";
+}
+
+// Put a frame (`width * height * 4` RGBA bytes, a view of wasm memory) on overlay `id`,
+// through an ImageData in the JS heap (one put of wasm-backed ImageData is far slower).
+export function overlayPut(id, width, height, rgba) {
+    const o = overlay(id);
+    if (o.canvas.width !== width || o.canvas.height !== height) {
+        o.canvas.width = width;
+        o.canvas.height = height;
+        o.image = null;
+    }
+    if (width === 0 || height === 0) return;
+    o.image ??= new ImageData(width, height);
+    o.image.data.set(rgba);
+    o.ctx.putImageData(o.image, 0, 0);
+}

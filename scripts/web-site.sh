@@ -5,6 +5,7 @@
 #                                [--samples DIR] [--samples-license FILE] [--soundfont FILE]
 #                                [--soundfont-license FILE] [--notes FILE]
 #                                [--apps "movie-player movie-editor actor-viewer bkgd-viewer"] [--dev]
+#                                [--names]
 #
 #   OUT/index.html            landing page (web/index.html)
 #   OUT/player/ ...           one folder per app (Rune's web build, our web/app.html):
@@ -25,10 +26,10 @@
 # Cargo.lock, python3, and (optional) wasm-opt. See docs/web.md.
 set -euo pipefail
 
-usage="usage: scripts/web-site.sh OUT [--content DIR] [--content-license FILE] [--samples DIR] [--samples-license FILE] [--soundfont FILE] [--soundfont-license FILE] [--notes FILE] [--apps LIST] [--dev]"
+usage="usage: scripts/web-site.sh OUT [--content DIR] [--content-license FILE] [--samples DIR] [--samples-license FILE] [--soundfont FILE] [--soundfont-license FILE] [--notes FILE] [--apps LIST] [--dev] [--names]"
 out=${1:?$usage}
 shift
-content= samples= soundfont= sf_license= content_license= samples_license= notes= dev=
+content= samples= soundfont= sf_license= content_license= samples_license= notes= dev= names=
 apps="movie-player movie-editor actor-viewer bkgd-viewer"
 while (($#)); do
     case "$1" in
@@ -41,6 +42,8 @@ while (($#)); do
         --notes) notes=${2:?}; shift 2 ;;
         --apps) apps=${2:?}; shift 2 ;;
         --dev) dev=--dev; shift ;;
+        # Keep the wasm's function names, for profiling (docs/performance.md).
+        --names) names=--names; shift ;;
         -h|--help) echo "$usage"; exit 0 ;;
         *) echo "unknown option: $1" >&2; echo "$usage" >&2; exit 2 ;;
     esac
@@ -75,7 +78,7 @@ for app in $apps; do
     mkdir -p "$dir"
     # The renderer runs every frame: optimise for speed (Rune's default is size, `s`).
     CARGO_PROFILE_RELEASE_OPT_LEVEL=${CARGO_PROFILE_RELEASE_OPT_LEVEL:-3} \
-        "$web_build" "$app" --out "$dir" --no-html $opt $dev
+        "$web_build" "$app" --out "$dir" --no-html $opt $dev $names
     rm -f "$dir"/*.d.ts
     # Cache busting: a version from the build's own bytes, on every unhashed module URL.
     version=$(cd "$dir" && find . -name '*.js' -o -name '*.wasm' | LC_ALL=C sort \

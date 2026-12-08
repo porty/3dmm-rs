@@ -96,6 +96,16 @@ extern "C" {
     fn js_on_page_hidden(f: &Function);
     #[wasm_bindgen(js_name = setLeaveWarning)]
     fn js_set_leave_warning(on: bool);
+    #[wasm_bindgen(js_name = cpuCanvas)]
+    fn js_cpu_canvas() -> bool;
+    #[wasm_bindgen(js_name = overlaysBegin)]
+    fn js_overlays_begin();
+    #[wasm_bindgen(js_name = overlaysEnd)]
+    fn js_overlays_end();
+    #[wasm_bindgen(js_name = overlayPlace)]
+    fn js_overlay_place(id: u32, x: f32, y: f32, w: f32, h: f32, smooth: bool);
+    #[wasm_bindgen(js_name = overlayPut)]
+    fn js_overlay_put(id: u32, width: u32, height: u32, rgba: &[u8]);
 }
 
 thread_local! {
@@ -772,4 +782,31 @@ pub fn set_leave_warning(on: bool) {
 /// Milliseconds since 1970 (the browser's clock).
 pub fn date_now_ms() -> f64 {
     js_sys::Date::now()
+}
+
+// --- Framebuffer views over Rune's CPU canvas (`web.js`) ---------------------------------
+
+/// Whether Rune draws the page on its CPU canvas (no WebGPU, no hardware WebGL2), where a
+/// [`crate::FramebufferView`] that allows it shows its frames in an overlay canvas.
+pub(crate) fn cpu_canvas() -> bool {
+    js_cpu_canvas()
+}
+
+/// A view build starts (overlays not placed during it are hidden when it ends).
+pub(crate) fn overlays_begin() {
+    js_overlays_begin();
+}
+
+pub(crate) fn overlays_end() {
+    js_overlays_end();
+}
+
+/// Shows overlay `id` over `[x, y, w, h]` (points, the window's coordinates).
+pub(crate) fn overlay_place(id: u32, [x, y, w, h]: [f32; 4], smooth: bool) {
+    js_overlay_place(id, x, y, w, h, smooth);
+}
+
+/// Puts a frame on overlay `id`.
+pub(crate) fn overlay_put(id: u32, width: u32, height: u32, rgba: &[u8]) {
+    js_overlay_put(id, width, height, rgba);
 }

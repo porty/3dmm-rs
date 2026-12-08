@@ -113,6 +113,18 @@ self.view.element(cx, "stage", ViewOptions { scaling: Scaling::Integer, filter: 
 - Integer scaling needs the view's size from the *previous* layout. On the very first frame
   (nothing has been laid out yet) the image falls back to `aspect_fit`. It snaps one frame later.
   `pixel_snap` (on by default) keeps the image on whole device pixels.
+- **Web, CPU canvas** (`ViewOptions::overlay`, on in the player and the actor viewer): when
+  the browser has neither WebGPU nor WebGL2 on a GPU, Rune paints the page on its CPU canvas,
+  every pixel of a scaled image in wasm (a stage of ~1.5 Mpx costs ~37 ms per new frame, 6 Mpx
+  at 2× DPI ~145 ms). A view with `overlay` then shows its frames in a `<canvas>` of its own
+  (`canvas[data-mm-stage]`, `web.js`), the frame's size, placed over the image's
+  `Cx::window_layout` and scaled by the browser (`image-rendering: pixelated` for
+  `Filter::Nearest`), with `pointer-events: none` so input still reaches Rune. Rune draws the
+  image element empty meanwhile. `present` puts each frame there (one `putImageData` through a
+  JS-heap `ImageData`) and asks for a view rebuild when Rune goes to or from the CPU canvas (the
+  GPU taking over after start-up, a lost GPU); overlays a view build doesn't place are hidden
+  (`view_tramp`). Anything Rune draws over the image would be hidden, so views with on-stage
+  UI (the editor's text tool) leave it off. See [performance.md](performance.md).
 - Palettized 8-bit frames (3DMM's native format): `Framebuffer::blit_indexed(w, h, indices,
   palette)` expands to RGBA on the CPU. Rune has no indexed texture format.
 

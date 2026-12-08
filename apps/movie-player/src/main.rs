@@ -1474,6 +1474,8 @@ impl App for Player {
                 } else {
                     Filter::Nearest
                 },
+                // Nothing is drawn over the stage.
+                overlay: true,
             },
             theme.stage,
             |s: &mut Player, e| s.on_view(e),
