@@ -134,8 +134,10 @@ Browsers keep an `AudioContext` suspended until the page has had a user gesture.
 
 - The player opens its output (cpal's WebAudio backend) only once the user has clicked,
   tapped or pressed a key (`mm_gui::web::user_activated`). Until then the playback
-  controls show **🔇 Turn sound on** and the status line says *click anywhere to turn the
-  sound on*. The volume and mute remembered from an earlier visit apply once it opens.
+  controls show **Turn sound on** and the status line says *sound off: click anywhere to
+  turn it on*. The volume and mute remembered from an earlier visit apply once it opens,
+  and stay remembered meanwhile (changing the speed or the list before then doesn't forget
+  them).
 - `mm-gui`'s `web.js` also remembers every `AudioContext` the page creates and resumes
   any that is neither running nor closed (`suspended`, iOS's `interrupted`) on each click
   or key press (capture-phase listeners, for browsers that only allow `resume()` inside
@@ -163,26 +165,47 @@ changes:
   stage overlay canvas (below) is the canvas's sibling and would not show otherwise. Esc is
   the browser's own way out; `mm_gui::web` counts `fullscreenchange` events and the shell
   rebuilds the view when one comes. Browsers allow it only shortly after a click or key
-  press. Where the page can't go full screen (iPhone Safari), the player uses the
-  full-screen layout inside the window. In full screen the controls lie over the stage's
-  bottom edge and hide after 2.5 s without pointer movement or a key while the movie plays.
+  press. Where the page can't go full screen (iPhone Safari), or the browser turns the
+  request down (`requestFullscreen`'s promise rejects: a frame without `allowfullscreen`, a
+  policy), the player uses the full-screen layout inside the window. In full screen the
+  controls lie over the stage's bottom edge and hide after 2.5 s without pointer movement
+  or a key while the movie plays; they stay while a control in them has the keyboard, a
+  menu is open, the pointer rests on them (not on touch screens, where nothing hovers), or a
+  wait-for-click pause waits (they say so). Paused, nothing wakes the page to check.
 - **Remembered** in `localStorage` (`3dmm-rs.player.sidebar`, `.speed`, `.volume`,
   `.muted`), every access in `try`/`catch`: a private window or blocked site data just
-  starts with the defaults. (The desktop player keeps the same in its settings file.)
+  starts with the defaults. Each change is written at once (storage is quick, and a tab can
+  be closed at any moment), and only the values this tab changed, so two tabs don't undo
+  each other's choices. (The desktop player keeps the same in its settings file, a second
+  after the last change and when it closes.)
 - **Narrow windows** (under 720 points, phones) start with the movie list closed; opened,
   it takes the whole window and closes again when a movie or scene is picked. The seek bar
   and controls shrink (no start/end buttons under 460 points, no volume slider under 560).
 - **Dropping a `.3mm` file** anywhere on the page opens it (`mm_gui::web::on_drop_file`:
   capture-phase `dragover`/`drop` listeners on the window, since Rune's canvas refuses drops
-  outside a focused text field). Other files are refused in the status line.
+  outside a focused text field). Only the first file of a drop counts. A file whose name
+  doesn't end in `.3mm` is refused in the status line without being read; a movie is read
+  (up to 256 MB) one at a time: a drop while another is being read waits, and only the
+  last one waiting is kept. Each drop is numbered as it arrives; a movie picked from the
+  list, opened with **Open…** or dropped since makes an earlier drop's file stale, and it
+  is not opened when its read finishes.
 - **Keys** with Ctrl, Alt or ⌘ are never the player's, so Ctrl+F, Ctrl+R and the like stay
-  the browser's. Buttons take keyboard focus from Tab, not from a click
-  (`El::keyboard_focus_only`), so Space after clicking a button still plays and pauses.
+  the browser's (except `<` and `>` typed with AltGr, which Windows reports as Ctrl+Alt).
+  A held key repeats steps (frames, seeking, the volume) but not toggles (play, mute, full
+  screen). Buttons take keyboard focus from Tab, not from a click
+  (`El::keyboard_focus_only`), so Space after clicking a button still plays and pauses; a
+  click in the movie list leaves the keys to the player too (Up and Down are the volume,
+  not the next movie), while Tab to the list moves in it with Up and Down. Page Up and Down
+  stay with a focused control.
 - **Menus over the stage.** On Rune's CPU canvas the stage is a canvas of its own above
   Rune's (`ViewOptions::overlay`), which would hide a menu or the full-screen controls drawn
   over it. `ViewOptions::covers` names those elements; `overlayPlace` cuts their
   rectangles out of the overlay with a `clip-path` (even-odd path), so Rune's drawing shows
-  there. Rune draws the stage empty under them, so they are opaque.
+  there. Rune draws the stage empty under them, so they are opaque. The rectangles are made
+  disjoint first (`view.rs`'s `disjoint_holes`), as a menu over the full-screen controls
+  overlaps them and even-odd would cover the overlap again. Tooltips aren't keyed elements
+  the overlay can know about: those of the bars above and below the stage open beside their
+  control, inside the bar, rather than over the stage.
 
 Checked in headless Chromium (2026-12-08, local build): 1280×800 with the list shown,
 hidden (remembered across a reload) and with each menu open; 390×844 at 3× as a phone, with
@@ -192,7 +215,15 @@ against Rune's own WebGL2 drawing of the same frame (HOSPITAL's first picture), 
 pixel ratios 1, 1.5 and 2: identical with the list hidden, and at 1.5 with it shown; with
 it shown at 1 and 2, 0.12–0.13 % of the stage's pixels differ, the texel-edge columns
 described in [performance.md](performance.md); with a menu open, only the menu's
-rectangle differs besides those.
+rectangle differs besides those. `scripts/web-overlay-check.mjs --holes` (same day, device
+pixel ratios 1, 1.5 and 2) found none of the overlay over the speed menu, over the
+full-screen controls, or over both with the menu open across the controls, and the
+overlay showing everywhere else on the stage; built with the holes passed as they were
+(overlapping), it fails that last case (3,930 covered pixels at 1×). Tooltips of the
+controls open beside them, in the bar, in both layouts; a full-screen request the browser
+rejects (a stubbed `requestFullscreen`) gives the in-page full-screen layout; drops: a
+`.txt` is refused unread, of three movies dropped at once the last opens, and a movie
+picked from the list after a drop wins over the drop.
 
 ## The editor
 

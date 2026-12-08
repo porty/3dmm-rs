@@ -341,6 +341,8 @@ BASE=http://localhost:8000/ node scripts/web-perf.mjs VENUS31 --secs 15 --size 1
 BASE=http://localhost:8000/ node scripts/web-perf.mjs VENUS31 --secs 15 --size 1920x1080 --gpu
 # The overlay's scaling against Rune's own drawing (needs the GPU run to work)
 BASE=http://localhost:8000/ node scripts/web-overlay-check.mjs HOSPITAL --dpr 1,1.25,1.5,2,3
+# Menus and full-screen controls show through the overlay (CPU canvas only)
+BASE=http://localhost:8000/ node scripts/web-overlay-check.mjs HOSPITAL --holes --dpr 1,1.5,2
 ```
 
 `--gpu` launches Chromium with `--use-angle=gl --ignore-gpu-blocklist --enable-gpu`, so

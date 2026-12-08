@@ -10,11 +10,13 @@ may break things).
 
 - Movie player (desktop and web): full screen with F, a double-click on the stage or a
   button (Esc leaves); in full screen the controls lie over the stage and hide while the
-  movie plays and nothing moves. The movie list hides and shows, and the player remembers
-  that, the speed, the volume and mute (in the settings file, or the browser's storage).
-  A `.3mm` dropped on the window or page opens. More keys: K, Shift+arrows (5 s), End,
-  Up/Down (volume), F, `<` and `>`. Tooltips with the keys on the controls, and a note
-  on the stage saying what to do before a movie is open.
+  movie plays and nothing moves (not while a control in them has the keyboard, or a
+  wait-for-click pause waits). The movie list hides and shows, and the player remembers
+  that, the speed, the volume and mute (in the browser's storage, or in the settings file,
+  where only its own `player.*` lines change; `--no-prefs` turns that off). A `.3mm`
+  dropped on the window or page opens. More keys: K, Shift+arrows (5 s), End, Up/Down
+  (volume), F, `<` and `>`; a held key repeats steps but not toggles. Tooltips with the
+  keys on the controls, and a note on the stage saying what to do before a movie is open.
 
 ### Changed
 
@@ -22,8 +24,9 @@ may break things).
   the stage; the four speed buttons are one speed menu; the picture options and
   SoundFont… are in a View options menu. On narrow windows (phones) the movie list starts
   closed and opens over the whole window. Keys with Ctrl, Alt or ⌘ are left to the browser
-  or system, and buttons no longer
-  keep keyboard focus after a click, so Space after clicking one plays or pauses.
+  or system, and buttons and the movie list no longer keep keyboard focus after a click,
+  so Space after clicking one plays or pauses (and Up and Down are the volume, not the
+  next movie).
 
 - Web apps: playback no longer lags in browsers without WebGPU (such as Firefox and
   Chromium on Linux). Rune draws through WebGL2 there, and where it still paints on the
@@ -33,6 +36,10 @@ may break things).
   about 1 MB larger (gzip) for WebGL.
 
 ### Fixed
+
+- The settings file is written whole or not at all (a new file, renamed over the old
+  one), and a settings file that is there but can't be read is no longer replaced by a
+  new one.
 
 - Framebuffer views (player, viewers) shrink with their space: the picture, sized from
   the previous frame, could hold a shrinking view at its old size (found leaving full

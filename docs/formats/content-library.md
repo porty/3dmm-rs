@@ -186,6 +186,21 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
   can be moved with its content. On Windows a drive letter alone (`D:`) means that
   drive's root, and a drive-relative path (`C:foo`, which Windows takes from the current
   folder on that drive) is left out, with the reason in the not-found message.
+* The apps write the settings file themselves: `content =` when the content is chosen in
+  the picker, `soundfont =` when the player is given one (`Settings::save`, which writes
+  the whole file again, paths relative as above, keeping lines it doesn't know), and the
+  movie player's preferences as it runs (`Settings::update_values`, which changes only
+  those keys' lines in place and leaves every other line byte for byte: comments, blank
+  lines, `~` paths, lines left out as errors, their order and line endings). The player's
+  keys are `player.sidebar` (`shown`/`hidden`, the movie list on wide windows),
+  `player.speed` (`0.5`, `1`, `2` or `4`), `player.volume` (`0.00`–`1.00`) and
+  `player.muted` (`yes`/`no`); an unknown or out-of-range value is ignored. The player
+  writes only the keys it changed in that run, into the file as it is then (so two
+  players open at once keep each other's choices), not at all in headless runs, with
+  `--no-prefs` or `--audio-capture`. Every write goes to a new file beside it that is
+  then renamed over it, so the file is never half written. A file that is there but
+  can't be read, or isn't UTF-8 text, is never written over (the apps say so once), nor
+  is a read-only one.
 * `SourceTable` holds `sid = "Long/Short"` registrations. `SourceTable::builtin()` has the
   ones listed above (2 is authoritative; 3–6 apply only when a directory of that name
   exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened

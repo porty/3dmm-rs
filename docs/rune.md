@@ -53,9 +53,12 @@ cube scaled 2× (integer, nearest-neighbour). Rendered headless with
 | Animation tick / timer | `AppSpec::poll(state, clock, tx)` runs at the start of each frame. `tx.wake_after(Duration::ZERO)` asks for the next vsync-paced frame; `wake_at(t)` / `wake_after(d)` set coarser timers. No timer thread is created. Wrapped as `App::tick` + `Ticker` | `crates/rune/src/el/tx.rs` (`wake_after` ~L446, `wake_at` ~L528) |
 | Long lists with selection | `El::virtual_rows(count, row_h, key_fn, build_fn)` inside a `.scroll(ScrollSpec)` viewport, which builds only the rows in view; `tx.scroll_into_view(row_key)` for keyboard navigation | `crates/rune/src/el/virtual_rows.rs` ~L99 |
 | Opening files | `Tx::open_file` / `save_file` / `open_files` / `open_folder` (feature `native-file-dialog`). Uses rfd on macOS/Windows and Rune's own XDG portal client (zbus) on Linux, so there is no GTK dependency and **no need for a separate `rfd` dependency** | `crates/rune/src/file_dialog.rs` ~L491 |
-| Full screen | `Tx::set_full_screen` (borderless over the display) and `Cx::is_full_screen`, wrapped as `Ticker::set_fullscreen` / `mm_gui::is_fullscreen`. On the web mm-gui uses the Fullscreen API on the page instead of winit's canvas full screen, so the stage overlay stays visible | `crates/rune/src/el/tx.rs` (`set_full_screen` ~L604); `crates/rune/src/runtime/cx.rs` (`is_full_screen` ~L435) |
-| Menus, tooltips | Rune has native pop-up menus only on macOS and Windows, so `widgets::menu` draws its own: `El::anchored` next to its button, `El::modal(true, ..)` (click outside or Escape closes), `focus_group` (Up/Down). Tooltips are `El::help` (+ `help_keys` keycaps) | `crates/rune/src/el/anchor.rs`; `crates/rune/src/el/focus.rs` (`modal` ~L591, `focus_group` ~L234); `crates/rune/src/el/help.rs` |
-| Buttons that don't keep focus after a click | `El::keyboard_focus_only` (Tab focuses them, a click doesn't, so Space after a click goes to the app) | `crates/rune/src/el/focus.rs` ~L218 |
+| Full screen | `Tx::set_full_screen` (borderless over the display) and `Cx::is_full_screen`, wrapped as `Ticker::set_fullscreen` / `mm_gui::is_fullscreen`. On the web mm-gui uses the Fullscreen API on the page instead of winit's canvas full screen, so the stage overlay stays visible; `Ticker::request_fullscreen` also hands the app a callback when the browser refuses | `crates/rune/src/el/tx.rs` (`set_full_screen` ~L604); `crates/rune/src/runtime/cx.rs` (`is_full_screen` ~L435) |
+| Menus, tooltips | Rune has native pop-up menus only on macOS and Windows, so `widgets::menu` draws its own: `El::anchored` next to its button, `El::modal(true, ..)` (click outside or Escape closes), `focus_group` (Up/Down). Choices are `widgets::menu_choice` (role `menuitemradio`). Tooltips are `El::help` (+ `help_keys` keycaps); `El::help_side` puts them beside a control (the player's bars, so none lands on the stage overlay) | `crates/rune/src/el/anchor.rs`; `crates/rune/src/el/focus.rs` (`modal` ~L591, `focus_group` ~L234); `crates/rune/src/el/help.rs` |
+| Buttons that don't keep focus after a click | `El::keyboard_focus_only` (Tab focuses them, a click doesn't, so Space after a click goes to the app); `widgets::list_with(.., click_lets_go)` also `Tx::blur`s after a row click | `crates/rune/src/el/focus.rs` ~L218 |
+| Key auto-repeat, focus | `App::key_input` gets `KeyInfo { repeat, focused }` from `Tx::key_repeat` and `Tx::focused`, so toggles can ignore a held key | `crates/rune/src/el/tx/keys.rs` |
+| Sliders for assistive technology | `widgets::slider_with`: `El::on_step` (arrows, Page Up/Down, AccessKit increment/decrement), `on_step_limit` (Home/End) and `on_set_value` (AccessKit set-value), all through one clamped callback | `crates/rune/src/el/focus.rs` ~L433 |
+| Saving on close | `App::closing` runs from Rune's `on_close` and `on_quit` (native), whatever closes the window | `crates/rune/src/app.rs` ~L948 |
 | Headless proof | Debug builds accept `--snap`, `--tree`, `--script`, `--video`, `--size`, `--scale`, `--scene`, `--at`. Release builds need the `tooling` feature | `crates/rune/README.md`, "Agent tooling" |
 
 ### Options we didn't use
@@ -131,7 +134,8 @@ self.view.element(cx, "stage", ViewOptions { scaling: Scaling::Integer, filter: 
   lost GPU), also while nothing is presented (checked each poll); overlays a view build
   doesn't place are hidden (`view_tramp`), and dropped views remove theirs. Anything Rune draws over the image would be hidden, except elements the
   view names in `ViewOptions::covers` (the player's menus and full-screen controls): the
-  overlay leaves their rectangles uncovered (`clip-path`), and they should be opaque since
+  overlay leaves their rectangles uncovered (`clip-path`, after making them disjoint, as
+  even-odd would cover an overlap again), and they should be opaque since
   the image under them is empty. Views with UI on the stage itself (the editor's text tool)
   leave the overlay off. See [performance.md](performance.md).
 - The view has no minimum size: the image is sized from last frame's space, and would
