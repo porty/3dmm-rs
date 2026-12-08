@@ -8,10 +8,10 @@
 //   BASE=http://localhost:8000/ node scripts/web-overlay-check.mjs [MOVIE] [--dpr 1,1.5,2]
 //
 // BASE is a site built by scripts/web-site.sh with --content and --samples (as for
-// scripts/web-perf.mjs; PLAYWRIGHT and CHROMIUM likewise). The stage is the player's at
-// a 1280×800 window. The GPU run needs a GPU Chromium can use headless through ANGLE's
-// OpenGL backend; pixels whose centre falls exactly on a texel edge may differ (the GPU
-// rounds those either way).
+// scripts/web-perf.mjs; PLAYWRIGHT and CHROMIUM likewise). The window is 1280×800; the
+// stage is compared where the overlay canvas is. The GPU run needs a GPU Chromium can use
+// headless through ANGLE's OpenGL backend; pixels whose centre falls exactly on a texel
+// edge may differ (the GPU rounds those either way).
 
 const BASE = process.env.BASE || 'http://localhost:8000/';
 const argv = process.argv.slice(2);
@@ -24,13 +24,14 @@ for (let i = 0; i < argv.length; i++) {
 const pw = await import(process.env.PLAYWRIGHT || 'playwright-core');
 const chromium = pw.chromium ?? pw.default.chromium;
 const exe = process.env.CHROMIUM || '/usr/bin/chromium';
-// The player's stage at 1280×800 (CSS pixels).
-const STAGE = { x: 300, y: 140, width: 980, height: 552 };
+// The window (CSS pixels). The stage is compared where the CPU run's overlay canvas is
+// (the layout is the same in both runs).
+const SIZE = { width: 1280, height: 800 };
 
-async function shot(dpr, gpu) {
+async function shot(dpr, gpu, stage) {
   const b = await chromium.launch({ executablePath: exe, headless: true,
     args: gpu ? ['--use-angle=gl', '--ignore-gpu-blocklist', '--enable-gpu'] : [] });
-  const ctx = await b.newContext({ viewport: { width: 1280, height: 800 }, deviceScaleFactor: dpr });
+  const ctx = await b.newContext({ viewport: SIZE, deviceScaleFactor: dpr });
   const p = await ctx.newPage();
   // The frame the overlay was given: the frame-sized ImageData it copies it into.
   await p.addInitScript(() => {
@@ -46,6 +47,8 @@ async function shot(dpr, gpu) {
     const cpu = !!document.querySelector('canvas[data-rune-cpu]');
     const f = globalThis.__frame;
     if (!c || c.style.display === 'none' || !f) return { cpu, overlay: false };
+    const r = c.getBoundingClientRect();
+    const stage = { x: r.x, y: r.y, width: r.width, height: r.height };
     const got = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
     const colours = new Set();
     for (let i = 0; i < f.data.length; i += 4) colours.add((f.data[i] << 16) | (f.data[i + 1] << 8) | f.data[i + 2]);
@@ -54,9 +57,9 @@ async function shot(dpr, gpu) {
       if (got[i + 3] === 0) continue;
       if (got[i + 3] !== 255 || !colours.has((got[i] << 16) | (got[i + 1] << 8) | got[i + 2])) foreign++;
     }
-    return { cpu, overlay: true, foreign };
+    return { cpu, overlay: true, foreign, stage };
   });
-  const png = await p.screenshot({ clip: STAGE });
+  const png = await p.screenshot({ clip: stage ?? state.stage ?? { x: 0, y: 0, ...SIZE } });
   await b.close();
   return { state, png };
 }
@@ -89,7 +92,7 @@ async function differing(a, b) {
 let bad = false;
 for (const dpr of dprs) {
   const cpu = await shot(dpr, false);
-  const gpu = await shot(dpr, true);
+  const gpu = await shot(dpr, true, cpu.state.stage);
   if (!cpu.state.overlay) {
     console.log(`dpr ${dpr}: no overlay on the CPU canvas`);
     bad = true;

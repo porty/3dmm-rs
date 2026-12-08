@@ -17,9 +17,18 @@
 //! `mmmovie video`'s engine on a background thread: a preset (faithful, 1080p, 4K),
 //! smooth motion, the frame rate, a progress bar and Cancel (needs ffmpeg).
 //!
-//! Keys: Space play/pause, Left/Right previous/next frame, Home rewind, PageUp/PageDown
-//! previous/next scene, S smooth (truecolor), B smooth motion, T text boxes, M mute,
-//! 1/2/3/4 speed ½×/1×/2×/4×. Click the stage to end a wait-for-click pause.
+//! Layout: a sidebar (movies, scenes; the content panel in a browser) that hides and shows
+//! (remembered; closed by default on narrow windows, where it takes the whole window),
+//! the stage, and below it the seek bar and the playback controls (speed in one menu,
+//! volume, full screen). Full screen (F, double-click the stage, the button) shows only the
+//! stage, with the controls over it hiding while the movie plays and nothing moves.
+//!
+//! Keys: Space or K play/pause, Left/Right previous/next frame, Shift+Left/Right 5 s back
+//! or on, Home rewind, End the end, PageUp/PageDown previous/next scene, Up/Down volume,
+//! M mute, F full screen (Esc leaves), S smooth (truecolor), B smooth motion, T text
+//! boxes, 1/2/3/4 speed ½×/1×/2×/4×, `<` and `>` slower and faster. Keys with Ctrl, Alt or
+//! ⌘ are left alone (they are the browser's or the system's). Click the stage to end a
+//! wait-for-click pause. A `.3mm` file dropped on the window opens.
 //!
 //! Command line (besides Rune's headless flags):
 //! `movie-player [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME | --seek-time SECONDS]
@@ -38,24 +47,60 @@
 mod audio;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
+mod prefs;
+mod ui;
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use audio::Audio;
 use mm_content::Library;
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
+use mm_gui::icons;
+use mm_gui::rune::{Align, Side};
+#[cfg(not(target_arch = "wasm32"))]
+use mm_gui::widgets::toggle_button;
 use mm_gui::widgets::{
-    button, caption, heading, label, list, slider, spacer, toggle_button, toolbar,
+    button, caption, heading, icon_button, label, list, menu, menu_button, menu_heading, menu_item,
+    slider_with, spacer,
 };
 use mm_gui::{
-    App, Cx, El, Filter, Framebuffer, FramebufferView, Key, KeyEvent, Scaling, Theme, Ticker,
-    ViewEvent, ViewOptions, col, row,
+    App, Cx, El, Filter, Framebuffer, FramebufferView, Key, KeyEvent, MouseButton, Scaling, Theme,
+    Ticker, ViewEvent, ViewInput, ViewOptions, col, el, row, text,
 };
 use mm_movie::render::{Mode, RenderSettings};
 use mm_playback::{Pausing, Session, Shown};
 
 const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
+
+/// Windows narrower than this (points) get the phone layout: the sidebar closed, and when
+/// opened it takes the whole window.
+const NARROW: f32 = 720.0;
+/// Full screen: the controls hide after this long (seconds) without pointer movement or a
+/// key, while the movie plays.
+const CONTROLS_HIDE_S: f64 = 2.5;
+/// Two presses on the stage this close in time (seconds) are a double-click.
+const DOUBLE_CLICK_S: f64 = 0.4;
+/// Remembered preferences are written this long (seconds) after the last change.
+const PREFS_SAVE_S: f64 = 1.0;
+/// Elements drawn over the stage, which its web overlay leaves uncovered.
+const STAGE_COVERS: &[&str] = &["menu", "fs-controls"];
+
+/// Which pop-up menu is open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Menu {
+    Speed,
+    Options,
+}
+
+fn speed_label(v: f64) -> String {
+    if v == 0.5 {
+        "½×".to_string()
+    } else {
+        format!("{v}×")
+    }
+}
 
 /// Where a listed movie is.
 enum MovieSrc {
@@ -183,6 +228,33 @@ struct Player {
     audio: Option<Audio>,
     /// Why there is no sound.
     audio_off: String,
+    /// The pop-up menu that is open.
+    menu: Option<Menu>,
+    /// The sidebar on wide windows (remembered).
+    sidebar: bool,
+    /// The sidebar on narrow windows, where it takes the whole window (this run only).
+    drawer: bool,
+    /// The last view was laid out narrow.
+    narrow: Cell<bool>,
+    /// The window was full screen when the view was last built.
+    fullscreen: Cell<bool>,
+    /// Full screen asked for (by a key, a button, a double-click), done on the next tick.
+    fs_request: Option<bool>,
+    /// Pretend to be full screen (headless snapshots: `--scene fullscreen`).
+    fake_fullscreen: bool,
+    /// Full screen, playing: the controls are hidden until the pointer moves or a key comes.
+    controls_hidden: bool,
+    /// When the pointer last moved or a key was pressed (clock seconds).
+    last_activity: f64,
+    /// The pointer is over the full-screen controls (they don't hide then).
+    over_controls: bool,
+    /// The clock at the last tick.
+    now: f64,
+    /// The last press on the stage (`time, x, y`), for double-clicks.
+    last_press: Option<(f64, f32, f32)>,
+    /// What is remembered, and when it last changed (written a moment later).
+    prefs: prefs::Prefs,
+    prefs_changed: Option<f64>,
     #[cfg(target_arch = "wasm32")]
     web: Web,
 }
@@ -566,6 +638,10 @@ impl Player {
     }
 
     fn select_movie(&mut self, i: usize) {
+        // On a narrow window the list covers the stage: show the movie.
+        if self.narrow.get() {
+            self.drawer = false;
+        }
         if self.selected_movie == Some(i) && (self.session.is_some() || self.loading.is_some()) {
             return;
         }
@@ -620,6 +696,21 @@ impl Player {
             Ok(None) => {}
             Err(e) => self.status = format!("Open: {e}"),
         }
+    }
+
+    /// A file dropped on the page: a movie opens; anything else is refused.
+    #[cfg(target_arch = "wasm32")]
+    fn open_dropped(&mut self, name: String, bytes: Vec<u8>) {
+        if !name.to_ascii_lowercase().ends_with(".3mm") {
+            self.status = format!("{name}: not a 3D Movie Maker movie (.3mm)");
+            return;
+        }
+        self.picks += 1;
+        self.selected_movie = None;
+        if self.narrow.get() {
+            self.drawer = false;
+        }
+        self.open_bytes(name, bytes);
     }
 
     /// The movie position jumps (any navigation): the sound follows however small the
@@ -721,13 +812,85 @@ impl Player {
         self.rewind();
     }
 
-    fn set_speed(&mut self, v: f64) {
-        self.speed = v;
+    /// To the end of the movie (its last picture, complete).
+    fn go_end(&mut self) {
+        self.playing = false;
+        if let Some(total) = self.session.as_ref().map(|s| s.total_ms) {
+            self.seek_time(total);
+        }
     }
 
-    fn on_view(&mut self, e: ViewEvent) {
-        if let ViewEvent::DragStart { .. } = e
-            && let Some(s) = self.session.as_ref()
+    /// `d` seconds back or on, from what is on screen.
+    fn seek_by(&mut self, d: f64) {
+        self.seek_time(self.pos_ms + d * 1000.0);
+    }
+
+    fn set_speed(&mut self, v: f64) {
+        self.speed = v;
+        self.remember();
+    }
+
+    /// The next slower (`-1`) or faster (`1`) speed.
+    fn step_speed(&mut self, d: isize) {
+        let i = SPEEDS.iter().position(|&v| v == self.speed).unwrap_or(1) as isize;
+        let i = (i + d).clamp(0, SPEEDS.len() as isize - 1) as usize;
+        self.set_speed(SPEEDS[i]);
+    }
+
+    fn toggle_sidebar(&mut self) {
+        if self.narrow.get() {
+            self.drawer = !self.drawer;
+        } else {
+            self.sidebar = !self.sidebar;
+            self.remember();
+        }
+    }
+
+    fn is_fullscreen(&self) -> bool {
+        self.fake_fullscreen || self.fullscreen.get()
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.menu = None;
+        self.fs_request = Some(!self.is_fullscreen());
+    }
+
+    /// The pointer moved, or a key or button was pressed: full-screen controls show.
+    fn activity(&mut self, t: f64) {
+        self.last_activity = t;
+        self.controls_hidden = false;
+    }
+
+    /// The preferences changed: written a moment later (a volume drag is one write).
+    fn remember(&mut self) {
+        self.prefs = prefs::Prefs {
+            sidebar: Some(self.sidebar),
+            speed: Some(self.speed),
+            volume: self.audio.as_ref().map(|a| a.volume),
+            muted: self.audio.as_ref().map(|a| a.muted),
+        };
+        self.prefs_changed = Some(self.now);
+    }
+
+    fn on_view(&mut self, e: ViewEvent, input: ViewInput) {
+        let ViewEvent::DragStart { button, x, y } = e else {
+            return;
+        };
+        self.activity(input.time);
+        self.menu = None;
+        if button != MouseButton::Left {
+            return;
+        }
+        if let Some((t, px, py)) = self.last_press.take()
+            && input.time - t < DOUBLE_CLICK_S
+            && (x - px).abs() < 8.0
+            && (y - py).abs() < 8.0
+        {
+            self.toggle_fullscreen();
+            return;
+        }
+        self.last_press = Some((input.time, x, y));
+        if let Some(s) = self.session.as_ref()
             && s.pausing(self.pos_ms) == Some(Pausing::Click)
         {
             self.pos_ms = s.cur_end();
@@ -804,12 +967,25 @@ impl Player {
         if let Some(a) = self.audio.as_mut() {
             a.volume = v.clamp(0.0, 1.0);
             a.muted = false;
+            self.remember();
         }
     }
 
     fn toggle_mute(&mut self) {
         if let Some(a) = self.audio.as_mut() {
             a.muted = !a.muted;
+            self.remember();
+        }
+    }
+
+    /// Sound opened late (a browser, after the first click): it takes the remembered volume.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    fn restore_volume(&self, a: &mut Audio) {
+        if let Some(v) = self.prefs.volume {
+            a.volume = v;
+        }
+        if let Some(m) = self.prefs.muted {
+            a.muted = m;
         }
     }
 
@@ -888,6 +1064,7 @@ impl Player {
             self.web.audio_tried = true;
             match Audio::open(None, None) {
                 Ok(mut a) => {
+                    self.restore_volume(&mut a);
                     if let Some(s) = &self.session {
                         a.reload(&s.timeline);
                     }
@@ -1023,6 +1200,7 @@ impl App for Player {
         if !args.errors.is_empty() {
             status = args.errors.join("; ");
         }
+        let prefs = prefs::load();
         // In a browser the sound is opened at the first click or key press (`Web`).
         let no_audio = args.no_audio || cfg!(target_arch = "wasm32");
         let (audio, audio_off) = if no_audio {
@@ -1038,8 +1216,11 @@ impl App for Player {
             let font = args.soundfont.clone();
             match Audio::open(args.audio_capture.clone(), font) {
                 Ok(mut a) => {
-                    if let Some(v) = args.volume {
+                    if let Some(v) = args.volume.or(prefs.volume) {
                         a.volume = v;
+                    }
+                    if args.volume.is_none() {
+                        a.muted = prefs.muted.unwrap_or(false);
                     }
                     (Some(a), String::new())
                 }
@@ -1061,7 +1242,7 @@ impl App for Player {
             session: None,
             pos_ms: 0.0,
             playing: false,
-            speed: 1.0,
+            speed: prefs.speed.unwrap_or(1.0),
             last_clock: None,
             mode: if args.smooth {
                 Mode::Smooth
@@ -1080,6 +1261,20 @@ impl App for Player {
             generation: 0,
             status,
             last_info: String::new(),
+            menu: None,
+            sidebar: prefs.sidebar.unwrap_or(true),
+            drawer: false,
+            narrow: Cell::new(false),
+            fullscreen: Cell::new(false),
+            fs_request: None,
+            fake_fullscreen: false,
+            controls_hidden: false,
+            last_activity: 0.0,
+            over_controls: false,
+            now: 0.0,
+            last_press: None,
+            prefs,
+            prefs_changed: None,
             #[cfg(target_arch = "wasm32")]
             web: Web {
                 want_movie: mm_gui::web::query("movie"),
@@ -1089,6 +1284,11 @@ impl App for Player {
         };
         #[cfg(target_arch = "wasm32")]
         {
+            // A movie dropped anywhere on the page opens.
+            mm_gui::web::on_drop_file::<Player>(MAX_MOVIE_BYTES, |s, r| match r {
+                Ok((name, bytes)) => s.open_dropped(name, bytes),
+                Err(e) => s.status = e,
+            });
             p.web.content.start::<Player>(|s| &mut s.web.content);
             if p.web.want_movie.is_some() && mm_gui::web::query("content").is_none() {
                 // A link to a movie loads the original content (no-op once it is there).
@@ -1117,7 +1317,41 @@ impl App for Player {
 
     fn tick(&mut self, t: &mut Ticker) -> bool {
         let now = t.clock();
+        self.now = now;
         let mut changed = self.poll_loading();
+        if let Some(on) = self.fs_request.take() {
+            if self.fake_fullscreen || !mm_gui::fullscreen_available() {
+                self.fake_fullscreen = on;
+            } else {
+                t.set_fullscreen(on);
+            }
+            self.activity(now);
+            changed = true;
+        }
+        // Full screen while playing: the controls hide when nothing moves for a moment.
+        let hide = self.is_fullscreen()
+            && self.playing
+            && self.menu.is_none()
+            && !self.over_controls
+            && now - self.last_activity >= CONTROLS_HIDE_S;
+        if hide != self.controls_hidden {
+            self.controls_hidden = hide;
+            changed = true;
+        }
+        if self.is_fullscreen() && !self.controls_hidden {
+            t.wake_at(self.last_activity + CONTROLS_HIDE_S);
+        }
+        if let Some(at) = self.prefs_changed {
+            if now - at >= PREFS_SAVE_S {
+                self.prefs_changed = None;
+                if let Err(e) = prefs::save(&self.prefs) {
+                    self.status = format!("Preferences not remembered: {e}");
+                    changed = true;
+                }
+            } else {
+                t.wake_at(at + PREFS_SAVE_S);
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         {
             changed |= self.web_tick();
@@ -1203,13 +1437,34 @@ impl App for Player {
         if self.picker.is_some() {
             return false;
         }
+        // Chords are the browser's or the system's (Ctrl+F, Ctrl+R, ⌘W…), not ours.
+        if e.mods.cmd || e.mods.ctrl || e.mods.alt || e.mods.logo {
+            return false;
+        }
+        self.activity(self.now);
+        let shift = e.mods.shift;
         match &e.key {
+            Key::Left if shift => self.seek_by(-5.0),
+            Key::Right if shift => self.seek_by(5.0),
             Key::Left => self.step_frame(false),
             Key::Right => self.step_frame(true),
+            Key::Up => {
+                let v = self.audio.as_ref().map(|a| a.volume);
+                self.set_volume(v.unwrap_or(0.0) + 0.1);
+            }
+            Key::Down => {
+                let v = self.audio.as_ref().map(|a| a.volume);
+                self.set_volume(v.unwrap_or(0.0) - 0.1);
+            }
             Key::Home => self.stop(),
+            Key::End => self.go_end(),
             Key::PageUp => self.step_scene(-1),
             Key::PageDown => self.step_scene(1),
-            Key::Text(s) if s == " " => self.toggle_play(),
+            Key::Escape if self.is_fullscreen() => self.fs_request = Some(false),
+            Key::Text(s) if s == " " || s.eq_ignore_ascii_case("k") => self.toggle_play(),
+            Key::Text(s) if s.eq_ignore_ascii_case("f") => self.toggle_fullscreen(),
+            Key::Text(s) if s == "<" || s == "," && shift => self.step_speed(-1),
+            Key::Text(s) if s == ">" || s == "." && shift => self.step_speed(1),
             Key::Text(s) if s.eq_ignore_ascii_case("s") => {
                 self.mode = match self.mode {
                     Mode::Faithful => Mode::Smooth,
@@ -1233,310 +1488,24 @@ impl App for Player {
     }
 
     fn view(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
-        let n_movies = self.movies.len();
-        let n_scenes = self.session.as_ref().map_or(0, |s| s.scenes.len());
-        let cur_scene = self.session.as_ref().map(|s| s.cur.scene);
-        let sidebar = col().h_full().w_full().gap(8.0);
-        #[cfg(target_arch = "wasm32")]
-        let sidebar = sidebar.child(
-            self.web
-                .content
-                .view::<Player>(theme, |s: &mut Player| &mut s.web.content),
-        );
-        let sidebar = sidebar
-            .child(heading(theme, "Movies"))
-            .child(list(
-                theme,
-                "movies",
-                n_movies,
-                self.selected_movie,
-                |s: &Player, i| {
-                    s.movies
-                        .get(i)
-                        .map_or_else(String::new, |m| format!("{}  · {}", m.name, m.folder))
-                },
-                |s: &mut Player, i| s.select_movie(i),
-            ))
-            .child(caption(
-                theme,
-                if n_movies == 0 {
-                    if cfg!(target_arch = "wasm32") {
-                        "No movies listed yet".to_string()
-                    } else {
-                        "No movies listed yet: use Open…".to_string()
-                    }
-                } else {
-                    format!("{n_movies} movies")
-                },
-            ))
-            .child(heading(theme, "Scenes"))
-            .child(list(
-                theme,
-                "scenes",
-                n_scenes,
-                cur_scene,
-                |s: &Player, i| {
-                    s.session
-                        .as_ref()
-                        .and_then(|ses| ses.scenes.get(i))
-                        .map_or_else(String::new, |r| {
-                            format!(
-                                "{}. {}  · {} fr · {}",
-                                i + 1,
-                                r.name,
-                                r.frames,
-                                fmt_time(r.start_ms)
-                            )
-                        })
-                },
-                |s: &mut Player, i| s.goto_scene(i),
-            ));
+        self.ui(cx, theme)
+    }
 
-        let speed_buttons = SPEEDS.iter().map(|&v| {
-            let key = format!("speed-{v}");
-            let lbl = if v == 0.5 {
-                "½×".to_string()
-            } else {
-                format!("{v}×")
-            };
-            toggle_button(theme, &key, &lbl, self.speed == v, move |s: &mut Player| {
-                s.set_speed(v)
-            })
-        });
-        let main_w = cx.layout_size("main").map_or(980.0, |[w, _]| w);
-        let two_rows = main_w < 1000.0;
-        let compact = main_w < 420.0;
-        let mut items = vec![
-            toggle_button(
-                theme,
-                "play",
-                match (self.playing, compact) {
-                    (true, false) => "❚❚ Pause",
-                    (false, false) => "▶ Play",
-                    (true, true) => "❚❚",
-                    (false, true) => "▶",
-                },
-                self.playing,
-                |s: &mut Player| s.toggle_play(),
-            ),
-            button(theme, "stop", "■", |s: &mut Player| s.stop()),
-            button(theme, "prev", "◀", |s: &mut Player| s.step_frame(false)),
-            button(theme, "next", "▶", |s: &mut Player| s.step_frame(true)),
-        ];
-        items.extend(speed_buttons);
-        let mut options = vec![
-            toggle_button(
-                theme,
-                "smooth",
-                "Smooth",
-                self.mode == Mode::Smooth,
-                |s: &mut Player| {
-                    s.mode = match s.mode {
-                        Mode::Faithful => Mode::Smooth,
-                        Mode::Smooth => Mode::Faithful,
-                    };
-                    s.apply_settings();
-                },
-            ),
-            toggle_button(
-                theme,
-                "motion",
-                "Smooth motion",
-                self.smooth_motion,
-                |s: &mut Player| s.toggle_smooth_motion(),
-            ),
-            button(
-                theme,
-                "scale",
-                &format!("Res {}×", self.render_scale),
-                |s: &mut Player| {
-                    s.render_scale = s.render_scale % 3 + 1;
-                    s.apply_settings();
-                },
-            ),
-            toggle_button(
-                theme,
-                "pixel",
-                "Exact",
-                self.pixel_exact,
-                |s: &mut Player| {
-                    s.pixel_exact = !s.pixel_exact;
-                },
-            ),
-            toggle_button(theme, "text", "Text", self.text, |s: &mut Player| {
-                s.text = !s.text;
-                s.apply_settings();
-            }),
-        ];
-        #[cfg(target_arch = "wasm32")]
-        if self.audio.is_none() || mm_gui::web::audio_waits_for_gesture() {
-            // Any click starts the sound; this one says so.
-            options.push(button(
-                theme,
-                "sound-on",
-                "🔇 Turn sound on",
-                |s: &mut Player| {
-                    s.web.audio_tried = false;
-                },
-            ));
+    fn scenes() -> mm_gui::Scenes<Self> {
+        &[
+            ("fullscreen", |p| p.fake_fullscreen = true),
+            ("no-sidebar", |p| p.sidebar = false),
+            ("speed-menu", |p| p.menu = Some(Menu::Speed)),
+            ("options-menu", |p| p.menu = Some(Menu::Options)),
+        ]
+    }
+
+    fn close_requested(&mut self) -> bool {
+        // Changes not written yet.
+        if self.prefs_changed.take().is_some() {
+            let _ = prefs::save(&self.prefs);
         }
-        if let Some(a) = &self.audio {
-            options.push(toggle_button(
-                theme,
-                "mute",
-                if a.muted { "🔇 Muted" } else { "🔊 Sound" },
-                !a.muted,
-                |s: &mut Player| s.toggle_mute(),
-            ));
-            options.push(slider(
-                theme,
-                "volume",
-                if a.muted { 0.0 } else { a.volume },
-                0.0,
-                1.0,
-                if compact { 60.0 } else { 90.0 },
-                |s: &mut Player, v| s.set_volume(v),
-            ));
-            options.push(open_file_button(
-                theme,
-                "soundfont",
-                "SoundFont…",
-                FileRequest::new("Choose a General MIDI SoundFont").filter("SoundFonts", &["sf2"]),
-                |s: &mut Player, r| s.on_soundfont(r),
-            ));
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.session.is_some() {
-            options.push(toggle_button(
-                theme,
-                "export",
-                "Export…",
-                self.export.open,
-                |s: &mut Player| s.export.open = !s.export.open,
-            ));
-        }
-        options.extend([
-            spacer(),
-            open_file_button(
-                theme,
-                "open",
-                "Open…",
-                FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
-                |s: &mut Player, r| s.on_opened(r),
-            ),
-        ]);
-        // Below ~1300 px windows (a 1000 px main column) the buttons no longer fit one row.
-        let controls = if two_rows {
-            col()
-                .w_full()
-                .child(toolbar(theme, items))
-                .child(toolbar_row(theme, "toolbar2", options))
-        } else {
-            items.append(&mut options);
-            toolbar(theme, items)
-        };
-
-        // Timeline scrubber, as wide as its row.
-        let total_s = self.session.as_ref().map_or(0.0, |s| s.total_ms / 1000.0) as f32;
-        let width = cx
-            .layout_size("scrub")
-            .map_or(600.0, |[w, _]| w - 20.0)
-            .max(100.0);
-        let scrub = row()
-            .key("scrub")
-            .w_full()
-            .h(30.0)
-            .px(10.0)
-            .center_y()
-            .fill(theme.panel)
-            .child(slider(
-                theme,
-                "timeline",
-                (self.pos_ms / 1000.0) as f32,
-                0.0,
-                total_s.max(0.001),
-                width,
-                |s: &mut Player, v| s.seek_time(f64::from(v) * 1000.0),
-            ));
-
-        let smooth = self.mode == Mode::Smooth;
-        let stage = self.view.element(
-            cx,
-            "stage",
-            ViewOptions {
-                scaling: if self.pixel_exact {
-                    Scaling::Integer
-                } else {
-                    Scaling::Fit
-                },
-                filter: if smooth && !self.pixel_exact {
-                    Filter::Linear
-                } else {
-                    Filter::Nearest
-                },
-                // Nothing is drawn over the stage.
-                overlay: true,
-            },
-            theme.stage,
-            |s: &mut Player, e| s.on_view(e),
-        );
-
-        let status = row()
-            .w_full()
-            .h(26.0)
-            .px(10.0)
-            .gap(16.0)
-            .center_y()
-            .fill(theme.panel)
-            .child(label(theme, self.info()).truncate().grow(1.0))
-            .child(caption(theme, self.problems()).truncate())
-            .child(caption(theme, self.sound_status()).truncate())
-            .child(caption(theme, self.status.clone()).truncate_middle());
-
-        let main = col().w_full().h_full().child(controls);
-        #[cfg(not(target_arch = "wasm32"))]
-        let main = if self.export.open && self.session.is_some() {
-            main.child(self.export_panel(theme, main_w))
-        } else {
-            main
-        };
-        #[cfg(not(target_arch = "wasm32"))]
-        let stage = match &self.picker {
-            Some(p) => mm_gui::content::content_picker(
-                theme,
-                p,
-                |s: &mut Player| s.picker.get_or_insert_with(Default::default),
-                |s: &mut Player, path| s.use_content(path),
-            ),
-            None => stage,
-        };
-        let main = main.child(stage).child(scrub).child(status);
-        // `widgets::sidebar_layout` with a zero-basis main column (the stage takes exactly the
-        // space left over, as in actor-viewer).
-        row()
-            .w_full()
-            .h_full()
-            .fill(theme.bg)
-            .child(
-                col()
-                    .key("sidebar")
-                    .w(300.0)
-                    .h_full()
-                    .padding(10.0)
-                    .gap(8.0)
-                    .fill(theme.panel)
-                    .border(1.0, theme.panel_border)
-                    .child(sidebar),
-            )
-            .child(
-                col()
-                    .key("main")
-                    .w(0.0)
-                    .min_w(0.0)
-                    .grow(1.0)
-                    .h_full()
-                    .child(main),
-            )
+        true
     }
 }
 
@@ -1666,7 +1635,8 @@ impl Player {
     }
 }
 
-/// A second toolbar row, styled like [`toolbar`].
+/// A second toolbar row, styled like `widgets::toolbar`.
+#[cfg(not(target_arch = "wasm32"))]
 fn toolbar_row(theme: &Theme, key: &str, children: Vec<El>) -> El {
     let mut bar = row()
         .key(key)
