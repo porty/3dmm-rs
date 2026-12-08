@@ -240,7 +240,9 @@ struct Player {
     fullscreen: Cell<bool>,
     /// Full screen asked for (by a key, a button, a double-click), done on the next tick.
     fs_request: Option<bool>,
-    /// Pretend to be full screen (headless snapshots: `--scene fullscreen`).
+    /// The full-screen layout inside the window: where the window can't go full screen
+    /// (a browser without the Fullscreen API, as on the iPhone), and for headless
+    /// snapshots (`--scene fullscreen`).
     fake_fullscreen: bool,
     /// Full screen, playing: the controls are hidden until the pointer moves or a key comes.
     controls_hidden: bool,

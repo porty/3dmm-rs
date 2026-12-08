@@ -75,8 +75,10 @@ All but `mm-gui` build for `wasm32-unknown-unknown`.
   [`docs/edit.md`](docs/edit.md#the-editor-app-movie-editor).
 - `actor-viewer` — GUI viewer for actors and props, optionally in a background.
 - `bkgd-viewer` — GUI viewer for backgrounds: camera views, depth buffers, palettes.
-- `movie-player` — GUI movie player: real-time playback with sound, scenes, scrubbing,
-  smooth motion, and video export.
+- `movie-player` — GUI movie player: real-time playback with sound, scenes, a seek bar
+  and controls below the stage, full screen (F or double-click), a hideable movie list,
+  keyboard shortcuts (Space, arrows, Home/End, M, F, 1–4), smooth motion, and video
+  export. It remembers the list, speed and volume; drop a `.3mm` on it to open it.
 - `gui-demo` — demo of `mm-gui`.
 
 ## Smooth motion and HD export

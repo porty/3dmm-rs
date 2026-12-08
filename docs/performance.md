@@ -72,9 +72,10 @@ There were three fixes, in order of effect:
    checks for this switch, so it also happens while a movie is paused.
 
    The overlay has some limits:
-   - It sits above Rune's canvas. Anything Rune draws over the stage, such as a popup, is
-     hidden under it, so only views with nothing drawn over them use it: the player and
-     the actor viewer, but not the editor.
+   - It sits above Rune's canvas. Anything Rune draws over the stage is hidden under it,
+     unless the view names it in `ViewOptions::covers`: the player's menus and its
+     full-screen controls are cut out of the overlay (`clip-path`). The player and the
+     actor viewer use it, but not the editor, whose text tool works on the stage itself.
    - It is placed where the stage was laid out in the previous frame. After a layout
      change it can lag one frame behind, and after a change of device pixel ratio with no
      layout change it keeps its old size until the next one.
@@ -107,6 +108,12 @@ WebGL2 rows. With the browser scaling the overlay instead (not exact), the CPU-c
 were 83, 130, 86 and 142 ms/s. Most of the remaining 50–55 ms/s of script time in the
 WebGL2 rows is Rune running its own 60 Hz frame loop. The stage render is about 2.4 ms/s
 of it (see below).
+
+The player's new layout (controls below the stage, menus, full screen; 2026-12-08) costs
+nothing measurable. Same method, VENUS31 at 1920×1080, the commit before it against the
+one after, on the same day: CPU canvas 117.7 → 117.9 ms/s at 1× and 223.3 → 221.5 ms/s at
+2×, WebGL2 88.9 → 88.7 ms/s, 60 frames/s in each. (These runs are slower than the table's
+on both sides; the machine was busier.) The benchmark hashes below are unchanged.
 
 Wasm sizes (raw / gzip) grow because of WebGL. For the player, measured on release
 builds of commit 45fc3b7 and of this tree, 11.9 / 4.7 MB becomes 14.8 / 5.7 MB. Earlier

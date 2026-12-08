@@ -6,7 +6,24 @@ may break things).
 
 ## [Unreleased]
 
+### Added
+
+- Movie player (desktop and web): full screen with F, a double-click on the stage or a
+  button (Esc leaves); in full screen the controls lie over the stage and hide while the
+  movie plays and nothing moves. The movie list hides and shows, and the player remembers
+  that, the speed, the volume and mute (in the settings file, or the browser's storage).
+  A `.3mm` dropped on the window or page opens. More keys: K, Shift+arrows (5 s), End,
+  Up/Down (volume), F, `<` and `>`. Tooltips with the keys on the controls, and a note
+  on the stage saying what to do before a movie is open.
+
 ### Changed
+
+- Movie player: the playback controls and a seek bar with the time and length are below
+  the stage; the four speed buttons are one speed menu; the picture options and
+  SoundFont… are in a View options menu. On narrow windows (phones) the movie list starts
+  closed and opens over the whole window. Keys with Ctrl, Alt or ⌘ are left to the browser
+  or system, and buttons no longer
+  keep keyboard focus after a click, so Space after clicking one plays or pauses.
 
 - Web apps: playback no longer lags in browsers without WebGPU (such as Firefox and
   Chromium on Linux). Rune draws through WebGL2 there, and where it still paints on the
@@ -16,6 +33,10 @@ may break things).
   about 1 MB larger (gzip) for WebGL.
 
 ### Fixed
+
+- Framebuffer views (player, viewers) shrink with their space: the picture, sized from
+  the previous frame, could hold a shrinking view at its old size (found leaving full
+  screen, which left the stage too big and the controls off the window).
 
 - FBX import: a geometry whose polygon index array is over the corner budget is refused
   before its corners are expanded (a file of a few tens of KB made the converter allocate hundreds of

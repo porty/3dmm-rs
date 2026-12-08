@@ -53,6 +53,9 @@ cube scaled 2× (integer, nearest-neighbour). Rendered headless with
 | Animation tick / timer | `AppSpec::poll(state, clock, tx)` runs at the start of each frame. `tx.wake_after(Duration::ZERO)` asks for the next vsync-paced frame; `wake_at(t)` / `wake_after(d)` set coarser timers. No timer thread is created. Wrapped as `App::tick` + `Ticker` | `crates/rune/src/el/tx.rs` (`wake_after` ~L446, `wake_at` ~L528) |
 | Long lists with selection | `El::virtual_rows(count, row_h, key_fn, build_fn)` inside a `.scroll(ScrollSpec)` viewport, which builds only the rows in view; `tx.scroll_into_view(row_key)` for keyboard navigation | `crates/rune/src/el/virtual_rows.rs` ~L99 |
 | Opening files | `Tx::open_file` / `save_file` / `open_files` / `open_folder` (feature `native-file-dialog`). Uses rfd on macOS/Windows and Rune's own XDG portal client (zbus) on Linux, so there is no GTK dependency and **no need for a separate `rfd` dependency** | `crates/rune/src/file_dialog.rs` ~L491 |
+| Full screen | `Tx::set_full_screen` (borderless over the display) and `Cx::is_full_screen`, wrapped as `Ticker::set_fullscreen` / `mm_gui::is_fullscreen`. On the web mm-gui uses the Fullscreen API on the page instead of winit's canvas full screen, so the stage overlay stays visible | `crates/rune/src/el/tx.rs` (`set_full_screen` ~L604); `crates/rune/src/runtime/cx.rs` (`is_full_screen` ~L435) |
+| Menus, tooltips | Rune has native pop-up menus only on macOS and Windows, so `widgets::menu` draws its own: `El::anchored` next to its button, `El::modal(true, ..)` (click outside or Escape closes), `focus_group` (Up/Down). Tooltips are `El::help` (+ `help_keys` keycaps) | `crates/rune/src/el/anchor.rs`; `crates/rune/src/el/focus.rs` (`modal` ~L591, `focus_group` ~L234); `crates/rune/src/el/help.rs` |
+| Buttons that don't keep focus after a click | `El::keyboard_focus_only` (Tab focuses them, a click doesn't, so Space after a click goes to the app) | `crates/rune/src/el/focus.rs` ~L218 |
 | Headless proof | Debug builds accept `--snap`, `--tree`, `--script`, `--video`, `--size`, `--scale`, `--scene`, `--at`. Release builds need the `tooling` feature | `crates/rune/README.md`, "Agent tooling" |
 
 ### Options we didn't use
@@ -126,8 +129,13 @@ self.view.element(cx, "stage", ViewOptions { scaling: Scaling::Integer, filter: 
   drawing were compared at device pixel ratios 1–3 (`scripts/web-overlay-check.mjs`). The view
   is rebuilt when Rune goes to or from the CPU canvas (the GPU taking over after start-up, a
   lost GPU), also while nothing is presented (checked each poll); overlays a view build
-  doesn't place are hidden (`view_tramp`), and dropped views remove theirs. Anything Rune draws over the image would be hidden, so views with on-stage
-  UI (the editor's text tool) leave it off. See [performance.md](performance.md).
+  doesn't place are hidden (`view_tramp`), and dropped views remove theirs. Anything Rune draws over the image would be hidden, except elements the
+  view names in `ViewOptions::covers` (the player's menus and full-screen controls): the
+  overlay leaves their rectangles uncovered (`clip-path`), and they should be opaque since
+  the image under them is empty. Views with UI on the stage itself (the editor's text tool)
+  leave the overlay off. See [performance.md](performance.md).
+- The view has no minimum size: the image is sized from last frame's space, and would
+  otherwise hold the view at that size when the space shrinks.
 - Palettized 8-bit frames (3DMM's native format): `Framebuffer::blit_indexed(w, h, indices,
   palette)` expands to RGBA on the CPU. Rune has no indexed texture format.
 
@@ -219,8 +227,8 @@ logic, rendering and input handling would carry over.
 
 - `crates/mm-gui/src/view.rs`: `FramebufferView`, scaling maths and tests.
 - `crates/mm-gui/src/shell.rs`: `App` trait, `Ticker`, `run`.
-- `crates/mm-gui/src/widgets.rs`: button, toggle, slider, virtual list, picture tile,
-  sidebar/toolbar layout.
+- `crates/mm-gui/src/widgets.rs`: button, toggle, icon button, menus, sliders, virtual
+  list, picture tile, sidebar/toolbar layout. `icons.rs`: their SVG icons.
 - `crates/mm-gui/src/image.rs`: `Image`, a still picture (thumbnails) from RGBA pixels: one
   `rune::Pixels` set once, drawn with nearest filtering.
 - `crates/mm-gui/src/files.rs`: Open/Save buttons.

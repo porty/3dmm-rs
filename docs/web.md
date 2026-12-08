@@ -133,8 +133,9 @@ behind the cube.
 Browsers keep an `AudioContext` suspended until the page has had a user gesture.
 
 - The player opens its output (cpal's WebAudio backend) only once the user has clicked,
-  tapped or pressed a key (`mm_gui::web::user_activated`). Until then the toolbar shows
-  **🔇 Turn sound on** and the status line says *click anywhere to turn the sound on*.
+  tapped or pressed a key (`mm_gui::web::user_activated`). Until then the playback
+  controls show **🔇 Turn sound on** and the status line says *click anywhere to turn the
+  sound on*. The volume and mute remembered from an earlier visit apply once it opens.
 - `mm-gui`'s `web.js` also remembers every `AudioContext` the page creates and resumes
   any that is neither running nor closed (`suspended`, iOS's `interrupted`) on each click
   or key press (capture-phase listeners, for browsers that only allow `resume()` inside
@@ -148,6 +149,50 @@ Browsers keep an `AudioContext` suspended until the page has had a user gesture.
 
 The mixer and the MIDI synthesizer run on the main thread in cpal's buffer callbacks
 (2048-frame buffers, ~43 ms at 48 kHz).
+
+## The player's window
+
+The layout is the desktop player's (`apps/movie-player/src/ui.rs`): a top bar (movie list
+toggle, title, **View options** menu, **Open…**), the stage, a seek bar with the time
+and the movie's length, and the playback controls below the stage (start, frame back,
+play/pause, frame on, end, a speed menu, mute and volume, full screen). What the browser
+changes:
+
+- **Full screen** (F, double-click the stage, the button) is the Fullscreen API on the
+  whole page (`document.documentElement`), not on Rune's canvas as winit would do it: the
+  stage overlay canvas (below) is the canvas's sibling and would not show otherwise. Esc is
+  the browser's own way out; `mm_gui::web` counts `fullscreenchange` events and the shell
+  rebuilds the view when one comes. Browsers allow it only shortly after a click or key
+  press. Where the page can't go full screen (iPhone Safari), the player uses the
+  full-screen layout inside the window. In full screen the controls lie over the stage's
+  bottom edge and hide after 2.5 s without pointer movement or a key while the movie plays.
+- **Remembered** in `localStorage` (`3dmm-rs.player.sidebar`, `.speed`, `.volume`,
+  `.muted`), every access in `try`/`catch`: a private window or blocked site data just
+  starts with the defaults. (The desktop player keeps the same in its settings file.)
+- **Narrow windows** (under 720 points, phones) start with the movie list closed; opened,
+  it takes the whole window and closes again when a movie or scene is picked. The seek bar
+  and controls shrink (no start/end buttons under 460 points, no volume slider under 560).
+- **Dropping a `.3mm` file** anywhere on the page opens it (`mm_gui::web::on_drop_file`:
+  capture-phase `dragover`/`drop` listeners on the window, since Rune's canvas refuses drops
+  outside a focused text field). Other files are refused in the status line.
+- **Keys** with Ctrl, Alt or ⌘ are never the player's, so Ctrl+F, Ctrl+R and the like stay
+  the browser's. Buttons take keyboard focus from Tab, not from a click
+  (`El::keyboard_focus_only`), so Space after clicking a button still plays and pauses.
+- **Menus over the stage.** On Rune's CPU canvas the stage is a canvas of its own above
+  Rune's (`ViewOptions::overlay`), which would hide a menu or the full-screen controls drawn
+  over it. `ViewOptions::covers` names those elements; `overlayPlace` cuts their
+  rectangles out of the overlay with a `clip-path` (even-odd path), so Rune's drawing shows
+  there. Rune draws the stage empty under them, so they are opaque.
+
+Checked in headless Chromium (2026-12-08, local build): 1280×800 with the list shown,
+hidden (remembered across a reload) and with each menu open; 390×844 at 3× as a phone, with
+the list open and with nothing loaded; F, Esc, double-click and the controls hiding and
+coming back in full screen (headless Chromium does enter page full screen). The overlay
+against Rune's own WebGL2 drawing of the same frame (HOSPITAL's first picture), at device
+pixel ratios 1, 1.5 and 2: identical with the list hidden, and at 1.5 with it shown; with
+it shown at 1 and 2, 0.12–0.13 % of the stage's pixels differ, the texel-edge columns
+described in [performance.md](performance.md); with a menu open, only the menu's
+rectangle differs besides those.
 
 ## The editor
 
@@ -283,4 +328,5 @@ Actions are SHA-pinned; only the deploy job has `pages: write` and `id-token: wr
 - The player exports nothing (video, WAVE) on the web yet; the editor saves movies.
 - Firefox and Safari have no File System Access API: the editor's Save As… downloads
   (each save is a new file in the downloads folder).
-- Mobile layouts aren't designed for: the apps assume a desktop window.
+- Mobile layouts aren't designed for, except the player's (above): the other apps assume a
+  desktop window. Touch works as a mouse; there are no gestures.
