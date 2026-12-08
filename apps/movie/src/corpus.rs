@@ -354,11 +354,10 @@ fn last_tag(msg: &str) -> Option<(i32, String, u32)> {
 /// The index's summary of a `.vmm`'s container: how many expansions it carries and
 /// how many were read, their files, and what it names but does not carry.
 fn vmm_row(v: &mm_movie::vmm::VmmInfo) -> Value {
-    let read = v.packages.iter().filter(|p| p.error.is_none()).count();
     json!({
         "framing": if v.container.is_some() { "ok" } else { "damaged" },
-        "packages": v.packages.len(),
-        "packages_read": read,
+        "packages": v.carried(),
+        "packages_read": v.read(),
         "files": v.packages.iter().map(|p| p.files.len()).sum::<usize>(),
         "ignored": v.packages.iter().map(|p| p.ignored.len()).sum::<usize>(),
         "errors": v.packages.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>(),

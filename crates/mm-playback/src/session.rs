@@ -115,7 +115,10 @@ pub struct Session {
     pub timeline: Arc<Timeline>,
     /// A mixer for the audio output, made while loading (taken by the app).
     pub mixer: Option<Mixer>,
-    /// For a v3DMM movie (`.vmm`): its container and the expansions it carries.
+    /// For a v3DMM movie (`.vmm`): its container and the expansions it carries. Its
+    /// `prefix` (the bytes before the movie, the carried zips included) is kept while the
+    /// movie is open, on purpose: reopening against other content needs the whole file
+    /// back (`VmmInfo::wrap` of the movie's bytes), which nothing else keeps.
     pub vmm: Option<mm_movie::vmm::VmmInfo>,
 }
 

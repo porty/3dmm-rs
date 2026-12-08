@@ -364,8 +364,19 @@ pub struct Limits {
     pub package_entries: usize,
     /// Largest uncompressed file taken from an expansion.
     pub file_bytes: u64,
-    /// Largest total of uncompressed bytes taken from all of a movie's expansions.
+    /// Largest total of uncompressed bytes taken from all of a movie's expansions
+    /// (every byte inflated counts, `.cfg` files included).
     pub total_bytes: u64,
+    /// Most content files (`.3cn`, `.3th`) taken from one expansion (a real one has 2).
+    pub package_files: usize,
+    /// Most content files taken from all of a movie's expansions.
+    pub files: usize,
+    /// Largest `.cfg` read (a real one is a few hundred bytes).
+    pub cfg_bytes: u64,
+    /// Largest `.vmm` file opened. Its expansions are inflated beside it and the bytes
+    /// before the movie are kept while it is open, so a browser tab takes less than a
+    /// `.3mm` (the players' own cap, 256 MiB).
+    pub vmm_bytes: u64,
 }
 
 impl Default for Limits {
@@ -377,6 +388,10 @@ impl Default for Limits {
                 package_entries: 256,
                 file_bytes: 128 << 20,
                 total_bytes: 384 << 20,
+                package_files: 16,
+                files: 4096,
+                cfg_bytes: 64 << 10,
+                vmm_bytes: 128 << 20,
             }
         } else {
             Limits {
@@ -384,6 +399,10 @@ impl Default for Limits {
                 package_entries: 256,
                 file_bytes: 256 << 20,
                 total_bytes: 1 << 30,
+                package_files: 16,
+                files: 8192,
+                cfg_bytes: 64 << 10,
+                vmm_bytes: 4 << 30,
             }
         }
     }
@@ -477,10 +496,18 @@ fn ext(name: &str) -> String {
 /// side under [`PORTABLE_DIR`]; where two expansions hold a file of the same name
 /// (ignoring case), the first one's is used. An expansion that can't be read is left
 /// out and reported; nothing here fails the movie.
+///
+/// Members are chosen from the zip's directory before anything is inflated: files in
+/// folders, other kinds of file, names already taken, files past
+/// [`Limits::package_files`] or [`Limits::files`] and `.cfg` files over
+/// [`Limits::cfg_bytes`] are listed as left out and never read. Every byte inflated counts
+/// against [`Limits::total_bytes`].
 pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portable {
+    use std::collections::HashSet;
     let mut out = Portable::default();
     let mut source = OnceSource::new("v3dmm expansions carried by the movie");
-    let mut names: Vec<String> = Vec::new();
+    // Lowercased names of the files taken so far (v3DMM's mounts ignore case).
+    let mut names: HashSet<String> = HashSet::new();
     let mut taken: u64 = 0;
     for (n, (_, dep)) in c.packages().enumerate() {
         let mut report = PackageReport {
@@ -502,21 +529,63 @@ pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portabl
             ));
             break;
         }
+        if names.len() >= limits.files {
+            out.warnings.push(format!(
+                "the carried expansions hold more than {} files; the rest are left out",
+                limits.files
+            ));
+            break;
+        }
         let Some(zip) = dep.package.clone().and_then(|r| bytes.get(r)) else {
             continue;
         };
-        let skipped = std::cell::RefCell::new(Vec::new());
-        let want = |name: &str| {
-            let top = !name.contains(['/', '\\']);
-            let keep = top && matches!(ext(name).as_str(), "3cn" | "3th" | "cfg");
-            if !keep {
-                skipped.borrow_mut().push(if top {
-                    format!("{name}: not a .3cn, .3th or .cfg")
-                } else {
-                    format!("{name}: in a folder (v3DMM reads only the top level)")
-                });
+        let mut skipped = Vec::new();
+        // This zip's content files (lowercased) and whether its .cfg was taken.
+        let mut mine: HashSet<String> = HashSet::new();
+        let mut cfg = false;
+        let room = limits.files - names.len();
+        let want = |e: &archive::Entry| {
+            let name = e.name;
+            let why = if e.leaves_archive {
+                Some("its path leaves the archive".to_string())
+            } else if name.contains(['/', '\\']) {
+                Some("in a folder (v3DMM reads only the top level)".into())
+            } else {
+                match ext(name).as_str() {
+                    "cfg" if cfg => Some("a second .cfg".into()),
+                    "cfg" if e.size > limits.cfg_bytes => {
+                        Some(format!("a .cfg larger than {} KiB", limits.cfg_bytes >> 10))
+                    }
+                    "cfg" => {
+                        cfg = true;
+                        None
+                    }
+                    "3cn" | "3th" => {
+                        let key = name.to_ascii_lowercase();
+                        if mine.contains(&key) {
+                            Some("this expansion has another file of that name".into())
+                        } else if names.contains(&key) {
+                            Some("an earlier expansion has a file of that name".into())
+                        } else if mine.len() >= limits.package_files.min(room) {
+                            Some(format!(
+                                "more content files than the {} read",
+                                limits.package_files.min(room)
+                            ))
+                        } else {
+                            mine.insert(key);
+                            None
+                        }
+                    }
+                    _ => Some("not a .3cn, .3th or .cfg".into()),
+                }
+            };
+            match why {
+                Some(w) => {
+                    skipped.push(format!("{name}: {w}"));
+                    false
+                }
+                None => true,
             }
-            keep
         };
         let zl = archive::Limits {
             archive_bytes: zip.len() as u64,
@@ -524,8 +593,8 @@ pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portabl
             total_bytes: left,
             entry_bytes: limits.file_bytes,
         };
-        let files = ZipFiles::with_limits(zip.to_vec(), want, zl).and_then(ZipFiles::read_all);
-        report.ignored = skipped.into_inner();
+        let files = ZipFiles::with_filter(zip.to_vec(), want, zl).and_then(ZipFiles::read_all);
+        report.ignored = skipped;
         let files = match files {
             Ok(f) => f,
             Err(e) => {
@@ -536,20 +605,12 @@ pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portabl
         };
         let mut added = Vec::new();
         for (name, data) in files {
-            if ext(&name) == "cfg" {
-                if report.cfg.is_none() {
-                    report.cfg = Some(Cfg::parse(&data));
-                }
-                continue;
-            }
-            if names.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
-                report.ignored.push(format!(
-                    "{name}: an earlier expansion has a file of that name"
-                ));
-                continue;
-            }
             taken = taken.saturating_add(data.len() as u64);
-            names.push(name.clone());
+            if ext(&name) == "cfg" {
+                report.cfg = Some(Cfg::parse(&data));
+                continue;
+            }
+            names.insert(name.to_ascii_lowercase());
             added.push(name.clone());
             source.insert(name, data);
         }
@@ -571,30 +632,84 @@ pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portabl
         return out;
     }
     let mut lib = Library::new();
-    match lib.add_product(PORTABLE_SID, PORTABLE_DIR, source) {
-        Ok(_) => {}
-        Err(e) => {
-            out.warnings.push(format!("the carried expansions: {e}"));
-            return out;
-        }
+    if let Err(e) = lib.add_product(PORTABLE_SID, PORTABLE_DIR, source) {
+        out.warnings.push(format!("the carried expansions: {e}"));
+        return out;
     }
-    // Open every file now: one that is not a chunky file is reported (and skipped by
-    // lookups) rather than found missing later.
+    lib.register(PORTABLE_SID, PORTABLE_TITLE);
+    // Open every file now (one pass over the product's files, not a lookup each): one
+    // that is not a chunky file is reported (and skipped by lookups) rather than found
+    // missing later.
     if let Some(p) = lib.product(PORTABLE_SID) {
-        for r in &mut out.packages {
-            let mut bad = Vec::new();
-            r.files.retain(|f| match p.file(f) {
-                Ok(_) => true,
-                Err(e) => {
-                    bad.push(format!("{f}: {e}"));
-                    false
+        let mut bad = std::collections::HashMap::new();
+        for kind in [
+            mm_content::FileKind::Content,
+            mm_content::FileKind::Thumbnails,
+        ] {
+            for (name, r) in p.files_of(kind) {
+                if let Err(e) = r {
+                    bad.insert(name.to_ascii_lowercase(), format!("{name}: {e}"));
                 }
-            });
-            r.ignored.extend(bad);
+            }
+        }
+        for r in &mut out.packages {
+            let mut gone = Vec::new();
+            r.files
+                .retain(|f| match bad.remove(&f.to_ascii_lowercase()) {
+                    None => true,
+                    Some(e) => {
+                        gone.push(e);
+                        false
+                    }
+                });
+            r.ignored.extend(gone);
         }
     }
     out.library = Some(lib);
     out
+}
+
+/// Whether `p` is v3DMM's portable source: a folder `v3dmm` (an installed v3DMM's
+/// expansions) or a product registered as `Virtual3dmm/v3dmm`.
+fn is_portable_product(p: &mm_content::Product) -> bool {
+    p.dir_name().eq_ignore_ascii_case(PORTABLE_DIR)
+        || p.registered_title()
+            .is_some_and(|t| t.eq_ignore_ascii_case(PORTABLE_TITLE))
+}
+
+/// A copy of `base` with the carried expansions (`mods`, from [`portable_library`]) for
+/// one movie. When `base` already has v3DMM's portable source (an installed v3DMM's
+/// `v3dmm` folder), the two become one product, as v3DMM mounts every portable
+/// expansion under that one source: the carried files first, so on a name both have
+/// the carried one is used (v3DMM activates exactly the movie's own expansions, an
+/// installed copy of one standing in for it), then the installed files the movie
+/// doesn't carry. Otherwise the carried product is added beside the others (a local sid
+/// when 6 is taken; the movie's source list binds it by title).
+fn with_carried(base: &Library, mods: Library, warnings: &mut Vec<String>) -> Library {
+    let mut lib = base.clone();
+    let installed = base
+        .products()
+        .iter()
+        .find(|p| is_portable_product(p))
+        .map(|p| (p.sid, p.describe()));
+    if let (Some((sid, what)), Some(carried)) = (installed, mods.product(PORTABLE_SID)) {
+        match lib.layer_product(sid, carried) {
+            Ok(hidden) => {
+                warnings.push(format!(
+                    "the carried expansions are used together with the installed v3DMM expansions ({what}){}",
+                    if hidden == 0 {
+                        String::new()
+                    } else {
+                        format!("; {hidden} installed file(s) of the same name are replaced by the carried ones")
+                    }
+                ));
+                return lib;
+            }
+            Err(e) => warnings.push(format!("the installed v3DMM expansions: {e}")),
+        }
+    }
+    lib.merge(mods);
+    lib
 }
 
 /// What [`open`] found in a `.vmm`.
@@ -604,7 +719,10 @@ pub struct VmmInfo {
     /// [`find_movie`]; no expansion is read then).
     pub container: Option<Container>,
     /// Everything before the movie, as read: saving the movie again behind these bytes
-    /// keeps the expansions ([`VmmInfo::wrap`]).
+    /// keeps the expansions ([`VmmInfo::wrap`]). Kept whole for as long as the movie is
+    /// open (it holds the carried zips, up to the file's size less the movie): the
+    /// editor saves with it, and the player gives the file back whole when it reopens a
+    /// movie against other content (`wrap` of the movie it holds).
     pub prefix: Arc<Vec<u8>>,
     /// Per carried expansion.
     pub packages: Vec<PackageReport>,
@@ -615,7 +733,22 @@ pub struct VmmInfo {
 }
 
 impl VmmInfo {
-    /// A `.vmm` with the same header and expansions around another movie.
+    /// How many expansions the file carries (whether read or not).
+    pub fn carried(&self) -> usize {
+        self.container.as_ref().map_or(0, |c| c.packages().count())
+    }
+
+    /// How many carried expansions were read and gave at least one file.
+    pub fn read(&self) -> usize {
+        self.packages
+            .iter()
+            .filter(|p| p.error.is_none() && !p.files.is_empty())
+            .count()
+    }
+
+    /// A `.vmm` with the same header and expansions around another movie: with the movie
+    /// it was opened with, the file's bytes as read. A stable part of the API (the
+    /// player's reopen and the editor's save use it).
     pub fn wrap(&self, movie: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.prefix.len() + movie.len());
         out.extend_from_slice(&self.prefix);
@@ -671,6 +804,13 @@ pub fn split(base: &Library, bytes: Vec<u8>, limits: &Limits) -> Result<Split> {
             vmm: None,
         });
     }
+    if bytes.len() as u64 > limits.vmm_bytes {
+        return Err(Error::too_large(format!(
+            "a v3DMM movie larger than {} MB (this one is {} MB)",
+            limits.vmm_bytes >> 20,
+            bytes.len() >> 20
+        )));
+    }
     let (container, movie, mut warnings) = match Container::parse(&bytes) {
         Ok(c) => {
             let m = c.movie.clone();
@@ -691,25 +831,23 @@ pub fn split(base: &Library, bytes: Vec<u8>, limits: &Limits) -> Result<Split> {
         Some(c) => {
             let p = portable_library(&bytes, c, limits);
             warnings.extend(p.warnings);
-            let library = p.library.map(|mods| {
-                let mut lib = base.clone();
-                lib.merge(mods);
-                lib
-            });
+            let library = p
+                .library
+                .map(|mods| with_carried(base, mods, &mut warnings));
             let external = c.external().map(Dependency::display_name).collect();
             (p.packages, external, library)
         }
         None => (Vec::new(), Vec::new(), None),
     };
-    let prefix = Arc::new(bytes[..movie.start].to_vec());
-    let mut bytes = bytes;
-    bytes.drain(..movie.start);
+    let mut prefix = bytes;
+    let movie = prefix.split_off(movie.start);
+    prefix.shrink_to_fit();
     Ok(Split {
-        movie: bytes,
+        movie,
         library,
         vmm: Some(VmmInfo {
             container,
-            prefix,
+            prefix: Arc::new(prefix),
             packages,
             external,
             warnings,

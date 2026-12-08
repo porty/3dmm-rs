@@ -86,12 +86,12 @@ fn describe_sound(
 /// A `.vmm`'s container: the expansions it carries and what became of them, and what it
 /// names but does not carry.
 fn vmm_info(v: &mm_movie::vmm::VmmInfo) {
-    let read = v.packages.iter().filter(|p| p.error.is_none()).count();
+    let carried = v.carried();
     out!(
-        "v3DMM:    {} bytes before the movie, {} expansion{} carried ({read} read)",
+        "v3DMM:    {} bytes before the movie, {carried} expansion{} carried ({} read)",
         v.prefix.len(),
-        v.packages.len(),
-        if v.packages.len() == 1 { "" } else { "s" }
+        if carried == 1 { "" } else { "s" },
+        v.read()
     );
     for p in &v.packages {
         let what = p

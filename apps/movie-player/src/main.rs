@@ -721,8 +721,7 @@ impl Player {
                     }
                 }
                 if let Some(v) = &s.vmm {
-                    let read = v.packages.iter().filter(|p| p.error.is_none()).count();
-                    self.status += &format!(" · v3DMM: {read} of {} expansions", v.packages.len());
+                    self.status += &format!(" · v3DMM: {} of {} expansions", v.read(), v.carried());
                     if !v.external.is_empty() {
                         self.status += &format!(", not carried: {}", v.external.join(", "));
                     }

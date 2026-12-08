@@ -268,7 +268,13 @@ fn damaged_expansions_leave_the_movie_playable() {
     );
     let odd = &v.packages[3];
     assert!(odd.files.is_empty(), "{odd:?}");
-    for what in ["sub/y.3cn", "run.exe", "inner.zip", "bell.3cn: an earlier"] {
+    for what in [
+        "sub/y.3cn",
+        "../z.3cn: its path leaves",
+        "run.exe",
+        "inner.zip",
+        "bell.3cn: an earlier",
+    ] {
         assert!(
             odd.ignored.iter().any(|i| i.starts_with(what)),
             "{what}: {odd:?}"
@@ -397,6 +403,177 @@ fn stored_zips_read_back() {
 
 /// Writes the `vmm` fuzz target's seeds into `$MM_WRITE_SEEDS`
 /// (`crates/mm-movie/fuzz/seeds/vmm`): `cargo test -p mm-movie --lib write_fuzz_seeds --
+/// An expansion of many tiny entries: every name is seen once (no quadratic search),
+/// at most [`Limits::package_files`] content files are taken, duplicates within the zip
+/// and an oversized `.cfg` are refused before anything is inflated, and every inflated
+/// byte counts against the total.
+fn many_entries(n: usize) -> Vec<u8> {
+    let names: Vec<String> = (0..n).map(|i| format!("f{i}.3cn")).collect();
+    let empty = empty_chunky();
+    let mut files: Vec<(&str, &[u8])> = names.iter().map(|s| (s.as_str(), &empty[..])).collect();
+    files.push(("F0.3CN", &empty[..]));
+    files.push(("bell.3cn", &empty[..]));
+    let x = zip(&files);
+    Container::write(&[(b"3dmm", None), (b"Many", Some(&x))], &movie()).unwrap()
+}
+
+#[test]
+fn many_tiny_entries_are_bounded() {
+    let b = many_entries(200);
+    let c = Container::parse(&b).unwrap();
+    let limits = Limits::default();
+    let p = portable_library(&b, &c, &limits);
+    let r = &p.packages[0];
+    assert!(r.error.is_none(), "{r:?}");
+    assert_eq!(r.files.len(), limits.package_files);
+    assert!(
+        r.ignored
+            .iter()
+            .any(|i| i.starts_with("F0.3CN: this expansion has another file")),
+        "{r:?}"
+    );
+    assert!(
+        r.ignored
+            .iter()
+            .any(|i| i.contains("more content files than"))
+    );
+    // A total over all expansions.
+    let few = Limits {
+        files: 3,
+        ..Limits::default()
+    };
+    let p = portable_library(&b, &c, &few);
+    assert_eq!(p.packages[0].files.len(), 3);
+    // Past the zip's entry budget: refused whole, from its directory.
+    let tight = Limits {
+        package_entries: 100,
+        ..Limits::default()
+    };
+    assert!(portable_library(&b, &c, &tight).packages[0].error.is_some());
+}
+
+#[test]
+fn cfg_files_are_bounded_and_counted() {
+    let big = vec![b'#'; 70 << 10];
+    let x = zip(&[("big.cfg", &big), ("bell.3cn", &content())]);
+    let b = Container::write(&[(b"3dmm", None), (b"Big", Some(&x))], &movie()).unwrap();
+    let c = Container::parse(&b).unwrap();
+    let p = portable_library(&b, &c, &Limits::default());
+    let r = &p.packages[0];
+    assert!(r.cfg.is_none());
+    assert!(
+        r.ignored
+            .iter()
+            .any(|i| i.starts_with("big.cfg: a .cfg larger")),
+        "{r:?}"
+    );
+    assert_eq!(r.files, ["bell.3cn"]);
+
+    // A .cfg's bytes count: with room for the first expansion's .cfg and content and
+    // nothing more, the second is left out.
+    let one = vxp();
+    let b = Container::write(
+        &[
+            (b"3dmm", None),
+            (b"Bell", Some(&one)),
+            (b"Bell 2", Some(&one)),
+        ],
+        &movie(),
+    )
+    .unwrap();
+    let c = Container::parse(&b).unwrap();
+    let all = portable_library(&b, &c, &Limits::default());
+    let first: u64 =
+        (b"Name=Bell\r\nAuthor=Test\r\nOriginal Author=Test\r\nType=Portable\r\nContent=Sounds\r\n"
+            .len()
+            + content().len()
+            + empty_chunky().len()) as u64;
+    assert_eq!(all.packages.len(), 2);
+    let exact = Limits {
+        total_bytes: first,
+        ..Limits::default()
+    };
+    let p = portable_library(&b, &c, &exact);
+    assert_eq!(p.packages.len(), 1, "{p:?}");
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("the rest are left out"))
+    );
+}
+
+#[test]
+fn the_carried_product_is_registered() {
+    let lib = base();
+    let o = open(&lib, vmm()).unwrap();
+    let p = o.library(&lib).product(PORTABLE_SID).unwrap();
+    assert_eq!(p.registered_title(), Some(PORTABLE_TITLE));
+    let v = o.vmm.unwrap();
+    assert_eq!((v.read(), v.carried()), (1, 1));
+}
+
+#[test]
+fn an_installed_v3dmm_folder_is_one_pool_with_the_carried() {
+    // An installed v3DMM's expansions: `bell.3cn` without the sound (the carried one
+    // must win), and a file the movie doesn't carry.
+    let mut installed = MemorySource::new("installed v3dmm");
+    installed.insert("bell.3cn", empty_chunky());
+    installed.insert("other.3cn", empty_chunky());
+    let mut lib = base();
+    lib.add_product(PORTABLE_SID, PORTABLE_DIR, installed)
+        .unwrap();
+    let o = open(&lib, vmm()).unwrap();
+    assert!(
+        o.movie.sound(0, 0, &sound_tag()).is_some(),
+        "{:?}",
+        o.movie.warnings
+    );
+    let l = o.library(&lib);
+    let p = l.product(PORTABLE_SID).unwrap();
+    let names: Vec<&str> = p.files().map(|(n, _)| n).collect();
+    assert_eq!(names, ["bell.3cn", "bell.3th", "other.3cn"]);
+    assert_eq!(
+        l.products()
+            .iter()
+            .filter(|p| p.dir_name().eq_ignore_ascii_case(PORTABLE_DIR))
+            .count(),
+        1
+    );
+    let v = o.vmm.unwrap();
+    assert!(
+        v.warnings
+            .iter()
+            .any(|w| w.contains("installed v3DMM") && w.contains("1 installed file")),
+        "{:?}",
+        v.warnings
+    );
+    // The base library is unchanged.
+    let names: Vec<&str> = lib
+        .product(PORTABLE_SID)
+        .unwrap()
+        .files()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, ["bell.3cn", "other.3cn"]);
+}
+
+#[test]
+fn oversized_vmm_files_are_refused() {
+    let b = vmm();
+    let small = Limits {
+        vmm_bytes: (b.len() - 1) as u64,
+        ..Limits::default()
+    };
+    assert!(split(&base(), b.clone(), &small).is_err());
+    // A .3mm is not a .vmm: its own caps apply.
+    let m = movie();
+    let tiny = Limits {
+        vmm_bytes: 1,
+        ..Limits::default()
+    };
+    assert!(split(&base(), m, &tiny).is_ok());
+}
+
 /// --ignored`.
 #[test]
 #[ignore]
@@ -409,4 +586,5 @@ fn write_fuzz_seeds() {
     std::fs::write(dir.join("carried.vmm"), vmm()).unwrap();
     let base_only = Container::write(&[(b"3dmm", None)], &movie()).unwrap();
     std::fs::write(dir.join("base-only.vmm"), base_only).unwrap();
+    std::fs::write(dir.join("many-entries.vmm"), many_entries(300)).unwrap();
 }

@@ -28,6 +28,10 @@ const LIMITS: Limits = Limits {
     package_entries: 32,
     file_bytes: 4 << 20,
     total_bytes: 16 << 20,
+    package_files: 4,
+    files: 32,
+    cfg_bytes: 4 << 10,
+    vmm_bytes: 2 << 20,
 };
 
 fuzz_target!(|data: &[u8]| {
