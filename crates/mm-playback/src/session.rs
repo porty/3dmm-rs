@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use mm_audio::{Mixer, Timeline, TimelineBuilder};
 use mm_image::RgbaImage;
-use mm_movie::render::{FrameRenderer, RenderSettings, transition_frame};
+use mm_movie::render::{Dissolver, FrameRenderer, RenderSettings};
 use mm_movie::smooth::{Blender, StepBlend};
 use mm_movie::{FrameState, Movie, Player, PlayerOptions, ShotKind, SoundType, Transition, Wait};
 
@@ -54,6 +54,13 @@ pub enum Shown {
     Blend(u64, u32),
 }
 
+/// Which state [`Session::render_new`] renders.
+#[derive(Clone, Copy)]
+enum Which {
+    Cur,
+    Prev,
+}
+
 /// Pause kinds worth showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pausing {
@@ -76,6 +83,20 @@ pub struct Session {
     prev: Option<FrameState>,
     cur_img: Option<RgbaImage>,
     prev_img: Option<RgbaImage>,
+    /// The last blended picture [`image`](Self::image) made (its buffer is reused for the
+    /// next one).
+    scratch: RgbaImage,
+    /// An opaque black picture of the output size (made when first needed).
+    black: RgbaImage,
+    /// Pictures no longer shown, whose buffers the next renders reuse.
+    spare: Vec<RgbaImage>,
+    /// Counts changes of `cur_img` and `prev_img`.
+    img_gen: u64,
+    /// The transition shown: its step pictures, made step after step from the last.
+    dissolver: Dissolver,
+    trans_img: RgbaImage,
+    /// `img_gen` when `trans_img` was last made.
+    trans_gen: Option<u64>,
     /// Index of the last picture taken from `player`.
     produced: u64,
     /// The picture after `cur`, taken early for smooth motion.
@@ -236,6 +257,13 @@ impl Session {
             prev: None,
             cur_img: None,
             prev_img: None,
+            scratch: RgbaImage::default(),
+            black: RgbaImage::default(),
+            spare: Vec::new(),
+            img_gen: 0,
+            dissolver: Dissolver::default(),
+            trans_img: RgbaImage::default(),
+            trans_gen: None,
             cues: Vec::new(),
             problems: Vec::new(),
             broken: false,
@@ -255,8 +283,7 @@ impl Session {
     pub fn set_settings(&mut self, s: RenderSettings) -> Result<(), String> {
         if s != self.renderer.settings() {
             self.renderer.set_settings(s).map_err(|e| e.to_string())?;
-            self.cur_img = None;
-            self.prev_img = None;
+            self.drop_images();
         }
         Ok(())
     }
@@ -317,7 +344,9 @@ impl Session {
         while !self.cur.last && self.cur_end() <= pos {
             let Some(next) = self.pull() else { break };
             self.prev = Some(std::mem::replace(&mut self.cur, next));
-            self.prev_img = self.cur_img.take();
+            let old = std::mem::replace(&mut self.prev_img, self.cur_img.take());
+            self.recycle(old);
+            self.img_gen += 1;
             self.note_sounds();
             changed = true;
         }
@@ -371,8 +400,7 @@ impl Session {
             self.prev = None;
             self.cur = f;
         }
-        self.cur_img = None;
-        self.prev_img = None;
+        self.drop_images();
         self.cues.clear();
         self.note_sounds();
     }
@@ -491,8 +519,47 @@ impl Session {
         })
     }
 
-    fn render_state(renderer: &mut FrameRenderer, f: &FrameState) -> Result<RgbaImage, String> {
-        guarded("render", || renderer.render(f))
+    /// Renders `f` into `out` (reusing its buffer); a panic leaves `out` black.
+    fn render_state(
+        renderer: &mut FrameRenderer,
+        f: &FrameState,
+        out: &mut RgbaImage,
+    ) -> Result<(), String> {
+        guarded("render", || renderer.render_into(f, out))
+    }
+
+    /// Renders `f` into a recycled buffer; problems are noted and give black.
+    fn render_new(&mut self, which: Which) -> RgbaImage {
+        let f = match which {
+            Which::Cur => Some(&self.cur),
+            Which::Prev => self.prev.as_ref(),
+        };
+        let Some(f) = f else {
+            return self.black();
+        };
+        let mut img = self.spare.pop().unwrap_or_default();
+        if let Err(e) = Self::render_state(&mut self.renderer, f, &mut img) {
+            self.problems.push(e);
+            return self.black();
+        }
+        img
+    }
+
+    /// Keeps a picture no longer shown for its buffer.
+    fn recycle(&mut self, img: Option<RgbaImage>) {
+        if let Some(img) = img
+            && self.spare.len() < 2
+        {
+            self.spare.push(img);
+        }
+    }
+
+    /// Forgets the rendered pictures (keeping their buffers).
+    fn drop_images(&mut self) {
+        self.img_gen += 1;
+        let (c, p) = (self.cur_img.take(), self.prev_img.take());
+        self.recycle(c);
+        self.recycle(p);
     }
 
     fn black(&self) -> RgbaImage {
@@ -508,23 +575,23 @@ impl Session {
         }
     }
 
+    /// [`black`](Self::black), kept.
+    fn black_ref(&mut self) -> &RgbaImage {
+        let (w, h) = self.renderer.size();
+        if (self.black.width, self.black.height) != (w, h) {
+            self.black = self.black();
+        }
+        &self.black
+    }
+
     fn ensure_images(&mut self, need_prev: bool) {
         if self.cur_img.is_none() {
-            let img = Self::render_state(&mut self.renderer, &self.cur).unwrap_or_else(|e| {
-                self.problems.push(e);
-                self.black()
-            });
-            self.cur_img = Some(img);
+            self.cur_img = Some(self.render_new(Which::Cur));
+            self.img_gen += 1;
         }
         if need_prev && self.prev_img.is_none() {
-            let img = match &self.prev {
-                Some(p) => Self::render_state(&mut self.renderer, p).unwrap_or_else(|e| {
-                    self.problems.push(e);
-                    self.black()
-                }),
-                None => self.black(),
-            };
-            self.prev_img = Some(img);
+            self.prev_img = Some(self.render_new(Which::Prev));
+            self.img_gen += 1;
         }
         let errors = std::mem::take(&mut self.renderer.errors);
         self.problems.extend(errors);
@@ -533,33 +600,45 @@ impl Session {
         }
     }
 
-    /// The picture to show for `shown` (rendering as needed; the complete picture is cached).
-    pub fn image(&mut self, shown: Shown) -> RgbaImage {
+    /// The picture to show for `shown` (rendering as needed; the complete picture is cached,
+    /// blends and transition steps are made in a buffer that is reused).
+    pub fn image(&mut self, shown: Shown) -> &RgbaImage {
         match shown {
             Shown::Picture(_) => {
                 self.ensure_images(false);
-                self.cur_img.clone().unwrap_or_else(|| self.black())
+                if self.cur_img.is_some() {
+                    return self.cur_img.as_ref().unwrap_or(&self.black);
+                }
+                self.black_ref()
             }
             Shown::Blend(_, step) => {
                 let Some((_, Some(st))) = self.step.clone() else {
-                    self.ensure_images(false);
-                    return self.cur_img.clone().unwrap_or_else(|| self.black());
+                    return self.image(Shown::Picture(self.cur.index));
                 };
                 let f = st.at(f64::from(step) / 10000.0);
-                let img = Self::render_state(&mut self.renderer, &f).unwrap_or_else(|e| {
+                if let Err(e) = Self::render_state(&mut self.renderer, &f, &mut self.scratch) {
                     self.problems.push(e);
-                    self.black()
-                });
+                    self.scratch = self.black();
+                }
                 let errors = std::mem::take(&mut self.renderer.errors);
                 self.problems.extend(errors);
-                img
+                &self.scratch
             }
             Shown::Transition(_, step) => {
                 self.ensure_images(true);
                 let kind = self.cur.transition.map_or(Transition::Cut, |t| t.kind);
                 match (&self.prev_img, &self.cur_img) {
-                    (Some(a), Some(b)) => transition_frame(a, b, kind, step as f32 / 1000.0),
-                    _ => self.black(),
+                    (Some(a), Some(b)) => {
+                        // Step on from the last step only between the same two pictures.
+                        if self.trans_gen != Some(self.img_gen) {
+                            self.dissolver.reset();
+                            self.trans_gen = Some(self.img_gen);
+                        }
+                        let p = step as f32 / 1000.0;
+                        self.dissolver.step(a, b, kind, p, &mut self.trans_img);
+                        &self.trans_img
+                    }
+                    _ => self.black_ref(),
                 }
             }
         }

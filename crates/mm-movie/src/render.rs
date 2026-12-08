@@ -331,8 +331,21 @@ pub struct FrameRenderer {
     default_material: Material,
     font: Option<FontRef<'static>>,
     layouts: LayoutCache,
+    /// Buffers kept between frames: the render target, the background already drawn
+    /// into one (per view and target size), the stage picture and the draw lists.
+    reuse: Reuse,
     /// Problems met (missing views, textures).
     pub errors: Vec<String>,
+}
+
+#[derive(Default)]
+struct Reuse {
+    target: Option<Target>,
+    /// The view whose background `cleared` holds (kept alive, so `Arc::ptr_eq` cannot
+    /// mistake a new view at a freed one's address for it), and that target.
+    cleared: Option<(Arc<View>, Target)>,
+    stage: RgbaImage,
+    items: Vec<(usize, ChunkId, mm_math::Mat34, Option<MatKey>)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -364,6 +377,7 @@ impl FrameRenderer {
             default_material: Material::brender_default(),
             font: FontRef::try_from_slice(INTER).ok(),
             layouts: LayoutCache::default(),
+            reuse: Reuse::default(),
             errors: Vec::new(),
         })
     }
@@ -382,6 +396,7 @@ impl FrameRenderer {
             default_material: Material::brender_default(),
             font: FontRef::try_from_slice(INTER).ok(),
             layouts: LayoutCache::default(),
+            reuse: Reuse::default(),
             errors: Vec::new(),
         }
     }
@@ -552,19 +567,24 @@ impl FrameRenderer {
     /// Draw `f` (the complete picture, after any transition) at the output size: the
     /// stage where [`RenderSettings::layout`] puts it, black around it.
     pub fn render(&mut self, f: &FrameState) -> RgbaImage {
+        let mut img = RgbaImage::default();
+        self.render_into(f, &mut img);
+        img
+    }
+
+    /// [`render`](Self::render) into `out`, reusing its pixel buffer (and this renderer's
+    /// own buffers): what a player that draws every frame wants.
+    pub fn render_into(&mut self, f: &FrameState, out: &mut RgbaImage) {
         let l = self.settings.layout();
-        let stage = self.render_stage(f, l.stage_width, l.stage_height);
         if l.is_full() {
-            return stage;
+            self.render_stage(f, l.stage_width, l.stage_height, out);
+            return;
         }
-        let mut img = RgbaImage {
-            width: l.width,
-            height: l.height,
-            rgba: vec![0; (l.width as usize) * (l.height as usize) * 4],
-        };
-        for p in img.rgba.as_chunks_mut::<4>().0 {
-            p[3] = 255;
-        }
+        let mut stage = std::mem::take(&mut self.reuse.stage);
+        self.render_stage(f, l.stage_width, l.stage_height, &mut stage);
+        out.width = l.width;
+        out.height = l.height;
+        black(&mut out.rgba, (l.width as usize) * (l.height as usize));
         // Copy the visible rows and columns of the stage.
         let x0 = l.x.max(0) as usize;
         let sx0 = (-l.x).max(0) as usize;
@@ -576,23 +596,17 @@ impl FrameRenderer {
             }
             let d = (y as usize * l.width as usize + x0) * 4;
             let s = (sy * l.stage_width as usize + sx0) * 4;
-            img.rgba[d..d + cols * 4].copy_from_slice(&stage.rgba[s..s + cols * 4]);
+            out.rgba[d..d + cols * 4].copy_from_slice(&stage.rgba[s..s + cols * 4]);
         }
-        img
+        self.reuse.stage = stage;
     }
 
-    /// The stage alone, `w × h`.
-    fn render_stage(&mut self, f: &FrameState, w: u32, h: u32) -> RgbaImage {
+    /// The stage alone, `w × h`, into `img`.
+    fn render_stage(&mut self, f: &FrameState, w: u32, h: u32, img: &mut RgbaImage) {
         let ss = self.settings.supersample;
         let mode = self.options().mode;
-        let mut img = RgbaImage {
-            width: w,
-            height: h,
-            rgba: vec![0; (w * h * 4) as usize],
-        };
-        for p in img.rgba.as_chunks_mut::<4>().0 {
-            p[3] = 255;
-        }
+        // Black unless the 3-D render below covers it.
+        let mut covered = false;
         let shade_rows = match f.background {
             Some(t) => self
                 .view(t, f.camera)
@@ -601,7 +615,8 @@ impl FrameRenderer {
             None => 16,
         };
         // Prepare meshes and materials.
-        let mut items: Vec<(usize, ChunkId, mm_math::Mat34, Option<MatKey>)> = Vec::new();
+        let mut items = std::mem::take(&mut self.reuse.items);
+        items.clear();
         // BRender's world draws the most recently shown actor first (`BrActorAdd` links
         // at the head); parts come in the body's drawing order already. With `z <=
         // zbuffer`, the order decides depth ties.
@@ -643,29 +658,63 @@ impl FrameRenderer {
                     })
                 })
                 .collect();
-            {
-                let Some(mut target) = Target::new(w * ss, h * ss, mode) else {
-                    self.errors.push(format!(
-                        "{}x{} pixels (supersample {ss}) is too large to render",
-                        w * ss,
-                        h * ss,
-                    ));
-                    return img;
-                };
-                {
-                    let scene = SceneDesc {
-                        camera: v.camera,
-                        background: Some(&v.backdrop),
-                        clear: Clear::Index(0),
-                        lights: &v.lights,
-                        objects: &objects,
-                    };
-                    match v.renderer.render(&scene, &mut target) {
-                        Ok(_) => img = target.resolve(ss, v.renderer.palette()),
-                        Err(e) => self.errors.push(format!("render: {e}")),
+            let (tw, th) = (w * ss, h * ss);
+            let scene = SceneDesc {
+                camera: v.camera,
+                background: Some(&v.backdrop),
+                clear: Clear::Index(0),
+                lights: &v.lights,
+                objects: &objects,
+            };
+            // The view's background, drawn once into a target of this size and copied
+            // for every frame (`Renderer::draw`): what `render` would clear it to.
+            let reuse = &mut self.reuse;
+            let cached = reuse.cleared.as_ref().is_some_and(|(cv, t)| {
+                Arc::ptr_eq(cv, &v) && (t.width(), t.height(), t.mode()) == (tw, th, mode)
+            });
+            if !cached {
+                reuse.cleared = None;
+                match Target::new(tw, th, mode) {
+                    Some(mut t) => {
+                        let empty = SceneDesc {
+                            objects: &[],
+                            ..scene
+                        };
+                        if let Err(e) = v.renderer.render(&empty, &mut t) {
+                            self.errors.push(format!("render: {e}"));
+                        } else {
+                            reuse.cleared = Some((v.clone(), t));
+                        }
+                    }
+                    None => {
+                        self.errors.push(format!(
+                            "{}x{} pixels (supersample {ss}) is too large to render",
+                            w * ss,
+                            h * ss,
+                        ));
+                        // Black, without text boxes either.
+                        drop(objects);
+                        self.reuse.items = items;
+                        black_image(img, w, h);
+                        return;
                     }
                 }
             }
+            if let Some((_, cleared)) = &reuse.cleared {
+                let target = reuse.target.get_or_insert_with(|| cleared.clone());
+                target.copy_from(cleared);
+                match v.renderer.draw(&scene, target) {
+                    Ok(_) => {
+                        target.resolve_into(ss, v.renderer.palette(), img);
+                        covered = (img.width, img.height) == (w, h);
+                    }
+                    Err(e) => self.errors.push(format!("render: {e}")),
+                }
+            }
+        }
+        self.reuse.items = items;
+        if !covered {
+            black_image(img, w, h);
         }
         if self.settings.text && !f.text_boxes.is_empty() {
             let pal = self.palette(f);
@@ -673,12 +722,11 @@ impl FrameRenderer {
             if let Some(sf) = movie.data.scenes.get(f.scene) {
                 for tb in &f.text_boxes {
                     if let Some(t) = sf.text_boxes.get(tb.index) {
-                        self.draw_text_box(&mut img, &t.text, tb.rect, tb.scroll, &pal);
+                        self.draw_text_box(img, &t.text, tb.rect, tb.scroll, &pal);
                     }
                 }
             }
         }
-        img
     }
 
     /// Draw a text box's text (approximation, see the module docs).
@@ -817,6 +865,22 @@ impl FrameRenderer {
     }
 }
 
+/// Makes `img` an opaque black `w × h` picture.
+fn black_image(img: &mut RgbaImage, w: u32, h: u32) {
+    img.width = w;
+    img.height = h;
+    black(&mut img.rgba, (w as usize) * (h as usize));
+}
+
+/// Makes `rgba` hold `n` opaque black pixels.
+fn black(rgba: &mut Vec<u8>, n: usize) {
+    rgba.clear();
+    rgba.resize(n * 4, 0);
+    for p in rgba.as_chunks_mut::<4>().0 {
+        p[3] = 255;
+    }
+}
+
 fn em_scale(font: &FontRef<'_>, em_px: f32) -> PxScale {
     let upem = font.units_per_em().unwrap_or(2048.0);
     PxScale::from(em_px * font.height_unscaled() / upem)
@@ -866,67 +930,205 @@ pub fn transition_frame(
     kind: Transition,
     progress: f32,
 ) -> RgbaImage {
-    let p = progress.clamp(0.0, 1.0);
-    let mut out = to.clone();
-    if from.width != to.width || from.height != to.height {
-        return out;
-    }
-    let fill = match kind {
-        Transition::FadeToWhite => Some([255u8, 255, 255]),
-        Transition::FadeToBlack => Some([0, 0, 0]),
-        Transition::Black => {
-            for px in out.rgba.as_chunks_mut::<4>().0 {
-                px[..3].fill(0);
-            }
-            return out;
-        }
-        Transition::Dissolve => None,
-        _ => return out,
-    };
-    let n = (from.width * from.height) as usize;
-    for i in 0..n {
-        let r = hash01(i as u32);
-        let px = i * 4;
-        let (src, val): (&[u8], Option<[u8; 3]>) = match fill {
-            None => {
-                if r < p {
-                    (&to.rgba[px..px + 4], None)
-                } else {
-                    (&from.rgba[px..px + 4], None)
-                }
-            }
-            Some(c) => {
-                if p < 0.5 {
-                    if r < p * 2.0 {
-                        (&from.rgba[px..px + 4], Some(c))
-                    } else {
-                        (&from.rgba[px..px + 4], None)
-                    }
-                } else if r < (p - 0.5) * 2.0 {
-                    (&to.rgba[px..px + 4], None)
-                } else {
-                    (&to.rgba[px..px + 4], Some(c))
-                }
-            }
-        };
-        match val {
-            Some(c) => {
-                out.rgba[px..px + 3].copy_from_slice(&c);
-                out.rgba[px + 3] = 255;
-            }
-            None => out.rgba[px..px + 4].copy_from_slice(src),
-        }
-    }
+    let mut out = RgbaImage::default();
+    transition_into(from, to, kind, progress, &mut out);
     out
 }
 
-fn hash01(mut x: u32) -> f32 {
+/// [`transition_frame`] into `out`, reusing its pixel buffer (a player shows one of these
+/// every display frame while a transition runs).
+pub fn transition_into(
+    from: &RgbaImage,
+    to: &RgbaImage,
+    kind: Transition,
+    progress: f32,
+    out: &mut RgbaImage,
+) {
+    let p = progress.clamp(0.0, 1.0);
+    out.width = to.width;
+    out.height = to.height;
+    out.rgba.clone_from(&to.rgba);
+    if from.width != to.width || from.height != to.height {
+        return;
+    }
+    if kind == Transition::Black {
+        for px in out.rgba.as_chunks_mut::<4>().0 {
+            px[..3].fill(0);
+        }
+        return;
+    }
+    // A pixel switches when its rank `k / 2^24` (`k = rank(i)`) is below a threshold `t`
+    // (an f32 in 0..=2). `k < t · 2^24` is exact in f32 (a power-of-two scale), and for a
+    // whole number k that is `k < ceil(t · 2^24)`: integer compares, same pixels.
+    let n = (from.width as usize) * (from.height as usize);
+    let n = n.min(from.rgba.len() / 4).min(to.rgba.len() / 4);
+    fn src(img: &RgbaImage, n: usize) -> &[[u8; 4]] {
+        &img.rgba.as_chunks::<4>().0[..n]
+    }
+    let dst = &mut out.rgba.as_chunks_mut::<4>().0[..n];
+    match kind {
+        Transition::Dissolve => {
+            // Pixels ranked below p show the new picture (already in `out`), the rest the old.
+            let t = below(p);
+            for (i, (d, f)) in dst.iter_mut().zip(src(from, n)).enumerate() {
+                if rank(i as u32) >= t {
+                    *d = *f;
+                }
+            }
+        }
+        Transition::FadeToWhite | Transition::FadeToBlack => {
+            let c = if kind == Transition::FadeToWhite {
+                255
+            } else {
+                0
+            };
+            let fill = [c, c, c, 255];
+            if p < 0.5 {
+                // The old picture, pixels ranked below 2p in the colour.
+                let t = below(p * 2.0);
+                for (i, (d, f)) in dst.iter_mut().zip(src(from, n)).enumerate() {
+                    *d = if rank(i as u32) < t { fill } else { *f };
+                }
+            } else {
+                // The colour, pixels ranked below 2(p - ½) showing the new picture.
+                let t = below((p - 0.5) * 2.0);
+                for (i, d) in dst.iter_mut().enumerate() {
+                    if rank(i as u32) >= t {
+                        *d = fill;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Plays a transition step after step, changing only the pixels whose side of the
+/// threshold moved since the previous step: a 4 s dissolve shown at 60 Hz switches
+/// 1/240 of the pixels per step, so this costs a fraction of [`transition_into`]'s
+/// whole-picture pass. Each step's picture is exactly [`transition_into`]'s.
+#[derive(Debug, Default)]
+pub struct Dissolver {
+    /// Pixel indices ordered by [`rank`], and those ranks (for `order.len()` pixels).
+    order: Vec<u32>,
+    ranks: Vec<u32>,
+    /// What the last step left in its `out`: kind, second half of a fade, threshold.
+    last: Option<(Transition, bool, u32)>,
+}
+
+impl Dissolver {
+    /// Forget the last step (its pictures or its output changed): the next step draws
+    /// the whole picture.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    /// [`transition_into`]`(from, to, kind, progress, out)`. Unless [`reset`](Self::reset)
+    /// since, `from`, `to` and `out` must be those of the previous step, `out` untouched
+    /// since.
+    pub fn step(
+        &mut self,
+        from: &RgbaImage,
+        to: &RgbaImage,
+        kind: Transition,
+        progress: f32,
+        out: &mut RgbaImage,
+    ) {
+        let p = progress.clamp(0.0, 1.0);
+        let n = (to.width as usize) * (to.height as usize);
+        let fade = matches!(kind, Transition::FadeToBlack | Transition::FadeToWhite);
+        let ok = (fade || kind == Transition::Dissolve)
+            && (from.width, from.height) == (to.width, to.height)
+            && from.rgba.len() == n * 4
+            && to.rgba.len() == n * 4;
+        if !ok {
+            self.last = None;
+            transition_into(from, to, kind, progress, out);
+            return;
+        }
+        // As transition_into: the threshold and which half of a fade.
+        let (second, t) = match kind {
+            Transition::Dissolve => (false, below(p)),
+            _ if p < 0.5 => (false, below(p * 2.0)),
+            _ => (true, below((p - 0.5) * 2.0)),
+        };
+        if self.order.len() != n {
+            self.order_pixels(n);
+            self.last = None;
+        }
+        let same = self.last.filter(|&(k, h, _)| (k, h) == (kind, second));
+        let Some((_, _, t0)) = same.filter(|_| out.rgba.len() == n * 4) else {
+            transition_into(from, to, kind, progress, out);
+            self.last = Some((kind, second, t));
+            return;
+        };
+        // Only ranks in lo..hi are on different sides of t0 and t.
+        let (lo, hi) = (t0.min(t), t0.max(t));
+        let a = self.ranks.partition_point(|&r| r < lo);
+        let b = self.ranks.partition_point(|&r| r < hi);
+        let c = if kind == Transition::FadeToWhite {
+            255
+        } else {
+            0
+        };
+        let fill = [c, c, c, 255];
+        let (f, d) = (from.rgba.as_chunks::<4>().0, to.rgba.as_chunks::<4>().0);
+        let o = out.rgba.as_chunks_mut::<4>().0;
+        for (&i, &r) in self.order[a..b].iter().zip(&self.ranks[a..b]) {
+            let i = i as usize;
+            let switched = r < t;
+            o[i] = match (kind, second) {
+                (Transition::Dissolve, _) => {
+                    if switched {
+                        d[i]
+                    } else {
+                        f[i]
+                    }
+                }
+                (_, false) => {
+                    if switched {
+                        fill
+                    } else {
+                        f[i]
+                    }
+                }
+                (_, true) => {
+                    if switched {
+                        d[i]
+                    } else {
+                        fill
+                    }
+                }
+            };
+        }
+        self.last = Some((kind, second, t));
+    }
+
+    fn order_pixels(&mut self, n: usize) {
+        let mut v: Vec<(u32, u32)> = (0..n as u32).map(|i| (rank(i), i)).collect();
+        v.sort_unstable();
+        self.ranks = v.iter().map(|x| x.0).collect();
+        self.order = v.iter().map(|x| x.1).collect();
+    }
+}
+
+/// The whole number of ranks (`rank(i)`, 24 bits) below which a pixel switches at
+/// threshold `t` (0..=2): `rank / 2^24 < t` exactly, as an integer compare.
+fn below(t: f32) -> u32 {
+    (t * (1u32 << 24) as f32)
+        .ceil()
+        .clamp(0.0, (1u64 << 25) as f32) as u32
+}
+
+/// The dissolve order of pixel `i`, 24 bits (a pixel's rank in 0..1 is this over 2^24).
+#[inline]
+fn rank(mut x: u32) -> u32 {
     x ^= x >> 16;
     x = x.wrapping_mul(0x7feb_352d);
     x ^= x >> 15;
     x = x.wrapping_mul(0x846c_a68b);
     x ^= x >> 16;
-    (x >> 8) as f32 / (1u32 << 24) as f32
+    x >> 8
 }
 
 /// Whether two images are identical (used to skip duplicate video frames).
@@ -972,5 +1174,144 @@ mod view_cache_tests {
         assert_eq!(c.map.len(), VIEW_CACHE);
         let _ = making.set(None);
         assert_eq!(c.order.len(), c.map.len());
+    }
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+
+    /// The float implementation `transition_into` replaced, kept as the reference.
+    fn reference(from: &RgbaImage, to: &RgbaImage, kind: Transition, progress: f32) -> RgbaImage {
+        fn hash01(mut x: u32) -> f32 {
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x7feb_352d);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x846c_a68b);
+            x ^= x >> 16;
+            (x >> 8) as f32 / (1u32 << 24) as f32
+        }
+        let p = progress.clamp(0.0, 1.0);
+        let mut out = to.clone();
+        if from.width != to.width || from.height != to.height {
+            return out;
+        }
+        let fill = match kind {
+            Transition::FadeToWhite => Some([255u8, 255, 255]),
+            Transition::FadeToBlack => Some([0, 0, 0]),
+            Transition::Black => {
+                for px in out.rgba.as_chunks_mut::<4>().0 {
+                    px[..3].fill(0);
+                }
+                return out;
+            }
+            Transition::Dissolve => None,
+            _ => return out,
+        };
+        let n = (from.width * from.height) as usize;
+        for i in 0..n {
+            let r = hash01(i as u32);
+            let px = i * 4;
+            let (src, val): (&[u8], Option<[u8; 3]>) = match fill {
+                None => {
+                    if r < p {
+                        (&to.rgba[px..px + 4], None)
+                    } else {
+                        (&from.rgba[px..px + 4], None)
+                    }
+                }
+                Some(c) => {
+                    if p < 0.5 {
+                        if r < p * 2.0 {
+                            (&from.rgba[px..px + 4], Some(c))
+                        } else {
+                            (&from.rgba[px..px + 4], None)
+                        }
+                    } else if r < (p - 0.5) * 2.0 {
+                        (&to.rgba[px..px + 4], None)
+                    } else {
+                        (&to.rgba[px..px + 4], Some(c))
+                    }
+                }
+            };
+            match val {
+                Some(c) => {
+                    out.rgba[px..px + 3].copy_from_slice(&c);
+                    out.rgba[px + 3] = 255;
+                }
+                None => out.rgba[px..px + 4].copy_from_slice(src),
+            }
+        }
+        out
+    }
+
+    fn image(w: u32, h: u32, seed: u32) -> RgbaImage {
+        let rgba = (0..w * h * 4)
+            .map(|i| (i.wrapping_mul(2_654_435_761).wrapping_add(seed) >> 13) as u8)
+            .collect();
+        RgbaImage {
+            width: w,
+            height: h,
+            rgba,
+        }
+    }
+
+    #[test]
+    fn same_pixels_as_the_float_implementation() {
+        let (a, b) = (image(544, 306, 1), image(544, 306, 7));
+        let kinds = [
+            Transition::Dissolve,
+            Transition::FadeToBlack,
+            Transition::FadeToWhite,
+            Transition::Black,
+            Transition::Cut,
+        ];
+        // Every step a player shows (step / 1000), plus edges and out-of-range values.
+        let mut ps: Vec<f32> = (0..=1000).map(|s| s as f32 / 1000.0).collect();
+        ps.extend([
+            -1.0,
+            2.0,
+            f32::NAN,
+            0.499_999_97,
+            0.5,
+            0.500_000_06,
+            1e-8,
+            1.0 - 1e-7,
+        ]);
+        let mut out = RgbaImage::default();
+        for kind in kinds {
+            for &p in &ps {
+                transition_into(&a, &b, kind, p, &mut out);
+                assert!(out == reference(&a, &b, kind, p), "{kind:?} at {p}");
+            }
+        }
+        // Step by step, forwards, backwards and across a fade's halves, as transition_into.
+        let mut d = Dissolver::default();
+        let mut stepped = RgbaImage::default();
+        let mut seq: Vec<f32> = (0..=240).map(|s| s as f32 / 240.0).collect();
+        seq.extend([
+            0.7,
+            0.2,
+            0.9,
+            0.5,
+            0.49,
+            0.51,
+            1.0,
+            0.0,
+            f32::NAN,
+            0.3,
+            2.0,
+            -1.0,
+        ]);
+        for kind in kinds {
+            for &p in &seq {
+                d.step(&a, &b, kind, p, &mut stepped);
+                transition_into(&a, &b, kind, p, &mut out);
+                assert!(stepped == out, "stepped {kind:?} at {p}");
+            }
+        }
+        // Different sizes: the new picture.
+        let c = image(3, 2, 5);
+        assert_eq!(transition_frame(&c, &b, Transition::Dissolve, 0.5), b);
     }
 }
