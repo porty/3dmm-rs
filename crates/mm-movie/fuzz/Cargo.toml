@@ -29,3 +29,10 @@ path = "fuzz_targets/codec.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "vmm"
+path = "fuzz_targets/vmm.rs"
+test = false
+doc = false
+bench = false

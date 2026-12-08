@@ -18,7 +18,8 @@ mm-math = { path = "../mm-math" }
 mm-image = { path = "../mm-image" }
 mm-bkgd = { path = "../mm-bkgd" }
 mm-model = { path = "../mm-model" }
-mm-content = { path = "../mm-content" }
+# `zip`: the expansions a v3DMM movie (.vmm) carries (`vmm`).
+mm-content = { path = "../mm-content", features = ["zip"] }
 mm-render = { path = "../mm-render", optional = true }
 ab_glyph = { version = "0.2", optional = true }
 

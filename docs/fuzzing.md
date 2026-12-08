@@ -26,6 +26,7 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-bkgd | `records` | BKGD, CAM, GLLT, BDS; each must write back byte for byte |
 | mm-bkgd | `background_file` | a chunky file: list and load the backgrounds, decode every camera view |
 | mm-movie | `movie` | a `.3mm`: decode, load against an empty in-memory 3DMM product, play 300 frames with posing, render 3, seek |
+| mm-movie | `vmm` | a v3DMM `.vmm`: the container (parsed, then written again from what was read: the same bytes), its expansions' zips read within small budgets, the movie loaded against an empty product plus them and played 100 frames; seeded with synthesised files (`fuzz/seeds/vmm`) |
 | mm-movie | `codec` | a `.3mm`: decode, rebuild every decoded chunk with `mm_movie::encode`, decode again: the same `MovieFile`; every stored rich text writes back unchanged |
 | mm-audio | `wave_decode` | RIFF WAVE decoding (PCM, float, MS/IMA ADPCM): samples finite and in [-1, 1] |
 | mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
@@ -61,6 +62,10 @@ libFuzzer with ASan, seeded as above. No crashes, leaks or timeouts.
 | mm-bkgd `background_file` | 43 | 8 754 | 1 105 | 2 596 |
 | mm-movie `movie` | 211 | 42 463 | 4 955 | 16 666 |
 | mm-movie `codec` | 527 | 158 873 | 5 225 | 24 495 |
+
+`vmm` was run on 2026-12-08 for 120 s (nightly-2026-11-28, ASan,
+`-malloc_limit_mb=1024`), seeded with the two synthesised `.vmm` files: 574 298
+executions at 4 746 exec/s, 4 123 edges, 8 950 features, no failures.
 
 `codec` was run on 2026-11-29 for 300 s (nightly, ASan), seeded with the 24 sample
 movies: no failures. Its first runs found that rich-text sprms the decoder does not

@@ -8,6 +8,8 @@
 //!   writes it.
 //! * [`Movie`] — a movie with its content resolved in an [`mm_content::Library`]:
 //!   templates (3-D text built from its font), backgrounds, sounds, materials.
+//! * [`vmm`] — v3DMM movies (`.vmm`): the container, and the expansions it carries
+//!   loaded as content for that movie only ([`vmm::open`]).
 //! * [`Player`] — a deterministic, frame-exact reimplementation of 3DMM's playback that
 //!   yields one [`FrameState`] per picture with exact durations, posed actors, text boxes
 //!   and sound cues. No GUI or audio dependency; the same states drive the player app and
@@ -45,6 +47,7 @@ pub mod smooth;
 pub mod sound;
 pub mod tdt;
 pub mod text;
+pub mod vmm;
 pub mod winfont;
 
 pub use file::{

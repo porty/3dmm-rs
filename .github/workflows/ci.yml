@@ -193,6 +193,7 @@ jobs:
           - { crate: mm-bkgd, target: background_file, max_len: 4194304 }
           - { crate: mm-movie, target: movie, max_len: 1048576 }
           - { crate: mm-movie, target: codec, max_len: 1048576 }
+          - { crate: mm-movie, target: vmm, max_len: 1048576 }
           - { crate: mm-audio, target: wave_decode, max_len: 65536 }
           - { crate: mm-audio, target: mids_parse, max_len: 4096 }
           - { crate: mm-audio, target: soundfont, max_len: 65536 }
