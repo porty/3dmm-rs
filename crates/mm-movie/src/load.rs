@@ -550,7 +550,10 @@ pub fn text_body(
 /// of them copies, and each template's actions hold a matrix per character and cel, so
 /// building every copy on its own can take gigabytes.
 #[derive(Default)]
-struct TextTemplates(HashMap<(Tag, i32, String, Vec<u8>), (Arc<ActorTemplate>, Vec<u8>)>);
+struct TextTemplates(HashMap<TextKey, (Arc<ActorTemplate>, Vec<u8>)>);
+
+/// Font, shape, text and `TMPLF` bytes.
+type TextKey = (Tag, i32, String, Vec<u8>);
 
 fn text_body_in(
     lib: &Library,
