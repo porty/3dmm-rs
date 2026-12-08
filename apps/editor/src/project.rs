@@ -22,6 +22,19 @@ pub struct Project {
     /// Unsaved apart from the history: restored from a browser autosave, or the last
     /// save's write failed after the history was marked saved (web).
     pub unsaved: bool,
+    /// For a v3DMM movie (`.vmm`): what it carries, kept so that every save writes the
+    /// movie back behind the same header and expansions.
+    pub vmm: Option<Carried>,
+}
+
+/// What a `.vmm` carries besides the movie.
+#[derive(Clone, Debug)]
+pub struct Carried {
+    /// The container, its expansions and what was read of them.
+    pub info: mm_movie::vmm::VmmInfo,
+    /// The expansions' content (one product, sid 6), to add to the library while the
+    /// movie is open (`None`: none could be read).
+    pub content: Option<Library>,
 }
 
 /// A generation no project has had.
@@ -41,21 +54,42 @@ impl Project {
             name: "Untitled.3mm".into(),
             generation: next_generation(),
             unsaved: false,
+            vmm: None,
         })
     }
 
-    /// A movie file's bytes.
+    /// A movie file's bytes: a `.3mm`, or a `.vmm` (its expansions are kept, see
+    /// [`Project::vmm`]).
     pub fn open(name: String, path: Option<PathBuf>, bytes: Vec<u8>) -> Result<Project, String> {
         if bytes.len() as u64 > MAX_MOVIE_BYTES {
             return Err(format!("{name}: larger than {} MB", MAX_MOVIE_BYTES >> 20));
         }
-        let doc = MovieDoc::open(bytes).map_err(|e| format!("{name}: {e}"))?;
+        // The expansions go into a library of their own; the studio adds it to its own.
+        let split = mm_movie::vmm::split(&Library::new(), bytes, &mm_movie::vmm::Limits::default())
+            .map_err(|e| format!("{name}: {e}"))?;
+        let vmm = split.vmm.map(|info| Carried {
+            info,
+            content: split.library,
+        });
+        if vmm.as_ref().is_some_and(|v| v.info.container.is_none()) {
+            // Its framing is damaged: saving it again could not keep the expansions.
+            return Err(format!(
+                "{name}: a v3DMM movie whose expansions can't be read; play it in the movie player"
+            ));
+        }
+        let doc = MovieDoc::open(split.movie).map_err(|e| format!("{name}: {e}"))?;
+        // Named after a list entry (`NAME.3mm`), a .vmm still saves as one.
+        let name = match (&vmm, name.rsplit_once('.')) {
+            (Some(_), Some((stem, e))) if e.eq_ignore_ascii_case("3mm") => format!("{stem}.vmm"),
+            _ => name,
+        };
         Ok(Project {
             editor: Editor::new(doc),
             path,
             name,
             generation: next_generation(),
             unsaved: false,
+            vmm,
         })
     }
 
@@ -92,7 +126,19 @@ impl Project {
         .map_err(|e| format!("Save: {e}"))?;
         MovieDoc::open(bytes.clone())
             .map_err(|e| format!("Save: the file does not read back: {e}"))?;
+        // A .vmm keeps its header and the expansions it carries, unchanged.
+        let bytes = match &self.vmm {
+            Some(v) => v.info.wrap(&bytes),
+            None => bytes,
+        };
         Ok((bytes, notes))
+    }
+
+    /// The extension the movie saves with: `vmm` when it carries v3DMM expansions
+    /// (written as a `.3mm` they would be lost, and 3D Movie Maker could not read the
+    /// file), else `3mm`.
+    pub fn extension(&self) -> &'static str {
+        if self.vmm.is_some() { "vmm" } else { "3mm" }
     }
 
     /// Save to `path` (through a temporary file next to it, so a failed save leaves the
@@ -208,6 +254,35 @@ mod tests {
         let e = write_atomic(&dangling, b"x").unwrap_err();
         assert!(e.contains("link"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A `.vmm` opens, and saves as one: the same header and expansions around the
+    /// movie as saved.
+    #[test]
+    fn vmm_movies_keep_their_expansions() {
+        let p = Project::new_movie().unwrap();
+        let (movie, _) = p.save_bytes(None).unwrap();
+        let carried = mm_movie::vmm::Container::write(
+            &[
+                (b"3dmm", None),
+                (b"Not a zip", Some(b"junk")),
+                (b"Library", None),
+            ],
+            &movie,
+        )
+        .unwrap();
+        let q = Project::open("x.3mm".into(), None, carried.clone()).unwrap();
+        assert_eq!((q.extension(), q.name.as_str()), ("vmm", "x.vmm"));
+        let v = q.vmm.as_ref().unwrap();
+        assert_eq!(v.info.external, ["Library"]);
+        assert!(v.info.packages[0].error.is_some());
+        let (saved, _) = q.save_bytes(None).unwrap();
+        assert_eq!(saved, carried);
+        assert_eq!(p.extension(), "3mm");
+        // Damaged framing: refused rather than saved without the expansions.
+        let mut bad = carried.clone();
+        bad[48] ^= 0xff; // the zip's start marker
+        assert!(Project::open("x.vmm".into(), None, bad).is_err());
     }
 
     #[test]

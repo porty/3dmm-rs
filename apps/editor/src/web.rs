@@ -26,10 +26,24 @@ use mm_gui::{El, Theme, col, row};
 use crate::autosave::{self, Live, Next, RecordInfo, Timing};
 use crate::{Panel, Pending, Studio, project};
 
-/// Movies, for the open and save dialogs.
+/// Movies, for the save dialog.
 pub const MOVIE: FileKind<'static> = FileKind {
     description: "3D Movie Maker movies",
     ext: "3mm",
+    mime: "application/octet-stream",
+};
+
+/// Movies carrying v3DMM expansions, for the save dialog.
+pub const VMM: FileKind<'static> = FileKind {
+    description: "v3DMM movies",
+    ext: "vmm",
+    mime: "application/octet-stream",
+};
+
+/// What the open dialog takes.
+pub const OPEN: FileKind<'static> = FileKind {
+    description: "3D Movie Maker movies",
+    ext: "3mm,vmm",
     mime: "application/octet-stream",
 };
 
@@ -320,7 +334,8 @@ impl Studio {
                 theme,
                 key,
                 label,
-                FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
+                FileRequest::new("Open a 3D Movie Maker movie")
+                    .filter("3DMM movies", &["3mm", "vmm"]),
                 move |s: &mut Studio, r| {
                     s.web.drop_picked();
                     on(s, r)
@@ -329,7 +344,7 @@ impl Studio {
         }
         button(theme, key, label, move |_: &mut Studio| {
             web::spawn::<Studio, _, _>(async move {
-                let r = web::open_with_handle(MOVIE, project::MAX_MOVIE_BYTES).await;
+                let r = web::open_with_handle(OPEN, project::MAX_MOVIE_BYTES).await;
                 move |s: &mut Studio| {
                     let r = r.map(|o| {
                         o.map(|(f, h)| {
@@ -424,8 +439,13 @@ impl Studio {
         }
         self.web.saving = true;
         let name = self.project.name.clone();
+        // A movie carrying v3DMM expansions saves as a .vmm.
+        let kind = match self.project.extension() {
+            "vmm" => VMM,
+            _ => MOVIE,
+        };
         web::spawn::<Studio, _, _>(async move {
-            let r = web::pick_save_file(&name, MOVIE).await;
+            let r = web::pick_save_file(&name, kind).await;
             move |s: &mut Studio| {
                 s.web.saving = false;
                 match r {

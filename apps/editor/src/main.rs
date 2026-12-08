@@ -1,5 +1,6 @@
-//! movie-editor: a movie editor for 3D Movie Maker movies (`.3mm`), on `mm-edit` (editor
-//! milestones M7a–M7c, `docs/editor-design.md` §9).
+//! movie-editor: a movie editor for 3D Movie Maker movies (`.3mm`; v3DMM's `.vmm` keep the
+//! expansions they carry), on `mm-edit` (editor milestones M7a–M7c,
+//! `docs/editor-design.md` §9).
 //!
 //! * The movie: New, Open…, Save, Save As… (saved as 3D Movie Maker 1.0 saves, atomically,
 //!   with the changed scenes' thumbnails redrawn), undo and redo with the step's name, and
@@ -198,11 +199,11 @@ fn load_library(_dirs: &[PathBuf]) -> Result<Library, String> {
 }
 
 /// The file a Save As… dialog's answer saves to: a name without an extension gets
-/// `.3mm`, unless that would replace a file the dialog never asked about.
+/// `ext` (`3mm`, or `vmm` for a movie carrying v3DMM expansions), unless that would replace a file the dialog never asked about.
 #[cfg(not(target_arch = "wasm32"))]
-fn save_as_path(mut path: PathBuf) -> Result<PathBuf, String> {
+fn save_as_path(mut path: PathBuf, ext: &str) -> Result<PathBuf, String> {
     if path.extension().is_none() {
-        path.set_extension("3mm");
+        path.set_extension(ext);
         if path.exists() {
             return Err(format!(
                 "{} already exists: choose it in Save As… to replace it",
@@ -242,8 +243,11 @@ struct Shown {
 }
 
 struct Studio {
-    /// The content, for the life of the app (the actor operations borrow it).
+    /// The content, for the life of the app (the actor operations borrow it), with the
+    /// expansions the open movie carries (a `.vmm`).
     lib: Option<&'static Library>,
+    /// The content without the open movie's expansions.
+    own_lib: Option<&'static Library>,
     /// The first-run content picker, while there is no content (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     picker: Option<mm_gui::content::ContentPicker>,
@@ -345,6 +349,7 @@ impl Studio {
         let (w, h) = stage::stage_size();
         Studio {
             lib,
+            own_lib: lib,
             #[cfg(not(target_arch = "wasm32"))]
             picker: None,
             env,
@@ -404,6 +409,23 @@ impl Studio {
     /// operations borrow it.
     fn set_library(&mut self, lib: std::sync::Arc<Library>) {
         let lib: &'static Library = Box::leak(Box::new(lib));
+        self.own_lib = Some(lib);
+        self.use_library();
+    }
+
+    /// Make the content the library plus the expansions the open movie carries (a
+    /// `.vmm`'s, for that movie only).
+    fn use_library(&mut self) {
+        let carried = self.project.vmm.as_ref().and_then(|v| v.content.clone());
+        let lib: &'static Library = match (self.own_lib, carried) {
+            (Some(own), Some(c)) => {
+                let mut lib = own.clone();
+                lib.merge(c);
+                Box::leak(Box::new(lib))
+            }
+            (Some(own), None) => own,
+            (None, _) => return,
+        };
         self.lib = Some(lib);
         self.env = ActorEnv::new(lib).ok();
         self.catalog = Catalog::new(lib);
@@ -652,7 +674,12 @@ impl Studio {
 
     fn replace_project(&mut self, p: Project) {
         // Everything made for the old movie goes (its generations are never reused).
+        let carried = |p: &Project| p.vmm.as_ref().is_some_and(|v| v.content.is_some());
+        let relib = carried(&self.project) || carried(&p);
         self.project = p;
+        if relib {
+            self.use_library();
+        }
         self.sound.here = None;
         self.sound.here_doc = None;
         self.preview = None;
@@ -695,8 +722,17 @@ impl Studio {
     fn open_bytes_now(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
         match Project::open(name.clone(), path, bytes) {
             Ok(p) => {
+                let notes = p.vmm.as_ref().map(|v| v.info.notes()).unwrap_or_default();
+                let carried = p.vmm.as_ref().map(|v| v.info.packages.len());
                 self.replace_project(p);
                 self.status = format!("Opened {name}: {} scenes", self.scene_count());
+                if let Some(n) = carried {
+                    self.status +=
+                        &format!(" · v3DMM: {n} expansions, kept when it is saved (as a .vmm)");
+                }
+                if let Some(n) = notes.first() {
+                    self.status += &format!(" · {n}");
+                }
             }
             Err(e) => self.status = e,
         }
@@ -751,6 +787,28 @@ impl Studio {
         if !self.commit_text() {
             return false;
         }
+        // A movie carrying v3DMM expansions is a .vmm: under another name the file would
+        // be one 3D Movie Maker can't read.
+        let ext = self.project.extension();
+        let path = if ext == "vmm"
+            && !path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
+            let p = path.with_extension(ext);
+            if p.exists() && self.project.path.as_deref() != Some(p.as_path()) {
+                self.status = format!(
+                    "{}: the movie carries v3DMM expansions, so it saves as a .vmm, and {} \
+                     already exists: choose it in Save As… to replace it",
+                    path.display(),
+                    p.display()
+                );
+                return false;
+            }
+            p
+        } else {
+            path
+        };
         match self.project.save_to(&path, self.lib) {
             Ok(notes) => {
                 self.status = format!("Saved {}", path.display());
@@ -769,7 +827,7 @@ impl Studio {
     #[cfg(not(target_arch = "wasm32"))]
     fn on_save_as(&mut self, r: FileResult) {
         match r {
-            Ok(Some(p)) => match save_as_path(p) {
+            Ok(Some(p)) => match save_as_path(p, self.project.extension()) {
                 Ok(p) => {
                     if self.save_to(p) {
                         self.finish_pending();
@@ -1900,14 +1958,22 @@ impl Studio {
         toolbar(theme, items)
     }
 
+    /// The Save As… dialog: a movie carrying v3DMM expansions saves as a `.vmm`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn save_request(&self) -> FileRequest {
+        match self.project.extension() {
+            "vmm" => FileRequest::new("Save the movie").filter("v3DMM movies", &["vmm"]),
+            _ => FileRequest::new("Save the movie").filter("3DMM movies", &["3mm"]),
+        }
+    }
+
     /// Open…, Save and Save As… on the desktop (the system's dialogs).
     #[cfg(not(target_arch = "wasm32"))]
     fn file_buttons(&self, theme: &Theme) -> [El; 3] {
-        let movie_req =
-            || FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]);
-        let save_req = FileRequest::new("Save the movie")
-            .filter("3DMM movies", &["3mm"])
-            .file_name_opt(self.project.name.clone());
+        let movie_req = || {
+            FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm", "vmm"])
+        };
+        let save_req = self.save_request().file_name_opt(self.project.name.clone());
         let open = if self.modified() {
             button(theme, "open", "Open…", |s: &mut Studio| {
                 s.guard(Pending::Open);
@@ -2024,7 +2090,7 @@ impl Studio {
                 theme,
                 "prompt-save",
                 "Save As…",
-                FileRequest::new("Save the movie").filter("3DMM movies", &["3mm"]),
+                self.save_request(),
                 |s: &mut Studio, r| s.on_save_as(r),
             )
         });
@@ -2047,7 +2113,8 @@ impl Studio {
                 theme,
                 "prompt-discard",
                 "Don't Save, Open…",
-                FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
+                FileRequest::new("Open a 3D Movie Maker movie")
+                    .filter("3DMM movies", &["3mm", "vmm"]),
                 |s: &mut Studio, r| s.on_opened_confirmed(r),
             ),
             #[cfg(target_arch = "wasm32")]

@@ -270,10 +270,23 @@ fn prompts_paths_and_history() {
     assert!(s.waiting_open.is_none());
 
     // Save As… with a bare name: `.3mm` is added, but an existing file is not replaced.
-    assert_eq!(save_as_path(dir.join("b")).unwrap(), dir.join("b.3mm"));
-    assert!(save_as_path(dir.join("a")).is_err());
-    assert_eq!(save_as_path(dir.join("a.3mm")).unwrap(), dir.join("a.3mm"));
-    assert_eq!(save_as_path(dir.join("a.mov")).unwrap(), dir.join("a.mov"));
+    assert_eq!(
+        save_as_path(dir.join("b"), "3mm").unwrap(),
+        dir.join("b.3mm")
+    );
+    assert_eq!(
+        save_as_path(dir.join("b"), "vmm").unwrap(),
+        dir.join("b.vmm")
+    );
+    assert!(save_as_path(dir.join("a"), "3mm").is_err());
+    assert_eq!(
+        save_as_path(dir.join("a.3mm"), "3mm").unwrap(),
+        dir.join("a.3mm")
+    );
+    assert_eq!(
+        save_as_path(dir.join("a.mov"), "3mm").unwrap(),
+        dir.join("a.mov")
+    );
 
     // Two scenes, an actor in each with the same arid (the roll call's first).
     let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
@@ -346,4 +359,46 @@ fn projects_have_their_own_generations() {
     let g2 = s.project.generation;
     s.new_movie();
     assert!(s.project.generation != g && s.project.generation != g2);
+}
+
+/// A v3DMM movie: its expansions join the library while it is open, and every save keeps
+/// them, as a `.vmm` whatever name it is given.
+#[test]
+fn vmm_movies_keep_their_expansions() {
+    use mm_movie::vmm;
+    let Some(mut s) = studio() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    let plain = dir.path().join("plain.3mm");
+    assert!(s.save_to(plain.clone()));
+    let movie = std::fs::read(&plain).unwrap();
+    let empty = mm_chunky::writer::ChunkyWriter::new(mm_core::ChunkTag::new(b"CHMP"))
+        .finish()
+        .unwrap();
+    let x = vmm::stored_zip(&[("x.cfg", b"Name=X\nType=Portable\n"), ("x.3cn", &empty)]).unwrap();
+    let carried = vmm::Container::write(&[(b"3dmm", None), (b"X", Some(&x))], &movie).unwrap();
+    let own = s.lib.unwrap() as *const Library;
+
+    s.open_bytes_now("m.vmm".into(), None, carried.clone());
+    assert!(s.status.contains("v3DMM"), "{}", s.status);
+    assert!(s.lib.unwrap().product(vmm::PORTABLE_SID).is_some());
+    // Saved under a .3mm name, it becomes a .vmm with the same header and expansions.
+    assert!(s.save_to(dir.path().join("out.3mm")), "{}", s.status);
+    assert!(!dir.path().join("out.3mm").exists());
+    let saved = std::fs::read(dir.path().join("out.vmm")).unwrap();
+    let c = vmm::Container::parse(&saved).unwrap();
+    assert_eq!(&saved[..c.movie.start], &carried[..c.movie.start]);
+    assert_eq!(s.project.name, "out.vmm");
+    // Not over another .vmm it was not asked about.
+    std::fs::write(dir.path().join("taken.vmm"), b"mine").unwrap();
+    assert!(!s.save_to(dir.path().join("taken.3mm")));
+    assert_eq!(
+        std::fs::read(dir.path().join("taken.vmm")).unwrap(),
+        b"mine"
+    );
+
+    // The next movie has the library without them.
+    s.open_bytes_now("plain.3mm".into(), Some(plain), movie);
+    assert!(std::ptr::eq(s.lib.unwrap(), own));
 }

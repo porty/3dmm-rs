@@ -311,8 +311,10 @@ export function canOpenInPlace() {
     return typeof globalThis.showOpenFilePicker === "function";
 }
 
+// `ext`: one extension without the dot, or several separated by commas.
 function pickerTypes(description, ext, mime) {
-    return [{ description, accept: { [mime || "application/octet-stream"]: ["." + ext] } }];
+    const exts = ext.split(",").map((e) => "." + e.trim());
+    return [{ description, accept: { [mime || "application/octet-stream"]: exts } }];
 }
 
 // Offer `bytes` as a download named `name`.
@@ -350,7 +352,7 @@ export async function pickSaveFile(name, description, ext, mime) {
         const handle = await showSaveFilePicker({
             suggestedName: name,
             types: pickerTypes(description, ext, mime),
-            id: "mm-" + ext,
+            id: "mm-" + ext.split(",")[0],
         });
         return { id: keepHandle(handle), name: handle.name };
     } catch (err) {
@@ -387,7 +389,7 @@ export async function openWithHandle(description, ext, mime) {
     try {
         const [handle] = await showOpenFilePicker({
             types: pickerTypes(description, ext, mime),
-            id: "mm-" + ext,
+            id: "mm-" + ext.split(",")[0],
         });
         if (!handle) return null;
         const file = await handle.getFile();

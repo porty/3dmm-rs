@@ -470,7 +470,8 @@ pub async fn sleep(s: f64) {
 #[derive(Clone, Copy, Debug)]
 pub struct FileKind<'a> {
     pub description: &'a str,
-    /// The extension, without the dot.
+    /// The extension, without the dot; for an open dialog several may be given,
+    /// comma-separated (`"3mm,vmm"`).
     pub ext: &'a str,
     pub mime: &'a str,
 }
