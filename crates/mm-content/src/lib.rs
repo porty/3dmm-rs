@@ -25,6 +25,7 @@
 
 #[cfg(feature = "zip")]
 pub mod archive;
+pub mod edition;
 pub mod iso;
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub mod locate;
@@ -38,6 +39,7 @@ use std::sync::{Arc, OnceLock};
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ChunkNumber, ChunkTag, Error, Result};
 
+pub use edition::{Edition, EditionChoice, EditionUse};
 pub use memory::OnceSource;
 pub use source::{ContentSource, MemorySource};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -116,6 +118,9 @@ struct FileSlot {
     name: String,
     kind: FileKind,
     cell: Arc<OnceLock<std::result::Result<Arc<ChunkyFile>, String>>>,
+    /// Where the file is read from when not the product's source: another copy of the
+    /// content supplying it ([`Library::with_edition`]).
+    source: Option<Arc<dyn ContentSource>>,
 }
 
 /// One product (content source).
@@ -188,7 +193,9 @@ impl Product {
     fn open_slot(&self, slot: &FileSlot) -> Result<Arc<ChunkyFile>> {
         slot.cell
             .get_or_init(|| {
-                self.source
+                slot.source
+                    .as_ref()
+                    .unwrap_or(&self.source)
                     .read(&slot.name)
                     .and_then(ChunkyFile::from_bytes)
                     .map(Arc::new)
@@ -500,6 +507,7 @@ impl Library {
                 kind: FileKind::of(&name),
                 name,
                 cell: Arc::new(OnceLock::new()),
+                source: None,
             })
             .collect();
         self.products.push(Product {

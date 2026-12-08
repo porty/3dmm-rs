@@ -32,7 +32,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::Library;
+use crate::{Edition, EditionChoice, EditionUse, Library};
 
 /// The portable settings file's name, next to the programs.
 pub const SETTINGS_FILE: &str = "3dmm-rs-settings.txt";
@@ -676,6 +676,50 @@ impl Settings {
         s.content = Some(absolute(path));
         s.save()
     }
+
+    /// Which edition's sounds and 3-D fonts to use (`edition = us|uk`, `voices = us|uk`;
+    /// see [`EditionChoice`]).
+    pub fn edition_choice(&self) -> EditionChoice {
+        EditionChoice::from_values(|k| self.get(k).map(str::to_string))
+    }
+
+    /// The settings key naming where an edition's content is: `content.us`, `content.uk`.
+    pub fn edition_content_key(e: Edition) -> String {
+        format!("content.{}", e.key())
+    }
+
+    /// Where an edition's content is (`content.us = PATH`, `content.uk = PATH`): a folder
+    /// or an ISO image, read as `content` is (`~`, relative to the file's folder).
+    pub fn edition_content(&self, e: Edition) -> Option<PathBuf> {
+        let text = self.get(&Self::edition_content_key(e))?;
+        if text.is_empty() {
+            return None;
+        }
+        let base = self.file.as_deref().and_then(Path::parent).map(absolute);
+        match cfg!(windows).then(|| drive_relative(text)).flatten() {
+            Some(true) => Some(PathBuf::from(format!("{text}\\"))),
+            Some(false) => None,
+            None => Some(resolve(Path::new(text), base.as_deref())),
+        }
+    }
+
+    /// Remember where edition `e`'s content is (`content.us` or `content.uk`), changing
+    /// only that line of the settings file ([`update_values`](Self::update_values)).
+    pub fn remember_edition_content(e: Edition, path: &Path) -> Result<Option<PathBuf>, String> {
+        let key = Self::edition_content_key(e);
+        let value = absolute(path).to_string_lossy().into_owned();
+        Self::update_values(&[(&key, &value)])
+    }
+
+    /// Remember the edition choice (`edition`, `voices`; a `None` is written as `auto`, which
+    /// reads as no choice), changing only those lines.
+    pub fn remember_edition_choice(c: EditionChoice) -> Result<Option<PathBuf>, String> {
+        let v = |e: Option<Edition>| e.map_or("auto", Edition::key);
+        Self::update_values(&[
+            (EditionChoice::EDITION_KEY, v(c.edition)),
+            (EditionChoice::VOICES_KEY, v(c.voices)),
+        ])
+    }
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -705,12 +749,53 @@ pub struct Located {
     /// Content packs and add-ons (further `--content` paths).
     pub extra: Vec<PathBuf>,
     pub origin: Origin,
+    /// Other copies of 3D Movie Maker's content that may be the other edition: the
+    /// settings file's `content.us` and `content.uk`, and, for content found next to the
+    /// programs or on this computer, the other places found there. [`open`](Self::open)
+    /// adds the files the editions differ in from each one that is another edition.
+    pub alternates: Vec<PathBuf>,
 }
 
 impl Located {
     /// Open the library: [`Library::open_path`] on the content, then each extra path
-    /// and `$MM_EXTRA_CONTENT`'s.
+    /// and `$MM_EXTRA_CONTENT`'s, with the edition the settings file and the environment
+    /// choose ([`open_as`](Self::open_as)).
     pub fn open(&self) -> Result<Library, String> {
+        self.open_as(EditionChoice::default()).map(|(lib, _)| lib)
+    }
+
+    /// [`open_all`](Self::open_all), then [`Library::with_edition`] with the edition
+    /// chosen by `over`, else `$MM_EDITION` and `$MM_VOICES`, else the settings file's
+    /// `edition` and `voices`.
+    ///
+    /// The alternates are looked at only when the choice asks for an edition the content
+    /// and the extra paths don't have.
+    pub fn open_as(&self, over: EditionChoice) -> Result<(Library, EditionUse), String> {
+        let choice = edition_choice(over);
+        let mut lib = self.open_given()?;
+        let have = lib.editions();
+        if [choice.sounds(), choice.fonts()]
+            .into_iter()
+            .flatten()
+            .any(|e| !have.contains(&e))
+        {
+            add_editions(&mut lib, &self.alternates);
+        }
+        Ok(lib.with_edition(choice))
+    }
+
+    /// The library before an edition is chosen: the content, each extra path,
+    /// `$MM_EXTRA_CONTENT`'s, and the files the editions differ in from each alternate
+    /// ([`alternates`](Self::alternates)) that is an edition not there yet
+    /// ([`Library::edition_part`]). An alternate that can't be opened is passed over.
+    pub fn open_all(&self) -> Result<Library, String> {
+        let mut lib = self.open_given()?;
+        add_editions(&mut lib, &self.alternates);
+        Ok(lib)
+    }
+
+    /// The content, each extra path and `$MM_EXTRA_CONTENT`'s.
+    fn open_given(&self) -> Result<Library, String> {
         let mut lib =
             Library::open_path(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
         for p in &self.extra {
@@ -930,21 +1015,24 @@ pub fn locate_known(args: &[PathBuf]) -> Result<Located, String> {
 }
 
 fn locate_with(args: &[PathBuf], detect: bool) -> Result<Located, String> {
+    let settings = Settings::load();
     if let Some((first, rest)) = args.split_first() {
         return Ok(Located {
             path: first.clone(),
             extra: rest.to_vec(),
             origin: Origin::Argument,
+            alternates: edition_paths(&settings, first),
         });
     }
     if let Some(v) = std::env::var_os("MM_CONTENT_DIR").filter(|v| !v.is_empty()) {
+        let path = PathBuf::from(v);
         return Ok(Located {
-            path: v.into(),
+            alternates: edition_paths(&settings, &path),
+            path,
             extra: Vec::new(),
             origin: Origin::Environment,
         });
     }
-    let settings = Settings::load();
     if let (Some(c), Some(f)) = (&settings.content, settings.file())
         && c.exists()
     {
@@ -952,17 +1040,22 @@ fn locate_with(args: &[PathBuf], detect: bool) -> Result<Located, String> {
             path: c.clone(),
             extra: Vec::new(),
             origin: Origin::Settings(f.to_path_buf()),
+            alternates: edition_paths(&settings, c),
         });
     }
+    // The first place holding content; the others found there (and the settings file's
+    // editions) are alternates, looked at only if an edition is missing.
     let found = |paths: Vec<PathBuf>, origin: Origin| {
-        paths
-            .into_iter()
-            .find(|p| looks_like_content(p))
-            .map(|path| Located {
-                path,
-                extra: Vec::new(),
-                origin,
-            })
+        let i = paths.iter().position(|p| looks_like_content(p))?;
+        let path = paths[i].clone();
+        let mut alternates = edition_paths(&settings, &path);
+        alternates.extend(paths[i + 1..].iter().filter(|p| **p != path).cloned());
+        Some(Located {
+            path,
+            extra: Vec::new(),
+            origin,
+            alternates,
+        })
     };
     if let Some(l) = found(beside_app(), Origin::BesideApp) {
         return Ok(l);
@@ -975,11 +1068,58 @@ fn locate_with(args: &[PathBuf], detect: bool) -> Result<Located, String> {
 
 /// [`locate`], then [`Located::open`].
 pub fn open_content(args: &[PathBuf]) -> Result<(Library, Located), String> {
+    open_content_as(args, EditionChoice::default()).map(|(lib, loc, _)| (lib, loc))
+}
+
+/// [`locate`], then [`Located::open_as`]: `choice` (a program's `--edition` and
+/// `--voices`) over the environment's and the settings file's.
+pub fn open_content_as(
+    args: &[PathBuf],
+    choice: EditionChoice,
+) -> Result<(Library, Located, EditionUse), String> {
     let loc = locate(args)?;
-    let lib = loc
-        .open()
+    let (lib, used) = loc
+        .open_as(choice)
         .map_err(|e| format!("3D Movie Maker content {}: {e}", loc.describe()))?;
-    Ok((lib, loc))
+    Ok((lib, loc, used))
+}
+
+/// The edition choice: `over`, else `$MM_EDITION` / `$MM_VOICES`, else the settings
+/// file's `edition` / `voices`.
+pub fn edition_choice(over: EditionChoice) -> EditionChoice {
+    Settings::load()
+        .edition_choice()
+        .overridden_by(EditionChoice::from_env())
+        .overridden_by(over)
+}
+
+/// Add to `lib` the files the editions differ in from each of `paths` that holds an
+/// edition `lib` lacks, until both are there. Paths that can't be opened, or hold no
+/// recognised edition, are passed over.
+pub fn add_editions(lib: &mut Library, paths: &[PathBuf]) {
+    for p in paths {
+        if lib.editions().len() >= Edition::ALL.len() {
+            return;
+        }
+        let Ok(other) = Library::open_path(p) else {
+            continue;
+        };
+        if let Some(e) = other.edition()
+            && !lib.editions().contains(&e)
+            && let Some(part) = other.edition_part(false)
+        {
+            lib.merge(part);
+        }
+    }
+}
+
+/// The settings file's `content.us` and `content.uk` that are there and aren't `except`.
+fn edition_paths(settings: &Settings, except: &Path) -> Vec<PathBuf> {
+    Edition::ALL
+        .iter()
+        .filter_map(|&e| settings.edition_content(e))
+        .filter(|p| p.exists() && absolute(p) != absolute(except))
+        .collect()
 }
 
 /// What to tell someone whose content wasn't found.
