@@ -64,6 +64,9 @@ may break things).
 
 ### Fixed
 
+- An empty bitmap (`MBMP`) is written as retail writes it, its rectangle moved by the
+  reference point: the three empty bitmaps of the CD's `SHARED.CHK` now re-encode byte
+  for byte.
 - Movies with many 3-D text actors load with far less memory: copies of a text actor
   share one built template (about a third of the memory for the largest such movies).
   Found by playing about 1,400 movies from the community gallery; see

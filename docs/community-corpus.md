@@ -101,8 +101,17 @@ cargo run --release -p mm-movie-cli --example community -- index      # or: chec
 cargo run --release -p mm-movie-cli --example community -- baseline
 cargo run --release -p mm-movie-cli --example community -- compare
 cargo run --release -p mm-movie-cli --example community -- addons
-# Options: --store DIR, --content PATH, --threads N, --timeout SECS, --only SUBSTRING
+# Options: --store DIR, --content PATH, --threads N, --timeout SECS, --only SUBSTRING,
+#          --edition us|uk, --voices us|uk, --across-editions
 ```
+
+The content is used as given: the settings file and `$MM_EDITION` / `$MM_VOICES`, which a
+program may have changed (the movie player's *Edition* menu), are not read. With both
+editions given (`--content US --content UK`), `--edition` and `--voices` choose whose
+sounds and 3-D fonts to play with ([editions.md](editions.md)). The run records which
+in `index.json`'s rows and in `baseline.json` (`_content`: `{"sounds": "us", "fonts":
+"us"}`), and `compare` refuses a baseline made with other content unless given
+`--across-editions` (to list what the other edition changes).
 
 `index` decodes every movie and writes `index.json`, with one row per movie:
 
@@ -124,6 +133,7 @@ cargo run --release -p mm-movie-cli --example community -- addons
 | `decode_warnings`, `load_warnings`, `play_warnings` | counts |
 | `played` | pictures, duration, warnings and render errors of the full play |
 | `failure` | a panic, a time-out or a runaway allocation, if any |
+| `_content` | the edition the run's sounds and 3-D fonts came from |
 
 Every movie that loads is then played from the first picture to the last with the
 player (`mm_movie::Player`), each picture rendered faithfully at 544×306; what a movie

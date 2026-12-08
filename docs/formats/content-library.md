@@ -135,8 +135,9 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
 The US and UK discs hold the same content with the same chunk numbers; three of the files
 above differ: `snds.3cn` (25 speech recordings), `sound.3th` (7 sound names) and
 `tdfs.3cn` (a few 3-D letters). `mm_content::edition` recognises a copy's edition from
-`sound.3th`'s creator (`CHMP` US, `CHED` UK) and `Library::with_edition` takes those files
-from either edition's copy. See [editions.md](../editions.md).
+`sound.3th`'s and `tdfs.3cn`'s creator (`CHMP` US, `CHED` UK), checked against
+`tdfs.3cn`'s chunk count, and `Library::with_edition` takes those files from either
+edition's copy. See [editions.md](../editions.md).
 
 ## `mm-content`
 
@@ -182,8 +183,9 @@ from either edition's copy. See [editions.md](../editions.md).
   remembered (`Settings::remember_content`). The other places found next to the programs
   or on the computer, and the settings file's `content.us` and `content.uk`, are
   `Located::alternates`: looked at only when an edition asked for (`edition =`, `voices
-  =`, `--edition`, `--voices`, `$MM_EDITION`, `$MM_VOICES`) is missing
-  ([editions.md](../editions.md)). When nothing is found, the message names
+  =`, `--edition`, `--voices`, `$MM_EDITION`, `$MM_VOICES`) is missing, or the movie
+  player's View options menu opens ([editions.md](../editions.md)); nothing looks at them
+  before. When nothing is found, the message names
   `--content`, `MM_CONTENT_DIR` and the settings file (writing nothing to find out where
   that is). `sample_movies` lists the CD's `SAMPLES` (inside an image, or next to an
   installed or copied content folder).
