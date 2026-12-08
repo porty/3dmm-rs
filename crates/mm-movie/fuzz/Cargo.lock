@@ -108,6 +108,7 @@ version = "0.1.0"
 dependencies = [
  "mm-chunky",
  "mm-core",
+ "mm-iso",
 ]
 
 [[package]]
@@ -122,6 +123,13 @@ name = "mm-image"
 version = "0.1.0"
 dependencies = [
  "mm-chunky",
+ "mm-core",
+]
+
+[[package]]
+name = "mm-iso"
+version = "0.1.0"
+dependencies = [
  "mm-core",
 ]
 
