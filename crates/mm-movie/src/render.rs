@@ -1110,32 +1110,38 @@ impl Dissolver {
 
     /// Orders pixels `0..n` by rank: a two-pass radix sort on the 24-bit ranks (linear;
     /// a comparison sort of a 1080p picture's 2 million pixels would stall the frame).
-    /// Pixels of equal rank switch together, so their order does not matter.
+    /// Pixels of equal rank switch together, so their order does not matter. At most two
+    /// `n`-long `u32` arrays exist at a time (8 bytes per pixel, as kept after), plus 16
+    /// KiB of counts.
     fn order_pixels(&mut self, n: usize) {
         const BITS: u32 = 12;
         const MASK: u32 = (1 << BITS) - 1;
-        let pass = |src: &mut dyn Iterator<Item = u32>, shift: u32, out: &mut Vec<u32>| {
-            let items: Vec<u32> = src.collect();
+        // A stable counting pass: the `n` pixels `item(0..n)` into `out` by one digit.
+        fn pass(n: usize, item: impl Fn(usize) -> u32, shift: u32, out: &mut Vec<u32>) {
             let mut start = vec![0usize; 1 << BITS];
-            for &i in &items {
-                start[((rank(i) >> shift) & MASK) as usize] += 1;
+            for k in 0..n {
+                start[((rank(item(k)) >> shift) & MASK) as usize] += 1;
             }
             let mut sum = 0;
             for c in &mut start {
                 (*c, sum) = (sum, sum + *c);
             }
             out.clear();
-            out.resize(items.len(), 0);
-            for &i in &items {
-                let k = ((rank(i) >> shift) & MASK) as usize;
-                out[start[k]] = i;
-                start[k] += 1;
+            out.resize(n, 0);
+            for k in 0..n {
+                let i = item(k);
+                let d = ((rank(i) >> shift) & MASK) as usize;
+                out[start[d]] = i;
+                start[d] += 1;
             }
-        };
+        }
+        // Buffers of another size are not kept through the sort.
+        self.order = Vec::new();
+        self.ranks = Vec::new();
         let mut low = Vec::new();
-        pass(&mut (0..n as u32), 0, &mut low);
-        pass(&mut low.into_iter(), BITS, &mut self.order);
-        self.ranks.clear();
+        pass(n, |k| k as u32, 0, &mut low);
+        pass(n, |k| low[k], BITS, &mut self.order);
+        drop(low);
         self.ranks.extend(self.order.iter().map(|&i| rank(i)));
     }
 }
