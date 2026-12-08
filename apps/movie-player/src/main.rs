@@ -187,6 +187,12 @@ struct Loading {
     name: String,
     /// Which load this is (a newer one supersedes it).
     id: u64,
+    /// [`Player::lib_gen`] when it started: a load made with a library since replaced (other
+    /// edition files) is done again with the new one.
+    lib_gen: u64,
+    /// The open movie opened again (with other edition files): where to go on from, and
+    /// what to put back if it fails.
+    resume: Option<edition::Resume>,
     /// Set when a newer load supersedes this one: the thread drops its result.
     #[cfg(not(target_arch = "wasm32"))]
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -208,6 +214,17 @@ struct Player {
     /// What `lib` has and uses (in a browser: `web.content.edition`).
     #[cfg(not(target_arch = "wasm32"))]
     edition_use: mm_content::EditionUse,
+    /// Counts the libraries `lib` has held (a load started with an older one is redone).
+    lib_gen: u64,
+    /// Edition values that were ignored (`edition = fr`), shown in the *Edition* menu.
+    edition_problems: Vec<String>,
+    /// Other copies of the content that may be the other edition, not looked at yet:
+    /// looked at when the View options menu opens (`edition.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    alternates: Vec<PathBuf>,
+    /// Looking at `alternates` (a thread): the other editions' files found.
+    #[cfg(not(target_arch = "wasm32"))]
+    probe: Option<std::sync::mpsc::Receiver<Vec<Library>>>,
     /// The first-run content picker, while there is no content (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     picker: Option<mm_gui::content::ContentPicker>,
@@ -330,6 +347,9 @@ struct Web {
     autoplay: bool,
     /// The editions `content.edition` had when its library was last taken over.
     edition_seen: mm_content::EditionUse,
+    /// The edition choice before the menu changed it: put back if the open movie doesn't
+    /// open with the new one.
+    edition_rollback: Option<mm_content::EditionChoice>,
 }
 
 fn fmt_time(ms: f64) -> String {
@@ -511,6 +531,13 @@ impl Player {
         self.opened(&name, r);
     }
 
+    /// Open the open movie again from `bytes` (on the loading thread), keeping the picture
+    /// and the sound going until it is there ([`Player::reopen`]).
+    fn reload(&mut self, name: String, bytes: Vec<u8>, resume: edition::Resume) {
+        self.loads += 1;
+        self.start_load(name, self.loads, LoadSource::Bytes(bytes), Some(resume));
+    }
+
     fn no_library(&mut self, name: &str) {
         self.status = format!("{name}: the 3D Movie Maker content isn't loaded yet");
     }
@@ -539,10 +566,17 @@ impl Player {
             self.pending = Some((name, self.loads, src));
             return;
         }
-        self.start_load(name, self.loads, src);
+        self.start_load(name, self.loads, src, None);
     }
 
-    fn start_load(&mut self, name: String, id: u64, src: LoadSource) {
+    fn start_load(
+        &mut self,
+        name: String,
+        id: u64,
+        src: LoadSource,
+        resume: Option<edition::Resume>,
+    ) {
+        let lib_gen = self.lib_gen;
         let Some(lib) = self.lib.clone() else {
             self.no_library(&name);
             return;
@@ -578,6 +612,8 @@ impl Player {
             self.loading = Some(Loading {
                 name,
                 id,
+                lib_gen,
+                resume,
                 cancel,
                 rx,
             });
@@ -590,6 +626,8 @@ impl Player {
                     self.loading = Some(Loading {
                         name,
                         id,
+                        lib_gen,
+                        resume,
                         bytes: Some(bytes),
                     })
                 }
@@ -629,22 +667,42 @@ impl Player {
             return false;
         };
         if l.id == self.loads {
-            self.opened(&l.name, r);
+            match r {
+                // Made with edition files since replaced: again, with the new ones. (In a
+                // browser it was made just now, with the library as it is.)
+                Ok(s)
+                    if cfg!(not(target_arch = "wasm32"))
+                        && l.lib_gen != self.lib_gen
+                        && self.pending.is_none() =>
+                {
+                    let bytes = edition::file_bytes(&s);
+                    drop(s);
+                    self.start_load(l.name, l.id, LoadSource::Bytes(bytes), l.resume);
+                    return true;
+                }
+                r => match l.resume {
+                    Some(resume) => self.reopened(&l.name, r, resume),
+                    None => {
+                        self.opened(&l.name, r);
+                    }
+                },
+            }
         }
         if let Some((name, id, src)) = self.pending.take() {
-            self.start_load(name, id, src);
+            self.start_load(name, id, src, None);
         }
         true
     }
 
-    fn opened(&mut self, name: &str, r: Result<Session, String>) {
+    /// Take a loaded movie over (or say why it didn't load); whether it was taken.
+    fn opened(&mut self, name: &str, r: Result<Session, String>) -> bool {
         match r {
             Ok(mut s) => {
                 s.smooth_motion = self.smooth_motion;
                 // Settings may have changed while it loaded.
                 if let Err(e) = s.set_settings(self.settings()) {
                     self.status = e;
-                    return;
+                    return false;
                 }
                 self.status = format!(
                     "{}: {} scenes, {} pictures, {}",
@@ -684,8 +742,12 @@ impl Player {
                     self.last_clock = None;
                 }
                 self.generation += 1;
+                true
             }
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.status = e;
+                false
+            }
         }
     }
 
@@ -1217,6 +1279,7 @@ impl Player {
             );
             self.web.edition_seen = self.web.content.edition.clone();
             self.lib = self.web.content.lib.clone();
+            self.lib_gen += 1;
             self.movies = self
                 .web
                 .content
@@ -1235,7 +1298,12 @@ impl Player {
             // Other sounds or fonts: the open movie plays with them from where it was.
             let (was, now) = edition_was;
             if had && (was.sounds, was.fonts) != (now.sounds, now.fonts) {
-                self.reopen();
+                let rollback = self
+                    .web
+                    .edition_rollback
+                    .take()
+                    .map(|edition| edition::Rollback { edition });
+                self.reopen(rollback);
             }
             changed = true;
         }
@@ -1349,27 +1417,55 @@ impl Player {
     }
 }
 
+/// The content found where to look.
+struct Found {
+    /// Before an edition is chosen ([`Player::full_lib`]): with the other edition's files
+    /// only when `choice` asks for them ([`Located::open_for`]).
+    ///
+    /// [`Located::open_for`]: mm_content::locate::Located::open_for
+    lib: Option<Library>,
+    /// Where the content is.
+    path: Option<PathBuf>,
+    /// Why there is none, or empty.
+    why: String,
+    /// Other copies that may be the other edition, not looked at yet.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    alternates: Vec<PathBuf>,
+}
+
 /// The content library (`mm_content::locate`: `--content`, `MM_CONTENT_DIR`, the
 /// settings file, next to the program, a CD in a drive) and where it is, or why there is
-/// none. The library holds every edition of the CD found ([`Player::full_lib`]).
+/// none.
 #[cfg(not(target_arch = "wasm32"))]
-fn load_library(dirs: &[PathBuf]) -> (Option<Library>, Option<PathBuf>, String) {
+fn load_library(dirs: &[PathBuf], choice: mm_content::EditionChoice) -> Found {
+    let none = |why| Found {
+        lib: None,
+        path: None,
+        why,
+        alternates: Vec::new(),
+    };
     match mm_content::locate::locate_known(dirs) {
-        Ok(loc) => match loc.open_all() {
-            Ok(lib) => (Some(lib), Some(loc.path), String::new()),
-            Err(e) => (None, None, e),
+        Ok(loc) => match loc.open_for(choice) {
+            Ok(lib) => Found {
+                lib: Some(lib),
+                path: Some(loc.path),
+                why: String::new(),
+                alternates: loc.alternates,
+            },
+            Err(e) => none(e),
         },
-        Err(_) => (None, None, String::new()),
+        Err(_) => none(String::new()),
     }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn load_library(_dirs: &[PathBuf]) -> (Option<Library>, Option<PathBuf>, String) {
-    (
-        None,
-        None,
-        "Load the content (left), then choose a movie".into(),
-    )
+fn load_library(_dirs: &[PathBuf], _choice: mm_content::EditionChoice) -> Found {
+    Found {
+        lib: None,
+        path: None,
+        why: "Load the content (left), then choose a movie".into(),
+        alternates: Vec::new(),
+    }
 }
 
 impl App for Player {
@@ -1379,7 +1475,11 @@ impl App for Player {
 
     fn init() -> Self {
         let args = parse_args(mm_gui::rune::extra_args());
-        let (lib, content_path, why) = load_library(&args.content);
+        // Runs that capture the sound or ask not to leave the remembered settings alone.
+        let prefs_on = !args.no_prefs && args.audio_capture.is_none();
+        let (edition, edition_problems) = edition::remembered(args.edition, prefs_on);
+        let found = load_library(&args.content, edition);
+        let (lib, content_path, why) = (found.lib, found.path, found.why);
         #[cfg(not(target_arch = "wasm32"))]
         let picker = lib
             .is_none()
@@ -1399,8 +1499,6 @@ impl App for Player {
         if !args.errors.is_empty() {
             status = args.errors.join("; ");
         }
-        // Runs that capture the sound or ask not to leave the remembered settings alone.
-        let prefs_on = !args.no_prefs && args.audio_capture.is_none();
         let mut prefs = if prefs_on {
             prefs::load()
         } else {
@@ -1438,7 +1536,10 @@ impl App for Player {
             prefs.volume = Some(v);
             prefs.muted = Some(false);
         }
-        let edition = edition::remembered(args.edition, prefs_on);
+        if !edition_problems.is_empty() && args.errors.is_empty() {
+            status = format!("{status} · {}", edition_problems.join("; "));
+        }
+        let ignored = edition_problems;
         #[cfg(not(target_arch = "wasm32"))]
         let full_lib = lib.map(Arc::new);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1461,6 +1562,12 @@ impl App for Player {
             edition,
             #[cfg(not(target_arch = "wasm32"))]
             edition_use,
+            lib_gen: 0,
+            edition_problems: ignored,
+            #[cfg(not(target_arch = "wasm32"))]
+            alternates: found.alternates,
+            #[cfg(not(target_arch = "wasm32"))]
+            probe: None,
             loading: None,
             pending: None,
             loads: 0,
@@ -1566,6 +1673,14 @@ impl App for Player {
         let now = t.clock();
         self.now = now;
         let mut changed = self.poll_loading();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            // The View options menu shows the editions: the other places are looked at then.
+            if self.menu == Some(Menu::Options) {
+                self.probe_editions();
+            }
+            changed |= self.poll_probe();
+        }
         if let Some(on) = self.fs_request.take() {
             if self.fake_fullscreen {
                 // Leaving the full-screen layout (a real full screen can't be on too).
@@ -1774,7 +1889,9 @@ impl Player {
     fn use_content(&mut self, path: PathBuf) {
         match Library::open_path(&path) {
             Ok(lib) => {
-                self.lib = Some(Arc::new(lib));
+                // As found by `locate`: the settings file's other edition is an alternate.
+                self.alternates = mm_content::locate::settings_alternates(&path);
+                self.take_library(lib);
                 self.picker = None;
                 self.movies = find_movies(Some(&path));
                 self.selected_movie = None;
@@ -1786,6 +1903,9 @@ impl Player {
                     ),
                     Err(e) => format!("Content: {} (not remembered: {e})", path.display()),
                 };
+                if !self.edition_use.notes.is_empty() {
+                    self.status += &format!(" · {}", self.edition_use.notes.join("; "));
+                }
                 self.generation += 1;
             }
             Err(e) => {
