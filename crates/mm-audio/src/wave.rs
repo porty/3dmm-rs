@@ -3,8 +3,10 @@
 //! 3DMM handed WAVE chunks to AudioMan (closed source), which used the Windows ACM
 //! codecs. The formats found in the shipped content and the sample movies are MS ADPCM
 //! (`wFormatTag` 2: 22050 Hz mono in `snds.3cn`, 11025 Hz mono in movies) and 8-bit PCM
-//! (22050 Hz mono, in movies); see `docs/audio.md`. Also decoded, for sounds users
-//! imported: PCM 8/16/24/32-bit, IEEE float, IMA ADPCM (`0x11`), mono or stereo.
+//! (22050 Hz mono, in movies), and on the UK disc 16-bit PCM (22050 Hz mono: most of its
+//! re-recorded speech in `snds.3cn`); see `docs/audio.md` and `docs/editions.md`. Also
+//! decoded, for sounds users imported: PCM 8/16/24/32-bit, IEEE float, IMA ADPCM
+//! (`0x11`), mono or stereo.
 //!
 //! AudioMan's mixer ran at 22050 Hz *mono* (`APPB::_FInitSound(kwav22M16)`), so stereo
 //! sounds are mixed down to mono here too.

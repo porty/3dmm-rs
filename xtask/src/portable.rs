@@ -141,6 +141,9 @@ pub fn portable_txt(
          \x20 content = {setting}\n\
          \x20 movies = FOLDER        (where the player lists movies from)\n\
          \x20 soundfont = FILE\n\
+         \x20 edition = uk           (with both the US and the UK CD: whose voices and 3-D\n\
+         \x20                         letters to use; voices = us|uk for the voices alone)\n\
+         \x20 content.uk = PATH      (where the other edition's CD, folder or .iso is)\n\
          ~ is your home folder; a relative path is relative to the settings file's folder\n\
          (so \"content = 3DMOVIE.ISO\" is the .iso next to the programs). Delete a line to\n\
          forget it. MM_SETTINGS=FILE uses another file.\n\n"
