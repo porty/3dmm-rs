@@ -759,6 +759,7 @@ impl Player {
                         },
                     ));
                 }
+                self.edition_menu(theme, &mut items);
                 if self.audio.is_some() {
                     items.push(menu_heading(theme, "Music"));
                     items.push(menu_item(

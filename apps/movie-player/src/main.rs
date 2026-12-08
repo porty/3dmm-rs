@@ -53,6 +53,7 @@
 
 mod audio;
 mod controls;
+mod edition;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
 mod prefs;
@@ -197,6 +198,15 @@ struct Loading {
 
 struct Player {
     lib: Option<Arc<Library>>,
+    /// The content with every edition of the CD found, `lib` being made from it with the
+    /// chosen edition (`edition.rs`).
+    #[cfg(not(target_arch = "wasm32"))]
+    full_lib: Option<Arc<Library>>,
+    /// Which edition's sounds and 3-D fonts are asked for.
+    edition: mm_content::EditionChoice,
+    /// What `lib` has and uses (in a browser: `web.content.edition`).
+    #[cfg(not(target_arch = "wasm32"))]
+    edition_use: mm_content::EditionUse,
     /// The first-run content picker, while there is no content (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     picker: Option<mm_gui::content::ContentPicker>,
@@ -317,6 +327,8 @@ struct Web {
     want_movie: Option<String>,
     /// `?play`: start playing what opens.
     autoplay: bool,
+    /// The editions `content.edition` had when its library was last taken over.
+    edition_seen: mm_content::EditionUse,
 }
 
 fn fmt_time(ms: f64) -> String {
@@ -381,6 +393,8 @@ struct Args {
     volume: Option<f32>,
     audio_capture: Option<PathBuf>,
     no_prefs: bool,
+    /// `--edition`, `--voices`.
+    edition: mm_content::EditionChoice,
     errors: Vec<String>,
 }
 
@@ -429,6 +443,16 @@ fn parse_args(argv: &[String]) -> Args {
                     match v.parse::<f32>() {
                         Ok(x) if (0.0..=1.0).contains(&x) => a.volume = Some(x),
                         _ => a.errors.push(format!("--volume 0..1, not {v:?}")),
+                    }
+                }
+            }
+            "--edition" | "--voices" => {
+                let flag = arg.as_str();
+                if let Some(v) = value(flag) {
+                    match edition::parse(flag, &v) {
+                        Ok(e) if flag == "--edition" => a.edition.edition = Some(e),
+                        Ok(e) => a.edition.voices = Some(e),
+                        Err(e) => a.errors.push(e),
                     }
                 }
             }
@@ -1179,6 +1203,8 @@ impl Player {
         if self.web.content.generation != self.web.generation {
             self.web.generation = self.web.content.generation;
             let had = self.lib.is_some();
+            let edition_was = (self.web.edition_seen.clone(), self.web.content.edition.clone());
+            self.web.edition_seen = self.web.content.edition.clone();
             self.lib = self.web.content.lib.clone();
             self.movies = self
                 .web
@@ -1194,6 +1220,11 @@ impl Player {
             self.selected_movie = None;
             if self.lib.is_some() && !had && self.session.is_none() {
                 self.status = "Choose a movie (left), or Open… one of your own".into();
+            }
+            // Other sounds or fonts: the open movie plays with them from where it was.
+            let (was, now) = edition_was;
+            if had && (was.sounds, was.fonts) != (now.sounds, now.fonts) {
+                self.reopen();
             }
             changed = true;
         }
@@ -1309,11 +1340,11 @@ impl Player {
 
 /// The content library (`mm_content::locate`: `--content`, `MM_CONTENT_DIR`, the
 /// settings file, next to the program, a CD in a drive) and where it is, or why there is
-/// none.
+/// none. The library holds every edition of the CD found ([`Player::full_lib`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn load_library(dirs: &[PathBuf]) -> (Option<Library>, Option<PathBuf>, String) {
     match mm_content::locate::locate_known(dirs) {
-        Ok(loc) => match loc.open() {
+        Ok(loc) => match loc.open_all() {
             Ok(lib) => (Some(lib), Some(loc.path), String::new()),
             Err(e) => (None, None, e),
         },
@@ -1396,10 +1427,29 @@ impl App for Player {
             prefs.volume = Some(v);
             prefs.muted = Some(false);
         }
+        let edition = edition::remembered(args.edition, prefs_on);
+        #[cfg(not(target_arch = "wasm32"))]
+        let full_lib = lib.map(Arc::new);
+        #[cfg(not(target_arch = "wasm32"))]
+        let (lib, edition_use) = match &full_lib {
+            Some(full) => {
+                let (lib, used) = full.with_edition(edition);
+                if !used.notes.is_empty() && args.errors.is_empty() {
+                    status = format!("{status} · {}", used.notes.join("; "));
+                }
+                (Some(lib), used)
+            }
+            None => (None, mm_content::EditionUse::default()),
+        };
         let mut p = Player {
             audio,
             audio_off,
             lib: lib.map(Arc::new),
+            #[cfg(not(target_arch = "wasm32"))]
+            full_lib,
+            edition,
+            #[cfg(not(target_arch = "wasm32"))]
+            edition_use,
             loading: None,
             pending: None,
             loads: 0,
@@ -1469,6 +1519,7 @@ impl App for Player {
                 |name| name.to_ascii_lowercase().ends_with(".3mm"),
                 |s, d| s.on_dropped(d),
             );
+            p.web.content.set_edition_choice(p.edition);
             p.web.content.start::<Player>(|s| &mut s.web.content);
             if p.web.want_movie.is_some() && mm_gui::web::query("content").is_none() {
                 // A link to a movie loads the original content (no-op once it is there).

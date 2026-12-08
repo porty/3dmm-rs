@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use mm_content::Library;
 use mm_content::archive::{Step, ZipFiles};
+use mm_content::{EditionChoice, EditionUse, Library};
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
 use mm_gui::web::{self, Expect, Progress};
 use mm_gui::widgets::{button, caption, heading};
@@ -171,6 +171,16 @@ pub struct Content {
     pub lib: Option<Arc<Library>>,
     /// The loaded content without the packs.
     base: Option<Arc<Library>>,
+    /// The files the editions differ in of the content loaded before `base`, when that was
+    /// the other edition of the CD (`Library::edition_part`): loading the US and the UK
+    /// disc one after the other keeps both, to choose between.
+    other_edition: Option<Arc<Library>>,
+    /// Which edition's sounds and fonts `lib` has (set by the app, from its menu).
+    choice: EditionChoice,
+    /// What `lib` has: the editions there and the ones used.
+    pub edition: EditionUse,
+    /// Where `other_edition` came from, for the status line.
+    other_source: String,
     packs: Vec<WebPack>,
     /// Where it came from, for the status line.
     pub source: String,
@@ -237,21 +247,45 @@ impl Content {
                     .join(", ")
             ),
         };
+        let edition = match (self.edition.can_choose(), self.edition.describe()) {
+            (true, d) => format!(" and {} ({d})", self.other_source),
+            (false, d) if !d.is_empty() => format!(" ({d})"),
+            _ => String::new(),
+        };
         match &self.lib {
-            Some(_) => format!("Content: {}{packs}", self.source),
+            Some(_) => format!("Content: {}{edition}{packs}", self.source),
             None => format!("No content loaded yet{packs}"),
         }
     }
 
-    /// `lib` = the loaded content with every pack added.
+    /// Which edition's sounds and 3-D fonts to use when both are loaded: `lib` is made
+    /// again (bumping `generation`) when that changes what it holds.
+    pub fn set_edition_choice(&mut self, choice: EditionChoice) {
+        if choice != self.choice {
+            self.choice = choice;
+            self.apply_packs();
+        }
+    }
+
+    /// `lib` = the loaded content, the other edition's files chosen ([`Self::set_edition_choice`]),
+    /// with every pack added.
     fn apply_packs(&mut self) {
         let Some(base) = &self.base else {
             return;
         };
+        let (with_edition, used) = match &self.other_edition {
+            None => base.with_edition(self.choice),
+            Some(other) => {
+                let mut both = (**base).clone();
+                both.merge((**other).clone());
+                both.with_edition(self.choice)
+            }
+        };
+        self.edition = used;
         if self.packs.is_empty() {
-            self.lib = Some(base.clone());
+            self.lib = Some(Arc::new(with_edition));
         } else {
-            let mut lib = (**base).clone();
+            let mut lib = with_edition;
             for p in &self.packs {
                 match Library::from_files(p.files.clone()) {
                     Ok(l) => {
@@ -474,6 +508,25 @@ impl Content {
         match r {
             Ok(Some(l)) => {
                 self.original = original;
+                // The content loaded before, if it is the other edition: its differing files
+                // stay, to choose between (the rest of it goes).
+                let new = l.lib.edition();
+                let before = [
+                    self.base
+                        .take()
+                        .and_then(|b| b.edition_part(true))
+                        .map(|p| (p, self.source.clone())),
+                    self.other_edition
+                        .take()
+                        .map(|p| (Arc::unwrap_or_clone(p), self.other_source.clone())),
+                ];
+                for (part, source) in before.into_iter().flatten() {
+                    let e = part.edition();
+                    if self.other_edition.is_none() && new.is_some() && e.is_some() && e != new {
+                        self.other_edition = Some(Arc::new(part));
+                        self.other_source = source;
+                    }
+                }
                 self.base = Some(Arc::new(l.lib));
                 self.apply_packs();
                 self.source = l.source;
