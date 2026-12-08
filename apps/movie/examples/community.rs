@@ -32,9 +32,10 @@ struct Cli {
     /// The store [default: $MM_COMMUNITY_DIR, else target/community]
     #[arg(long, global = true)]
     store: Option<PathBuf>,
-    /// The retail content: the ISO or a content directory [default: $MM_CONTENT_DIR]
+    /// The retail content: the ISO or a content directory; again for more (the other
+    /// edition's disc, content packs) [default: $MM_CONTENT_DIR]
     #[arg(long, global = true)]
-    content: Option<PathBuf>,
+    content: Vec<PathBuf>,
     /// Movies worked on at once [default: the number of cores]
     #[arg(long, global = true)]
     threads: Option<usize>,
@@ -119,17 +120,22 @@ fn run(cli: Cli) -> Result<bool, String> {
         }
         return Ok(true);
     }
-    let content = cli
-        .content
-        .or_else(|| std::env::var_os("MM_CONTENT_DIR").map(PathBuf::from))
-        .ok_or("give --content (the retail ISO or content directory) or set MM_CONTENT_DIR")?;
+    let mut content = cli.content;
+    if content.is_empty() {
+        content.extend(std::env::var_os("MM_CONTENT_DIR").map(PathBuf::from));
+    }
+    if content.is_empty() {
+        return Err(
+            "give --content (the retail ISO or content directory) or set MM_CONTENT_DIR".into(),
+        );
+    }
     // Pinned: what a program remembered (the settings file) or the environment chose
     // doesn't change a run's output.
     let choice = mm_content::EditionChoice {
         edition: cli.edition,
         voices: cli.voices,
     };
-    let loc = mm_content::locate::locate(&[content])?;
+    let loc = mm_content::locate::locate(&content)?;
     let (lib, used) = loc
         .open_exact(choice)
         .map_err(|e| format!("3D Movie Maker content {}: {e}", loc.describe()))?;
@@ -137,6 +143,20 @@ fn run(cli: Cli) -> Result<bool, String> {
         eprintln!("community: {n}");
     }
     let content = corpus::content_json(&used);
+    // A baseline of other content is refused before the run, not after it.
+    let baseline = match cli.cmd {
+        Cmd::Compare => {
+            let base = read_json(&store.join("baseline.json"))?;
+            if let Some(why) = corpus::content_mismatch(&base, &content) {
+                if !cli.across_editions {
+                    return Err(why);
+                }
+                println!("across editions: {why}");
+            }
+            Some(base)
+        }
+        _ => None,
+    };
     if corpus::movies(&store).is_empty() {
         return Err(format!(
             "no movies under {}: run scripts/community/community.py fetch",
@@ -199,13 +219,7 @@ fn run(cli: Cli) -> Result<bool, String> {
             println!("baseline written: {}", path.display());
         }
         Cmd::Compare => {
-            let base = read_json(&store.join("baseline.json"))?;
-            if let Some(why) = corpus::content_mismatch(&base, &content) {
-                if !cli.across_editions {
-                    return Err(why);
-                }
-                println!("across editions: {why}");
-            }
+            let base = baseline.unwrap_or_default();
             let mut diffs = corpus::compare(&base, &results);
             if !opts.only.is_empty() {
                 diffs.retain(|d| !d.ends_with(": not in this run"));
