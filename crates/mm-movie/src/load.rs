@@ -67,6 +67,13 @@ pub struct Body {
     pub source: Source,
     /// Shared between bodies that are the same: the 3-D text templates of a movie that
     /// have the same text, shape, font and header (copies of a text actor) build one.
+    ///
+    /// So for 3-D text, the template's own ids are those of the first copy loaded:
+    /// [`ActorTemplate::cno`] and each [`Action::chunk`](mm_model::template::Action)
+    /// (`TDT ` and that copy's `TMPL` number) can name another copy's chunk. Nothing
+    /// reads them from a loaded movie's bodies (playback, rendering, export and the
+    /// editor go by [`Body::tag`], or by the actor's template tag, and the editor builds
+    /// its own text templates); use `tag` for which template a body is.
     pub template: Arc<ActorTemplate>,
     /// Set for 3-D text.
     pub text: Option<TextBody>,
