@@ -64,7 +64,7 @@ impl Studio {
     /// The 3-D fonts as the easel's font browser lists them (`TFTH` by number; the
     /// first is the default, `STDIO::FCmdNewSpletter`): `(tag, name)`.
     pub(crate) fn fonts(&self) -> Vec<(Tag, String)> {
-        let Some(lib) = self.lib else {
+        let Some(lib) = self.lib.as_deref() else {
             return Vec::new();
         };
         let mut v: Vec<(Tag, String)> = lib
@@ -343,7 +343,8 @@ mod tests {
             return;
         };
         let mut s = Studio::new(Some(lib), String::new());
-        let lib = s.lib.unwrap();
+        let lib = s.lib.clone().unwrap();
+        let lib = &*lib;
         let bg = s.catalog.backgrounds[0].tag;
         s.add_scene(bg, 1);
         s.present();

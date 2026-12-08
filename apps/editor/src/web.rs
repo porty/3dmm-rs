@@ -229,7 +229,10 @@ impl Studio {
         if self.web.content.generation != self.web.generation {
             self.web.generation = self.web.content.generation;
             if let Some(lib) = self.web.content.lib.clone()
-                && !self.lib.is_some_and(|l| std::ptr::eq(l, &*lib))
+                && !self
+                    .own_lib
+                    .as_ref()
+                    .is_some_and(|l| std::sync::Arc::ptr_eq(l, &lib))
             {
                 self.set_library(lib);
                 if self.scene_count() == 0 {
@@ -477,7 +480,7 @@ impl Studio {
             SaveTarget::File(_, n) | SaveTarget::Download(n) => n.clone(),
         };
         let queued = self.defer(format!("Saving {name}…"), move |s| {
-            let (bytes, notes) = match s.project.save_bytes(s.lib) {
+            let (bytes, notes) = match s.project.save_bytes(s.lib.as_deref()) {
                 Ok(b) => b,
                 Err(e) => {
                     s.status = e;
@@ -704,9 +707,23 @@ impl Studio {
 
     fn autosave_now(&mut self, now: f64) {
         let version = self.version();
+        // A .vmm's expansions alone over the cap: don't serialise (and copy them) only to
+        // find that out.
+        if let Some(v) = &self.project.vmm
+            && v.info.prefix.len() >= MAX_AUTOSAVE_BYTES
+        {
+            let a = &mut self.web.autosave;
+            a.notice = format!(
+                "not autosaved: the v3DMM expansions it carries are larger than {} MB",
+                MAX_AUTOSAVE_BYTES >> 20
+            );
+            a.failed = true;
+            a.timing.stored(version);
+            return;
+        }
         // The movie as it would be saved (thumbnails of changed scenes redrawn), so a
         // restored movie saves the same.
-        let bytes = match self.project.save_bytes(self.lib) {
+        let bytes = match self.project.save_bytes(self.lib.as_deref()) {
             Ok((b, _)) => b,
             Err(e) => {
                 let a = &mut self.web.autosave;

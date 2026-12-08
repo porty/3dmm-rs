@@ -37,14 +37,34 @@ pub const BRWS_TDT: u32 = 2;
 /// The content actor operations read: templates (cached), backgrounds' cameras and
 /// sounds' facts.
 pub struct ActorEnv<'l> {
-    lib: &'l Library,
+    lib: LibRef<'l>,
     bodies: RefCell<HashMap<Tag, Arc<Body>>>,
     cameras: RefCell<HashMap<Tag, Arc<Vec<mm_bkgd::CameraRecord>>>>,
     empty: Arc<ChunkyFile>,
 }
 
+/// The library an [`ActorEnv`] reads: borrowed, or shared and kept alive by the env.
+enum LibRef<'l> {
+    Borrowed(&'l Library),
+    Shared(Arc<Library>),
+}
+
+impl std::ops::Deref for LibRef<'_> {
+    type Target = Library;
+    fn deref(&self) -> &Library {
+        match self {
+            LibRef::Borrowed(l) => l,
+            LibRef::Shared(l) => l,
+        }
+    }
+}
+
 impl<'l> ActorEnv<'l> {
     pub fn new(lib: &'l Library) -> Result<ActorEnv<'l>> {
+        Self::with(LibRef::Borrowed(lib))
+    }
+
+    fn with(lib: LibRef<'l>) -> Result<ActorEnv<'l>> {
         let empty = ChunkyFile::from_bytes(ChunkyDoc::new(ChunkTag::new(b"SOC ")).to_bytes()?)?;
         Ok(ActorEnv {
             lib,
@@ -55,13 +75,23 @@ impl<'l> ActorEnv<'l> {
     }
 
     /// The library.
-    pub fn library(&self) -> &'l Library {
-        self.lib
+    pub fn library(&self) -> &Library {
+        &self.lib
     }
+}
 
+impl ActorEnv<'static> {
+    /// An env that holds its library: it lives as long as the env does (an app that
+    /// changes library drops the env with the old one).
+    pub fn shared(lib: Arc<Library>) -> Result<ActorEnv<'static>> {
+        Self::with(LibRef::Shared(lib))
+    }
+}
+
+impl<'l> ActorEnv<'l> {
     pub(crate) fn crf(&self, doc: &MovieDoc, tag: &Tag) -> Crf {
         let sources = SourceOverlay::from_sources(
-            self.lib,
+            &self.lib,
             doc.sources().iter().map(|(sid, t)| (*sid, t.as_str())),
         );
         let file = if tag.sid == SID_USE_CRF {
@@ -83,7 +113,7 @@ impl<'l> ActorEnv<'l> {
             return Ok(Arc::new(t.body(self, doc)?));
         }
         let b = Arc::new(mm_movie::load::load_body(
-            self.lib,
+            &self.lib,
             &self.crf(doc, tag),
             tag,
         )?);

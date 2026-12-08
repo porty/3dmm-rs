@@ -46,6 +46,7 @@ mod tools;
 mod web;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use browse::Catalog;
 use mm_content::Library;
@@ -198,6 +199,22 @@ fn load_library(_dirs: &[PathBuf]) -> Result<Library, String> {
     Err("Load the content (left) to edit".into())
 }
 
+/// Where a movie carrying v3DMM expansions saves when asked to save at `path`: a
+/// `.vmm` stays, a `.3mm` becomes `.vmm`, anything else gets `.vmm` added (so
+/// `Episode 1.5` is `Episode 1.5.vmm`, never `Episode 1.vmm`).
+#[cfg(not(target_arch = "wasm32"))]
+fn vmm_path(path: &std::path::Path) -> PathBuf {
+    match path.extension() {
+        Some(e) if e.eq_ignore_ascii_case("vmm") => path.to_path_buf(),
+        Some(e) if e.eq_ignore_ascii_case("3mm") => path.with_extension("vmm"),
+        _ => {
+            let mut s = path.as_os_str().to_owned();
+            s.push(".vmm");
+            PathBuf::from(s)
+        }
+    }
+}
+
 /// The file a Save As… dialog's answer saves to: a name without an extension gets
 /// `ext` (`3mm`, or `vmm` for a movie carrying v3DMM expansions), unless that would replace a file the dialog never asked about.
 #[cfg(not(target_arch = "wasm32"))]
@@ -243,11 +260,11 @@ struct Shown {
 }
 
 struct Studio {
-    /// The content, for the life of the app (the actor operations borrow it), with the
-    /// expansions the open movie carries (a `.vmm`).
-    lib: Option<&'static Library>,
+    /// The content, with the expansions the open movie carries (a `.vmm`): for that
+    /// movie only, replaced when another opens.
+    lib: Option<Arc<Library>>,
     /// The content without the open movie's expansions.
-    own_lib: Option<&'static Library>,
+    own_lib: Option<Arc<Library>>,
     /// The first-run content picker, while there is no content (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     picker: Option<mm_gui::content::ContentPicker>,
@@ -342,14 +359,14 @@ impl Studio {
     }
 
     fn with_audio(lib: Option<Library>, status: String, sound: bool) -> Studio {
-        let lib: Option<&'static Library> = lib.map(|l| &*Box::leak(Box::new(l)));
-        let env = lib.and_then(|l| ActorEnv::new(l).ok());
-        let catalog = lib.map(Catalog::new).unwrap_or_default();
+        let lib: Option<Arc<Library>> = lib.map(Arc::new);
+        let env = lib.clone().and_then(|l| ActorEnv::shared(l).ok());
+        let catalog = lib.as_deref().map(Catalog::new).unwrap_or_default();
         let project = Project::new_movie().expect("a new movie can always be made");
         let (w, h) = stage::stage_size();
         Studio {
+            own_lib: lib.clone(),
             lib,
-            own_lib: lib,
             #[cfg(not(target_arch = "wasm32"))]
             picker: None,
             env,
@@ -405,30 +422,29 @@ impl Studio {
         }
     }
 
-    /// Take over a (new) content library. It is kept for the life of the app: the actor
-    /// operations borrow it.
-    fn set_library(&mut self, lib: std::sync::Arc<Library>) {
-        let lib: &'static Library = Box::leak(Box::new(lib));
+    /// Take over a (new) content library (without any movie's expansions).
+    fn set_library(&mut self, lib: Arc<Library>) {
         self.own_lib = Some(lib);
         self.use_library();
     }
 
     /// Make the content the library plus the expansions the open movie carries (a
-    /// `.vmm`'s, for that movie only).
+    /// `.vmm`'s, for that movie only). The previous movie's library, and with it its
+    /// expansions, is dropped with the actor env and catalog made from it.
     fn use_library(&mut self) {
         let carried = self.project.vmm.as_ref().and_then(|v| v.content.clone());
-        let lib: &'static Library = match (self.own_lib, carried) {
+        let lib: Arc<Library> = match (&self.own_lib, carried) {
             (Some(own), Some(c)) => {
-                let mut lib = own.clone();
+                let mut lib = Library::clone(own);
                 lib.merge(c);
-                Box::leak(Box::new(lib))
+                Arc::new(lib)
             }
-            (Some(own), None) => own,
+            (Some(own), None) => own.clone(),
             (None, _) => return,
         };
+        self.env = ActorEnv::shared(lib.clone()).ok();
+        self.catalog = Catalog::new(&lib);
         self.lib = Some(lib);
-        self.env = ActorEnv::new(lib).ok();
-        self.catalog = Catalog::new(lib);
         self.preview = None;
         self.shown = None;
         self.presented = None;
@@ -475,7 +491,8 @@ impl Studio {
                 return;
             }
         };
-        let Some(lib) = self.lib else {
+        // The content without the open movie's expansions: they stay that movie's.
+        let Some(lib) = self.own_lib.clone() else {
             self.status = "Content pack: load the content first".into();
             return;
         };
@@ -484,13 +501,13 @@ impl Studio {
             .and_then(|(p, _)| p.split(['/', '\\']).next())
             .unwrap_or("folder")
             .to_string();
-        let mut grown = lib.clone();
+        let mut grown = Library::clone(&lib);
         let before = grown.templates().count();
         match grown.add_files(files) {
             Ok(0) => self.status = format!("Content pack {name}: nothing new"),
             Ok(_) => {
                 let added = grown.templates().count().saturating_sub(before);
-                self.set_library(std::sync::Arc::new(grown));
+                self.set_library(Arc::new(grown));
                 self.status = format!("Content pack {name}: {added} actors and props added");
             }
             Err(e) => self.status = format!("Content pack {name}: {e}"),
@@ -789,14 +806,9 @@ impl Studio {
         }
         // A movie carrying v3DMM expansions is a .vmm: under another name the file would
         // be one 3D Movie Maker can't read.
-        let ext = self.project.extension();
-        let path = if ext == "vmm"
-            && !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
-        {
-            let p = path.with_extension(ext);
-            if p.exists() && self.project.path.as_deref() != Some(p.as_path()) {
+        let path = if self.project.extension() == "vmm" {
+            let p = vmm_path(&path);
+            if p != path && p.exists() {
                 self.status = format!(
                     "{}: the movie carries v3DMM expansions, so it saves as a .vmm, and {} \
                      already exists: choose it in Save As… to replace it",
@@ -809,7 +821,7 @@ impl Studio {
         } else {
             path
         };
-        match self.project.save_to(&path, self.lib) {
+        match self.project.save_to(&path, self.lib.as_deref()) {
             Ok(notes) => {
                 self.status = format!("Saved {}", path.display());
                 if let Some(n) = notes.first() {
@@ -956,10 +968,11 @@ impl Studio {
     // ---- scenes ----
 
     fn add_scene(&mut self, bkgd: Tag, camera: i32) {
-        let Some(lib) = self.lib else {
+        let Some(lib) = self.lib.clone() else {
             self.status = "Scenes need the content library".into();
             return;
         };
+        let lib = &*lib;
         let background = match BackgroundInfo::from_library(lib, bkgd) {
             Ok(b) => b,
             Err(e) => {
@@ -982,9 +995,10 @@ impl Studio {
     }
 
     fn replace_background(&mut self, bkgd: Tag) {
-        let (Some(lib), Some(scene)) = (self.lib, self.cursor().scene) else {
+        let (Some(lib), Some(scene)) = (self.lib.clone(), self.cursor().scene) else {
             return;
         };
+        let lib = &*lib;
         match BackgroundInfo::from_library(lib, bkgd) {
             Ok(background) => {
                 let frame = self.cursor().frame;
@@ -1077,6 +1091,7 @@ impl Studio {
 
     fn camera_count(&self, bkgd: &Tag) -> usize {
         self.lib
+            .as_deref()
             .and_then(|l| BackgroundInfo::from_library(l, *bkgd).ok())
             .map_or(0, |b| b.cameras)
     }
@@ -1261,9 +1276,10 @@ impl Studio {
         {
             return false;
         }
-        let Some(lib) = self.lib else {
+        let Some(lib) = self.lib.clone() else {
             return false;
         };
+        let lib = &*lib;
         if self.scene_count() == 0 {
             self.preview = None;
             self.shown = None;
@@ -1625,11 +1641,11 @@ impl App for Studio {
             changed |= self.refresh_sounds_here();
         }
         // The camera views of the current scene's background, for the scene panel.
-        if let (Some(lib), Some(bg)) = (self.lib, self.scene_background())
+        if let (Some(lib), Some(bg)) = (self.lib.clone(), self.scene_background())
             && self.catalog.cameras_of(&bg).is_empty()
         {
             let n = self.camera_count(&bg);
-            self.catalog.cameras(lib, &bg, n);
+            self.catalog.cameras(&lib, &bg, n);
             changed = true;
         }
         if self.playing {
@@ -2515,9 +2531,9 @@ impl Studio {
             BgFor::Replace => self.replace_background(tag),
             BgFor::NewScene => {
                 self.bg_choice = Some(tag);
-                if let Some(lib) = self.lib {
+                if let Some(lib) = self.lib.clone() {
                     let n = self.camera_count(&tag);
-                    self.catalog.cameras(lib, &tag, n);
+                    self.catalog.cameras(&lib, &tag, n);
                 }
             }
         }

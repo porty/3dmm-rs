@@ -17,7 +17,7 @@ use mm_movie::{Movie, Player, PlayerOptions};
 fn setup() -> Option<(Studio, Editor, &'static Library, Tag, i32)> {
     let lib = Library::from_env().ok()?;
     let mut s = Studio::new(Some(lib), String::new());
-    let lib = s.lib.unwrap();
+    let lib: &'static Library = Box::leak(Box::new(s.lib.clone().unwrap()));
     let bg = s.catalog.backgrounds[0].tag;
     s.add_scene(bg, 1);
     s.present();

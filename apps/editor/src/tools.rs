@@ -675,7 +675,7 @@ impl Studio {
             self.scratch = None;
             return;
         };
-        let (Some(env), Some(lib)) = (self.env.as_ref(), self.lib) else {
+        let (Some(env), Some(lib)) = (self.env.as_ref(), self.lib.as_deref()) else {
             return;
         };
         let mut doc = self.project.doc().clone();

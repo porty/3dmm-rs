@@ -59,7 +59,7 @@ fn unsaved_changes_are_asked_about() {
 #[test]
 fn make_a_movie() {
     let Some(mut s) = studio() else { return };
-    let lib = s.lib.unwrap();
+    let lib: &'static Library = Box::leak(Box::new(s.lib.clone().unwrap()));
     let bg = s.catalog.backgrounds[0].tag;
     let ncam = s.camera_count(&bg);
     assert!(ncam > 1);
@@ -344,7 +344,7 @@ fn projects_have_their_own_generations() {
     let bg = s.catalog.backgrounds[0].tag;
     s.add_scene(bg, 0);
     s.extend_scene();
-    let (bytes, _) = s.project.save_bytes(s.lib).unwrap();
+    let (bytes, _) = s.project.save_bytes(s.lib.as_deref()).unwrap();
     let g = s.project.generation;
     s.panel = Panel::Sounds;
     let (first, last) = s.frames().unwrap();
@@ -378,11 +378,11 @@ fn vmm_movies_keep_their_expansions() {
         .unwrap();
     let x = vmm::stored_zip(&[("x.cfg", b"Name=X\nType=Portable\n"), ("x.3cn", &empty)]).unwrap();
     let carried = vmm::Container::write(&[(b"3dmm", None), (b"X", Some(&x))], &movie).unwrap();
-    let own = s.lib.unwrap() as *const Library;
+    let own = s.lib.clone().unwrap();
 
     s.open_bytes_now("m.vmm".into(), None, carried.clone());
     assert!(s.status.contains("v3DMM"), "{}", s.status);
-    assert!(s.lib.unwrap().product(vmm::PORTABLE_SID).is_some());
+    assert!(s.lib.as_ref().unwrap().product(vmm::PORTABLE_SID).is_some());
     // Saved under a .3mm name, it becomes a .vmm with the same header and expansions.
     assert!(s.save_to(dir.path().join("out.3mm")), "{}", s.status);
     assert!(!dir.path().join("out.3mm").exists());
@@ -398,7 +398,46 @@ fn vmm_movies_keep_their_expansions() {
         b"mine"
     );
 
-    // The next movie has the library without them.
+    // Save As… another name: `.vmm` is added to it, never put in place of its own
+    // extension (`out.5` is not `out.vmm`), and the movie's own file is not replaced
+    // through a `.3mm` name either.
+    let before = std::fs::read(dir.path().join("out.vmm")).unwrap();
+    assert!(s.save_to(dir.path().join("out.5")), "{}", s.status);
+    assert!(dir.path().join("out.5.vmm").exists());
+    assert_eq!(s.project.name, "out.5.vmm");
+    assert!(!s.save_to(dir.path().join("out.3mm")));
+    assert_eq!(std::fs::read(dir.path().join("out.vmm")).unwrap(), before);
+    // Saving again where it is: no question.
+    assert!(s.save_to(dir.path().join("out.5.vmm")), "{}", s.status);
+
+    // A content pack added while it is open joins the content, not the expansions.
+    let pack = vec![("Pack/pack.3cn".to_string(), empty.clone())];
+    s.add_content_pack(Ok(Some(pack)));
+    assert!(s.status.contains("Content pack"), "{}", s.status);
+    let grown = s.own_lib.clone().unwrap();
+    assert!(!Arc::ptr_eq(&grown, &own));
+    let carries = |l: &Library| {
+        l.products()
+            .iter()
+            .any(|p| p.dir_name().eq_ignore_ascii_case(vmm::PORTABLE_DIR))
+    };
+    assert!(!carries(&grown));
+    assert!(carries(s.lib.as_ref().unwrap()));
+
+    // The next movie has the library without them, and the movie's library is gone.
+    let weak = Arc::downgrade(s.lib.as_ref().unwrap());
     s.open_bytes_now("plain.3mm".into(), Some(plain), movie);
-    assert!(std::ptr::eq(s.lib.unwrap(), own));
+    assert!(Arc::ptr_eq(s.lib.as_ref().unwrap(), &grown));
+    assert!(!carries(s.lib.as_ref().unwrap()));
+    assert!(weak.upgrade().is_none(), "the .vmm's library outlived it");
+}
+
+#[test]
+fn vmm_save_paths() {
+    let p = |s: &str| PathBuf::from(s);
+    assert_eq!(vmm_path(&p("a/Episode 1.vmm")), p("a/Episode 1.vmm"));
+    assert_eq!(vmm_path(&p("a/Episode 1.VMM")), p("a/Episode 1.VMM"));
+    assert_eq!(vmm_path(&p("a/Episode 1.3mm")), p("a/Episode 1.vmm"));
+    assert_eq!(vmm_path(&p("a/Episode 1.5")), p("a/Episode 1.5.vmm"));
+    assert_eq!(vmm_path(&p("a/Episode")), p("a/Episode.vmm"));
 }
