@@ -45,6 +45,8 @@ jobs:
       - run: cargo fmt --all --check
       - name: retail harness's safety checks (mocked, nothing started)
         run: python3 -m unittest scripts/retail/test_retail.py
+      - name: community fetcher's zip and name checks (nothing downloaded)
+        run: python3 -m unittest scripts/community/test_community.py
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: clippy (wasm32 libraries and web apps)
         run: >
