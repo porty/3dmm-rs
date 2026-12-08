@@ -59,9 +59,23 @@ impl Texture {
         if w == 0 || h == 0 {
             return 0;
         }
-        let x = u.rem_euclid(w as i32) as usize;
-        let y = v.rem_euclid(h as i32) as usize;
+        let x = wrap_texel(u, w);
+        let y = wrap_texel(v, h);
         self.pixels.get(y * w as usize + x).copied().unwrap_or(0)
+    }
+}
+
+/// `k.rem_euclid(n)` (`n` in 1..=i32::MAX) without a division for the usual cases: `k`
+/// already in range, or a power-of-two `n` (two's complement masking is the Euclidean
+/// remainder then).
+#[inline]
+fn wrap_texel(k: i32, n: u32) -> usize {
+    if (k as u32) < n {
+        k as usize
+    } else if n.is_power_of_two() {
+        (k & (n as i32 - 1)) as usize
+    } else {
+        k.rem_euclid(n as i32) as usize
     }
 }
 
@@ -162,6 +176,39 @@ impl Material {
                 _ => Mat23::default(),
             },
             texture,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wrap_texel;
+
+    #[test]
+    fn wrap_texel_is_rem_euclid() {
+        let ks = [
+            i32::MIN,
+            i32::MIN + 1,
+            -1025,
+            -64,
+            -63,
+            -1,
+            0,
+            1,
+            63,
+            64,
+            65,
+            1000,
+            i32::MAX,
+        ];
+        for n in [1u32, 2, 3, 7, 64, 100, 128, 256, 1 << 30, i32::MAX as u32] {
+            for &k in &ks {
+                assert_eq!(
+                    wrap_texel(k, n),
+                    k.rem_euclid(n as i32) as usize,
+                    "{k} mod {n}"
+                );
+            }
         }
     }
 }
