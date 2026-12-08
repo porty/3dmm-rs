@@ -910,8 +910,25 @@ pub enum Dropped {
 #[derive(Default)]
 struct DropQueue {
     next: u64,
-    reading: bool,
+    /// The drop being read, and when its read started (ms): a read that hasn't settled
+    /// after [`DROP_READ_STUCK_MS`] no longer holds up later drops.
+    reading: Option<(u64, f64)>,
     waiting: Option<(u64, String, JsValue)>,
+}
+
+/// A file read this long (ms) is taken to be stuck (a file on a network share that went
+/// away): the next drop is read without waiting for it.
+const DROP_READ_STUCK_MS: f64 = 30_000.0;
+
+/// Forgets the drops being read or waiting (the app opened something else): a read still
+/// running lands as usual (the app ignores it by its number) but no longer holds up the
+/// next drop, and the one waiting isn't read.
+pub fn forget_drops() {
+    DROPS.with(|q| {
+        let mut q = q.borrow_mut();
+        q.reading = None;
+        q.waiting = None;
+    });
 }
 
 thread_local! {
@@ -935,11 +952,15 @@ pub fn on_drop_file<S: 'static>(
             let bytes = read_js_file(&file, max)
                 .await
                 .map_err(|e| format!("{name}: {e}"));
-            // The next one waiting, if any, starts as this one lands.
+            // The next one waiting, if any, starts as this one lands (unless this read was
+            // forgotten or given up on meanwhile, and another is going on).
             let next = DROPS.with(|q| {
                 let mut q = q.borrow_mut();
+                if q.reading.is_some_and(|(d, _)| d != drop) {
+                    return None;
+                }
                 let next = q.waiting.take();
-                q.reading = next.is_some();
+                q.reading = next.as_ref().map(|n| (n.0, date_now_ms()));
                 next
             });
             if let Some(n) = next {
@@ -966,11 +987,14 @@ pub fn on_drop_file<S: 'static>(
         crate::web::land::<S>(start);
         let now = DROPS.with(|q| {
             let mut q = q.borrow_mut();
-            if q.reading {
+            let busy = q
+                .reading
+                .is_some_and(|(_, at)| date_now_ms() - at < DROP_READ_STUCK_MS);
+            if busy {
                 q.waiting = Some((drop, name.clone(), file.clone()));
                 false
             } else {
-                q.reading = true;
+                q.reading = Some((drop, date_now_ms()));
                 true
             }
         });

@@ -181,7 +181,12 @@ pub fn slider_with<S: 'static>(
     .keyboard_focus_only()
     .on_step(move |s: &mut S, n, _tx| step_by(s, value + n as f32 * step))
     .on_step_limit(move |s: &mut S, end, _tx| limit(s, if end { max } else { min }))
-    .on_set_value(move |s: &mut S, v, _tx| set_value(s, v as f32))
+    // Assistive technology may send anything: NaN or an infinity is ignored.
+    .on_set_value(move |s: &mut S, v, _tx| {
+        if v.is_finite() {
+            set_value(s, v as f32);
+        }
+    })
 }
 
 /// A square button showing `icon` (tinted like text; in the accent colour while `on`), with

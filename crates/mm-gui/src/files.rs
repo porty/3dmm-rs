@@ -101,6 +101,40 @@ pub fn open_file_button<S: 'static>(
     })
 }
 
+/// [`open_file_button`] for an app that also opens files other ways (a drop, a list): `chosen`
+/// runs the moment a file is chosen, before it is read, and its value (a generation number,
+/// say) comes back with the result, so a read that finishes after something newer was
+/// opened can be ignored. `None` with the result: nothing was chosen (cancelled, an error).
+pub fn open_file_button_tagged<S: 'static, T: 'static>(
+    theme: &crate::Theme,
+    key: &str,
+    label: &str,
+    request: FileRequest,
+    chosen: impl Fn(&mut S) -> T + Clone + 'static,
+    on_result: impl Fn(&mut S, Option<T>, OpenedResult) + Clone + 'static,
+) -> El {
+    dialog_button(theme, key, label, move |tx| {
+        pick_file_tagged(tx, request.clone(), chosen.clone(), on_result.clone());
+    })
+}
+
+/// [`pick_file`] with [`open_file_button_tagged`]'s `chosen`.
+pub fn pick_file_tagged<S: 'static, T: 'static>(
+    tx: &mut Tx,
+    request: FileRequest,
+    chosen: impl Fn(&mut S) -> T + 'static,
+    on_result: impl Fn(&mut S, Option<T>, OpenedResult) + 'static,
+) {
+    let tag = std::rc::Rc::new(std::cell::RefCell::new(None::<T>));
+    let take = tag.clone();
+    pick_file_then(
+        tx,
+        request,
+        move |s: &mut S| *tag.borrow_mut() = Some(chosen(s)),
+        move |s: &mut S, r| on_result(s, take.borrow_mut().take(), r),
+    );
+}
+
 /// What [`open_file_button`] does when pressed, for a control of another kind (a menu item):
 /// shows the Open dialog and hands the chosen file's name and bytes to `on_result` later.
 pub fn pick_file<S: 'static>(
@@ -108,15 +142,29 @@ pub fn pick_file<S: 'static>(
     request: FileRequest,
     on_result: impl Fn(&mut S, OpenedResult) + 'static,
 ) {
+    pick_file_then(tx, request, |_: &mut S| {}, on_result);
+}
+
+/// [`pick_file`], calling `chosen` as soon as a file is chosen (before it is read).
+fn pick_file_then<S: 'static>(
+    tx: &mut Tx,
+    request: FileRequest,
+    chosen: impl Fn(&mut S) + 'static,
+    on_result: impl Fn(&mut S, OpenedResult) + 'static,
+) {
     tx.pick_file(request.options(), move |s: &mut S, r, _| match r {
         #[cfg(target_arch = "wasm32")]
         Ok(Some(h)) if h.path().is_none() => {
+            chosen(s);
             crate::web::spawn::<S, _, _>(async move {
                 let r = read_handle_async(&h).await.map(Some);
                 move |s: &mut S| on_result(s, r)
             });
         }
         r => {
+            if matches!(r, Ok(Some(_))) {
+                chosen(s);
+            }
             let r = r
                 .map_err(|e| e.to_string())
                 .and_then(|h| h.map(|h| read_handle(&h)).transpose());
