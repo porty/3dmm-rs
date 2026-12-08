@@ -11,6 +11,7 @@
 pub mod audio;
 pub mod corpus;
 pub mod dump;
+pub mod edition;
 pub mod export;
 pub mod info;
 pub mod media;

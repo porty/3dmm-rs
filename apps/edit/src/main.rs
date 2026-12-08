@@ -18,7 +18,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
-use mm_content::Library;
+use mm_content::{Edition, EditionChoice, Library};
 use mm_edit::{MovieDoc, SaveOptions, SceneCommand};
 use mm_edit_cli::{
     ActorArg, Fail, Op, PasteArgs, PasteFrom, Result, Session, SoundArg, TextArg, info_json,
@@ -42,8 +42,21 @@ struct Cli {
     /// add content packs or add-on product directories (also $MM_EXTRA_CONTENT).
     #[arg(long, global = true, value_name = "PATH")]
     content: Vec<PathBuf>,
+    /// Which edition of the CD supplies the sounds (and their names) and the 3-D fonts,
+    /// the files the US and UK discs differ in: us or uk. Needs that edition's content (a
+    /// second --content, or content.us / content.uk in the settings file). Default: the
+    /// settings file's `edition`, else the content found
+    #[arg(long, global = true, value_name = "EDITION", value_parser = parse_edition)]
+    edition: Option<Edition>,
+    /// The edition for the sounds alone, over --edition
+    #[arg(long, global = true, value_name = "EDITION", value_parser = parse_edition)]
+    voices: Option<Edition>,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+fn parse_edition(s: &str) -> std::result::Result<Edition, String> {
+    s.parse()
 }
 
 #[derive(Subcommand)]
@@ -179,9 +192,15 @@ enum Cmd {
 
 /// The content, found as the other apps find it (`mm_content::locate`). Optional: without
 /// it only what needs no content works, and what needs it says how to point at it.
-fn library(dirs: &[PathBuf]) -> Result<Option<Arc<Library>>> {
+fn library(dirs: &[PathBuf], choice: EditionChoice) -> Result<Option<Arc<Library>>> {
     match mm_content::locate::locate(dirs) {
-        Ok(loc) => Ok(Some(Arc::new(loc.open().map_err(Fail)?))),
+        Ok(loc) => {
+            let (lib, used) = loc.open_as(choice).map_err(Fail)?;
+            for n in &used.notes {
+                eprintln!("mmedit: {n}");
+            }
+            Ok(Some(Arc::new(lib)))
+        }
         Err(_) => Ok(None),
     }
 }
@@ -191,7 +210,11 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    let lib = library(&cli.content)?;
+    let choice = EditionChoice {
+        edition: cli.edition,
+        voices: cli.voices,
+    };
+    let lib = library(&cli.content, choice)?;
     let mut s = Session::new(lib.clone());
     match cli.cmd {
         Cmd::New {

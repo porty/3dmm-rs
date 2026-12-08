@@ -15,6 +15,7 @@ use clap::{Parser, Subcommand};
 use mm_chunky::ChunkyFile;
 use mm_content::Library;
 use mm_movie::{Movie, MovieFile};
+use mm_movie_cli::edition::EditionArgs;
 use mm_movie_cli::media::{self, VideoOptions};
 use mm_movie_cli::{
     AudioEngine, CodecArg, Preset, RenderArgs, Res, audio, dump, info, out, output,
@@ -34,9 +35,14 @@ struct Cli {
     /// $MM_EXTRA_CONTENT).
     #[arg(long, global = true, value_name = "PATH")]
     content: Vec<PathBuf>,
+    #[command(flatten)]
+    edition: EditionArgs,
     #[command(subcommand)]
     cmd: Cmd,
 }
+
+/// `--edition` and `--voices`, for [`try_library`].
+static EDITION: std::sync::OnceLock<EditionArgs> = std::sync::OnceLock::new();
 
 #[derive(Subcommand)]
 enum Cmd {
@@ -191,6 +197,7 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Res<()> {
+    let _ = EDITION.set(cli.edition);
     match cli.cmd {
         Cmd::Info { movie } => {
             let bytes = read_movie(&movie)?;
@@ -324,7 +331,10 @@ fn read_movie(path: &Path) -> Res<Vec<u8>> {
 
 /// The content library, or why there is none.
 fn try_library(dirs: &[PathBuf]) -> Res<Library> {
-    mm_content::locate::open_content(dirs).map(|(lib, _)| lib)
+    let choice = EDITION.get().copied().unwrap_or_default().choice();
+    let (lib, _, used) = mm_content::locate::open_content_as(dirs, choice)?;
+    mm_movie_cli::edition::report("mmmovie", &used);
+    Ok(lib)
 }
 
 fn library(dirs: &[PathBuf]) -> Res<Library> {

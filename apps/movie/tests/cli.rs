@@ -162,6 +162,42 @@ fn bad_input() {
 }
 
 #[test]
+fn edition_flags() {
+    // Not an edition: refused before anything is read.
+    let out = bin()
+        .args(["--edition", "fr", "info", "x.3mm"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("unknown edition"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // An edition that isn't there is said, and the content found used.
+    if !has_content() {
+        return;
+    }
+    let Some(m) = hospital() else { return };
+    let d = tmp("edition");
+    let out = bin()
+        .env("MM_SETTINGS", d.join("settings.txt"))
+        .args(["--edition", "us", "--voices", "uk", "info"])
+        .arg(&m)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    // The content is one edition (or none recognised): what the other would give is
+    // noted as missing.
+    assert!(
+        err.contains("asked for, but its content isn't here"),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
 fn diff_movies() {
     let (Some(a), Some(b)) = (hospital(), movie("Jungle.3mm")) else {
         return;
