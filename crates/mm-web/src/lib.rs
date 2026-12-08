@@ -102,10 +102,10 @@ fn fnv1a(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether a path names a movie (`*.3mm`).
+/// Whether a path names a movie (`*.3mm`, or v3DMM's `*.vmm`).
 pub fn is_movie(path: &str) -> bool {
     path.rsplit_once('.')
-        .is_some_and(|(_, e)| e.eq_ignore_ascii_case("3mm"))
+        .is_some_and(|(_, e)| e.eq_ignore_ascii_case("3mm") || e.eq_ignore_ascii_case("vmm"))
 }
 
 /// Whether a picked folder's or a zip's file is worth reading: content files and movies.
@@ -358,13 +358,17 @@ mod tests {
             f("top/tmpls.3cn"),
             f("top/SAMPLES/VENUS31.3MM"),
             f("Jungle.3mm"),
+            f("mods/Modded.VMM"),
         ]);
         assert_eq!(c, [f("top/tmpls.3cn")]);
         let names: Vec<_> = m
             .iter()
             .map(|m| (m.name.as_str(), m.folder.as_str()))
             .collect();
-        assert_eq!(names, [("Jungle", ""), ("VENUS31", "SAMPLES")]);
+        assert_eq!(
+            names,
+            [("Jungle", ""), ("Modded", "mods"), ("VENUS31", "SAMPLES")]
+        );
         assert!(wanted("a/b.3MM") && wanted("x.3th") && !wanted("x.avi"));
         assert_eq!(mb(80_000_000.0), "80.0 MB");
     }

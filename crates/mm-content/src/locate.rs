@@ -1231,11 +1231,13 @@ pub struct MovieEntry {
     pub source: MovieRef,
 }
 
+/// A movie: `*.3mm`, or v3DMM's `*.vmm`.
 fn is_movie(p: &Path) -> bool {
-    p.extension().is_some_and(|x| x.eq_ignore_ascii_case("3mm"))
+    p.extension()
+        .is_some_and(|x| x.eq_ignore_ascii_case("3mm") || x.eq_ignore_ascii_case("vmm"))
 }
 
-/// The `*.3mm` files under `dir`, at most 8 folders deep.
+/// The `*.3mm` and `*.vmm` files under `dir`, at most 8 folders deep.
 pub fn movies_in_dir(dir: &Path) -> Vec<MovieEntry> {
     fn walk(dir: &Path, depth: u32, out: &mut Vec<MovieEntry>) {
         for p in children(dir) {

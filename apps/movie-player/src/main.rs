@@ -1,4 +1,5 @@
-//! Movie player: opens 3D Movie Maker movies (`.3mm`) and plays them in real time with
+//! Movie player: opens 3D Movie Maker movies (`.3mm`, and v3DMM's `.vmm` with the
+//! expansions they carry) and plays them in real time with
 //! `mm-movie`'s frame-exact player and CPU renderer. Scenes list, timeline scrubber, frame
 //! stepping, speed, faithful (8-bit) or smooth rendering, and sound (`mm-audio`: waves,
 //! MIDI music with a General MIDI SoundFont), with volume and mute. Sound follows the
@@ -6,7 +7,7 @@
 //! pitch included).
 //!
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`; movies from the Open button, the
-//! command line, or a list of the `*.3mm` files under `MM_MOVIES_DIR`. In a browser
+//! command line, or a list of the `*.3mm` and `*.vmm` files under `MM_MOVIES_DIR`. In a browser
 //! (`mm-web`) the content is the site's bundled original content, a zip or a picked folder;
 //! the list holds the site's sample movies and those found in the zip or folder. The page's
 //! query string can ask for a movie: `?movie=VENUS31&play` (loads the original content
@@ -33,7 +34,7 @@
 //! Keys with Ctrl, Alt or ⌘ are left alone (they are the browser's or the system's), except
 //! `<` and `>` typed with AltGr. Click the stage to end a wait-for-click pause. A click in
 //! the movie list leaves the keys to the player (Tab to the list to move in it with Up and
-//! Down). A `.3mm` file dropped on the window opens.
+//! Down). A `.3mm` or `.vmm` file dropped on the window opens.
 //!
 //! Command line (besides Rune's headless flags):
 //! `movie-player [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME | --seek-time SECONDS]
@@ -336,7 +337,7 @@ fn fmt_time(ms: f64) -> String {
     format!("{}:{:04.1}", (s / 60.0).floor() as u64, s % 60.0)
 }
 
-/// The movies to list: every `*.3mm` under `MM_MOVIES_DIR` (a path list) or the
+/// The movies to list: every `*.3mm` and `*.vmm` under `MM_MOVIES_DIR` (a path list) or the
 /// settings file's `movies` folder, then the sample movies that come with the content
 /// (`SAMPLES` on the CD or in its ISO image).
 #[cfg(not(target_arch = "wasm32"))]
@@ -661,6 +662,13 @@ impl Player {
                         self.status += &format!(", MIDI with {font}");
                     }
                 }
+                if let Some(v) = &s.vmm {
+                    let read = v.packages.iter().filter(|p| p.error.is_none()).count();
+                    self.status += &format!(" · v3DMM: {read} of {} expansions", v.packages.len());
+                    if !v.external.is_empty() {
+                        self.status += &format!(", not carried: {}", v.external.join(", "));
+                    }
+                }
                 if !s.movie.warnings.is_empty() || !s.movie.data.warnings.is_empty() {
                     self.status += &format!(
                         " · {} load warnings",
@@ -794,7 +802,7 @@ impl Player {
         use mm_gui::web::Dropped;
         match d {
             Dropped::Refused { name, .. } => {
-                self.status = format!("{name}: not a 3D Movie Maker movie (.3mm)");
+                self.status = format!("{name}: not a 3D Movie Maker movie (.3mm or .vmm)");
             }
             Dropped::Started { drop, name } => {
                 self.begin_open();
@@ -1203,7 +1211,10 @@ impl Player {
         if self.web.content.generation != self.web.generation {
             self.web.generation = self.web.content.generation;
             let had = self.lib.is_some();
-            let edition_was = (self.web.edition_seen.clone(), self.web.content.edition.clone());
+            let edition_was = (
+                self.web.edition_seen.clone(),
+                self.web.content.edition.clone(),
+            );
             self.web.edition_seen = self.web.content.edition.clone();
             self.lib = self.web.content.lib.clone();
             self.movies = self
@@ -1516,7 +1527,10 @@ impl App for Player {
             // A movie dropped anywhere on the page opens.
             mm_gui::web::on_drop_file::<Player>(
                 MAX_MOVIE_BYTES,
-                |name| name.to_ascii_lowercase().ends_with(".3mm"),
+                |name| {
+                    let n = name.to_ascii_lowercase();
+                    n.ends_with(".3mm") || n.ends_with(".vmm")
+                },
                 |s, d| s.on_dropped(d),
             );
             p.web.content.set_edition_choice(p.edition);

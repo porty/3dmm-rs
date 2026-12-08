@@ -115,6 +115,8 @@ pub struct Session {
     pub timeline: Arc<Timeline>,
     /// A mixer for the audio output, made while loading (taken by the app).
     pub mixer: Option<Mixer>,
+    /// For a v3DMM movie (`.vmm`): its container and the expansions it carries.
+    pub vmm: Option<mm_movie::vmm::VmmInfo>,
 }
 
 /// What the audio output needs from a load: its rate and the SoundFont for MIDI.
@@ -180,10 +182,14 @@ impl Session {
         settings: RenderSettings,
         audio: Option<AudioSpec>,
     ) -> Result<Session, String> {
-        let movie = Arc::new(Movie::load_bytes(lib, bytes).map_err(|e| format!("{name}: {e}"))?);
-        movie
-            .require_products(lib)
+        // A .vmm is loaded with the expansions it carries, for this movie only.
+        let opened = mm_movie::vmm::open(lib, bytes).map_err(|e| format!("{name}: {e}"))?;
+        opened
+            .movie
+            .require_products(opened.library(lib))
             .map_err(|e| format!("{name}: {e}"))?;
+        let vmm = opened.vmm;
+        let movie = Arc::new(opened.movie);
         // Timeline: one pose-less pass, collecting the sound cues on the way.
         let mut pics = Vec::new();
         let mut sounds = TimelineBuilder::default();
@@ -269,7 +275,14 @@ impl Session {
             broken: false,
             timeline,
             mixer,
+            vmm,
         };
+        // What a .vmm lacks (expansions not read, libraries not carried) is told the
+        // same way as content the movie lacks.
+        if let Some(v) = &s.vmm {
+            s.problems
+                .extend(v.notes().into_iter().map(|n| format!("v3DMM: {n}")));
+        }
         s.problems.extend(s.timeline.notes.iter().cloned());
         s.note_sounds();
         Ok(s)
@@ -684,6 +697,48 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    /// A v3DMM movie plays the same as the movie inside it, and the session tells what
+    /// its container lacks. Needs MM_CONTENT_DIR and MM_MOVIES_DIR; skipped otherwise.
+    #[test]
+    fn vmm_movies_play_as_their_movie() {
+        let Some(plain) = movie("Hospital.3mm") else {
+            return;
+        };
+        let (Ok(lib), Some(dir)) = (
+            mm_content::Library::from_env(),
+            std::env::var_os("MM_MOVIES_DIR"),
+        ) else {
+            return;
+        };
+        let bytes = std::fs::read(std::path::Path::new(&dir).join("Hospital.3mm")).unwrap();
+        let wrapped = mm_movie::vmm::Container::write(
+            &[
+                (b"3dmm", None),
+                (b"Broken", Some(b"not a zip")),
+                (b"Library", None),
+            ],
+            &bytes,
+        )
+        .unwrap();
+        let s = Session::open(
+            &lib,
+            "h.vmm".into(),
+            wrapped,
+            RenderSettings::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(s.pics.len(), plain.pics.len());
+        assert_eq!(s.total_ms, plain.total_ms);
+        assert_eq!(s.vmm.as_ref().unwrap().external, ["Library"]);
+        assert!(
+            s.problems.iter().any(|p| p.contains("\"Broken\" not read")),
+            "{:?}",
+            s.problems
+        );
+        assert!(s.problems.iter().any(|p| p.contains("Library")));
     }
 
     /// Needs MM_CONTENT_DIR and MM_MOVIES_DIR (McZee's Cut test-movies); skipped otherwise.

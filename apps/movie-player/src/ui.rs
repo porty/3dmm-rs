@@ -42,7 +42,7 @@ impl Player {
                     s.open_dropped_path(p);
                 }
             })
-            .accepts_extensions(&["3mm"]);
+            .accepts_extensions(&["3mm", "vmm"]);
         root
     }
 
@@ -285,7 +285,7 @@ impl Player {
             theme,
             "open",
             "Open…",
-            FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
+            FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm", "vmm"]),
             |s: &mut Player| s.begin_user_open(),
             |s: &mut Player, token, r| s.on_picked(token, r),
         ));
@@ -351,8 +351,8 @@ impl Player {
         } else {
             (
                 "No movie open".to_string(),
-                "Choose one from the movie list, open one of your own, or drop a .3mm file \
-                 here."
+                "Choose one from the movie list, open one of your own, or drop a .3mm or \
+                 .vmm file here."
                     .to_string(),
             )
         };
@@ -372,7 +372,8 @@ impl Player {
                 theme,
                 "empty-open",
                 "Open a movie…",
-                FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
+                FileRequest::new("Open a 3D Movie Maker movie")
+                    .filter("3DMM movies", &["3mm", "vmm"]),
                 |s: &mut Player| s.begin_user_open(),
                 |s: &mut Player, token, r| s.on_picked(token, r),
             ));
@@ -795,7 +796,7 @@ impl Player {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Player {
-    /// A file dropped on the window (only `.3mm` files are accepted).
+    /// A file dropped on the window (only `.3mm` and `.vmm` files are accepted).
     fn open_dropped_path(&mut self, p: &std::path::Path) {
         self.selected_movie = self.movies.iter().position(|m| m.path() == Some(p));
         self.begin_user_open();
