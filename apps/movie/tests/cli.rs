@@ -146,6 +146,75 @@ fn info_and_dump() {
     }
 }
 
+/// A v3DMM movie: Hospital wrapped with one carried expansion and a library it names.
+/// The same movie to `dump` and `diff`; `info` lists the container.
+#[test]
+fn vmm_movies() {
+    use mm_movie::vmm;
+    let Some(h) = hospital() else { return };
+    let d = tmp("vmm");
+    let movie = std::fs::read(&h).unwrap();
+    let empty = mm_chunky::writer::ChunkyWriter::new(mm_core::ChunkTag::new(b"CHMP"))
+        .finish()
+        .unwrap();
+    let x = vmm::stored_zip(&[
+        ("x.cfg", b"Name=X\nType=Portable\nContent=Props\n"),
+        ("x.3cn", &empty),
+        ("x.3th", &empty),
+        ("readme.txt", b"hi"),
+    ])
+    .unwrap();
+    let wrapped = vmm::Container::write(
+        &[
+            (b"3dmm", None),
+            (b"X", Some(&x)),
+            (b"3DMM Expansion Pack", None),
+        ],
+        &movie,
+    )
+    .unwrap();
+    let v = d.join("Hospital.vmm");
+    std::fs::write(&v, &wrapped).unwrap();
+
+    let out = bin()
+        .arg("info")
+        .arg(&v)
+        .env_remove("MM_CONTENT_DIR")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let s = String::from_utf8_lossy(&out.stdout);
+    assert!(s.contains("1 expansion carried (1 read)"), "{s}");
+    assert!(s.contains("\"X\" [Props]: x.3cn, x.3th"), "{s}");
+    assert!(s.contains("left out: readme.txt"), "{s}");
+    assert!(s.contains("not carried (installed separately): 3DMM Expansion Pack"));
+    assert!(s.contains("Title:    Hospital"), "{s}");
+
+    let dump = |f: &Path| {
+        bin()
+            .args(["dump", "--json"])
+            .arg(f)
+            .output()
+            .unwrap()
+            .stdout
+    };
+    assert_eq!(dump(&v), dump(&h));
+    let out = bin().arg("diff").arg(&h).arg(&v).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("same movie"));
+
+    if has_content() {
+        let out = bin().arg("info").arg(&v).output().unwrap();
+        assert!(out.status.success());
+        let s = String::from_utf8_lossy(&out.stdout);
+        assert!(s.contains("Timeline: 136.517 s total"), "{s}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn bad_input() {
     let d = tmp("bad");
