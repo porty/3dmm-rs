@@ -427,13 +427,15 @@ impl Mbmp {
                     .map_err(|_| Error::too_large("MBMP encode: row longer than 32767 bytes"))?;
                 row_lens.push(n as u16);
             }
-            rect = Rect::new(
-                rect.left - opts.ref_x,
-                rect.top - opts.ref_y,
-                rect.right - opts.ref_x,
-                rect.bottom - opts.ref_y,
-            );
         }
+        // As `_FInit`, an empty bitmap's rectangle too (`rc.Zero()` then `rc.Offset`): the
+        // shipped empty bitmaps have it at minus the reference point.
+        rect = Rect::new(
+            rect.left.wrapping_sub(opts.ref_x),
+            rect.top.wrapping_sub(opts.ref_y),
+            rect.right.wrapping_sub(opts.ref_x),
+            rect.bottom.wrapping_sub(opts.ref_y),
+        );
         let m = Mbmp {
             order: opts.order,
             osk: mm_core::Osk::SbWin.to_u16(),
@@ -565,6 +567,29 @@ mod tests {
         assert_eq!(m.byte_len(), HEADER_SIZE);
         let p = Mbmp::parse(&m.to_bytes()).unwrap();
         assert_eq!(p.to_image().len(), 0);
+        // With a reference point, the empty rectangle is moved by it, as `_FInit` does
+        // (the shipped empty bitmaps hold `-1, -1, -1, -1`), and found again.
+        let m = Mbmp::from_image(
+            &src,
+            EncodeOptions {
+                ref_x: 1,
+                ref_y: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(m.rect, Rect::new(-1, -1, -1, -1));
+        assert_eq!(m.reference_point(), (1, 1));
+        let again = Mbmp::from_image(
+            &m.to_image(),
+            EncodeOptions {
+                ref_x: 1,
+                ref_y: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(again.to_bytes(), m.to_bytes());
     }
 
     #[test]
