@@ -2243,6 +2243,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mm-playback"
+version = "0.1.0"
+dependencies = [
+ "mm-audio",
+ "mm-content",
+ "mm-image",
+ "mm-movie",
+]
+
+[[package]]
 name = "mm-render"
 version = "0.1.0"
 dependencies = [
@@ -2314,6 +2324,7 @@ dependencies = [
  "mm-image",
  "mm-movie",
  "mm-movie-cli",
+ "mm-playback",
  "mm-web",
  "mm-winres",
 ]

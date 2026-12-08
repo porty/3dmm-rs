@@ -38,7 +38,6 @@
 mod audio;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
-mod session;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -54,7 +53,7 @@ use mm_gui::{
     ViewEvent, ViewOptions, col, row,
 };
 use mm_movie::render::{Mode, RenderSettings};
-use session::{Pausing, Session, Shown};
+use mm_playback::{Pausing, Session, Shown};
 
 const SPEEDS: [f64; 4] = [0.5, 1.0, 2.0, 4.0];
 
@@ -431,7 +430,7 @@ impl Player {
                         if c.load(Ordering::SeqCst) {
                             return Err("superseded".into());
                         }
-                        let spec: Option<session::AudioSpec> = spec.map(|f| f());
+                        let spec: Option<mm_playback::AudioSpec> = spec.map(|f| f());
                         Session::open(&lib, n, bytes, settings, spec)
                     });
                     // A superseded load's result is dropped here, not on the UI thread.

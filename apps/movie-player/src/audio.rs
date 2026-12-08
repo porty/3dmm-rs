@@ -13,7 +13,7 @@ use mm_audio::output::{AudioOut, Backoff, CaptureOut};
 use mm_audio::soundfont::SoundFont;
 use mm_audio::{Controller, Mixer, Timeline};
 
-use crate::session::AudioSpec;
+use mm_playback::AudioSpec;
 
 /// The SoundFont, once looked for: found, or why not.
 type FontSlot = Arc<Mutex<Option<Result<(Arc<SoundFont>, String), String>>>>;

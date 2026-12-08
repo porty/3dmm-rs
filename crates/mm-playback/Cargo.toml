@@ -1,0 +1,25 @@
+[package]
+name = "mm-playback"
+description = "One open movie for real-time playback: player, renderer, precomputed timeline and the picture on screen at a movie time (the movie player's core, without GUI), and its frame benchmark"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mm-audio = { path = "../mm-audio" }
+mm-content = { path = "../mm-content" }
+mm-image = { path = "../mm-image" }
+mm-movie = { path = "../mm-movie" }
+
+# The library has no benchmarks: `cargo bench -p mm-playback -- ARGS` reaches the one below.
+[lib]
+bench = false
+
+[[bench]]
+name = "playback"
+harness = false
+
+[lints]
+workspace = true

@@ -47,6 +47,9 @@ command-line tools, where content is looked for, the settings file, and per-syst
   thumbnails drawn as retail draws them, saving as retail saves, semantic diffs.
 - `mm-audio` — sound: WAVE decoding, a deterministic mixer with the engine's rules,
   SoundFont MIDI (pure Rust), real-time output (`cpal`).
+- `mm-playback` — the movie player's core without GUI (one open movie: player, renderer,
+  timeline, the picture at a movie time) and its frame benchmark
+  ([`docs/performance.md`](docs/performance.md)).
 - `mm-gui` — thin GUI helpers over the Rune framework for the viewer apps.
 - `mm-web` — the apps' browser front: content and sample movies into memory (download,
   zip, folder), cached.
