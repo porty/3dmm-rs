@@ -83,11 +83,56 @@ fn describe_sound(
     show_tag(t)
 }
 
+/// A `.vmm`'s container: the expansions it carries and what became of them, and what it
+/// names but does not carry.
+fn vmm_info(v: &mm_movie::vmm::VmmInfo) {
+    let read = v.packages.iter().filter(|p| p.error.is_none()).count();
+    out!(
+        "v3DMM:    {} bytes before the movie, {} expansion{} carried ({read} read)",
+        v.prefix.len(),
+        v.packages.len(),
+        if v.packages.len() == 1 { "" } else { "s" }
+    );
+    for p in &v.packages {
+        let what = p
+            .cfg
+            .as_ref()
+            .and_then(|c| c.content())
+            .map(|c| format!(" [{c}]"))
+            .unwrap_or_default();
+        match &p.error {
+            Some(e) => out!("  \"{}\"{what}: not read: {e}", p.name),
+            None => out!("  \"{}\"{what}: {}", p.name, p.files.join(", ")),
+        }
+        for i in &p.ignored {
+            out!("    left out: {i}");
+        }
+    }
+    if !v.external.is_empty() {
+        out!(
+            "  not carried (installed separately): {}",
+            v.external.join(", ")
+        );
+    }
+    for w in &v.warnings {
+        out!("  {w}");
+    }
+}
+
 pub fn info(path: &Path, bytes: Vec<u8>, lib: Option<&Library>, no_lib: Option<&str>) -> Res<()> {
     let size = bytes.len();
+    // A .vmm: the movie at its end, with the expansions it carries.
+    let split = mm_movie::vmm::split(
+        lib.unwrap_or(&Library::new()),
+        bytes,
+        &mm_movie::vmm::Limits::default(),
+    )
+    .map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = split.movie;
     let movie: Option<Arc<Movie>> = match lib {
         Some(l) => Some(Arc::new(
-            Movie::load_bytes(l, bytes.clone()).map_err(|e| format!("{}: {e}", path.display()))?,
+            Movie::load_bytes(split.library.as_ref().unwrap_or(l), bytes.clone())
+                .map_err(|e| format!("{}: {e}", path.display()))?,
         )),
         None => None,
     };
@@ -102,6 +147,9 @@ pub fn info(path: &Path, bytes: Vec<u8>, lib: Option<&Library>, no_lib: Option<&
         }
     };
     out!("File:     {} ({size} bytes)", path.display());
+    if let Some(v) = &split.vmm {
+        vmm_info(v);
+    }
     out!("Title:    {}", mf.title);
     out!(
         "Header:   version {} (back {}), {:?} byte order, osk {:#06x}",

@@ -25,7 +25,7 @@ use mm_movie_cli::{
 #[command(
     name = "mmmovie",
     version,
-    about = "3D Movie Maker movies (.3mm): inspect, dump, render to PNG frames or video"
+    about = "3D Movie Maker movies (.3mm, and v3DMM's .vmm): inspect, dump, render to PNG frames or video"
 )]
 struct Cli {
     /// The 3D Movie Maker content: the CD (its drive or mount point), an ISO image of it,
@@ -209,8 +209,8 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Dump { movie, json } => {
             let bytes = read_movie(&movie)?;
-            let (_, mf) =
-                MovieFile::from_bytes(bytes).map_err(|e| format!("{}: {e}", movie.display()))?;
+            let (_, mf) = MovieFile::from_bytes(movie_part(bytes))
+                .map_err(|e| format!("{}: {e}", movie.display()))?;
             let v = dump::movie_json(&mf);
             if json {
                 let s = serde_json::to_string_pretty(&v).map_err(|e| e.to_string())?;
@@ -284,7 +284,8 @@ fn run(cli: Cli) -> Res<()> {
         }
         Cmd::Diff { left, right, play } => {
             let parse = |p: &Path| -> Res<ChunkyFile> {
-                ChunkyFile::from_bytes(read_movie(p)?).map_err(|e| format!("{}: {e}", p.display()))
+                ChunkyFile::from_bytes(movie_part(read_movie(p)?))
+                    .map_err(|e| format!("{}: {e}", p.display()))
             };
             let (a, b) = (parse(&left)?, parse(&right)?);
             let mut diffs =
@@ -329,6 +330,15 @@ fn read_movie(path: &Path) -> Res<Vec<u8>> {
     std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The movie itself: a `.vmm`'s chunky file (its expansions left out), a `.3mm` whole.
+fn movie_part(mut bytes: Vec<u8>) -> Vec<u8> {
+    if let Ok(r) = mm_movie::vmm::movie_range(&bytes) {
+        bytes.truncate(r.end);
+        bytes.drain(..r.start);
+    }
+    bytes
+}
+
 /// The content library, or why there is none.
 fn try_library(dirs: &[PathBuf]) -> Res<Library> {
     let choice = EDITION.get().copied().unwrap_or_default().choice();
@@ -341,11 +351,19 @@ fn library(dirs: &[PathBuf]) -> Res<Library> {
     try_library(dirs)
 }
 
+/// Load a `.3mm`, or a `.vmm` with the expansions it carries (`mm_movie::vmm`).
 fn load_movie(lib: &Library, path: &Path) -> Res<Arc<Movie>> {
     let bytes = read_movie(path)?;
-    let m = Movie::load_bytes(lib, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    m.require_products(lib)
+    let o = mm_movie::vmm::open(lib, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(v) = &o.vmm {
+        for n in v.notes() {
+            eprintln!("mmmovie: v3dmm: {n}");
+        }
+    }
+    o.movie
+        .require_products(o.library(lib))
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    let m = o.movie;
     for w in &m.data.warnings {
         eprintln!("mmmovie: decode warning: {w}");
     }

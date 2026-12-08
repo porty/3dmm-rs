@@ -351,30 +351,20 @@ fn last_tag(msg: &str) -> Option<(i32, String, u32)> {
     found
 }
 
-/// Where the movie is in a `.vmm`, a movie saved by v3DMM (the mod loader): after a
-/// `v3dmm` header naming the mods it uses and the mods' own zips comes a whole chunky
-/// file, the movie, which ends the file. Found as the `CHN2` whose header's file size
-/// (`fpMac`, little-endian) reaches exactly to the end.
-pub fn v3dmm_movie(b: &[u8]) -> Option<std::ops::Range<usize>> {
-    if !b.starts_with(b"v3dmm") {
-        return None;
-    }
-    let mut from = 5;
-    while let Some(i) = b[from..]
-        .windows(4)
-        .position(|w| w == b"CHN2")
-        .map(|i| i + from)
-    {
-        from = i + 4;
-        let Some(fp) = b.get(i + 16..i + 20) else {
-            break;
-        };
-        let fp_mac = u32::from_le_bytes([fp[0], fp[1], fp[2], fp[3]]) as usize;
-        if b[i + 12..i + 14] == [1, 0] && i.checked_add(fp_mac) == Some(b.len()) {
-            return Some(i..b.len());
-        }
-    }
-    None
+/// The index's summary of a `.vmm`'s container: how many expansions it carries and
+/// how many were read, their files, and what it names but does not carry.
+fn vmm_row(v: &mm_movie::vmm::VmmInfo) -> Value {
+    let read = v.packages.iter().filter(|p| p.error.is_none()).count();
+    json!({
+        "framing": if v.container.is_some() { "ok" } else { "damaged" },
+        "packages": v.packages.len(),
+        "packages_read": read,
+        "files": v.packages.iter().map(|p| p.files.len()).sum::<usize>(),
+        "ignored": v.packages.iter().map(|p| p.ignored.len()).sum::<usize>(),
+        "errors": v.packages.iter().filter_map(|p| p.error.clone()).collect::<Vec<_>>(),
+        "external": v.external,
+        "warnings": v.warnings,
+    })
 }
 
 fn sha256_hex(b: &[u8]) -> String {
@@ -418,13 +408,23 @@ pub fn index_row(m: &MovieRef, lib: &Library) -> Value {
     };
     row["size"] = json!(bytes.len());
     row["sha256"] = json!(sha256_hex(&bytes));
-    let bytes = match v3dmm_movie(&bytes) {
-        Some(r) => {
+    // A .vmm: the movie at its end, loaded with the expansions it carries
+    // (`mm_movie::vmm`), against a copy of the library for this movie only.
+    let split = match mm_movie::vmm::split(lib, bytes, &mm_movie::vmm::Limits::default()) {
+        Ok(s) => s,
+        Err(e) => {
             row["container"] = json!("v3dmm");
-            bytes[r].to_vec()
+            row["decode"] = json!(format!("{e}"));
+            row["retail_only"] = json!(false);
+            return row;
         }
-        None => bytes,
     };
+    if let Some(v) = &split.vmm {
+        row["container"] = json!("v3dmm");
+        row["v3dmm"] = vmm_row(v);
+    }
+    let lib = split.library(lib);
+    let bytes = split.movie.clone();
     let mf = match MovieFile::from_bytes(bytes.clone()) {
         Ok((_, mf)) => mf,
         Err(e) => {
@@ -644,15 +644,10 @@ pub fn check(store: &Path, lib: Arc<Library>, opts: &CheckOptions) -> Vec<Checke
             // Every movie that loads is played (a panic there is a bug too); only the
             // retail-only ones must play and go into the baseline.
             let played = if row["load"] == json!("ok") {
-                let bytes = std::fs::read(&m.path)
-                    .map(|b| match v3dmm_movie(&b) {
-                        Some(r) => b[r].to_vec(),
-                        None => b,
-                    })
-                    .map_err(|e| e.to_string());
+                let bytes = std::fs::read(&m.path).map_err(|e| e.to_string());
                 Some(bytes.and_then(|b| {
-                    let movie = Movie::load_bytes(&lib, b).map_err(|e| e.to_string())?;
-                    play(Arc::new(movie))
+                    let o = mm_movie::vmm::open(&lib, b).map_err(|e| e.to_string())?;
+                    play(Arc::new(o.movie))
                 }))
             } else {
                 None
@@ -996,25 +991,6 @@ mod tests {
             Some((5, "TDF".to_string(), 0x10002))
         );
         assert_eq!(last_tag("no tag here: 0x12"), None);
-    }
-
-    #[test]
-    fn v3dmm_movies_are_found_at_the_end() {
-        let mut chunky = b"CHN2CHMP\x05\x00\x04\x00\x01\x00\x03\x03".to_vec();
-        chunky.extend(0u32.to_le_bytes()); // fpMac, set below
-        chunky.extend([0u8; 12]);
-        let n = chunky.len() as u32;
-        chunky[16..20].copy_from_slice(&n.to_le_bytes());
-        // A decoy CHN2 (inside a mod's zip) whose size does not reach the end.
-        let mut vmm =
-            b"v3dmm\x01 mods... CHN2CHMP\x05\x00\x04\x00\x01\x00\x03\x03\x08\x00\x00\x00".to_vec();
-        let at = vmm.len();
-        vmm.extend(&chunky);
-        assert_eq!(v3dmm_movie(&vmm), Some(at..vmm.len()));
-        assert_eq!(v3dmm_movie(&chunky), None);
-        assert_eq!(v3dmm_movie(b"v3dmm"), None);
-        vmm.push(0);
-        assert_eq!(v3dmm_movie(&vmm), None);
     }
 
     #[test]
