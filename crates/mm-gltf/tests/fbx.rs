@@ -2005,6 +2005,63 @@ fn a_material_connected_twice_is_two_slots() {
     assert_eq!(names, ["Red", "Blue", "Green"], "{w:?}");
 }
 
+/// A geometry of one triangle repeated `tris` times (3 corners each), not connected.
+fn triangles(f: &mut Fbx, tris: usize) -> i64 {
+    let g = f.id();
+    let mut idx = Vec::with_capacity(tris * 3);
+    for _ in 0..tris {
+        idx.extend([0, 1, !2]);
+    }
+    f.objects.push(n(
+        "Geometry",
+        vec![Prop::I64(g), s("Tri\0\u{1}Geometry"), s("Mesh")],
+        vec![
+            n(
+                "Vertices",
+                vec![Prop::F64Array(vec![0., 0., 0., 1., 0., 0., 0., 1., 0.])],
+                vec![],
+            ),
+            n("PolygonVertexIndex", vec![Prop::I32Array(idx)], vec![]),
+        ],
+    ));
+    g
+}
+
+#[test]
+fn a_geometry_connected_twice_is_one_mesh() {
+    // Review: keeping repeated connections (for material slots) also kept a repeated
+    // geometry link, which added the same mesh again on a child node.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let m = f.model("Obj", "Mesh", 0, &[]);
+    let g = triangles(&mut f, 1);
+    f.connect(g, m, None);
+    f.connect(g, m, None);
+    let (j, w) = converted(&f.bytes());
+    assert_eq!(j["meshes"].as_array().expect("meshes").len(), 1, "{w:?}");
+    assert_eq!(node_named(&j, "Obj")["mesh"], 0);
+    let nodes = j["nodes"].as_array().expect("nodes");
+    assert_eq!(nodes.len(), 1, "{nodes:?}");
+}
+
+#[test]
+fn shared_meshes_count_their_corners_per_instance() {
+    // Review: an instance that reused a mesh made for an earlier one (same geometry,
+    // transform and materials) was not counted. A geometry of 1.5 Mi corners in six
+    // models is 9 Mi corners, over the 8 Mi budget; in five it is within.
+    let mut f = Fbx::new(1, (2, 1), (0, 1), 100.0);
+    let g = triangles(&mut f, 1 << 19);
+    for k in 0..5 {
+        let m = f.model(&format!("m{k}"), "Mesh", 0, &[]);
+        f.connect(g, m, None);
+    }
+    let (j, _) = converted(&f.bytes());
+    assert_eq!(j["meshes"].as_array().expect("meshes").len(), 1);
+    let m = f.model("m5", "Mesh", 0, &[]);
+    f.connect(g, m, None);
+    let e = convert_refused(&f.bytes());
+    assert!(e.contains("polygon corners"), "{e}");
+}
+
 #[test]
 fn a_geometry_is_read_once_for_all_its_instances() {
     // Review: each instance copied and scanned the whole Vertices array again (this

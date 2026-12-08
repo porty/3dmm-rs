@@ -19,6 +19,10 @@ fn bad(m: impl Into<String>) -> Error {
     Error::invalid(format!("FBX: {}", m.into()))
 }
 
+fn too_many_corners() -> Error {
+    Error::too_large(format!("FBX: more than {MAX_CORNERS} polygon corners"))
+}
+
 /// Most models (glTF nodes) in a file.
 const MAX_MODELS: usize = 65_536;
 /// Most polygon corners of all geometry together.
@@ -627,6 +631,15 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         Ok(())
     }
 
+    /// Counts `n` more polygon corners against [`MAX_CORNERS`].
+    fn charge_corners(&mut self, n: usize) -> Result<()> {
+        self.corners = self.corners.saturating_add(n);
+        if self.corners > MAX_CORNERS {
+            return Err(too_many_corners());
+        }
+        Ok(())
+    }
+
     fn charge_skin(&mut self, n: usize) -> Result<()> {
         self.skin_entries = self.skin_entries.saturating_add(n);
         if self.skin_entries > MAX_SKIN_ENTRIES {
@@ -644,6 +657,15 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         }
         let n = geo.node;
         let arr = |name: &str| n.child(name).and_then(|c| c.prop(0));
+        // The corners are expanded to several arrays below (indices, control point per
+        // corner, polygon ranges): refuse an array over the budget left before that, not
+        // once the mesh charges them.
+        let ncorners = arr("PolygonVertexIndex")
+            .and_then(Prop::array_len)
+            .unwrap_or(0);
+        if self.corners.saturating_add(ncorners) > MAX_CORNERS {
+            return Err(too_many_corners());
+        }
         let nverts = arr("Vertices").and_then(Prop::array_len).unwrap_or(0);
         if nverts % 3 != 0 {
             return Err(bad(format!("{}: vertices not in threes", geo.name)));
@@ -732,10 +754,14 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
         let mut made: HashMap<Key, (usize, Option<usize>)> = HashMap::new();
         for ni in 0..self.nodes.len() {
             let model = s.object(self.nodes[ni].model).expect("model");
+            // Each geometry once: repeated connections are kept for material slots (a
+            // material may fill two), but a geometry linked twice is one mesh.
+            let mut seen_geo = HashSet::new();
             let geos: Vec<&Object<'a>> = self
                 .children(model.id, "Geometry")?
                 .into_iter()
                 .map(|(o, _)| o)
+                .filter(|o| seen_geo.insert(o.id))
                 .collect();
             if geos.is_empty() {
                 continue;
@@ -762,7 +788,13 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
                     .any(|(d, _)| d.sub == "Skin");
                 let key = (geo.id, gkey, slots.clone(), skinned.then_some(ni));
                 let (mesh, skin) = match made.get(&key) {
-                    Some(&v) => v,
+                    Some(&v) => {
+                        // Shared with an earlier instance, which made it: this one is
+                        // another copy of its corners.
+                        let n = self.geo_data.get(&geo.id).map_or(0, |d| d.cp_of.len());
+                        self.charge_corners(n)?;
+                        v
+                    }
                     None => {
                         let Some(v) = self.mesh(model, geo, &g, ni)? else {
                             continue;
@@ -852,12 +884,7 @@ impl<'s, 'a, 'r> Cx<'s, 'a, 'r> {
             return Ok(None);
         }
         // Each instance's polygons are triangulated again: counted per instance.
-        self.corners = self.corners.saturating_add(cp_of.len());
-        if self.corners > MAX_CORNERS {
-            return Err(Error::too_large(format!(
-                "FBX: more than {MAX_CORNERS} polygon corners"
-            )));
-        }
+        self.charge_corners(cp_of.len())?;
         let slots: Vec<&Object<'a>> = self
             .children(model.id, "Material")?
             .into_iter()

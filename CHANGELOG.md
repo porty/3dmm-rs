@@ -6,6 +6,13 @@ may break things).
 
 ## [Unreleased]
 
+### Fixed
+
+- FBX import: a geometry whose polygon index array is over the corner budget is refused
+  before its corners are expanded (a file of a few tens of KB made the converter allocate hundreds of
+  MiB first); a mesh shared by several instances counts its corners for each; a
+  geometry connected twice to a model is one mesh, not the mesh again on a child node.
+
 ## [0.1.0] - 2026-12-04
 
 The first release: portable zips for Windows, macOS and Linux, and the web apps on

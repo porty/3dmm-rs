@@ -53,7 +53,8 @@ length is checked against the file, and anything inconsistent is refused.
   texture to `DiffuseColor`, a curve node to `Lcl Rotation`, a curve to `d|X`). Parent 0
   is the scene root. Every connection counts, also one written again: a material
   connected twice to a model is two of its material slots. The walks that must do their
-  work once (skin clusters, animation layers and curve nodes) skip repeats.
+  work once (skin clusters, animation layers and curve nodes) skip repeats, and a
+  geometry connected twice to a model is one mesh.
 - **`Properties70`** records are `P: name, type, label, flags, values…`. Missing
   properties take their value from `Definitions` (the property templates per object
   class), then from the FBX SDK default. A `U` in the flags marks a user property:
@@ -273,7 +274,7 @@ Besides the record limits above, the converter checks these before allocating:
 | Item | Maximum |
 |---|---|
 | Models | 65,536 |
-| Polygon corners (counted again for each instance of a geometry) | 8 Mi |
+| Polygon corners (counted again for each instance of a geometry, also one sharing another's mesh; a geometry's `PolygonVertexIndex` is checked against what is left before it is read) | 8 Mi |
 | Control points (each geometry's, read once) | 8 Mi |
 | Welded vertices | 4 Mi |
 | Corners of a polygon that is ear clipped (a larger one is fanned if convex, else left out) | 1,024 |
