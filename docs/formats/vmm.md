@@ -78,24 +78,39 @@ uses (`TMPL`, `BMDL`, `ACTN`, `GGCL`, `GLXF`, `MTRL`, `CMTL`, `TMAP`, `TXXF`, `T
   header's file size reaches exactly to the end) is the fallback when the framing is
   damaged: the movie then plays without its expansions, and says so.
 - `portable_library` reads the carried zips in memory, never on disk, and runs nothing:
-  - only top-level `.3cn`, `.3th` and `.cfg` members are taken; members in folders,
-    other files (programs included) and zips inside the zip are listed as left out;
-  - paths leaving the archive are skipped; stored and deflated entries only, CRC checked
+  - members are chosen from the zip's directory before anything is inflated: only
+    top-level `.3cn`, `.3th` and `.cfg` members are taken; members in folders, paths
+    leaving the archive (`..`), other files (programs included), zips inside the zip,
+    a second `.cfg`, a `.cfg` over 64 KiB and names already taken are listed as left
+    out and never read; stored and deflated entries only, CRC checked
     (`mm_content::archive`);
-  - budgets (`vmm::Limits`): 256 entries per zip, 256 MiB per file and 1 GiB for all of
-    a movie's expansions (128 MiB and 384 MiB in a browser), at most 4,096 expansions;
-    what is over is left out with a warning;
+  - budgets (`vmm::Limits`): 256 entries per zip, 16 content files per expansion (a real
+    one has 2) and 8,192 in all (4,096 in a browser), 256 MiB per file and 1 GiB for
+    everything inflated from a movie's expansions, `.cfg` files included (128 MiB and
+    384 MiB in a browser), at most 4,096 expansions; what is over is left out with a
+    warning. A browser opens a `.vmm` of at most 128 MB (a `.3mm`: 256 MB), since the
+    expansions are inflated beside it and the bytes before the movie are kept while it
+    is open;
   - a zip that can't be read, or a file that is not a chunky file, is reported and left
     out; the movie still opens.
-  Their `.3cn` and `.3th` files become one in-memory product, `v3dmm` at sid 6. Where
-  two expansions hold a file of the same name (ignoring case), the first one's is used,
-  as v3DMM's first mount wins.
+  Their `.3cn` and `.3th` files become one in-memory product, `v3dmm` at sid 6,
+  registered as `Virtual3dmm/v3dmm` (so the editor records that title for content
+  taken from it). Where two expansions hold a file of the same name (ignoring case), the
+  first one's is used: v3DMM's VFS mounts with PhysicsFS in append order, so the first
+  mount wins. (Within one zip, v3DMM's PhysicsFS picks one of two same-named records by
+  its sorted lookup; we take the first and list the other.)
 - `split` / `open` add that product to a copy of the library for that movie only (the
   library itself is never changed, so other movies don't see it), then load the movie.
   The movie's source list binds sid 6 by its title as for any content pack; if the
   library already has a product at sid 6, the carried one takes a local sid and the
-  title rebinds sid 6 to it, unless the library's own sid-6 product is itself a
-  `v3dmm` folder (an installed v3DMM's expansions), which then wins.
+  title rebinds sid 6 to it.
+  If the library has v3DMM's portable source itself (a `v3dmm` folder, an installed
+  v3DMM's expansions, or a product registered as `Virtual3dmm/v3dmm`), the two become
+  one product for that movie, as v3DMM mounts every portable expansion under that one
+  source: the carried files first, so on a name both have the carried one is used, then
+  the installed files the movie does not carry. Opening a `.vmm` in v3DMM activates
+  exactly the expansions the movie declares, an installed copy of one standing in for
+  it; the carried bytes are that declaration. A note says the two were combined.
 - `VmmInfo` keeps the bytes before the movie: `wrap` puts a movie saved again behind
   them, so the expansions are kept byte for byte.
 
@@ -110,9 +125,14 @@ The programs:
   libraries are not carried, and the problems list says what is missing.
 - The movie editor opens a `.vmm` with its expansions in the library (their actors,
   props, rooms and materials appear in the browsers while it is open) and saves it as a
-  `.vmm` with the same header and zips: Save As offers `.vmm`, and a `.3mm` name becomes
-  `.vmm` (a v3DMM wrapper under `.3mm` would be a file 3D Movie Maker can't read). A
-  `.vmm` with damaged framing is refused there rather than saved without its expansions.
+  `.vmm` with the same header and zips: Save As offers `.vmm`, a `.3mm` name becomes
+  `.vmm`, and any other name gets `.vmm` added (`Episode 1.5` saves as
+  `Episode 1.5.vmm`), never over an existing file it was not given (a v3DMM wrapper
+  under `.3mm` would be a file 3D Movie Maker can't read). A `.vmm` with damaged framing
+  is refused there rather than saved without its expansions. The expansions are in the
+  library only while that movie is open: a content pack added meanwhile stays, they
+  don't. In a browser, a movie whose expansions alone are over the autosave's 64 MB is
+  not autosaved.
   `mmedit` and `mm_edit::MovieDoc::open` refuse a `.vmm` with that reason.
 
 ## Not supported

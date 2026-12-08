@@ -77,7 +77,7 @@ player and actor viewer) fills an in-memory `mm_content::Library` three ways:
   load of either edition replaces that edition.
 - **Folder…:** `<input type="file" webkitdirectory>` (every current desktop browser; the
   File System Access directory picker is Chromium-only and not needed for reading). Only
-  wanted files (`*.3cn *.3th *.chk products.tsv *.3mm`) are read, one at a time straight
+  wanted files (`*.3cn *.3th *.chk products.tsv *.3mm *.vmm`) are read, one at a time straight
   into wasm memory, so an install folder with its videos is fine. Where the browser has the
   input's `cancel` event a cancelled pick ends there; elsewhere the pick stays open (a late
   choice still counts) until the next one, and nothing shows as busy until files arrive.
