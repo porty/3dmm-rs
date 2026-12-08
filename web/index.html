@@ -104,13 +104,14 @@ from this site or from your own copy.</p>
 
 <h2 id="browsers">Browser requirements</h2>
 <p>A current desktop browser with WebAssembly: Chrome, Edge, Firefox or Safari. The apps draw
-with WebGPU where the browser has it and fall back to drawing on the CPU (a 2D canvas)
-otherwise, so they work without WebGPU, a little slower. No JSPI, SharedArrayBuffer or special
+with WebGPU where the browser has it, else with WebGL2 on the GPU, and fall back to drawing on
+the CPU (a 2D canvas) when the browser has neither on a real GPU; that works, but large or
+high-DPI windows play movies jerkily. No JSPI, SharedArrayBuffer or special
 headers are needed; everything runs on the page's main thread.</p>
 <table>
   <tr><th>Feature</th><th>Needs</th></tr>
   <tr><td>Running the apps</td><td>WebAssembly, ES modules (every current browser)</td></tr>
-  <tr><td>GPU drawing</td><td>WebGPU (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows); otherwise the CPU canvas</td></tr>
+  <tr><td>GPU drawing</td><td>WebGPU (Chrome/Edge 113+, Safari 26+, Firefox 141+ on Windows), else WebGL2 (every current browser with GPU acceleration on); otherwise the CPU canvas</td></tr>
   <tr><td>Folder…</td><td><code>&lt;input webkitdirectory&gt;</code> (Chrome, Edge, Firefox, Safari on desktop)</td></tr>
   <tr><td>Caching the downloads</td><td>Cache Storage (HTTPS); private windows may not keep it</td></tr>
   <tr><td>Sound</td><td>Web Audio; starts after the first click or key press</td></tr>

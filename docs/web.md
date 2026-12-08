@@ -216,9 +216,9 @@ mechanism carries downloads and folder picks.
 
 | Browser | Opens files / folders | Draws with | Notes |
 | --- | --- | --- | --- |
-| Chromium 14x headless (Playwright), **tested** | yes / yes | CPU canvas (no GPU adapter headless) | deployed site and local builds: content all three ways, samples, `?movie`, sound + MIDI, both viewers; the editor (download saves, a stand-in File System Access API, autosave and restore); no console errors |
-| Chrome, Edge (desktop) | expected yes / yes | WebGPU | not tested by hand |
-| Firefox | expected yes / yes | WebGPU on Windows (141+); CPU canvas elsewhere | not tested (Playwright's Firefox didn't download here) |
+| Chromium 14x headless (Playwright), **tested** | yes / yes | CPU canvas (no GPU adapter headless); WebGL2 with the GPU enabled (`--use-angle=gl --enable-gpu`, see [performance.md](performance.md)) | deployed site and local builds: content all three ways, samples, `?movie`, sound + MIDI, both viewers; the editor (download saves, a stand-in File System Access API, autosave and restore); no console errors |
+| Chrome, Edge (desktop) | expected yes / yes | WebGPU; WebGL2 where WebGPU is off (Linux) | not tested by hand |
+| Firefox | expected yes / yes | WebGPU on Windows (141+); WebGL2 elsewhere | not tested (Playwright's Firefox didn't download here) |
 | Safari | expected yes / yes | WebGPU (26+) | not tested |
 
 ## Performance

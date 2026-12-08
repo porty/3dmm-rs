@@ -145,8 +145,9 @@ python3 -m http.server 8000 -d target/web                  # http://localhost:80
 - Output: `app_bg.wasm` is 9.0 MB raw / 3.3 MB gzip (release, no `wasm-opt`), plus about 0.9
   MB of Inter fonts.
 - It renders and animates in headless Chromium with WebGPU
-  (`docs/img/gui-demo-web.png`). The page needs WebGPU; WebGL2 fallback is Rune's opt-in
-  `webgl` feature, which we haven't enabled. Real-browser input and frame rate are not yet
+  (`docs/img/gui-demo-web.png`). Without WebGPU, `mm-gui` enables Rune's opt-in `webgl`
+  feature on wasm32, so browsers without WebGPU (Linux) draw through WebGL2 instead of the
+  much slower CPU canvas ([performance.md](performance.md)). Real-browser input and frame rate are not yet
   verified.
 - On the web, path dialogs (`open_button`, `save_button`) return `Err`; `open_file_button`
   (Rune's `pick_file`, an `<input type=file>`) and `open_folder_button` work in every browser,

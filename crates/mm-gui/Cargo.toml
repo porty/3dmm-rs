@@ -15,8 +15,11 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04", features = ["native-file-dialog"] }
 
-# Browser glue (`web` module).
+# Browser glue (`web` module). `webgl`: where the browser has no WebGPU (Firefox and
+# Chromium on Linux, older Safari), draw through WebGL2 on the GPU instead of Rune's CPU
+# canvas, which repaints the scaled stage pixel by pixel (docs/performance.md).
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "79a187d0e481d638f6a61864063f94492e02ff04", features = ["webgl"] }
 wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 js-sys = "0.3"
