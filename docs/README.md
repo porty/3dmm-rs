@@ -37,6 +37,10 @@ Project:
 - [Platforms](platforms.md) — the target × check/build/test matrix, how to reproduce it
   locally (qemu, Wine, wasmtime, cross), CI and release packaging.
 - [Fuzzing](fuzzing.md) — the cargo-fuzz targets, seeding, and results.
+- [Community movie corpus](community-corpus.md) — fetching the community gallery's
+  movies from the Internet Archive for local testing only, the index of what each needs,
+  and the harness that decodes and plays them all and compares their output with a
+  baseline.
 
 File formats (`formats/`):
 

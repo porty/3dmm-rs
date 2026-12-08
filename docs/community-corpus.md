@@ -1,0 +1,188 @@
+# The community movie corpus
+
+A local collection of about a thousand movies made by 3D Movie Maker users, used to test
+our decoder and player on real files: files saved by every edition and language, with
+add-on content, damaged ones, and movies far longer than the shipped samples. Nothing of
+it is in the repository. This page covers where it comes from, how to fetch it, what the
+index holds, and the regression harness.
+
+## Source and rights
+
+The Internet Archive items `3dmmA` to `3dmmZ` (I and J are `3dmmI1` and `3dmmJ1`) are a
+2019–2020 mirror of the gallery of the defunct 3dmm Studio site: 962 zips, 2.83 GB, most
+holding one movie. Each item's metadata (`https://archive.org/metadata/<item>`) lists its
+zips with sizes, MD5 and SHA-1.
+
+The movies are their authors' work, and the mirror states no licence. **Use them for local
+testing only.** Never commit or redistribute a movie or anything derived from one:
+frames, renders, audio, indexes, per-movie hashes or per-movie results. `target/` is
+ignored by git, so the default store stays out of commits. Documentation (this page
+included) gives only aggregate numbers and no titles or authors.
+
+## Fetching
+
+`scripts/community/community.py` (Python standard library only, plus Info-ZIP `unzip` for
+a few old zips):
+
+```sh
+python3 scripts/community/community.py list --items B           # what an item holds
+python3 scripts/community/community.py fetch --items A,B --count 20   # a subset
+python3 scripts/community/community.py fetch --max-bytes 200M         # another subset
+python3 scripts/community/community.py fetch                    # everything (~2.8 GB)
+python3 scripts/community/community.py status
+python3 scripts/community/community.py extract --again          # redo every extraction
+```
+
+- One request at a time, at least 2 s apart (`--delay`, not less than 2), with the
+  User-Agent `3dmm-rs-research/0.1` and nothing else identifying. 429 and 5xx replies are
+  retried with a growing pause (honouring `Retry-After`).
+- Resumable: a zip downloads to `<name>.part` and resumes with a range request; a finished
+  zip is kept only when its size, MD5 and SHA-1 match the metadata, and a run skips the
+  ones already there. The whole gallery took about 1 h 40 min.
+- The store is `--store DIR`, else `$MM_COMMUNITY_DIR`, else `target/community`.
+
+### Extraction
+
+The zips are untrusted. Each is extracted into a new temporary directory beside its
+destination, renamed into place only when complete:
+
+- entry names are flattened to a safe base name (no directories, `..`, separators or
+  leading `-`), and clashes get `~2`, `~3`…;
+- only movies (`.3mm`; `.vmm`, saved by the v3DMM mod loader; `.nmm`, by Nickelodeon 3D
+  Movie Maker) and sounds (`.wav`, `.mid`, `.midi`, `.rmi`) are taken; everything else is
+  listed in `<zip>.skipped`;
+- limits on the bytes actually read, not on what the zip declares: 256 entries, 256 MiB per
+  file, 512 MiB per zip (over it the whole zip is refused), and no file over 1 MiB that
+  expands more than 200 times; an entry yielding more than its declared size is dropped;
+- zips inside a zip are read (one level) under the same limits, their movies named
+  `<inner zip>_<name>`;
+- entries compressed with PKZip 1's methods (Shrink and the like), which Python can't
+  read, go through `unzip -p` with the same limits and must match the entry's CRC-32.
+  Names with wildcard characters are refused there rather than passed to `unzip`.
+
+`scripts/community/test_community.py` tests these guards with hostile zips; CI runs it.
+
+## Store layout
+
+```
+target/community/
+  meta/<item>.json          the archive's metadata for each item
+  zips/<item>/<path>        the zips as downloaded
+  x/<item>/<path>/          what each zip gave
+  x/<item>/<path>.skipped   what extraction left out, and why
+  fetch.log                 every fetch run
+  index.json                one row per movie (below)
+  baseline.json             per movie played, a hash of its output
+  check.progress            movies started and finished by the last run
+```
+
+A movie's key is its path under `x/`: `<item>/<zip path>/<file>`.
+
+## The index and the harness
+
+The `community` example of `mm-movie-cli` (the library code is `mm_movie_cli::corpus`):
+
+```sh
+export MM_CONTENT_DIR=/path/to/3DMOVIE.iso     # the US retail disc, or its content
+cargo run --release -p mm-movie-cli --example community -- index      # or: check
+cargo run --release -p mm-movie-cli --example community -- baseline
+cargo run --release -p mm-movie-cli --example community -- compare
+cargo run --release -p mm-movie-cli --example community -- addons
+# Options: --store DIR, --content PATH, --threads N, --timeout SECS, --only SUBSTRING
+```
+
+`index` decodes every movie and writes `index.json`, with one row per movie:
+
+| Field | What |
+|---|---|
+| `key`, `ia_item`, `ia_path`, `file` | where it came from |
+| `size`, `sha256` | the movie file |
+| `title` | the `MVIE` chunk's name |
+| `header` | version, byte order and `osk` of the file |
+| `container` | `v3dmm` for a `.vmm`, whose movie is read from its end (below) |
+| `sources`, `saved_by`, `language` | the movie's source list; the title it gives the base product (sid 2), which names the edition that saved it; the language that title is in, when known (`3D Movie Maker`: `en`, `3D Creador de Películas`: `es`, `Mon Atelier de Cinéma en 3D`: `fr`) |
+| `decode` | `ok`, or the error (`MovieFile`, no content needed) |
+| `load` | `ok`, or the error, loading against the retail content |
+| `missing` | content referred to that retail and the movie itself lack: per sid, per chunk tag (`BKGD`, `TMPL`, `MSND`, `MTRL`, `TDF`…), the chunk numbers. Backgrounds, actor templates, costume materials and sounds are checked, and what loading them needed in turn (a 3-D text's font) |
+| `missing_products` | sids whose product the library lacks, with the movie's title for them |
+| `retail_only` | it loads and nothing is missing but the movie's own chunks (sid 0: a damaged file, which retail plays without the part) |
+| `duration_ms`, `pictures`, `scenes`, `frames` | its length as played |
+| `decode_warnings`, `load_warnings`, `play_warnings` | counts |
+| `played` | pictures, duration, warnings and render errors of the full play |
+| `failure` | a panic, a time-out or a runaway allocation, if any |
+
+Every movie that loads is then played from the first picture to the last with the
+player (`mm_movie::Player`), each picture rendered faithfully at 544×306; what a movie
+lacks is left out, as the player does. The run fails (exit 1) on:
+
+- a panic while decoding, loading, timing or playing;
+- a movie taking longer than `--timeout` (300 s) — a hang;
+- a thread holding more than 1 GiB at once (the example's global allocator,
+  `corpus::Budget`, counts per thread; one allocation that would take a thread past
+  6 GiB is refused, which aborts the process, and `check.progress` then names the movie);
+- a retail-only movie that does not play.
+
+Each movie runs on a thread of its own, so one failure does not stop the others.
+
+`baseline` also writes `baseline.json`: for each retail-only movie, a SHA-256 over every
+picture's index, scene, frame, hold time, transition, pause, sound cues and pixels.
+`compare` runs again and lists the movies whose hash changed, that are no longer played,
+or that are played now but were not, and fails if there are any. Run `baseline` before a
+change to the player or renderer and `compare` after it.
+
+The test `apps/movie/tests/community.rs` runs the same check under `cargo test`. It needs
+`MM_COMMUNITY_DIR` (the store) and `MM_CONTENT_DIR`, and skips with a message when either
+is unset or the store holds no movies, so it is skipped in CI. With a baseline in the
+store it lists changed movies, but only robustness failures fail it. Run it optimised:
+
+```sh
+MM_COMMUNITY_DIR=$PWD/target/community MM_CONTENT_DIR=/path/to/3DMOVIE.iso \
+  cargo test --release -p mm-movie-cli --test community -- --nocapture
+```
+
+`MM_COMMUNITY_ONLY=a,b` narrows it to keys containing `a` or `b`.
+
+## Results
+
+First full run, 2026-12-08, against the US retail disc (24 threads, about 9.5 minutes):
+
+- 962 zips, 2,828,513,622 bytes, every one matching the archive's checksums. Extraction
+  gave 1,370 movies (1,341 `.3mm` and 29 `.vmm`, 5.0 GB) and 64 `.wav` files; 33 of the
+  movies came from zips inside 5 of the zips, and one was compressed with PKZip 1's
+  Shrink. One zip holds a movie that fails its CRC. 12 files are byte-identical copies
+  of others.
+- 1,368 movies decode; the other 2 are damaged (not readable as chunky files). 1,368 load against the retail content, and all 1,368 play to the end
+  with no panic, hang, runaway memory or render error: 150 hours of movie, 3.3 million
+  pictures. The median movie lasts 3 minutes.
+- 1,164 movies need only the retail disc (`retail_only`); 4 of them miss sounds of their
+  own (sid 0), as a damaged save would.
+- Saved by: 1,319 English, 43 Spanish (`3D Creador de Películas`) and 6 French (`Mon
+  Atelier de Cinéma en 3D`) editions. Two files have `osk` 0x0505 rather than 0x0303
+  and play the same.
+
+### What it found
+
+| Problem | Fix | Test |
+|---|---|---|
+| 4 movies held over 1 GiB once loaded: each has thousands of 3-D text actors, mostly copies, and every 3-D text template was built on its own, with a matrix per character per cel of every action | `mm-movie: copies of a 3-D text actor share one built template` (about a third of the memory; every baseline hash unchanged) | `mm-movie` `load::tests::copies_of_a_3d_text_share_one_template` |
+| `.vmm` files (28 of 29) are not chunky files: v3DMM writes a `v3dmm` header naming the mods the movie uses, the mods' own zips, then the movie as a whole chunky file at the end | the corpus reads the movie at the end (`corpus::v3dmm_movie`); the player and `mmmovie` do not open `.vmm` yet | `corpus::tests::v3dmm_movies_are_found_at_the_end` |
+
+`Movie::load` still loads every scene's templates at once, where retail loads one scene
+at a time, so the largest movies still hold hundreds of megabytes after loading.
+
+## Add-on content
+
+`addons` clusters the 204 movies that need more than the retail disc. The packs are named
+by the movies' own source lists, and the chunk-number ranges match what the 3dmm wiki
+(its Miraheze dump on the Internet Archive, `miraheze-wiki-3dmmwiki-20260501`) says each
+expansion adds. Movies needing each (a movie can need several):
+
+| Pack (source list title) | Movies | Missing content seen |
+|---|---|---|
+| A community-made expansion pack of fonts, textures and scenes, most likely (`Expansions/EXPANSIONS`) | 151 | 3-D fonts (4: `TDF` 0x10000–0x61a81) and word textures (`MTRL`) above all, rooms `BKGD` 0x40000–0x40003, a few props and sounds. The wiki lists 4 scenes, 4 fonts and 293 textures |
+| Doraemon Character Kit (`Doraemon Character Kit/DORAEMON`), the one official expansion (Japan, 1996) | 95 | rooms `BKGD` 0x20000–0x20008, actors and props `TMPL` 0x21000–0x22004, sounds `MSND` 0x23201–0x2500b. 37 movies need it under its own title; the rest need the same chunk numbers under sid 2 (the kit copied into 3D Movie Maker's own files, apparently) |
+| Nickelodeon Expansion (`N3DMM EXPANSION/N3DMMExp`), a port of Nickelodeon 3D Movie Maker's content | 32 | rooms `BKGD` 0x10003–0x10010, `TMPL` 0x11013–0x1200b, `MSND` 0x131a3–0x1508f |
+| v3DMM mods (`Virtual3dmm/v3dmm`) | 28 | chunk numbers spread over the whole 32-bit range (each mod picks its own); all 28 are `.vmm` files, which carry the mods |
+
+The remaining few need sid-2 content outside these ranges (23 movies need sid-2 sounds
+in 0x2xxxx, most likely Doraemon's too). None of these packs was downloaded.
