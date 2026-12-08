@@ -109,7 +109,11 @@ fn view_tramp<A: App>(s: &A, cx: &mut Cx<A>) -> El {
 }
 
 fn poll_tramp<A: App>(s: &mut A, clock: f64, tx: &mut Tx) -> bool {
-    s.tick(&mut Ticker { tx, clock })
+    let changed = s.tick(&mut Ticker { tx, clock });
+    // Rune moved to the GPU while overlays show (and no new frame noticed): rebuild.
+    #[cfg(target_arch = "wasm32")]
+    let changed = crate::web::overlays_stale() || changed;
+    changed
 }
 
 fn key_tramp<A: App>(s: &mut A, key: &KeyEvent, _tx: &mut Tx) -> bool {

@@ -25,8 +25,9 @@ in Firefox and in Chromium on Linux by default, and Rune also turns down softwar
 
 On the CPU canvas, Rune paints the whole window in wasm by emulating its shader for every
 device pixel, at about 25 ns per pixel. Each new movie picture means repainting the
-scaled-up stage. A 1920×1080 window at 1× DPI repaints about 0.36 Mpx, which costs about
-37 ms. At 2× DPI it repaints about 5.5 Mpx, which costs about 145 ms. During transitions
+scaled-up stage. In a 1920×1080 window at 1× DPI the stage covers about 1.5 million
+device pixels, so a repaint costs about 37 ms. At 2× DPI it covers about 5.9 million,
+which costs about 145 ms. During transitions
 (dissolves, fades) the picture changes on every 60 Hz display frame, so this happens on
 every frame.
 
@@ -43,7 +44,16 @@ There were three fixes, in order of effect:
    place, using `putImageData` at the movie's own size and letting the browser scale it.
    Rune then repaints only what changes in its own UI, such as the clock text, so a movie
    picture no longer costs a full-window software paint. Once Rune switches to a GPU
-   surface, the overlay hides and the picture goes back into Rune's scene.
+   surface, the overlay hides and the picture goes back into Rune's scene. Every poll
+   checks for this switch, so it also happens while a movie is paused.
+
+   The overlay has some limits:
+   - It sits above Rune's canvas. Anything Rune draws over the stage, such as a popup, is
+     hidden under it, so only views with nothing drawn over them use it: the player and
+     the actor viewer, but not the editor.
+   - It is placed where the stage was laid out in the previous frame, snapped to device
+     pixels. After a layout change it can lag one frame behind.
+   - Its canvas is removed when the view is dropped.
 3. **Less work per picture in our own code.** See the native tables below. This matters
    most in the GPU and overlay cases, where our renderer is now the largest remaining cost.
 
@@ -67,8 +77,9 @@ So the main thread does 3.4–8.0× less work, and the frame rate holds at 60/s 
 case. Most of the remaining 50–55 ms/s of script time is Rune running its own 60 Hz
 frame loop. The stage render is about 2.4 ms/s of it (see below).
 
-Wasm sizes (raw / gzip) grow because of WebGL. For the player, 11.9 / 4.7 MB becomes
-14.8 / 5.7 MB. See [web.md](web.md#performance) for all the apps.
+Wasm sizes (raw / gzip) grow because of WebGL. For the player, measured on release
+builds of commit 45fc3b7 and of this tree, 11.9 / 4.7 MB becomes 14.8 / 5.7 MB. Earlier
+builds listed in web.md were 11.7 / 4.6 MB. See [web.md](web.md#performance) for all the apps.
 
 ## Results: native and wasm, per tick
 
@@ -148,24 +159,29 @@ What each change does:
 
 - **Picture buffers.** Before, every presented picture was cloned out of the session.
   Every transition tick allocated a new blended image, and every stage render allocated a
-  new BRender target (colour, coverage and depth: about 0.8 MB at 544×306), a new RGBA
+  new BRender target (colour, coverage and depth: about 1.0 MB at 544×306 indexed,
+  6 bytes per pixel, or 1.3 MB truecolour, 8 bytes per pixel), a new RGBA
   picture, and the per-object and per-face vertex lists.
 
   Now `Session` keeps its pictures and a small pool of spares. `Session::image` returns a
   reference to the picture. `FrameRenderer::render_into` renders into a picture the caller
-  owns. `Frame` keeps its light and vertex scratch space, and clipping uses a fixed array
-  on the stack.
+  owns. `Frame` keeps its light and vertex scratch space, and the projected vertices of a
+  clipped face go into a fixed array on the stack instead of a new `Vec`.
 
 - **Background once.** Every picture used to start by compositing the background
   (picture plus depth) into the target pixel by pixel. Now the cleared target is kept for
-  as long as the view (`Arc<View>`), size and mode stay the same. Each picture copies it
+  as long as the view, size and mode stay the same. The view is identified by a `Weak`
+  reference, so it does not keep a view the view cache dropped alive. Each picture copies it
   with `copy_from`, which is a `memcpy`, and then draws the actors with
   `Renderer::draw`, which does not clear.
 
 - **Transitions.** A dissolve compares each pixel's fixed random rank with the progress,
   so between two ticks only the pixels whose rank lies between the old and new progress
-  change. `Dissolver` sorts the pixels by rank once per pair of pictures and updates only
-  those. The floating-point test `r < p` is replaced by the equivalent integer test
+  change. `Dissolver` orders the pixels by rank and updates only those. The order is
+  computed again only when the pixel count changes, with a linear radix sort on the
+  24-bit ranks. At 1920×1080 the first step of a transition takes 15 ms natively,
+  including drawing the whole picture once; with a comparison sort it took 33 ms. Each
+  later step takes under 0.1 ms. The floating-point test `r < p` is replaced by the equivalent integer test
   `k < ceil(p · 2²⁴)`, where `k` is the rank's top 24 bits. The tests compare every kind
   of transition against the old code over 1001 steps and at the edge values.
 
@@ -176,6 +192,18 @@ What each change does:
   - `Texture::texel` avoids `rem_euclid` when the coordinate is already inside the
     texture or the size is a power of two.
   - Indexed-to-RGBA expansion is one table lookup and one OR per pixel.
+
+### Memory kept for speed
+
+The buffers that are now reused stay allocated between pictures:
+
+- `FrameRenderer` keeps a second target holding the drawn background, as well as the
+  target it draws into. Video export counts both in its per-thread memory estimate.
+- `Session` keeps up to seven pictures of the output size: the current and previous
+  pictures, the blend scratch, a black picture, two spares and the transition output.
+  That is about 4.6 MB at 544×306, but about 230 MB at 4K (3840×2160).
+
+Changing the render settings frees all of these.
 
 ### Targets
 
@@ -249,7 +277,7 @@ wasmtime run --dir=/ --env MM_CONTENT_DIR --env MM_MOVIES_DIR \
   target/wasm32-wasip1/release/build/mm-playback/*/out/playback-*.wasm
 ```
 
-The second line of each movie's output ends with a hash of all its presented pictures.
+The first line of each movie's output ends with a hash of all its presented pictures.
 An optimisation must leave it unchanged.
 
 Browser:

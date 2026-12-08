@@ -707,7 +707,9 @@ function overlay(id) {
         canvas.setAttribute("aria-hidden", "true");
         canvas.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;" +
             "pointer-events:none;z-index:1;display:none";
-        document.body.append(canvas);
+        // Right after Rune's canvas: above it, below anything later in the page.
+        const rune = document.querySelector("canvas[data-rune-canvas]");
+        if (rune) rune.after(canvas); else document.body.append(canvas);
         o = { canvas, ctx: canvas.getContext("2d", { alpha: false }), image: null, seen: false };
         overlays.set(id, o);
     }
@@ -725,16 +727,37 @@ export function overlaysEnd() {
     }
 }
 
+// Rune left its CPU canvas (its GPU surface is up) while overlays still show: hides them
+// and returns true, so the views are rebuilt to draw their frames through Rune again.
+// Checked every poll, since a paused view presents nothing that would notice.
+export function overlaysStale() {
+    let shown = false;
+    for (const o of overlays.values()) shown ||= o.canvas.style.display !== "none";
+    if (!shown || cpuCanvas()) return false;
+    for (const o of overlays.values()) o.canvas.style.display = "none";
+    return true;
+}
+
+// A view's overlay is no longer needed (the view was dropped).
+export function overlayRemove(id) {
+    overlays.get(id)?.canvas.remove();
+    overlays.delete(id);
+}
+
 // Show overlay `id` over the rectangle `x, y, w, h` (CSS pixels, relative to Rune's canvas).
 export function overlayPlace(id, x, y, w, h, smooth) {
     const o = overlay(id);
     o.seen = true;
     const at = document.querySelector("canvas[data-rune-canvas]")?.getBoundingClientRect();
+    // On whole device pixels, as Rune lays out the image.
+    const dpr = globalThis.devicePixelRatio || 1;
+    const snap = v => Math.round(v * dpr) / dpr;
+    const left = snap((at?.left ?? 0) + x), top = snap((at?.top ?? 0) + y);
     const s = o.canvas.style;
-    s.left = `${(at?.left ?? 0) + x}px`;
-    s.top = `${(at?.top ?? 0) + y}px`;
-    s.width = `${w}px`;
-    s.height = `${h}px`;
+    s.left = `${left}px`;
+    s.top = `${top}px`;
+    s.width = `${snap((at?.left ?? 0) + x + w) - left}px`;
+    s.height = `${snap((at?.top ?? 0) + y + h) - top}px`;
     s.imageRendering = smooth ? "auto" : "pixelated";
     s.display = "";
 }

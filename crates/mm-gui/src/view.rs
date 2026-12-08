@@ -137,8 +137,19 @@ struct Overlay {
     wanted: Cell<bool>,
     /// ... and was built to use one (no image drawn by Rune).
     active: Cell<bool>,
-    /// `frames` when the overlay was last given the shown frame.
+    /// Frames presented by the view and its clones ...
+    frame: Cell<u64>,
+    /// ... and `frame` when the overlay was last given the shown one.
     put: Cell<u64>,
+}
+
+#[cfg(target_arch = "wasm32")]
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        if self.id.get() != 0 {
+            crate::web::overlay_remove(self.id.get());
+        }
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -207,6 +218,7 @@ impl FramebufferView {
         #[cfg(target_arch = "wasm32")]
         {
             let o = &self.overlay;
+            o.frame.set(o.frame.get() + 1);
             if !o.wanted.get() {
                 return false;
             }
@@ -223,8 +235,8 @@ impl FramebufferView {
     #[cfg(target_arch = "wasm32")]
     fn put_overlay(&self) {
         let o = &self.overlay;
-        if o.put.get() != self.frames {
-            o.put.set(self.frames);
+        if o.put.get() != o.frame.get() {
+            o.put.set(o.frame.get());
             self.pixels
                 .with_rgba(|w, h, rgba| crate::web::overlay_put(o.id(), w, h, rgba));
         }

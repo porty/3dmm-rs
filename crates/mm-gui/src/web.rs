@@ -106,6 +106,10 @@ extern "C" {
     fn js_overlay_place(id: u32, x: f32, y: f32, w: f32, h: f32, smooth: bool);
     #[wasm_bindgen(js_name = overlayPut)]
     fn js_overlay_put(id: u32, width: u32, height: u32, rgba: &[u8]);
+    #[wasm_bindgen(js_name = overlaysStale)]
+    fn js_overlays_stale() -> bool;
+    #[wasm_bindgen(js_name = overlayRemove)]
+    fn js_overlay_remove(id: u32);
 }
 
 thread_local! {
@@ -809,4 +813,15 @@ pub(crate) fn overlay_place(id: u32, [x, y, w, h]: [f32; 4], smooth: bool) {
 /// Puts a frame on overlay `id`.
 pub(crate) fn overlay_put(id: u32, width: u32, height: u32, rgba: &[u8]) {
     js_overlay_put(id, width, height, rgba);
+}
+
+/// True (and the overlays hidden) when overlays show although Rune has left its CPU
+/// canvas: the view must be rebuilt.
+pub(crate) fn overlays_stale() -> bool {
+    js_overlays_stale()
+}
+
+/// Removes overlay `id` (its view was dropped).
+pub(crate) fn overlay_remove(id: u32) {
+    js_overlay_remove(id);
 }
