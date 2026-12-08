@@ -35,11 +35,17 @@ python3 scripts/community/community.py extract --again          # redo every ext
 
 - One request at a time, at least 2 s apart (`--delay`, not less than 2), with the
   User-Agent `3dmm-rs-research/0.1` and nothing else identifying. 429 and 5xx replies are
-  retried with a growing pause (honouring `Retry-After`).
-- Resumable: a zip downloads to `<name>.part` and resumes with a range request; a finished
-  zip is kept only when its size, MD5 and SHA-1 match the metadata, and a run skips the
-  ones already there. The whole gallery took about 1 h 40 min.
-- The store is `--store DIR`, else `$MM_COMMUNITY_DIR`, else `target/community`.
+  retried with a growing pause (honouring `Retry-After`). The delay counts from the end
+  of each response. Redirects are followed one at a time, each after the delay, and only
+  to `archive.org` or its subdomains over HTTPS.
+- Resumable: a zip downloads to `<name>.part` and resumes with a range request; a
+  download cut off (a closed connection, an incomplete read) keeps its part for the next
+  run. A finished zip is kept only when its size, MD5 and SHA-1 match the metadata (a
+  part of the right size with the wrong sums is deleted), and a run skips the ones
+  already there. The whole gallery took about 1 h 40 min.
+- The store is `--store DIR`, else `$MM_COMMUNITY_DIR`, else `target/community`. A store
+  inside a git checkout gets a `.gitignore` of `*` before anything is written into it
+  (the Rust tools below do the same).
 
 ### Extraction
 
@@ -47,18 +53,25 @@ The zips are untrusted. Each is extracted into a new temporary directory beside 
 destination, renamed into place only when complete:
 
 - entry names are flattened to a safe base name (no directories, `..`, separators or
-  leading `-`), and clashes get `~2`, `~3`…;
+  leading `-`), shortened past 128 characters, and clashes get `~2`, `~3`…;
 - only movies (`.3mm`; `.vmm`, saved by the v3DMM mod loader; `.nmm`, by Nickelodeon 3D
   Movie Maker) and sounds (`.wav`, `.mid`, `.midi`, `.rmi`) are taken; everything else is
   listed in `<zip>.skipped`;
+- the entry count the end-of-central-directory record declares is checked (at most 256)
+  before the directory is read;
 - limits on the bytes actually read, not on what the zip declares: 256 entries, 256 MiB per
   file, 512 MiB per zip (over it the whole zip is refused), and no file over 1 MiB that
   expands more than 200 times; an entry yielding more than its declared size is dropped;
-- zips inside a zip are read (one level) under the same limits, their movies named
-  `<inner zip>_<name>`;
+- zips inside a zip are read (one level, at most 64 MiB each, in memory) under the same
+  limits, their movies named `<inner zip>_<name>`;
 - entries compressed with PKZip 1's methods (Shrink and the like), which Python can't
   read, go through `unzip -p` with the same limits and must match the entry's CRC-32.
-  Names with wildcard characters are refused there rather than passed to `unzip`.
+  Names with wildcard characters are refused there rather than passed to `unzip`, the
+  `UNZIP` and `UNZIPOPT` variables are removed from its environment, and it is killed
+  after 120 s;
+- a damaged entry (bad CRC, a corrupt deflate stream) is listed and skipped, and a zip
+  that can't be read at all leaves an empty directory and its reason in `.skipped`: one
+  bad zip never stops the run.
 
 `scripts/community/test_community.py` tests these guards with hostile zips; CI runs it.
 
@@ -118,17 +131,23 @@ lacks is left out, as the player does. The run fails (exit 1) on:
 - a panic while decoding, loading, timing or playing;
 - a movie taking longer than `--timeout` (300 s) — a hang;
 - a thread holding more than 1 GiB at once (the example's global allocator,
-  `corpus::Budget`, counts per thread; one allocation that would take a thread past
-  6 GiB is refused, which aborts the process, and `check.progress` then names the movie);
+  `corpus::Budget`, counts per thread in 64 bits; one allocation that would take a
+  thread past 6 GiB, 3 GiB on 32-bit targets, is refused, which aborts the process, and
+  `check.progress` then names the movie);
 - a retail-only movie that does not play.
 
-Each movie runs on a thread of its own, so one failure does not stop the others.
+Each movie runs on a thread of its own, so one failure does not stop the others. A
+thread can't be stopped, so a timed-out movie's thread keeps running and keeps its place
+among the `--threads` until it ends; if such threads hold every place for another
+`--timeout`, the movies not started are reported as not run.
 
 `baseline` also writes `baseline.json`: for each retail-only movie, a SHA-256 over every
 picture's index, scene, frame, hold time, transition, pause, sound cues and pixels.
 `compare` runs again and lists the movies whose hash changed, that are no longer played,
 or that are played now but were not, and fails if there are any. Run `baseline` before a
-change to the player or renderer and `compare` after it.
+change to the player or renderer and `compare` after it. `compare --only` compares just
+those movies; `baseline --only` is refused, since it would replace the whole baseline
+with a part of it.
 
 The test `apps/movie/tests/community.rs` runs the same check under `cargo test`. It needs
 `MM_COMMUNITY_DIR` (the store) and `MM_CONTENT_DIR`, and skips with a message when either
