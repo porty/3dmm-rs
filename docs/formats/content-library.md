@@ -130,6 +130,14 @@ and rooms, numbers above `0x40000000` included. With the pack's directory only a
 drive's root, movies using it open (content is found on any drive) but the browsers don't
 list it: thumbnails come only from the product directory under `Microsoft Kids`.
 
+## Editions
+
+The US and UK discs hold the same content with the same chunk numbers; three of the files
+above differ: `snds.3cn` (25 speech recordings), `sound.3th` (7 sound names) and
+`tdfs.3cn` (a few 3-D letters). `mm_content::edition` recognises a copy's edition from
+`sound.3th`'s creator (`CHMP` US, `CHED` UK) and `Library::with_edition` takes those files
+from either edition's copy. See [editions.md](../editions.md).
+
 ## `mm-content`
 
 * `ContentSource` is a trait (`describe`, `list`, `read`) with three implementations:
@@ -171,7 +179,11 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
   drive or mount probed on its own thread within 1.5 s in all, so a dead network mount
   is passed over. The GUI apps use `locate_known`, without that last step: what it finds
   is offered in `mm_gui::content::content_picker`, not taken silently, and the choice is
-  remembered (`Settings::remember_content`). When nothing is found, the message names
+  remembered (`Settings::remember_content`). The other places found next to the programs
+  or on the computer, and the settings file's `content.us` and `content.uk`, are
+  `Located::alternates`: looked at only when an edition asked for (`edition =`, `voices
+  =`, `--edition`, `--voices`, `$MM_EDITION`, `$MM_VOICES`) is missing
+  ([editions.md](../editions.md)). When nothing is found, the message names
   `--content`, `MM_CONTENT_DIR` and the settings file (writing nothing to find out where
   that is). `sample_movies` lists the CD's `SAMPLES` (inside an image, or next to an
   installed or copied content folder).

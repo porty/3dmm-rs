@@ -253,4 +253,6 @@ installed the same way, plays with its actor and its room, and `mmedit check` re
 retail's saves of those movies without warnings. Once the pack was installed, every movie
 retail saved, the rewritten samples too, gained the pack in its source list: retail
 writes the session's merged list (`TAGM::PgstSource`), not the movie's. Nothing of ours depends on
-which disc it was made with: the backgrounds and templates are the same files.
+which disc it was made with: the backgrounds and templates are the same files. The two
+discs are compared file by file and chunk by chunk in [editions.md](editions.md), which
+also covers choosing between their sounds and 3-D fonts.

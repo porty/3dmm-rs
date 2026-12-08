@@ -28,6 +28,9 @@ Engine:
   mapping, packs and their numbering, installing in retail, loading in our apps and on
   the web, Unreal's conventions and what was checked against Unreal 5.8, the oracles,
   limitations.
+- [US and UK editions](editions.md) — what differs between the two discs (speech, sound
+  names, a few 3-D letters, help, videos), movies across editions, and choosing which
+  edition's sounds and fonts to use when both are there.
 - [Checking in retail](retail-testing.md) — milestone M9: the Wine harness
   (`scripts/retail/`) that runs the retail 3D Movie Maker on its own display, and what
   retail does with our movies, packs and rooms.

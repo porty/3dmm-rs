@@ -70,6 +70,11 @@ player and actor viewer) fills an in-memory `mm_content::Library` three ways:
   it (`mm-iso`, the same reader as the desktop apps). The image is read into memory whole,
   so it counts against the tab's limits below; the files taken out of it have the zip
   limits (several names for one file's data count once).
+- **Both editions:** loading a zip, ISO or folder of the other edition of the CD (US or
+  UK) after one is loaded keeps the first one's three differing files (`sound.3th`,
+  `snds.3cn`, `tdfs.3cn`, about 18 MB; `Library::edition_part`) and drops the rest; the
+  player's View options then choose between them ([editions.md](editions.md)). A third
+  load of either edition replaces that edition.
 - **Folder…:** `<input type="file" webkitdirectory>` (every current desktop browser; the
   File System Access directory picker is Chromium-only and not needed for reading). Only
   wanted files (`*.3cn *.3th *.chk products.tsv *.3mm`) are read, one at a time straight

@@ -179,6 +179,9 @@ First full run, 2026-12-08, against the US retail disc (24 threads, about 9.5 mi
 - Saved by: 1,319 English, 43 Spanish (`3D Creador de Películas`) and 6 French (`Mon
   Atelier de Cinéma en 3D`) editions. Two files have `osk` 0x0505 rather than 0x0303
   and play the same.
+- Against the UK disc: the same 1,368 load and play to the end; 739 render differently,
+  all from the UK disc's reshaped 3-D letters (see
+  [editions.md](editions.md#the-community-corpus-under-the-uk-disc)).
 
 `.vmm` files, once read with their expansions (2026-12-08): of the 29, one is an 82-byte
 macOS metadata stub, not a movie. The other 28 parse with the strict reader and carry

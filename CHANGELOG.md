@@ -17,6 +17,20 @@ may break things).
   is. The editor saves a `.vmm` as a `.vmm` with the same expansions. The format is in
   `docs/formats/vmm.md`; `mm_movie::vmm` reads it, with a fuzz target.
 
+- The UK disc as well as the US one, and a choice between them when both are there. The
+  two hold the same content with the same chunk numbers; the UK disc has 25 speech sounds
+  recorded again with British voices, 7 sound names in British wording and a few 3-D
+  letters reshaped (see `docs/editions.md` for everything that differs). The sounds and
+  the 3-D fonts can come from either edition: `edition = us|uk` and `voices = us|uk` in
+  the settings file, `--edition` and `--voices` for `mmmovie`, `mmedit` and the movie
+  player, `$MM_EDITION` and `$MM_VOICES`. The other edition is a second `--content`,
+  `content.us` / `content.uk` in the settings file, or another CD, ISO or installed copy
+  found next to the programs or on the computer. The movie player's View options have an
+  *Edition* part (US, UK, or one with the other's voices; with one disc, a way to add the
+  other), on the desktop and in a browser, where a zip or ISO of the other edition loaded
+  after the first keeps both. Movies don't record their edition: either plays with
+  either.
+
 - Movie player (desktop and web): full screen with F, a double-click on the stage or a
   button (Esc leaves); in full screen the controls lie over the stage and hide while the
   movie plays and nothing moves (not while a control in them has the keyboard, or a
@@ -28,6 +42,10 @@ may break things).
   keys on the controls, and a note on the stage saying what to do before a movie is open.
 
 ### Changed
+
+- Content given twice (`--content US --content UK`, or the same edition twice) no longer
+  lists every template, sound and thumbnail twice: further copies of 3D Movie Maker's
+  content only supply the edition's files.
 
 - Movie player: the playback controls and a seek bar with the time and length are below
   the stage; the four speed buttons are one speed menu; the picture options and
