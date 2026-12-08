@@ -335,7 +335,8 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let dir = folder_of(&target);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let old = std::fs::metadata(&target).ok();
-    if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
+    // WASI has no permission bits: std reports every file there as read-only.
+    if cfg!(not(target_os = "wasi")) && old.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(shown(&"the file is read-only"));
     }
     let name = target
@@ -370,8 +371,8 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
         .write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .and_then(|()| match &old {
-            Some(m) => file.set_permissions(m.permissions()),
-            None => Ok(()),
+            Some(m) if cfg!(not(target_os = "wasi")) => file.set_permissions(m.permissions()),
+            _ => Ok(()),
         });
     drop(file);
     let done = written.and_then(|()| rename_retrying(&tmp, &target));
@@ -1253,7 +1254,10 @@ mod tests {
             ..Settings::default()
         };
         assert!(unreadable.clone().save().is_err());
-        // Read-only: refused, left as it was.
+        // Read-only: refused, left as it was. (WASI has no permission bits.)
+        if cfg!(target_os = "wasi") {
+            return;
+        }
         let ro = d.join("ro.txt");
         std::fs::write(&ro, "a = 1\n").unwrap();
         let mut perm = std::fs::metadata(&ro).unwrap().permissions();
@@ -1283,6 +1287,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "no threads to write at once")]
     fn writes_tidy_up_and_dont_lose_each_others_changes() {
         let d = scratch("concurrent");
         let f = d.join("settings.txt");
