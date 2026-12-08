@@ -174,6 +174,36 @@ impl Settings {
         s
     }
 
+    /// A remembered value other than the three paths, such as an app's preference
+    /// (`player.speed = 2`): the value of the last `key = value` line, trimmed.
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.other.iter().rev().find_map(|l| {
+            let t = l.trim();
+            let (k, v) = (!t.starts_with('#')).then(|| t.split_once('=')).flatten()?;
+            (k.trim() == key).then(|| v.trim())
+        })
+    }
+
+    /// Sets a value [`get`](Self::get) reads (replacing every earlier line of that key),
+    /// for [`save`](Self::save) to write. `key` must not be one of the three paths, and
+    /// both are kept to one line; a key that isn't a plain word (letters, digits, `.`, `_`,
+    /// `-`) is ignored.
+    pub fn set(&mut self, key: &str, value: &str) {
+        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        if key.is_empty()
+            || !key.chars().all(plain)
+            || matches!(key, "content" | "movies" | "soundfont")
+        {
+            return;
+        }
+        let value: String = value.chars().filter(|c| !c.is_control()).collect();
+        self.other.retain(|l| {
+            let t = l.trim();
+            t.starts_with('#') || t.split_once('=').is_none_or(|(k, _)| k.trim() != key)
+        });
+        self.other.push(format!("{key} = {}", value.trim()));
+    }
+
     /// The file's text, with paths as given.
     pub fn to_text(&self) -> String {
         self.text_in(None)
@@ -842,6 +872,25 @@ mod tests {
             Settings::parse(&Settings::parse(&text).to_text()).to_text(),
             text
         );
+    }
+
+    #[test]
+    fn settings_hold_app_preferences() {
+        let mut s = Settings::parse("# mine\ncontent = /c\nplayer.speed = 2\nfoo = bar\n");
+        assert_eq!(s.get("player.speed"), Some("2"));
+        assert_eq!(s.get("content"), None);
+        s.set("player.speed", "0.5");
+        s.set("player.volume", " 0.8\n");
+        s.set("content", "/elsewhere");
+        s.set("bad key", "x");
+        let text = s.to_text();
+        assert_eq!(text.matches("player.speed").count(), 1);
+        let t = Settings::parse(&text);
+        assert_eq!(t.get("player.speed"), Some("0.5"));
+        assert_eq!(t.get("player.volume"), Some("0.8"));
+        assert_eq!(t.get("foo"), Some("bar"));
+        assert_eq!(t.content.as_deref(), Some(Path::new("/c")));
+        assert!(text.contains("# mine") && !text.contains("bad key"));
     }
 
     #[test]
