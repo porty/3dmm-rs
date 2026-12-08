@@ -5,3 +5,4 @@
 /.mm-content
 
 !assets/**/*.png
+__pycache__/

@@ -28,6 +28,7 @@ repository. Its layout:
 
 import argparse
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -37,7 +38,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 import urllib.error
 import urllib.request
 import zipfile
@@ -60,6 +63,20 @@ MAX_ENTRIES = 256
 MAX_FILE = 256 << 20
 MAX_TOTAL = 512 << 20
 MAX_RATIO = 200  # uncompressed / compressed, for an entry over 1 MB
+MAX_INNER = 64 << 20  # a zip inside a zip, read into memory
+MAX_NAME = 128  # longer extracted names are shortened
+UNZIP_SECONDS = 120  # wall-clock limit for one `unzip -p`
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Redirects come back as HTTPErrors, so Fetcher.open follows each hop itself, after
+    the delay, and only to the archive over HTTPS."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
 
 
 def store_dir(arg):
@@ -69,6 +86,20 @@ def store_dir(arg):
     if env:
         return pathlib.Path(env).resolve()
     return REPO / "target" / "community"
+
+
+def prepare_store(store):
+    """Make the store, and keep it out of git: inside a git checkout (any parent with a
+    `.git`), write a `.gitignore` of `*` into it before anything else, unless it has one.
+    Nothing fetched or derived may be committed."""
+    store.mkdir(parents=True, exist_ok=True)
+    ignore = store / ".gitignore"
+    if ignore.exists():
+        return
+    for d in [store, *store.parents]:
+        if (d / ".git").exists():
+            ignore.write_text("# The community movie corpus: never commit any of it.\n*\n")
+            return
 
 
 def safe_rel(name):
@@ -89,7 +120,12 @@ def safe_member_name(name):
     """A zip entry's base name, made safe to create in a fresh directory, or None."""
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
     base = re.sub(r"[^A-Za-z0-9 ._()&'+,!#-]", "_", base).strip(" .")
-    if not base or base in (".", "..") or len(base) > 128:
+    if len(base) > MAX_NAME:
+        stem, ext = os.path.splitext(base)
+        if len(ext) > 16:
+            return None
+        base = stem[: MAX_NAME - len(ext)].rstrip(" .") + ext
+    if not base or base in (".", "..") or base.startswith("."):
         return None
     if base.startswith("-"):
         base = "_" + base[1:]
@@ -109,38 +145,65 @@ class Fetcher:
             time.sleep(self.delay - (now - self.last))
         self.last = time.monotonic()
 
-    def open(self, url, headers=None, tries=6):
-        """urlopen with the rate limit, our User-Agent, and backoff on 429 and 5xx."""
+    def finished(self):
+        """A response's body has been read: the delay counts from now."""
+        self.last = time.monotonic()
+
+    def open(self, url, headers=None, tries=6, hops=5):
+        """urlopen with the rate limit, our User-Agent, backoff on 429 and 5xx, and
+        redirects followed one request at a time (each after the delay). The caller reads
+        the body and then calls finished()."""
         backoff = 10.0
-        for attempt in range(tries):
+        attempt = 0
+        while True:
             self.wait()
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, **(headers or {})})
             try:
-                return urllib.request.urlopen(req, timeout=60)
+                return OPENER.open(req, timeout=60)
             except urllib.error.HTTPError as e:
+                self.finished()
+                if e.code in (301, 302, 303, 307, 308):
+                    e.close()
+                    to = urllib.parse.urljoin(url, e.headers.get("Location", ""))
+                    host = urllib.parse.urlsplit(to).hostname or ""
+                    if hops <= 0 or urllib.parse.urlsplit(to).scheme != "https" or not (
+                        host == "archive.org" or host.endswith(".archive.org")
+                    ):
+                        raise RuntimeError(f"refusing a redirect to {to!r}") from e
+                    hops -= 1
+                    url = to
+                    continue
+                attempt += 1
                 if e.code == 416:
                     raise
-                if e.code != 429 and e.code < 500 or attempt == tries - 1:
+                if e.code != 429 and e.code < 500 or attempt >= tries:
                     raise
                 retry = e.headers.get("Retry-After")
                 pause = float(retry) if retry and retry.isdigit() else backoff
                 self.log(f"  {e.code} from the archive; waiting {pause:.0f} s")
                 time.sleep(pause)
                 backoff = min(backoff * 2, 600)
-            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
-                if attempt == tries - 1:
+            except (urllib.error.URLError, TimeoutError, ConnectionError,
+                    http.client.HTTPException) as e:
+                self.finished()
+                attempt += 1
+                if attempt >= tries:
                     raise
                 self.log(f"  {e}; waiting {backoff:.0f} s")
                 time.sleep(backoff)
                 backoff = min(backoff * 2, 600)
-        raise RuntimeError("unreachable")
 
     def metadata(self, item, refresh=False):
         path = self.store / "meta" / f"{item}.json"
         if path.exists() and not refresh:
             return json.loads(path.read_text())
-        with self.open(f"{ARCHIVE}/metadata/{item}") as r:
-            data = json.loads(r.read(64 << 20))
+        try:
+            with self.open(f"{ARCHIVE}/metadata/{item}") as r:
+                data = json.loads(r.read(64 << 20))
+        except http.client.HTTPException as e:
+            raise RuntimeError(f"{item}: metadata: {e!r}") from e
+        finally:
+            self.finished()
         if not data.get("files"):
             raise RuntimeError(f"{item}: no files in the archive's metadata")
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -200,6 +263,7 @@ class Fetcher:
                             if not chunk:
                                 break
                             if f.tell() + len(chunk) > size:
+                                f.write(chunk)
                                 raise RuntimeError("larger than the metadata says")
                             f.write(chunk)
             except urllib.error.HTTPError as e:
@@ -207,10 +271,23 @@ class Fetcher:
                     part.unlink(missing_ok=True)
                 self.log(f"  {item}/{rel}: {e}")
                 return False
-            except (OSError, RuntimeError) as e:
+            except RuntimeError as e:
+                # Larger than the metadata says, or a refused redirect.
+                if part.exists() and part.stat().st_size > size:
+                    part.unlink()
                 self.log(f"  {item}/{rel}: {e}")
                 return False
-        if part.stat().st_size != size or not check_sums(part, md5, sha1):
+            except (OSError, http.client.HTTPException) as e:
+                # Cut off (IncompleteRead, a reset): keep the part to resume.
+                self.log(f"  {item}/{rel}: {e!r}; will resume")
+                return False
+            finally:
+                self.finished()
+        got = part.stat().st_size
+        if got < size:
+            self.log(f"  {item}/{rel}: {got} of {size} bytes; will resume")
+            return False
+        if got != size or not check_sums(part, md5, sha1):
             self.log(f"  {item}/{rel}: checksum mismatch; removed, will be fetched again")
             part.unlink()
             return False
@@ -227,6 +304,31 @@ def check_sums(path, md5, sha1):
     return m.hexdigest() == md5 and (not sha1 or s.hexdigest() == sha1)
 
 
+# What reading a damaged zip can raise.
+ZIP_ERRORS = (zipfile.BadZipFile, zlib.error, ValueError, NotImplementedError, EOFError,
+              OSError, RuntimeError)
+
+
+def eocd_entries(tail):
+    """The entry count the end-of-central-directory record in TAIL (a zip's last 64 KiB
+    and 22 bytes, or all of it) declares; checked before zipfile reads the directory.
+    A Zip64 count (0xFFFF) is refused like any count over the limit."""
+    i = tail.rfind(b"PK\x05\x06")
+    if i < 0 or len(tail) < i + 22:
+        raise zipfile.BadZipFile("no end-of-central-directory record")
+    n = int.from_bytes(tail[i + 10:i + 12], "little")
+    if n > MAX_ENTRIES:
+        raise ValueError(f"{n} entries declared (limit {MAX_ENTRIES})")
+    return n
+
+
+def zip_tail(path):
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        f.seek(max(0, f.tell() - (65535 + 22)))
+        return f.read()
+
+
 def unzip_member(zip_path, info, out_file, budget):
     """A member Python's zipfile can't decompress (PKZip 1's Shrink, Reduce, Implode),
     through Info-ZIP's `unzip -p`, with the same limits, checked against the entry's
@@ -237,10 +339,20 @@ def unzip_member(zip_path, info, out_file, budget):
     if not shutil.which("unzip"):
         raise NotImplementedError("compression method not supported (and no unzip)")
     pattern = info.filename
+    # UNZIP and UNZIPOPT would add options of the caller's choosing.
+    env = {k: v for k, v in os.environ.items() if k not in ("UNZIP", "UNZIPOPT")}
     proc = subprocess.Popen(
         ["unzip", "-p", "-qq", str(zip_path), pattern],
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=env,
     )
+    late = threading.Event()
+
+    def stop():
+        late.set()
+        proc.kill()
+
+    timer = threading.Timer(UNZIP_SECONDS, stop)
+    timer.start()
     crc = written = 0
     try:
         while chunk := proc.stdout.read(1 << 16):
@@ -251,10 +363,13 @@ def unzip_member(zip_path, info, out_file, budget):
             crc = zlib.crc32(chunk, crc)
             out_file.write(chunk)
     finally:
+        timer.cancel()
         proc.stdout.close()
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+    if late.is_set():
+        raise ValueError(f"unzip took over {UNZIP_SECONDS} s")
     if written != info.file_size or crc != info.CRC:
         raise ValueError("unzip gave data that does not match the entry")
 
@@ -309,16 +424,19 @@ def extract(zip_path, dest):
             if name is not None and ext == ".zip" and depth == 0:
                 if not checked(info, label):
                     continue
+                if info.file_size > MAX_INNER:
+                    skipped.append(f"too large for a zip in a zip: {label} ({info.file_size} bytes)")
+                    continue
                 try:
                     with z.open(info) as src:
-                        data = src.read(MAX_FILE + 1)
+                        data = src.read(MAX_INNER + 1)
                     if len(data) > info.file_size:
                         raise ValueError("more data than declared")
                     budget(len(data))
+                    eocd_entries(data[-(65535 + 22):])
                     with zipfile.ZipFile(io.BytesIO(data)) as inner:
                         walk(inner, None, prefix + info.filename + "/", depth + 1)
-                except (zipfile.BadZipFile, ValueError, NotImplementedError, EOFError,
-                        OSError) as e:
+                except ZIP_ERRORS as e:
                     skipped.append(f"failed: {label}: {e}")
                     if total[0] > MAX_TOTAL:
                         raise
@@ -329,7 +447,8 @@ def extract(zip_path, dest):
             if not checked(info, label):
                 continue
             if depth:
-                name = safe_member_name(os.path.splitext(prefix.rstrip("/"))[0] + "~" + name)
+                inner = os.path.splitext(prefix.rstrip("/"))[0] + "~" + name
+                name = safe_member_name(inner) or name
             name = free_name(name)
             out = tmp / name
             written = 0
@@ -349,8 +468,7 @@ def extract(zip_path, dest):
                                 if written > MAX_FILE or written > info.file_size:
                                     raise ValueError("more data than declared")
                                 f.write(chunk)
-            except (zipfile.BadZipFile, ValueError, NotImplementedError, EOFError,
-                    OSError) as e:
+            except ZIP_ERRORS as e:
                 out.unlink(missing_ok=True)
                 skipped.append(f"failed: {label}: {e}")
                 if total[0] > MAX_TOTAL:
@@ -360,6 +478,7 @@ def extract(zip_path, dest):
 
     tmp = pathlib.Path(tempfile.mkdtemp(prefix=".extract-", dir=dest.parent))
     try:
+        eocd_entries(zip_tail(zip_path))
         with zipfile.ZipFile(zip_path) as z:
             walk(z, zip_path, "", 0)
         tmp.replace(dest)
@@ -380,10 +499,10 @@ def extract_one(store, item, rel, log, again=False):
         return
     try:
         kept, skipped = extract(zip_path, dest)
-    except (zipfile.BadZipFile, ValueError, OSError, EOFError, NotImplementedError) as e:
+    except Exception as e:  # noqa: BLE001 - one bad zip must not stop the run
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.mkdir()  # empty: tried, nothing taken
-        skipped = [f"unreadable zip: {e}"]
+        dest.mkdir(exist_ok=True)  # empty: tried, nothing taken
+        skipped = [f"unreadable zip: {type(e).__name__}: {e}"]
         kept = []
     if skipped:
         note.write_text("".join(s + "\n" for s in skipped))
@@ -430,7 +549,7 @@ def main(argv=None):
     sub.add_parser("status")
     a = ap.parse_args(argv)
     store = store_dir(a.store)
-    store.mkdir(parents=True, exist_ok=True)
+    prepare_store(store)
 
     logf = open(store / "fetch.log", "a")
 
@@ -440,7 +559,7 @@ def main(argv=None):
         logf.flush()
 
     if a.cmd in ("list", "fetch"):
-        if a.delay < 2.0:
+        if not (a.delay >= 2.0):  # also refuses NaN
             ap.error("--delay must be at least 2 seconds")
         f = Fetcher(store, a.delay, log)
         planned = []
