@@ -121,8 +121,8 @@ pub struct ZipFiles {
     wanted: Vec<Wanted>,
     next: usize,
     current: Option<Current>,
-    taken: u64,
-    /// Uncompressed bytes produced so far (for progress).
+    /// Uncompressed bytes produced so far, entries that failed included: what the
+    /// archive's total limit is charged with.
     inflated: u64,
 }
 
@@ -226,7 +226,6 @@ impl ZipFiles {
             wanted,
             next: 0,
             current: None,
-            taken: 0,
             inflated: 0,
         })
     }
@@ -282,7 +281,7 @@ impl ZipFiles {
         if self.current.is_none() {
             let entry = self.wanted.get(self.next)?.clone();
             self.next += 1;
-            let left = self.limits.total_bytes.saturating_sub(self.taken);
+            let left = self.limits.total_bytes.saturating_sub(self.inflated);
             let cap = entry.size.min(left).min(INITIAL_CAPACITY) as usize;
             let mut out = Vec::new();
             if let Err(e) = out.try_reserve_exact(cap) {
@@ -314,18 +313,27 @@ impl ZipFiles {
     /// Inflate into the current entry; whether it is complete.
     fn inflate_some(&mut self, budget: usize) -> Result<bool> {
         let limits = self.limits;
-        let left_total = limits.total_bytes.saturating_sub(self.taken);
         let Some(cur) = self.current.as_mut() else {
             return Ok(true);
         };
+        // Everything inflated before this entry counts, entries that failed included
+        // (a caller stepping past an error can't get a fresh budget that way).
+        let before = self.inflated.saturating_sub(cur.out.len() as u64);
+        let left_total = limits.total_bytes.saturating_sub(before);
         let input = &self.bytes.0[cur.entry.data.clone()];
         let name = &cur.entry.name;
-        // Room left for this entry: its own limit and the archive's, plus one byte to
-        // see that it goes over.
-        let room = limits.entry_bytes.min(left_total);
+        let declared = cur.entry.size;
+        // Room left for this entry: its own limit, the archive's, and its declared size
+        // (output past what the directory says is refused at once, not after inflating
+        // up to the limits).
+        let room = limits.entry_bytes.min(left_total).min(declared);
         let over = |len: usize| -> Option<Error> {
             (len as u64 > room).then(|| {
-                if room == left_total && left_total < limits.entry_bytes {
+                if room == declared {
+                    Error::invalid(format!(
+                        "{name}: more than the {declared} bytes the archive says"
+                    ))
+                } else if room == left_total && left_total < limits.entry_bytes {
                     too_much(limits)
                 } else {
                     too_big(name, limits)
@@ -402,7 +410,6 @@ impl ZipFiles {
         if crc32fast::hash(&out) != entry.crc32 {
             return Err(Error::invalid(format!("{}: bad checksum", entry.name)));
         }
-        self.taken += out.len() as u64;
         Ok(Step::File(entry.name, out))
     }
 }
@@ -588,16 +595,44 @@ mod tests {
         z
     }
 
+    /// Entries that fail count in [`ZipFiles::inflated_bytes`], which is what a
+    /// caller reading several archives charges against one budget.
+    #[test]
+    fn failed_entries_are_counted() {
+        let data = vec![0u8; 150_000];
+        let mut z = zip_of(&[("a.3cn", &data), ("b.3cn", &data)]);
+        // Every CRC wrong (central directory: offset 16).
+        for i in 0..z.len().saturating_sub(4) {
+            if &z[i..i + 4] == b"PK\x01\x02" {
+                z[i + 16] ^= 0xFF;
+            }
+        }
+        let mut files = ZipFiles::with_limits(z, |_| true, SMALL).unwrap();
+        let mut errors = 0;
+        while let Some(r) = files.next_file() {
+            errors += usize::from(r.is_err());
+        }
+        assert_eq!(errors, 2);
+        assert_eq!(files.inflated_bytes(), 300_000);
+    }
+
     #[test]
     fn zip_bombs_stop_at_the_limit() {
         // 10 MB of zeros deflates to ~10 kB; the headers claim 100 bytes.
         let bomb = vec![0u8; 10_000_000];
         let z = lie_about_sizes(zip_of(&[("bomb.3cn", &bomb)]), 100);
         let mut files = ZipFiles::with_limits(z, |_| true, SMALL).unwrap();
+        // Refused as soon as it passes the declared size, not at the limits.
         let e = files.next_file().unwrap().unwrap_err();
-        assert!(e.to_string().contains("larger than"), "{e}");
-        assert!(files.inflated_bytes() <= 200_000 + (64 << 10));
+        assert!(
+            e.to_string().contains("the 100 bytes the archive says"),
+            "{e}"
+        );
+        assert!(files.inflated_bytes() <= 100);
         assert!(files.next_file().is_none());
+        // Honest headers over the limit: refused from the directory.
+        let z = zip_of(&[("bomb.3cn", &bomb)]);
+        assert!(ZipFiles::with_limits(z, |_| true, SMALL).is_err());
         // Within the limits but lying: a size mismatch, not silently accepted.
         let z = lie_about_sizes(zip_of(&[("a.3cn", &[1u8; 1000])]), 10);
         let e = ZipFiles::with_limits(z, |_| true, SMALL)

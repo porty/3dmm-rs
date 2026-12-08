@@ -482,6 +482,9 @@ pub struct Portable {
     pub packages: Vec<PackageReport>,
     /// Problems not tied to one expansion (a budget reached).
     pub warnings: Vec<String>,
+    /// Bytes inflated from all the zips, expansions that failed included: what
+    /// [`Limits::total_bytes`] bounds.
+    pub inflated: u64,
 }
 
 /// File name extension, lowercased.
@@ -593,8 +596,28 @@ pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portabl
             total_bytes: left,
             entry_bytes: limits.file_bytes,
         };
-        let files = ZipFiles::with_filter(zip.to_vec(), want, zl).and_then(ZipFiles::read_all);
+        let zf = ZipFiles::with_filter(zip.to_vec(), want, zl);
         report.ignored = skipped;
+        // Read until done or the first error; every byte inflated is charged, whether
+        // the expansion is then used or not, so one that fails (a bad checksum, a size
+        // that lies) does not hand the next a fresh budget.
+        let files = zf.and_then(|mut zf| {
+            let mut files = Vec::new();
+            let mut r = Ok(());
+            while let Some(f) = zf.next_file() {
+                match f {
+                    Ok(f) => files.push(f),
+                    Err(e) => {
+                        r = Err(e);
+                        break;
+                    }
+                }
+            }
+            let used = zf.inflated_bytes();
+            taken = taken.saturating_add(used);
+            out.inflated = out.inflated.saturating_add(used);
+            r.map(|()| files)
+        });
         let files = match files {
             Ok(f) => f,
             Err(e) => {
@@ -605,7 +628,6 @@ pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portabl
         };
         let mut added = Vec::new();
         for (name, data) in files {
-            taken = taken.saturating_add(data.len() as u64);
             if ext(&name) == "cfg" {
                 report.cfg = Some(Cfg::parse(&data));
                 continue;
@@ -685,7 +707,10 @@ fn is_portable_product(p: &mm_content::Product) -> bool {
 /// installed copy of one standing in for it), then the installed files the movie
 /// doesn't carry. Otherwise the carried product is added beside the others (a local sid
 /// when 6 is taken; the movie's source list binds it by title).
-fn with_carried(base: &Library, mods: Library, warnings: &mut Vec<String>) -> Library {
+///
+/// Programs that read the expansions themselves ([`split`] against an empty library,
+/// then the content) use this too, so every one combines them the same way.
+pub fn with_carried(base: &Library, mods: Library, warnings: &mut Vec<String>) -> Library {
     let mut lib = base.clone();
     let installed = base
         .products()

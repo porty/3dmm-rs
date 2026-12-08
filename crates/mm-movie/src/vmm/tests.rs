@@ -574,6 +574,160 @@ fn oversized_vmm_files_are_refused() {
     assert!(split(&base(), m, &tiny).is_ok());
 }
 
+/// A raw deflate stream of `1 + 258 * runs` zeros, a few bits a run: a literal 0, then
+/// matches of length 258 at distance 1, in one block of the fixed Huffman codes.
+fn deflated_zeros(runs: usize) -> (Vec<u8>, usize) {
+    struct Bits {
+        out: Vec<u8>,
+        acc: u32,
+        n: u32,
+    }
+    impl Bits {
+        /// `n` bits of `v`, least significant first (header fields, extra bits).
+        fn put(&mut self, v: u32, n: u32) {
+            for i in 0..n {
+                self.acc |= ((v >> i) & 1) << self.n;
+                self.n += 1;
+                if self.n == 8 {
+                    self.out.push(self.acc as u8);
+                    self.acc = 0;
+                    self.n = 0;
+                }
+            }
+        }
+        /// A Huffman code of `n` bits, most significant first.
+        fn code(&mut self, c: u32, n: u32) {
+            for i in (0..n).rev() {
+                self.put((c >> i) & 1, 1);
+            }
+        }
+    }
+    let mut b = Bits {
+        out: Vec::new(),
+        acc: 0,
+        n: 0,
+    };
+    b.put(1, 1); // final block
+    b.put(1, 2); // fixed codes
+    b.code(0x30, 8); // literal 0
+    for _ in 0..runs {
+        b.code(0xC5, 8); // length 258 (code 285)
+        b.code(0, 5); // distance 1
+    }
+    b.code(0, 7); // end of block
+    if b.n > 0 {
+        b.out.push(b.acc as u8);
+    }
+    (b.out, 1 + 258 * runs)
+}
+
+/// A zip whose entries are given as stored: `(name, method, data, size, crc32)` (8:
+/// deflated), so tests can make them lie.
+fn raw_zip(entries: &[(&str, u16, &[u8], u32, u32)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut dir = Vec::new();
+    for (name, method, data, size, crc) in entries {
+        let at = out.len() as u32;
+        let mut common = Vec::new();
+        common.extend(20u16.to_le_bytes());
+        common.extend(0u16.to_le_bytes());
+        common.extend(method.to_le_bytes());
+        common.extend([0u8, 0, 0x21, 0]);
+        common.extend(crc.to_le_bytes());
+        common.extend((data.len() as u32).to_le_bytes());
+        common.extend(size.to_le_bytes());
+        common.extend((name.len() as u16).to_le_bytes());
+        common.extend(0u16.to_le_bytes());
+        out.extend(b"PK\x03\x04");
+        out.extend(&common);
+        out.extend(name.as_bytes());
+        out.extend(*data);
+        dir.extend(b"PK\x01\x02");
+        dir.extend(20u16.to_le_bytes());
+        dir.extend(&common);
+        dir.extend([0u8; 6]);
+        dir.extend(0u32.to_le_bytes());
+        dir.extend(at.to_le_bytes());
+        dir.extend(name.as_bytes());
+    }
+    let at = out.len() as u32;
+    let n = entries.len() as u16;
+    out.extend(&dir);
+    out.extend(b"PK\x05\x06");
+    out.extend([0u8; 4]);
+    out.extend(n.to_le_bytes());
+    out.extend(n.to_le_bytes());
+    out.extend((dir.len() as u32).to_le_bytes());
+    out.extend(at.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+#[test]
+fn the_deflate_helper_inflates() {
+    let (d, n) = deflated_zeros(10);
+    let z = raw_zip(&[("x.3cn", 8, &d, n as u32, crc32(&vec![0; n]))]);
+    let files = ZipFiles::new(z, |_| true).unwrap().read_all().unwrap();
+    assert_eq!(files[0].1, vec![0; n]);
+}
+
+/// Many expansions, each a deflated file of zeros with a wrong checksum: each fails
+/// only once inflated, and all of them together inflate no more than the total budget
+/// (before, each failure gave the next a fresh one).
+#[test]
+fn failing_expansions_share_the_budget() {
+    let (d, n) = deflated_zeros(4065); // just over 1 MiB of zeros in 6.6 kB
+    let bad = raw_zip(&[("x.3cn", 8, &d, n as u32, 0xDEAD_BEEF)]);
+    let names: Vec<String> = (0..40).map(|i| format!("Bomb {i}")).collect();
+    let mut deps: Vec<(&[u8], Option<&[u8]>)> = vec![(b"3dmm", None)];
+    deps.extend(names.iter().map(|n| (n.as_bytes(), Some(&bad[..]))));
+    let b = Container::write(&deps, &movie()).unwrap();
+    let c = Container::parse(&b).unwrap();
+    let limits = Limits {
+        total_bytes: 4 << 20,
+        ..Limits::default()
+    };
+    let p = portable_library(&b, &c, &limits);
+    assert!(
+        p.inflated <= limits.total_bytes,
+        "{} bytes inflated",
+        p.inflated
+    );
+    assert!(p.library.is_none());
+    // Three fit; the rest are refused from their directories, without inflating.
+    assert_eq!(p.inflated, 3 * n as u64);
+    assert!(p.packages.iter().all(|r| r.error.is_some()));
+    assert!(
+        p.packages[3..]
+            .iter()
+            .all(|r| r.error.as_deref().is_some_and(|e| e.contains("more than"))),
+        "{:?}",
+        p.packages[3]
+    );
+}
+
+/// A `.cfg` (or any member) whose output passes its declared size is refused at once,
+/// not after inflating up to the file limit.
+#[test]
+fn members_stop_at_their_declared_size() {
+    let (d, n) = deflated_zeros(4065);
+    assert!(n > 1 << 20);
+    for name in ["x.cfg", "x.3cn"] {
+        let z = raw_zip(&[(name, 8, &d, 1, 0)]);
+        let b = Container::write(&[(b"3dmm", None), (b"Liar", Some(&z))], &movie()).unwrap();
+        let c = Container::parse(&b).unwrap();
+        let p = portable_library(&b, &c, &Limits::default());
+        let r = &p.packages[0];
+        assert!(
+            r.error
+                .as_deref()
+                .is_some_and(|e| e.contains("the archive says")),
+            "{r:?}"
+        );
+        assert!(p.inflated <= 1, "{name}: {} bytes inflated", p.inflated);
+    }
+}
+
 /// --ignored`.
 #[test]
 #[ignore]
