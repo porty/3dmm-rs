@@ -150,6 +150,131 @@ pub struct Settings {
     file: Option<PathBuf>,
     /// Values left out when read, and why.
     problems: Vec<String>,
+    /// The file is there but couldn't be read (or isn't text): nothing is written over it.
+    unreadable: Option<String>,
+}
+
+/// A settings file's text: `None` when there is no such file, an error when there is one
+/// that can't be read or isn't UTF-8 text (which saving must not write over).
+fn read_settings_file(path: &Path) -> Result<Option<String>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{}: not a text file (UTF-8)", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// A key [`Settings::set`] and [`Settings::update_values`] take: a plain word (letters,
+/// digits, `.`, `_`, `-`), not one of the three paths.
+fn plain_key(key: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+    !key.is_empty() && key.chars().all(plain) && !matches!(key, "content" | "movies" | "soundfont")
+}
+
+/// One line's value, kept to one line.
+fn one_line(value: &str) -> String {
+    let v: String = value.chars().filter(|c| !c.is_control()).collect();
+    v.trim().to_string()
+}
+
+/// The key of a `key = value` line (not a comment).
+fn line_key(line: &str) -> Option<&str> {
+    let t = line.trim();
+    (!t.starts_with('#'))
+        .then(|| t.split_once('='))
+        .flatten()
+        .map(|(k, _)| k.trim())
+}
+
+/// `text` with the `key = value` lines of `changes` set: the first line of each key is
+/// replaced where it is, later ones are dropped, and keys not there yet are added at the
+/// end. Every other line stays byte for byte (comments, blank lines, paths as written,
+/// line endings, lines the reader rejected).
+fn edit_values(text: &str, changes: &[(String, String)]) -> String {
+    let mut done = vec![false; changes.len()];
+    let mut out = String::with_capacity(text.len() + 64);
+    for line in text.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\n', '\r']);
+        let ending = &line[body.len()..];
+        let hit = line_key(body).and_then(|k| changes.iter().position(|(c, _)| c == k));
+        match hit {
+            Some(i) if done[i] => {}
+            Some(i) => {
+                done[i] = true;
+                out += &format!("{} = {}{ending}", changes[i].0, changes[i].1);
+            }
+            None => out += line,
+        }
+    }
+    let crlf = text.contains("\r\n");
+    for (i, (k, v)) in changes.iter().enumerate() {
+        if !done[i] {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out += if crlf { "\r\n" } else { "\n" };
+            }
+            out += &format!("{k} = {v}{}", if crlf { "\r\n" } else { "\n" });
+        }
+    }
+    out
+}
+
+/// Writes `text` to `path` whole or not at all: into a new file beside it, then renamed
+/// over it (which replaces it, on Windows too), so a crash or a full disk never leaves half
+/// a file and a reader never sees one. A read-only file is refused rather than replaced.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let dir = path
+        .parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let old = std::fs::metadata(path).ok();
+    if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
+        return Err(shown(&"the file is read-only"));
+    }
+    let name = path
+        .file_name()
+        .map_or_else(|| "settings".into(), |n| n.to_string_lossy().into_owned());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut tmp;
+    let mut tries = 0;
+    let mut file = loop {
+        // Unique among this program's writes (the counter) and others' (the time).
+        tmp = dir.join(format!(
+            ".{name}.{}-{stamp:08x}.tmp",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+            Err(e) => return Err(format!("{}: {e}", tmp.display())),
+        }
+    };
+    let written = file
+        .write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .and_then(|()| match &old {
+            Some(m) => file.set_permissions(m.permissions()),
+            None => Ok(()),
+        });
+    drop(file);
+    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = done {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(shown(&e));
+    }
+    Ok(())
 }
 
 impl Settings {
@@ -189,19 +314,46 @@ impl Settings {
     /// both are kept to one line; a key that isn't a plain word (letters, digits, `.`, `_`,
     /// `-`) is ignored.
     pub fn set(&mut self, key: &str, value: &str) {
-        let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-        if key.is_empty()
-            || !key.chars().all(plain)
-            || matches!(key, "content" | "movies" | "soundfont")
-        {
+        if !plain_key(key) {
             return;
         }
-        let value: String = value.chars().filter(|c| !c.is_control()).collect();
-        self.other.retain(|l| {
-            let t = l.trim();
-            t.starts_with('#') || t.split_once('=').is_none_or(|(k, _)| k.trim() != key)
-        });
-        self.other.push(format!("{key} = {}", value.trim()));
+        self.other.retain(|l| line_key(l) != Some(key));
+        self.other.push(format!("{key} = {}", one_line(value)));
+    }
+
+    /// Sets app preferences (`key = value` lines, as [`set`](Self::set) takes them) in the
+    /// settings file itself, changing nothing else in it: each key's line is rewritten where
+    /// it is (or added at the end), every other line stays byte for byte. The file is read
+    /// afresh, so values another program saved since are kept; only `changes` are written.
+    /// Returns the file written (`None`: nothing to change).
+    ///
+    /// Refuses (an error, nothing written) a file that is there but can't be read or isn't
+    /// text, and a read-only file. With no file yet, writes a new one where
+    /// [`save`](Self::save) would.
+    pub fn update_values(changes: &[(&str, &str)]) -> Result<Option<PathBuf>, String> {
+        let changes: Vec<(String, String)> = changes
+            .iter()
+            .filter(|(k, _)| plain_key(k))
+            .map(|(k, v)| (k.to_string(), one_line(v)))
+            .collect();
+        if changes.is_empty() {
+            return Ok(None);
+        }
+        for path in Self::search_paths() {
+            if let Some(text) = read_settings_file(&path)? {
+                let new = edit_values(&text, &changes);
+                if new == text {
+                    return Ok(None);
+                }
+                write_atomic(&path, &new)?;
+                return Ok(Some(path));
+            }
+        }
+        let mut fresh = Settings::default();
+        for (k, v) in &changes {
+            fresh.set(k, v);
+        }
+        fresh.save().map(Some)
     }
 
     /// The file's text, with paths as given.
@@ -250,10 +402,23 @@ impl Settings {
     /// The settings in the first file of [`search_paths`](Self::search_paths) that
     /// exists (defaults when none does), with `~` and relative paths resolved
     /// ([`resolved`](Self::resolved)).
+    ///
+    /// A file that is there but can't be read (or isn't text) gives defaults with a
+    /// [`problem`](Self::problems) saying so, and [`save`](Self::save) then refuses to
+    /// write over it.
     pub fn load() -> Settings {
         for p in Self::search_paths() {
-            if let Ok(text) = std::fs::read_to_string(&p) {
-                return Settings::parse(&text).resolved(&p);
+            match read_settings_file(&p) {
+                Ok(Some(text)) => return Settings::parse(&text).resolved(&p),
+                Ok(None) => {}
+                Err(e) => {
+                    return Settings {
+                        file: Some(p),
+                        problems: vec![format!("settings not read: {e}")],
+                        unreadable: Some(e),
+                        ..Settings::default()
+                    };
+                }
             }
         }
         Settings::default()
@@ -336,8 +501,13 @@ impl Settings {
         v
     }
 
-    /// Write the settings; returns the file.
+    /// Write the settings (the whole file, at once: see [`update_values`](Self::update_values)
+    /// to change app preferences only); returns the file. Refuses to write over a file
+    /// [`load`](Self::load) couldn't read.
     pub fn save(&mut self) -> Result<PathBuf, String> {
+        if let Some(e) = &self.unreadable {
+            return Err(format!("not saved over a file that couldn't be read ({e})"));
+        }
         let mut err = String::from("no folder for the settings file (no HOME or APPDATA)");
         for path in self.save_paths() {
             match self.write_to(&path) {
@@ -352,12 +522,8 @@ impl Settings {
     }
 
     fn write_to(&self, path: &Path) -> Result<(), String> {
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
         let base = path.parent().map(absolute);
-        std::fs::write(path, self.text_in(base.as_deref()))
-            .map_err(|e| format!("{}: {e}", path.display()))
+        write_atomic(path, &self.text_in(base.as_deref()))
     }
 
     /// Remember `content` (and save). Returns the settings file.
@@ -891,6 +1057,74 @@ mod tests {
         assert_eq!(t.get("foo"), Some("bar"));
         assert_eq!(t.content.as_deref(), Some(Path::new("/c")));
         assert!(text.contains("# mine") && !text.contains("bad key"));
+    }
+
+    #[test]
+    fn preferences_change_only_their_own_lines() {
+        let ch = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let text = "# mine\r\ncontent = ~/3dmm\r\n\r\nmovies = C:rel\r\nplayer.speed = 2\r\n\
+                    foo = bar\r\nplayer.speed = 4\r\nlast line, no ending";
+        let new = edit_values(
+            text,
+            &ch(&[("player.speed", "0.5"), ("player.muted", "yes")]),
+        );
+        assert_eq!(
+            new,
+            "# mine\r\ncontent = ~/3dmm\r\n\r\nmovies = C:rel\r\nplayer.speed = 0.5\r\n\
+             foo = bar\r\nlast line, no ending\r\nplayer.muted = yes\r\n"
+        );
+        // Unchanged values change nothing; an empty file gets the lines.
+        assert_eq!(edit_values(&new, &ch(&[("player.speed", "0.5")])), new);
+        assert_eq!(edit_values("", &ch(&[("a.b", "1")])), "a.b = 1\n");
+        // A comment that looks like the key is left alone.
+        assert_eq!(
+            edit_values("#player.speed = 1\n", &ch(&[("player.speed", "2")])),
+            "#player.speed = 1\nplayer.speed = 2\n"
+        );
+        assert!(plain_key("player.speed") && !plain_key("content") && !plain_key("a b"));
+    }
+
+    #[test]
+    fn settings_files_are_replaced_whole_and_never_over_an_unreadable_one() {
+        let d = scratch("atomic");
+        let f = d.join("settings.txt");
+        assert_eq!(read_settings_file(&f), Ok(None));
+        write_atomic(&f, "a = 1\n").unwrap();
+        write_atomic(&f, "a = 2\n").unwrap();
+        assert_eq!(read_settings_file(&f), Ok(Some("a = 2\n".into())));
+        // No temporary files left behind.
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        // Not text: an error, not "no file".
+        std::fs::write(&f, [0xff, 0xfe, 0x00]).unwrap();
+        assert!(read_settings_file(&f).is_err());
+        // A folder where the file should be can't be read either.
+        let dir_file = d.join("dir.txt");
+        std::fs::create_dir_all(&dir_file).unwrap();
+        assert!(read_settings_file(&dir_file).is_err());
+        let unreadable = Settings {
+            unreadable: Some("x".into()),
+            ..Settings::default()
+        };
+        assert!(unreadable.clone().save().is_err());
+        // Read-only: refused, left as it was.
+        let ro = d.join("ro.txt");
+        std::fs::write(&ro, "a = 1\n").unwrap();
+        let mut perm = std::fs::metadata(&ro).unwrap().permissions();
+        perm.set_readonly(true);
+        std::fs::set_permissions(&ro, perm.clone()).unwrap();
+        assert!(
+            write_atomic(&ro, "a = 2\n")
+                .unwrap_err()
+                .contains("read-only")
+        );
+        assert_eq!(std::fs::read_to_string(&ro).unwrap(), "a = 1\n");
+        #[allow(clippy::permissions_set_readonly_false)]
+        perm.set_readonly(false);
+        std::fs::set_permissions(&ro, perm).unwrap();
     }
 
     #[test]
