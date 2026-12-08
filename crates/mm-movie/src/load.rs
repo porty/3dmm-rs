@@ -65,7 +65,9 @@ pub struct Body {
     /// 3-D text the font's file).
     pub file: Arc<ChunkyFile>,
     pub source: Source,
-    pub template: ActorTemplate,
+    /// Shared between bodies that are the same: the 3-D text templates of a movie that
+    /// have the same text, shape, font and header (copies of a text actor) build one.
+    pub template: Arc<ActorTemplate>,
     /// Set for 3-D text.
     pub text: Option<TextBody>,
     models: HashMap<ChunkId, (u32, Option<usize>)>,
@@ -76,9 +78,10 @@ impl Body {
         tag: Tag,
         file: Arc<ChunkyFile>,
         source: Source,
-        template: ActorTemplate,
+        template: impl Into<Arc<ActorTemplate>>,
         text: Option<TextBody>,
     ) -> Body {
+        let template = template.into();
         let mut models = HashMap::new();
         for (chid, (id, _)) in &template.models {
             models.entry(*id).or_insert((*chid, None));
@@ -312,6 +315,7 @@ impl Movie {
         )
         .with_sources(self.sources.clone());
         let mut bodies: HashMap<Tag, Option<Arc<Body>>> = HashMap::new();
+        let mut texts = TextTemplates::default();
         let mut bkgds: HashMap<Tag, Option<Arc<LoadedBackground>>> = HashMap::new();
         let mut scenes = Vec::with_capacity(self.data.scenes.len());
         let mut warnings = Vec::new();
@@ -349,17 +353,19 @@ impl Movie {
                 let key = actor.template;
                 let body = bodies
                     .entry(key)
-                    .or_insert_with(|| match load_body(lib, &crf, &actor.template) {
-                        Ok(b) => Some(Arc::new(b)),
-                        Err(e) => {
-                            warnings.push(format!(
-                                "scene {si}: actor {} template {}: {e}",
-                                actor.arid,
-                                show_tag(&actor.template)
-                            ));
-                            None
-                        }
-                    })
+                    .or_insert_with(
+                        || match load_body_in(lib, &crf, &actor.template, &mut texts) {
+                            Ok(b) => Some(Arc::new(b)),
+                            Err(e) => {
+                                warnings.push(format!(
+                                    "scene {si}: actor {} template {}: {e}",
+                                    actor.arid,
+                                    show_tag(&actor.template)
+                                ));
+                                None
+                            }
+                        },
+                    )
                     .clone();
                 ls.bodies.push(body);
                 // Sounds and materials used by the actor's events.
@@ -528,11 +534,47 @@ pub fn text_body(
     name: &str,
     info: TdtInfo,
 ) -> Result<Body> {
+    text_body_in(
+        lib,
+        crf,
+        (tag, source),
+        tmpl_data,
+        name,
+        info,
+        &mut TextTemplates::default(),
+    )
+}
+
+/// 3-D text templates already built while loading a movie, by what they are built from
+/// (font, shape, text and `TMPLF`). A movie can hold thousands of 3-D text actors, most
+/// of them copies, and each template's actions hold a matrix per character and cel, so
+/// building every copy on its own can take gigabytes.
+#[derive(Default)]
+struct TextTemplates(HashMap<(Tag, i32, String, Vec<u8>), (Arc<ActorTemplate>, Vec<u8>)>);
+
+fn text_body_in(
+    lib: &Library,
+    crf: &Crf,
+    (tag, source): (Tag, Source),
+    tmpl_data: &[u8],
+    name: &str,
+    info: TdtInfo,
+    cache: &mut TextTemplates,
+) -> Result<Body> {
     let fr = lib
         .resolve_in(&info.font, crf)?
         .ok_or_else(|| Error::not_found(format!("3-D font {}", show_tag(&info.font))))?;
-    let (template, missing) =
-        tdt::build_template(tag.cno, tmpl_data, name, info.shape, &fr.file, fr.id.number)?;
+    let key = (info.font, info.shape, name.to_string(), tmpl_data.to_vec());
+    let (template, missing) = match cache.0.get(&key) {
+        Some((t, missing)) => (t.clone(), missing.clone()),
+        None => {
+            let (t, missing) =
+                tdt::build_template(tag.cno, tmpl_data, name, info.shape, &fr.file, fr.id.number)?;
+            let t = Arc::new(t);
+            cache.0.insert(key, (t.clone(), missing.clone()));
+            (t, missing)
+        }
+    };
     Ok(Body::new(
         tag,
         fr.file.clone(),
@@ -550,6 +592,10 @@ pub fn text_body(
 /// Load the template an actor refers to: a template of the library, or one in the
 /// movie (3-D text, built from its `TDT` and 3-D font; unusually, a whole template).
 pub fn load_body(lib: &Library, crf: &Crf, tag: &Tag) -> Result<Body> {
+    load_body_in(lib, crf, tag, &mut TextTemplates::default())
+}
+
+fn load_body_in(lib: &Library, crf: &Crf, tag: &Tag, texts: &mut TextTemplates) -> Result<Body> {
     let r = resolve_in(lib, crf, tag)?;
     let source = source_of(&r);
     if let Ok(info) = TdtInfo::load(&r.file, r.id) {
@@ -557,8 +603,91 @@ pub fn load_body(lib: &Library, crf: &Crf, tag: &Tag) -> Result<Body> {
             .chunk()
             .ok_or_else(|| Error::not_found(format!("{}", r.id)))?;
         let name = c.name.clone().unwrap_or_default();
-        return text_body(lib, crf, *tag, source, &r.file.data(c)?, &name, info);
+        return text_body_in(
+            lib,
+            crf,
+            (*tag, source),
+            &r.file.data(c)?,
+            &name,
+            info,
+            texts,
+        );
     }
     let template = ActorTemplate::load(&r.file, r.id.number)?;
     Ok(Body::new(*tag, r.file.clone(), source, template, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encode::{Format, tdt_header, template_header};
+    use mm_chunky::writer::{ChunkData, ChunkyWriter};
+    use mm_core::{ByteOrder, ChunkTag};
+    use mm_model::tmpl::{FTMPL_TDT, TemplateHeader};
+
+    /// A file holding a 3-D font (TDF 60, no glyph models) and 3-D text templates
+    /// (TMPL 1..=n with their TDT children) naming it, as copies of one text actor.
+    fn texts(names: &[&str]) -> Arc<ChunkyFile> {
+        let t = |s: &[u8; 4]| ChunkTag::new(s);
+        let mut w = ChunkyWriter::new(t(b"CHMP"));
+        let mut f = vec![1, 0, 3, 3];
+        for v in [2, 0x10000, 0x10000, 0x10000, 0x10000, 0x10000] {
+            f.extend(i32::to_le_bytes(v));
+        }
+        w.add(t(b"TDF "), 60u32, ChunkData::Raw(f)).unwrap();
+        let font = Tag::new(SID_USE_CRF, t(b"TDF "), 60u32);
+        for (i, name) in names.iter().enumerate() {
+            let cno = i as u32 + 1;
+            let h = TemplateHeader {
+                order: ByteOrder::Little,
+                rest: [0; 3],
+                pad: 0,
+                flags: FTMPL_TDT,
+            };
+            w.add(
+                tags::TMPL,
+                cno,
+                ChunkData::Raw(template_header(&h, 0x0303).to_vec()),
+            )
+            .unwrap();
+            w.set_name(tags::TMPL, cno, name).unwrap();
+            let tdt = tdt_header(&TdtInfo { shape: 0, font }, Format::RETAIL);
+            w.add(t(b"TDT "), cno, ChunkData::Raw(tdt.to_vec()))
+                .unwrap();
+            w.add_child((tags::TMPL, cno), (t(b"TDT "), cno), 0u32)
+                .unwrap();
+        }
+        Arc::new(ChunkyFile::from_bytes(w.finish().unwrap()).unwrap())
+    }
+
+    #[test]
+    fn copies_of_a_3d_text_share_one_template() {
+        // Movies of the community corpus with thousands of 3-D text actors, most of them
+        // copies, took gigabytes once loaded: each built its own actions (a matrix per
+        // character per cel). Copies now share the template.
+        let file = texts(&["Hello", "Hello", "World"]);
+        let lib = Library::new();
+        let crf = Crf::new("m", file);
+        let mut cache = TextTemplates::default();
+        let body = |cno: u32, cache: &mut TextTemplates| {
+            load_body_in(&lib, &crf, &Tag::new(SID_USE_CRF, tags::TMPL, cno), cache).unwrap()
+        };
+        let (a, b, c) = (
+            body(1, &mut cache),
+            body(2, &mut cache),
+            body(3, &mut cache),
+        );
+        assert!(a.is_text() && b.is_text() && c.is_text());
+        assert!(Arc::ptr_eq(&a.template, &b.template));
+        assert!(!Arc::ptr_eq(&a.template, &c.template));
+        assert_eq!((a.tag.cno.0, b.tag.cno.0), (1, 2));
+        assert_eq!(c.template.name, "World");
+        // Without the cache (load_body), each is built on its own, the same.
+        let d = load_body(&lib, &crf, &Tag::new(SID_USE_CRF, tags::TMPL, 2u32)).unwrap();
+        assert_eq!(d.template.actions.len(), a.template.actions.len());
+        assert_eq!(
+            d.template.actions[3].matrices,
+            a.template.actions[3].matrices
+        );
+    }
 }
