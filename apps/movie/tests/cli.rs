@@ -276,7 +276,10 @@ fn edition_flags() {
     assert!(out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!err.contains("the UK edition's sounds"), "{err}");
-    assert!(err.contains("MM_VOICES = \"welsh\" is not an edition"), "{err}");
+    assert!(
+        err.contains("MM_VOICES = \"welsh\" is not an edition"),
+        "{err}"
+    );
     let _ = std::fs::remove_dir_all(&d);
 }
 
