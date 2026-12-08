@@ -28,8 +28,19 @@ const VOICE: u32 = 0x4004;
 /// A sound effect, the same on both.
 const EFFECT: u32 = 0x3000;
 
-/// One made-up disc's files, `3DMOVIE/…` and a sample movie. `creator` is `SOUND.3TH`'s.
+/// One made-up disc's files, `3DMOVIE/…`. `creator` is `SOUND.3TH`'s and `TDFS.3CN`'s.
 fn disc(edition: Edition, creator: &[u8; 4]) -> Vec<(String, Vec<u8>)> {
+    disc_with(edition, creator, creator, 0)
+}
+
+/// [`disc`] with `TDFS.3CN` written by `font_creator` and holding `models` more chunks
+/// (character models no font uses).
+fn disc_with(
+    edition: Edition,
+    creator: &[u8; 4],
+    font_creator: &[u8; 4],
+    models: u32,
+) -> Vec<(String, Vec<u8>)> {
     let tag = edition.key().as_bytes().to_vec();
     // Templates: the same on both.
     let mut tm = ChunkyWriter::new(t(b"CHMP"));
@@ -69,7 +80,10 @@ fn disc(edition: Edition, creator: &[u8; 4]) -> Vec<(String, Vec<u8>)> {
     th.set_name(t(b"SVTH"), VOICE, name).unwrap();
     th.set_loner(t(b"SVTH"), VOICE, true).unwrap();
     // A 3-D font: the same number, different data.
-    let mut tdf = ChunkyWriter::new(t(creator));
+    let mut tdf = ChunkyWriter::new(t(font_creator));
+    for n in 0..models {
+        tdf.add(t(b"BMDL"), n, ChunkData::Raw(vec![0])).unwrap();
+    }
     tdf.add(
         t(b"TDF "),
         0u32,
@@ -132,6 +146,36 @@ fn editions_are_recognised_by_their_sound_items() {
         .collect();
     assert_eq!(Library::from_files(pack).unwrap().edition(), None);
     assert_eq!(EDITION_FILES.len(), SOUND_FILES.len() + FONT_FILES.len());
+}
+
+#[test]
+fn an_edition_needs_its_signals_to_agree() {
+    let edition = |f: Vec<(String, Vec<u8>)>| Library::from_files(f).unwrap().edition();
+    // The sound items by one, the fonts by the other: unknown, not a guess.
+    assert_eq!(edition(disc_with(Edition::Uk, b"CHED", b"CHMP", 0)), None);
+    assert_eq!(edition(disc_with(Edition::Us, b"CHMP", b"CHED", 0)), None);
+    // The fonts file's chunk count: the US disc's 1,120, the UK disc's 1,125 (with the
+    // one font here, 1,119 and 1,124 models). Another count says nothing.
+    assert_eq!(
+        edition(disc_with(Edition::Us, b"CHMP", b"CHMP", 1119)),
+        Some(Edition::Us)
+    );
+    assert_eq!(
+        edition(disc_with(Edition::Uk, b"CHED", b"CHED", 1124)),
+        Some(Edition::Uk)
+    );
+    assert_eq!(
+        edition(disc_with(Edition::Uk, b"CHED", b"CHED", 1119)),
+        None
+    );
+    assert_eq!(
+        edition(disc_with(Edition::Us, b"CHMP", b"CHMP", 1124)),
+        None
+    );
+    assert_eq!(
+        edition(disc_with(Edition::Uk, b"CHED", b"CHED", 7)),
+        Some(Edition::Uk)
+    );
 }
 
 #[test]
@@ -269,6 +313,15 @@ fn two_iso_images_on_disk() {
         origin: Origin::Argument,
         alternates: vec![dir.join("missing.iso"), us_iso.clone(), uk_iso.clone()],
     };
+    // Nothing asked for: the alternates aren't opened.
+    let lib = loc.open_for(EditionChoice::default()).unwrap();
+    assert_eq!(lib.editions(), [Edition::Us]);
+    let (_, used) = loc.open_exact(EditionChoice::all(Edition::Us)).unwrap();
+    assert_eq!(used.available, [Edition::Us]);
+    // An edition that isn't in the content: they are.
+    let (lib, used) = loc.open_exact(EditionChoice::all(Edition::Uk)).unwrap();
+    assert_eq!(used.available, [Edition::Us, Edition::Uk]);
+    assert_eq!(voice_and_font(&lib), ("voice-uk".into(), "font-uk".into()));
     let all = loc.open_all().unwrap();
     assert_eq!(all.editions(), [Edition::Us, Edition::Uk]);
     // Only the three files of the other disc were added.
@@ -333,6 +386,41 @@ fn choices_parse_and_combine() {
         (Some(Edition::Uk), Some(Edition::Us))
     );
     assert!(EditionChoice::default().is_empty());
+    // A layer naming the edition decides the voices: `edition = us, voices = uk` in the
+    // settings file, then `--edition us`, is the US voices.
+    let file = EditionChoice {
+        edition: Some(Edition::Us),
+        voices: Some(Edition::Uk),
+    };
+    let c = file.overridden_by(EditionChoice::all(Edition::Us));
+    assert_eq!(
+        (c.fonts(), c.sounds()),
+        (Some(Edition::Us), Some(Edition::Us))
+    );
+    let c = file.overridden_by(EditionChoice::all(Edition::Uk));
+    assert_eq!(
+        (c.fonts(), c.sounds()),
+        (Some(Edition::Uk), Some(Edition::Uk))
+    );
+    // Both named: both taken; nothing named: the lower layer's.
+    let both = EditionChoice {
+        edition: Some(Edition::Uk),
+        voices: Some(Edition::Us),
+    };
+    assert_eq!(file.overridden_by(both), both);
+    assert_eq!(file.overridden_by(EditionChoice::default()), file);
+    // Values that aren't editions are said, with where they are.
+    let (c, problems) = EditionChoice::from_values_checked(
+        |k| Some(if k == "edition" { "fr" } else { "AUTO" }.to_string()),
+        |k| format!("MM_{}", k.to_uppercase()),
+        "",
+    );
+    assert!(c.is_empty());
+    assert_eq!(problems.len(), 1);
+    assert!(
+        problems[0].starts_with("MM_EDITION = \"fr\""),
+        "{problems:?}"
+    );
 }
 
 /// The real discs, when `MM_TEST_ISOS` lists them: each is recognised, both together

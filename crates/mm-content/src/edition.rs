@@ -13,10 +13,12 @@
 //! ([`Library::with_edition`]): a movie made with one edition plays with the other, its
 //! speech in the other edition's voices. Movies don't record the edition that made them.
 //!
-//! The edition of a copy of the content is read from `SOUND.3TH`'s header
-//! ([`detect`]): the US disc's was written by 3D Movie Maker's build tools (creator
-//! `CHMP`, as every other content file), the UK disc's by the chunky file editor
-//! (`CHED`), where its sound names were changed.
+//! The edition of a copy of the content is read from the headers of the two small files
+//! it rewrote ([`detect`]): the US disc's `SOUND.3TH` and `TDFS.3CN` were written by 3D
+//! Movie Maker's build tools (creator `CHMP`, as every other content file), the UK
+//! disc's by the chunky file editor (`CHED`), where its sound names and letters were
+//! changed. `TDFS.3CN`'s chunk count (the UK file keeps five models no font uses) is a
+//! third signal. When they disagree, the edition is unknown.
 
 use std::sync::{Arc, OnceLock};
 
@@ -94,10 +96,14 @@ pub const FONT_FILES: [&str; 1] = ["TDFS.3CN"];
 /// Every file the editions differ in that the tools read.
 pub const EDITION_FILES: [&str; 3] = ["SNDS.3CN", "SOUND.3TH", "TDFS.3CN"];
 
-/// `SOUND.3TH`'s creator on the US disc.
+/// `SOUND.3TH`'s and `TDFS.3CN`'s creator on the US disc.
 const CREATOR_US: ChunkTag = ChunkTag::new(b"CHMP");
-/// `SOUND.3TH`'s creator on the UK disc.
+/// `SOUND.3TH`'s and `TDFS.3CN`'s creator on the UK disc.
 const CREATOR_UK: ChunkTag = ChunkTag::new(b"CHED");
+/// The number of chunks in `TDFS.3CN`: 5 fonts and their 1,115 character models on the US
+/// disc; the UK disc's file also keeps 5 models no font refers to. Another count says
+/// nothing (a copy rebuilt by other tools).
+const TDFS_CHUNKS: [(usize, Edition); 2] = [(1120, Edition::Us), (1125, Edition::Uk)];
 
 /// Which edition's files to use: `edition` for everything the editions differ in,
 /// `voices` for the sounds alone (`None`: as `edition`). `None` everywhere: the content
@@ -139,31 +145,74 @@ impl EditionChoice {
         self.edition.is_none() && self.voices.is_none()
     }
 
-    /// `self` with what `over` asks for put over it.
+    /// `self` (a lower layer: the settings file, the environment) with what `over` (a
+    /// higher one: the environment, the command line) asks for put over it. A layer that
+    /// names the `edition` decides the voices too: what it doesn't say about them is "as
+    /// the edition", not a lower layer's `voices` (so `--edition us` is the US voices
+    /// even when the settings file says `voices = uk`). A layer that names only the
+    /// voices keeps the lower layers' edition.
     pub fn overridden_by(self, over: EditionChoice) -> Self {
+        if over.edition.is_some() {
+            return over;
+        }
         EditionChoice {
-            edition: over.edition.or(self.edition),
+            edition: self.edition,
             voices: over.voices.or(self.voices),
         }
     }
 
     /// From `key = value` text (a settings file): values that aren't an edition are
-    /// ignored.
+    /// ignored ([`from_values_checked`](Self::from_values_checked) says which).
     pub fn from_values(get: impl Fn(&str) -> Option<String>) -> Self {
-        let read = |k: &str| get(k).as_deref().and_then(Edition::parse);
-        EditionChoice {
+        Self::from_values_checked(get, |k| k.to_string(), "").0
+    }
+
+    /// [`from_values`](Self::from_values), and a problem for each value that is neither
+    /// an edition nor `auto` (or empty: no choice). `name` says how a key is written
+    /// where it came from (`edition` in a file, `MM_EDITION` in the environment), and
+    /// `place` where that is (` in FILE`, or empty).
+    pub fn from_values_checked(
+        get: impl Fn(&str) -> Option<String>,
+        name: impl Fn(&str) -> String,
+        place: &str,
+    ) -> (Self, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut read = |k: &str| {
+            let v = get(k)?;
+            let t = v.trim();
+            if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+                return None;
+            }
+            let e = Edition::parse(t);
+            if e.is_none() {
+                problems.push(format!(
+                    "{} = {t:?}{place} is not an edition (us, uk or auto); ignored",
+                    name(k)
+                ));
+            }
+            e
+        };
+        let c = EditionChoice {
             edition: read(Self::EDITION_KEY),
             voices: read(Self::VOICES_KEY),
-        }
+        };
+        (c, problems)
+    }
+
+    /// The environment variable for a settings key: `MM_EDITION`, `MM_VOICES`.
+    pub fn env_var(key: &str) -> String {
+        format!("MM_{}", key.to_ascii_uppercase())
     }
 
     /// From `$MM_EDITION` and `$MM_VOICES` (not on `wasm32-unknown-unknown`, which has no
     /// environment).
     pub fn from_env() -> Self {
-        Self::from_values(|k| {
-            let var = format!("MM_{}", k.to_ascii_uppercase());
-            std::env::var(var).ok()
-        })
+        Self::from_env_checked().0
+    }
+
+    /// [`from_env`](Self::from_env), and a problem for each value that isn't an edition.
+    pub fn from_env_checked() -> (Self, Vec<String>) {
+        Self::from_values_checked(|k| std::env::var(Self::env_var(k)).ok(), Self::env_var, "")
     }
 }
 
@@ -204,20 +253,34 @@ fn is_copy(p: &Product) -> bool {
     EDITION_FILES.iter().all(|n| p.slot(n).is_some())
 }
 
-/// The edition of a copy of 3D Movie Maker's content, from its `SOUND.3TH`'s creator;
-/// `None` for anything else (another product, a copy whose sound items were saved again
-/// by another program, a file that doesn't open).
-pub fn detect(p: &Product) -> Option<Edition> {
-    if !is_copy(p) {
-        return None;
-    }
-    let creator = p.file("SOUND.3TH").ok()?.header().creator;
+/// The edition a creator names.
+fn by_creator(creator: ChunkTag) -> Option<Edition> {
     if creator == CREATOR_US {
         Some(Edition::Us)
     } else if creator == CREATOR_UK {
         Some(Edition::Uk)
     } else {
         None
+    }
+}
+
+/// The edition of a copy of 3D Movie Maker's content: `SOUND.3TH`'s and `TDFS.3CN`'s
+/// creators must name the same edition, and `TDFS.3CN`'s chunk count, when it is one of
+/// the two discs', must too. `None` for anything else: another product, a copy whose
+/// files were saved again by other programs, signals that disagree, a file that doesn't
+/// open.
+pub fn detect(p: &Product) -> Option<Edition> {
+    if !is_copy(p) {
+        return None;
+    }
+    let sounds = by_creator(p.file("SOUND.3TH").ok()?.header().creator)?;
+    let fonts = p.file("TDFS.3CN").ok()?;
+    if by_creator(fonts.header().creator)? != sounds {
+        return None;
+    }
+    match TDFS_CHUNKS.iter().find(|(n, _)| *n == fonts.len()) {
+        Some(&(_, e)) if e != sounds => None,
+        _ => Some(sounds),
     }
 }
 
@@ -329,8 +392,11 @@ impl Library {
             i += 1;
             keep
         });
-        out.index = OnceLock::new();
-        out.thumbs = OnceLock::new();
+        // The item index and thumbnails stay when nothing changed (they were cloned).
+        if sounds_from != base || fonts_from != base || !drop.is_empty() {
+            out.index = OnceLock::new();
+            out.thumbs = OnceLock::new();
+        }
         (out, used)
     }
 

@@ -600,6 +600,29 @@ impl Settings {
                 None => Some(resolve(&p, base.as_deref())),
             };
         }
+        // `content.us`, `content.uk`: read when used ([`edition_content`]), checked here.
+        for e in Edition::ALL {
+            let key = Self::edition_content_key(e);
+            if let Some(text) = self.get(&key)
+                && windows
+                && drive_relative(text) == Some(false)
+            {
+                problems.push(format!(
+                    "{key} = {text} in {} is relative to the current folder on drive {}; \
+                     write the whole path ({}\\{}) instead.",
+                    file.display(),
+                    &text[..2],
+                    &text[..2],
+                    &text[2..],
+                ));
+            }
+        }
+        let (_, bad) = EditionChoice::from_values_checked(
+            |k| self.get(k).map(str::to_string),
+            |k| k.to_string(),
+            &format!(" in {}", file.display()),
+        );
+        problems.extend(bad);
         self.problems = problems;
         self.file = Some(file.to_path_buf());
         self
@@ -683,6 +706,22 @@ impl Settings {
         EditionChoice::from_values(|k| self.get(k).map(str::to_string))
     }
 
+    /// The settings file's [`problems`](Self::problems) with `edition`, `voices`,
+    /// `content.us` or `content.uk`.
+    pub fn edition_problems(&self) -> Vec<String> {
+        let keys = [
+            EditionChoice::EDITION_KEY.to_string(),
+            EditionChoice::VOICES_KEY.to_string(),
+            Self::edition_content_key(Edition::Us),
+            Self::edition_content_key(Edition::Uk),
+        ];
+        self.problems
+            .iter()
+            .filter(|p| keys.iter().any(|k| p.starts_with(&format!("{k} "))))
+            .cloned()
+            .collect()
+    }
+
     /// The settings key naming where an edition's content is: `content.us`, `content.uk`.
     pub fn edition_content_key(e: Edition) -> String {
         format!("content.{}", e.key())
@@ -704,10 +743,17 @@ impl Settings {
     }
 
     /// Remember where edition `e`'s content is (`content.us` or `content.uk`), changing
-    /// only that line of the settings file ([`update_values`](Self::update_values)).
+    /// only that line of the settings file ([`update_values`](Self::update_values)). As
+    /// `content`, a path inside the settings file's folder is written relative to it (a
+    /// portable folder can be moved).
     pub fn remember_edition_content(e: Edition, path: &Path) -> Result<Option<PathBuf>, String> {
         let key = Self::edition_content_key(e);
-        let value = absolute(path).to_string_lossy().into_owned();
+        // The file `update_values` writes: the first there is, else where `save` would.
+        let file = Self::search_paths()
+            .into_iter()
+            .find(|p| p.is_file())
+            .or_else(|| Settings::default().save_path());
+        let value = path_value(path, file.as_deref());
         Self::update_values(&[(&key, &value)])
     }
 
@@ -720,6 +766,15 @@ impl Settings {
             (EditionChoice::VOICES_KEY, v(c.voices)),
         ])
     }
+}
+
+/// `path` as a settings file at `file` holds it: relative to the file's folder when it is
+/// inside it ([`relative_to`]), else whole.
+fn path_value(path: &Path, file: Option<&Path>) -> String {
+    let base = file.and_then(Path::parent).map(absolute);
+    relative_to(&absolute(path), base.as_deref())
+        .to_string_lossy()
+        .into_owned()
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -751,8 +806,9 @@ pub struct Located {
     pub origin: Origin,
     /// Other copies of 3D Movie Maker's content that may be the other edition: the
     /// settings file's `content.us` and `content.uk`, and, for content found next to the
-    /// programs or on this computer, the other places found there. [`open`](Self::open)
-    /// adds the files the editions differ in from each one that is another edition.
+    /// programs or on this computer, the other places found there. Nothing is read from
+    /// them (not even whether they are there) until an edition asked for is missing
+    /// ([`open_as`](Self::open_as)), or a program asks ([`add_editions`]).
     pub alternates: Vec<PathBuf>,
 }
 
@@ -764,30 +820,42 @@ impl Located {
         self.open_as(EditionChoice::default()).map(|(lib, _)| lib)
     }
 
-    /// [`open_all`](Self::open_all), then [`Library::with_edition`] with the edition
+    /// [`open_for`](Self::open_for), then [`Library::with_edition`] with the edition
     /// chosen by `over`, else `$MM_EDITION` and `$MM_VOICES`, else the settings file's
-    /// `edition` and `voices`.
-    ///
-    /// The alternates are looked at only when the choice asks for an edition the content
-    /// and the extra paths don't have.
+    /// `edition` and `voices` ([`edition_choice_checked`]). Values there that aren't an
+    /// edition are among the notes.
     pub fn open_as(&self, over: EditionChoice) -> Result<(Library, EditionUse), String> {
-        let choice = edition_choice(over);
+        let (choice, problems) = edition_choice_checked(over);
+        let (lib, mut used) = self.open_for(choice)?.with_edition(choice);
+        used.notes.splice(0..0, problems);
+        Ok((lib, used))
+    }
+
+    /// [`open_for`](Self::open_for), then [`Library::with_edition`] with `choice` alone:
+    /// the settings file and the environment are not read. For runs that must not depend
+    /// on what someone chose in a program (tests, the corpus harness).
+    pub fn open_exact(&self, choice: EditionChoice) -> Result<(Library, EditionUse), String> {
+        Ok(self.open_for(choice)?.with_edition(choice))
+    }
+
+    /// The library before an edition is chosen, with what `choice` needs: the content,
+    /// each extra path, `$MM_EXTRA_CONTENT`'s, and only when `choice` asks for an edition
+    /// they don't have, the files the editions differ in from the alternates
+    /// ([`add_editions`]).
+    pub fn open_for(&self, choice: EditionChoice) -> Result<Library, String> {
         let mut lib = self.open_given()?;
-        let have = lib.editions();
-        if [choice.sounds(), choice.fonts()]
-            .into_iter()
-            .flatten()
-            .any(|e| !have.contains(&e))
-        {
+        if missing(&lib, choice) {
             add_editions(&mut lib, &self.alternates);
         }
-        Ok(lib.with_edition(choice))
+        Ok(lib)
     }
 
     /// The library before an edition is chosen: the content, each extra path,
     /// `$MM_EXTRA_CONTENT`'s, and the files the editions differ in from each alternate
     /// ([`alternates`](Self::alternates)) that is an edition not there yet
     /// ([`Library::edition_part`]). An alternate that can't be opened is passed over.
+    /// Every alternate may be opened: [`open_for`](Self::open_for) opens them only when
+    /// needed.
     pub fn open_all(&self) -> Result<Library, String> {
         let mut lib = self.open_given()?;
         add_editions(&mut lib, &self.alternates);
@@ -1033,15 +1101,8 @@ fn locate_with(args: &[PathBuf], detect: bool) -> Result<Located, String> {
             origin: Origin::Environment,
         });
     }
-    if let (Some(c), Some(f)) = (&settings.content, settings.file())
-        && c.exists()
-    {
-        return Ok(Located {
-            path: c.clone(),
-            extra: Vec::new(),
-            origin: Origin::Settings(f.to_path_buf()),
-            alternates: edition_paths(&settings, c),
-        });
+    if let Some(l) = from_settings(&settings) {
+        return Ok(l);
     }
     // The first place holding content; the others found there (and the settings file's
     // editions) are alternates, looked at only if an edition is missing.
@@ -1066,6 +1127,28 @@ fn locate_with(args: &[PathBuf], detect: bool) -> Result<Located, String> {
     Err(not_found_message(&settings))
 }
 
+/// The settings file's step of [`locate`]: `content`, else (none, or it is gone) the
+/// first of `content.us` and `content.uk` that is there.
+fn from_settings(settings: &Settings) -> Option<Located> {
+    let f = settings.file()?;
+    let c = settings
+        .content
+        .clone()
+        .filter(|c| c.exists())
+        .or_else(|| {
+            Edition::ALL
+                .iter()
+                .filter_map(|&e| settings.edition_content(e))
+                .find(|c| c.exists())
+        })?;
+    Some(Located {
+        alternates: edition_paths(settings, &c),
+        path: c,
+        extra: Vec::new(),
+        origin: Origin::Settings(f.to_path_buf()),
+    })
+}
+
 /// [`locate`], then [`Located::open`].
 pub fn open_content(args: &[PathBuf]) -> Result<(Library, Located), String> {
     open_content_as(args, EditionChoice::default()).map(|(lib, loc, _)| (lib, loc))
@@ -1085,12 +1168,33 @@ pub fn open_content_as(
 }
 
 /// The edition choice: `over`, else `$MM_EDITION` / `$MM_VOICES`, else the settings
-/// file's `edition` / `voices`.
+/// file's `edition` / `voices`, each layer over the one below as
+/// [`EditionChoice::overridden_by`] says (a layer naming the edition decides the voices).
 pub fn edition_choice(over: EditionChoice) -> EditionChoice {
-    Settings::load()
+    edition_choice_checked(over).0
+}
+
+/// [`edition_choice`], and what was ignored: values in the environment or the settings
+/// file that aren't an edition, and `content.us` / `content.uk` lines that can't be used.
+pub fn edition_choice_checked(over: EditionChoice) -> (EditionChoice, Vec<String>) {
+    let settings = Settings::load();
+    let (env, env_problems) = EditionChoice::from_env_checked();
+    let mut problems = settings.edition_problems();
+    problems.extend(env_problems);
+    let choice = settings
         .edition_choice()
-        .overridden_by(EditionChoice::from_env())
-        .overridden_by(over)
+        .overridden_by(env)
+        .overridden_by(over);
+    (choice, problems)
+}
+
+/// Whether `choice` asks for an edition `lib` doesn't have.
+fn missing(lib: &Library, choice: EditionChoice) -> bool {
+    let have = lib.editions();
+    [choice.sounds(), choice.fonts()]
+        .into_iter()
+        .flatten()
+        .any(|e| !have.contains(&e))
 }
 
 /// Add to `lib` the files the editions differ in from each of `paths` that holds an
@@ -1113,12 +1217,21 @@ pub fn add_editions(lib: &mut Library, paths: &[PathBuf]) {
     }
 }
 
-/// The settings file's `content.us` and `content.uk` that are there and aren't `except`.
+/// The settings file's `content.us` and `content.uk` other than `except` (content a
+/// program took from elsewhere, such as its content picker): [`Located::alternates`] for
+/// it.
+pub fn settings_alternates(except: &Path) -> Vec<PathBuf> {
+    edition_paths(&Settings::load(), except)
+}
+
+/// The settings file's `content.us` and `content.uk` that aren't `except`. Not looked
+/// at (a CD drive asleep or a lost network share would hold every program up here):
+/// [`add_editions`] passes over those that aren't there, when it is asked to.
 fn edition_paths(settings: &Settings, except: &Path) -> Vec<PathBuf> {
     Edition::ALL
         .iter()
         .filter_map(|&e| settings.edition_content(e))
-        .filter(|p| p.exists() && absolute(p) != absolute(except))
+        .filter(|p| absolute(p) != absolute(except))
         .collect()
 }
 
@@ -1559,6 +1672,46 @@ mod tests {
     }
 
     #[test]
+    fn editions_in_the_settings_file() {
+        let dir = std::env::temp_dir().join(format!("mm-locate-editions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("discs/uk")).unwrap();
+        let file = dir.join("settings.txt");
+        // `content.uk` alone is the content; `content.us`, not there, is an alternate
+        // anyway (nothing is looked at until it is needed).
+        let s = Settings::parse("content.uk = discs/uk\ncontent.us = gone.iso\n").resolved(&file);
+        let l = from_settings(&s).unwrap();
+        assert_eq!(l.path, absolute(&dir.join("discs/uk")));
+        assert_eq!(l.alternates, [absolute(&dir.join("gone.iso"))]);
+        assert_eq!(l.origin, Origin::Settings(file.clone()));
+        // `content` first, when it is there.
+        std::fs::create_dir_all(dir.join("us")).unwrap();
+        let s = Settings::parse("content = us\ncontent.uk = discs/uk\n").resolved(&file);
+        let l = from_settings(&s).unwrap();
+        assert_eq!(l.path, absolute(&dir.join("us")));
+        assert_eq!(l.alternates, [absolute(&dir.join("discs/uk"))]);
+        // Nothing there: not found.
+        let s = Settings::parse("content.uk = nowhere\n").resolved(&file);
+        assert!(from_settings(&s).is_none());
+        // Values that aren't editions are problems, not silently nothing.
+        let s = Settings::parse("edition = fr\nvoices = auto\nother = x\n").resolved(&file);
+        assert_eq!(s.edition_choice(), EditionChoice::default());
+        assert_eq!(s.edition_problems().len(), 1, "{:?}", s.problems());
+        assert!(s.edition_problems()[0].starts_with("edition = \"fr\" in "));
+        // Remembered inside the settings file's folder: relative, as `content`.
+        assert_eq!(
+            path_value(&dir.join("discs").join("uk.iso"), Some(&file)),
+            Path::new("discs").join("uk.iso").to_string_lossy()
+        );
+        let elsewhere = std::env::temp_dir().join("elsewhere.iso");
+        assert_eq!(
+            path_value(&elsewhere, Some(&file)),
+            absolute(&elsewhere).to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn drive_relative_paths_are_not_taken_from_the_current_directory() {
         assert_eq!(drive_relative("D:"), Some(true));
         assert_eq!(drive_relative("C:foo"), Some(false));
@@ -1570,6 +1723,10 @@ mod tests {
         let file = Path::new("settings/3dmm-rs.txt");
         let s = Settings::parse("content = C:foo\nmovies = D:\nsoundfont = C:\\gm.sf2\n");
         let r = s.clone().resolved_as(file, true);
+        // `content.uk` the same way: a problem said, not a path dropped silently.
+        let uk = Settings::parse("content.uk = C:uk.iso\n").resolved_as(file, true);
+        assert_eq!(uk.edition_problems().len(), 1, "{:?}", uk.problems());
+        assert!(uk.edition_problems()[0].contains("C:\\uk.iso"));
         assert_eq!(r.content, None);
         assert_eq!(r.movies.as_deref(), Some(Path::new("D:\\")));
         // (A whole path is kept; this host may not call it absolute.)
