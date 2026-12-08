@@ -14,6 +14,8 @@ Engine:
 - [GUI: Rune](rune.md) — the GUI framework the viewer apps use, and platform status.
 - [Web apps](web.md) — the browser build on GitHub Pages: content loading, sound, file
   dialogs without JSPI, performance, deployment.
+- [Playback performance](performance.md) — why the web player lagged (Rune's CPU canvas),
+  the playback benchmark (`mm-playback`) and browser measurements, before/after numbers.
 
 - [Movie editor design](editor-design.md) — phase 3 plan: a minimal editor (`mm-edit`) whose
   `.3mm` saves retail 3DMM opens. Covers how retail edits and saves, the `MovieDoc` model,

@@ -227,13 +227,17 @@ mechanism carries downloads and folder picks.
   every frame), thin LTO, one codegen unit, name section removed. `wasm-opt -Oz` (run by
   `scripts/web-site.sh` when installed) saves only ~1 % gzipped (4.10 → 4.05 MB on
   bkgd-viewer), so CI doesn't install binaryen.
-- **Sizes** (raw / gzip): player 11.7 / 4.6 MB, editor 12.5 / 4.9 MB, actor viewer
-  10.7 / 4.2 MB, background viewer 10.3 / 4.1 MB, plus 0.9 MB of fonts (fetched after the
-  first frame).
-- **Frame time** (headless Chromium, CPU canvas, 1280×800, playing Venus31 faithful 1×):
-  600 frames in 10 s, p50/p90/p99 16.7 ms, no long tasks while playing. Start-up long
-  tasks: wasm instantiation ~150 ms, opening a movie (timeline precompute, sound decoding)
-  50–100 ms. The actor viewer indexes the library (opens every content file) in ~60 ms.
+- **Sizes** (raw / gzip): player 14.8 / 5.7 MB, editor 15.6 / 6.1 MB, actor viewer
+  13.7 / 5.3 MB, background viewer 13.2 / 5.1 MB, plus 0.9 MB of fonts (fetched after the
+  first frame). Rune's WebGL2 fallback adds about 2.9 / 1.0 MB to each.
+- **Frame time** (headless Chromium, 1920×1080, playing Venus31 faithful 1×; details and
+  method in [performance.md](performance.md)): 60 frames/s with the main thread busy
+  ~83 ms/s on the CPU canvas (the stage in its overlay canvas), ~130 ms/s at 2× DPI, and
+  ~68 ms/s through WebGL2. Before the overlay and WebGL2, the CPU canvas repainted the
+  whole scaled stage for every new picture: 517 ms/s at 1× and a saturated 7 frames/s at
+  2×. Start-up long tasks: wasm instantiation ~150 ms, opening a movie (timeline
+  precompute, sound decoding) 50–100 ms. The actor viewer indexes the library (opens every
+  content file) in ~60 ms.
 - **Load times** (deployed site, headless Chromium, this machine's connection): first visit
   to `player/?movie=HOSPITAL&play`: page and wasm ~2 s, original content (80.3 MB) ~9 s
   (2–9 s depending on the connection), movie open 0.5 s later; the SoundFont (32.3 MB) is
