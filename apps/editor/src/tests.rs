@@ -441,3 +441,62 @@ fn vmm_save_paths() {
     assert_eq!(vmm_path(&p("a/Episode 1.5")), p("a/Episode 1.5.vmm"));
     assert_eq!(vmm_path(&p("a/Episode")), p("a/Episode.vmm"));
 }
+
+/// With an installed v3DMM folder in the content (a `v3dmm` product at sid 6), a
+/// `.vmm`'s carried expansions join it as one product, as in the player, instead of
+/// going under another sid that the movie's sid 6 never binds; the content itself is
+/// unchanged.
+#[test]
+fn vmm_expansions_join_an_installed_v3dmm_folder() {
+    use mm_movie::vmm;
+    let Ok(mut lib) = Library::from_env() else {
+        return;
+    };
+    let empty = mm_chunky::writer::ChunkyWriter::new(mm_core::ChunkTag::new(b"CHMP"))
+        .finish()
+        .unwrap();
+    let mut installed = mm_content::MemorySource::new("installed v3dmm");
+    installed.insert("x.3cn", empty.clone());
+    installed.insert("installed.3cn", empty.clone());
+    lib.add_product(vmm::PORTABLE_SID, vmm::PORTABLE_DIR, installed)
+        .unwrap();
+    let mut s = Studio::new(Some(lib), String::new());
+    let own = s.own_lib.clone().unwrap();
+
+    let x = vmm::stored_zip(&[
+        ("x.cfg", b"Name=X\nType=Portable\n"),
+        ("x.3cn", &empty),
+        ("carried.3cn", &empty),
+    ])
+    .unwrap();
+    let (movie, _) = Project::new_movie().unwrap().save_bytes(None).unwrap();
+    let carried = vmm::Container::write(&[(b"3dmm", None), (b"X", Some(&x))], &movie).unwrap();
+    s.open_bytes_now("m.vmm".into(), None, carried);
+    assert!(s.status.contains("installed v3DMM"), "{}", s.status);
+
+    let lib = s.lib.clone().unwrap();
+    let pools: Vec<_> = lib
+        .products()
+        .iter()
+        .filter(|p| p.dir_name().eq_ignore_ascii_case(vmm::PORTABLE_DIR))
+        .collect();
+    assert_eq!(pools.len(), 1);
+    assert_eq!(pools[0].sid, vmm::PORTABLE_SID);
+    let names: Vec<&str> = pools[0].files().map(|(n, _)| n).collect();
+    assert_eq!(names, ["carried.3cn", "installed.3cn", "x.3cn"]);
+    // The movie's sid 6 binds that product.
+    let mut o = mm_content::SourceOverlay::new();
+    let i = o
+        .bind(&lib, vmm::PORTABLE_SID, vmm::PORTABLE_TITLE)
+        .unwrap();
+    assert!(lib.products()[i].files().any(|(n, _)| n == "carried.3cn"));
+    // The content is as it was.
+    let names: Vec<&str> = own
+        .product(vmm::PORTABLE_SID)
+        .unwrap()
+        .files()
+        .map(|(n, _)| n)
+        .collect();
+    assert_eq!(names, ["installed.3cn", "x.3cn"]);
+    assert!(Arc::ptr_eq(s.own_lib.as_ref().unwrap(), &own));
+}

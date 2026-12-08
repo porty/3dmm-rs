@@ -86,9 +86,11 @@ uses (`TMPL`, `BMDL`, `ACTN`, `GGCL`, `GLXF`, `MTRL`, `CMTL`, `TMAP`, `TXXF`, `T
     (`mm_content::archive`);
   - budgets (`vmm::Limits`): 256 entries per zip, 16 content files per expansion (a real
     one has 2) and 8,192 in all (4,096 in a browser), 256 MiB per file and 1 GiB for
-    everything inflated from a movie's expansions, `.cfg` files included (128 MiB and
-    384 MiB in a browser), at most 4,096 expansions; what is over is left out with a
-    warning. A browser opens a `.vmm` of at most 128 MB (a `.3mm`: 256 MB), since the
+    everything inflated from a movie's expansions, `.cfg` files and expansions that
+    then fail (a bad checksum) included (128 MiB and 384 MiB in a browser), at most
+    4,096 expansions; what is over is left out with a warning. A member's output is
+    also held to its declared size while inflating, so one whose directory entry lies
+    stops there. A browser opens a `.vmm` of at most 128 MB (a `.3mm`: 256 MB), since the
     expansions are inflated beside it and the bytes before the movie are kept while it
     is open;
   - a zip that can't be read, or a file that is not a chunky file, is reported and left
@@ -123,7 +125,8 @@ The programs:
 - The movie player opens `.vmm` from its Open dialog, by drop (window and web page) and
   from the movie lists; the status line says how many expansions were read and which
   libraries are not carried, and the problems list says what is missing.
-- The movie editor opens a `.vmm` with its expansions in the library (their actors,
+- The movie editor opens a `.vmm` with its expansions in the library, combined with an
+  installed `v3dmm` folder as the player does (their actors,
   props, rooms and materials appear in the browsers while it is open) and saves it as a
   `.vmm` with the same header and zips: Save As offers `.vmm`, a `.3mm` name becomes
   `.vmm`, and any other name gets `.vmm` added (`Episode 1.5` saves as

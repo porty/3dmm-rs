@@ -265,6 +265,9 @@ struct Studio {
     lib: Option<Arc<Library>>,
     /// The content without the open movie's expansions.
     own_lib: Option<Arc<Library>>,
+    /// How the open movie's expansions were added to the content, if worth saying (an
+    /// installed v3DMM folder joined).
+    lib_note: Option<String>,
     /// The first-run content picker, while there is no content (desktop).
     #[cfg(not(target_arch = "wasm32"))]
     picker: Option<mm_gui::content::ContentPicker>,
@@ -367,6 +370,7 @@ impl Studio {
         Studio {
             own_lib: lib.clone(),
             lib,
+            lib_note: None,
             #[cfg(not(target_arch = "wasm32"))]
             picker: None,
             env,
@@ -433,10 +437,14 @@ impl Studio {
     /// expansions, is dropped with the actor env and catalog made from it.
     fn use_library(&mut self) {
         let carried = self.project.vmm.as_ref().and_then(|v| v.content.clone());
+        self.lib_note = None;
         let lib: Arc<Library> = match (&self.own_lib, carried) {
+            // As the player does: with an installed v3DMM folder in the content, the
+            // two are one product (the carried files first); `own_lib` is unchanged.
             (Some(own), Some(c)) => {
-                let mut lib = Library::clone(own);
-                lib.merge(c);
+                let mut notes = Vec::new();
+                let lib = mm_movie::vmm::with_carried(own, c, &mut notes);
+                self.lib_note = notes.into_iter().next();
                 Arc::new(lib)
             }
             (Some(own), None) => own.clone(),
@@ -740,7 +748,7 @@ impl Studio {
         match Project::open(name.clone(), path, bytes) {
             Ok(p) => {
                 let notes = p.vmm.as_ref().map(|v| v.info.notes()).unwrap_or_default();
-                let carried = p.vmm.as_ref().map(|v| v.info.packages.len());
+                let carried = p.vmm.as_ref().map(|v| v.info.carried());
                 self.replace_project(p);
                 self.status = format!("Opened {name}: {} scenes", self.scene_count());
                 if let Some(n) = carried {
@@ -748,6 +756,9 @@ impl Studio {
                         &format!(" · v3DMM: {n} expansions, kept when it is saved (as a .vmm)");
                 }
                 if let Some(n) = notes.first() {
+                    self.status += &format!(" · {n}");
+                }
+                if let Some(n) = &self.lib_note {
                     self.status += &format!(" · {n}");
                 }
             }
