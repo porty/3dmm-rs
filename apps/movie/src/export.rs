@@ -157,11 +157,12 @@ fn memory_use(settings: &RenderSettings) -> (u64, u64) {
     let out = u64::from(l.width) * u64::from(l.height) * 4;
     let stage = u64::from(l.stage_width) * u64::from(l.stage_height) * 4;
     let (view, upscaling) = FrameRenderer::view_bytes(settings);
-    // Per thread: colour + depth (+ indexed colour and coverage) of the target, the
+    // Per thread: colour + depth (+ indexed colour and coverage) of the target and of
+    // the background drawn into one (kept for the next frames, `FrameRenderer`), the
     // resolved stage, the picture and its transition or blend, a view being upscaled
     // (each thread may be making one), and its share of the frames in the reorder
     // window (`threads + 2`).
-    let per = tw * th * 10 + stage + out * 3 + upscaling;
+    let per = tw * th * 10 * 2 + stage + out * 3 + upscaling;
     // The camera views kept, and the window's two extra frames.
     let fixed = view * mm_movie::render::VIEW_CACHE as u64 + out * 2;
     (fixed, per)

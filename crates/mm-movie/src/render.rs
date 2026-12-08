@@ -341,9 +341,10 @@ pub struct FrameRenderer {
 #[derive(Default)]
 struct Reuse {
     target: Option<Target>,
-    /// The view whose background `cleared` holds (kept alive, so `Arc::ptr_eq` cannot
-    /// mistake a new view at a freed one's address for it), and that target.
-    cleared: Option<(Arc<View>, Target)>,
+    /// The view whose background `cleared` holds, and that target. A weak reference: it
+    /// doesn't keep a view the cache dropped, yet its allocation stays, so no new view can
+    /// take the same address and be mistaken for it.
+    cleared: Option<(std::sync::Weak<View>, Target)>,
     stage: RgbaImage,
     items: Vec<(usize, ChunkId, mm_math::Mat34, Option<MatKey>)>,
 }
@@ -416,6 +417,8 @@ impl FrameRenderer {
             self.views = Arc::default();
         }
         self.settings = s;
+        // Targets of the old size or mode would only be dropped on the next frame.
+        self.reuse = Reuse::default();
         Ok(())
     }
 
@@ -670,7 +673,8 @@ impl FrameRenderer {
             // for every frame (`Renderer::draw`): what `render` would clear it to.
             let reuse = &mut self.reuse;
             let cached = reuse.cleared.as_ref().is_some_and(|(cv, t)| {
-                Arc::ptr_eq(cv, &v) && (t.width(), t.height(), t.mode()) == (tw, th, mode)
+                std::ptr::eq(cv.as_ptr(), Arc::as_ptr(&v))
+                    && (t.width(), t.height(), t.mode()) == (tw, th, mode)
             });
             if !cached {
                 reuse.cleared = None;
@@ -683,7 +687,7 @@ impl FrameRenderer {
                         if let Err(e) = v.renderer.render(&empty, &mut t) {
                             self.errors.push(format!("render: {e}"));
                         } else {
-                            reuse.cleared = Some((v.clone(), t));
+                            reuse.cleared = Some((Arc::downgrade(&v), t));
                         }
                     }
                     None => {
@@ -1104,11 +1108,35 @@ impl Dissolver {
         self.last = Some((kind, second, t));
     }
 
+    /// Orders pixels `0..n` by rank: a two-pass radix sort on the 24-bit ranks (linear;
+    /// a comparison sort of a 1080p picture's 2 million pixels would stall the frame).
+    /// Pixels of equal rank switch together, so their order does not matter.
     fn order_pixels(&mut self, n: usize) {
-        let mut v: Vec<(u32, u32)> = (0..n as u32).map(|i| (rank(i), i)).collect();
-        v.sort_unstable();
-        self.ranks = v.iter().map(|x| x.0).collect();
-        self.order = v.iter().map(|x| x.1).collect();
+        const BITS: u32 = 12;
+        const MASK: u32 = (1 << BITS) - 1;
+        let pass = |src: &mut dyn Iterator<Item = u32>, shift: u32, out: &mut Vec<u32>| {
+            let items: Vec<u32> = src.collect();
+            let mut start = vec![0usize; 1 << BITS];
+            for &i in &items {
+                start[((rank(i) >> shift) & MASK) as usize] += 1;
+            }
+            let mut sum = 0;
+            for c in &mut start {
+                (*c, sum) = (sum, sum + *c);
+            }
+            out.clear();
+            out.resize(items.len(), 0);
+            for &i in &items {
+                let k = ((rank(i) >> shift) & MASK) as usize;
+                out[start[k]] = i;
+                start[k] += 1;
+            }
+        };
+        let mut low = Vec::new();
+        pass(&mut (0..n as u32), 0, &mut low);
+        pass(&mut low.into_iter(), BITS, &mut self.order);
+        self.ranks.clear();
+        self.ranks.extend(self.order.iter().map(|&i| rank(i)));
     }
 }
 

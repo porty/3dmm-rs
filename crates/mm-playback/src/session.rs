@@ -284,6 +284,14 @@ impl Session {
         if s != self.renderer.settings() {
             self.renderer.set_settings(s).map_err(|e| e.to_string())?;
             self.drop_images();
+            // The kept buffers are of the old size: free them rather than hold them until
+            // they are reused (at 4K each picture is 33 MB).
+            self.spare.clear();
+            self.scratch = RgbaImage::default();
+            self.black = RgbaImage::default();
+            self.trans_img = RgbaImage::default();
+            self.trans_gen = None;
+            self.dissolver = Dissolver::default();
         }
         Ok(())
     }
