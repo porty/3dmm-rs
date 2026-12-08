@@ -179,9 +179,10 @@ fn one_line(value: &str) -> String {
     v.trim().to_string()
 }
 
-/// The key of a `key = value` line (not a comment).
+/// The key of a `key = value` line (not a comment). A byte-order mark before it (the first
+/// line of a file saved by some Windows editors) isn't part of it.
 fn line_key(line: &str) -> Option<&str> {
-    let t = line.trim();
+    let t = line.trim_start_matches('\u{feff}').trim();
     (!t.starts_with('#'))
         .then(|| t.split_once('='))
         .flatten()
@@ -203,7 +204,12 @@ fn edit_values(text: &str, changes: &[(String, String)]) -> String {
             Some(i) if done[i] => {}
             Some(i) => {
                 done[i] = true;
-                out += &format!("{} = {}{ending}", changes[i].0, changes[i].1);
+                let bom = if body.starts_with('\u{feff}') {
+                    "\u{feff}"
+                } else {
+                    ""
+                };
+                out += &format!("{bom}{} = {}{ending}", changes[i].0, changes[i].1);
             }
             None => out += line,
         }
@@ -220,26 +226,122 @@ fn edit_values(text: &str, changes: &[(String, String)]) -> String {
     out
 }
 
-/// Writes `text` to `path` whole or not at all: into a new file beside it, then renamed
-/// over it (which replaces it, on Windows too), so a crash or a full disk never leaves half
-/// a file and a reader never sees one. A read-only file is refused rather than replaced.
+/// The file a write to `path` changes: a symbolic link's target, so the link stays a link
+/// (`path` itself when it doesn't exist yet or can't be resolved).
+fn write_target(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn folder_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|d| !d.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// Held while a settings file is read, changed and written, so two programs saving at once
+/// don't lose one's change: an advisory lock on a `.NAME.lock` file beside it (never
+/// replaced itself, unlike the settings file). Waits up to two seconds for another holder,
+/// then goes on without; where no lock file can be made (a folder that can't be written
+/// to), or locks aren't supported, there is none.
+struct SettingsLock {
+    _file: Option<std::fs::File>,
+}
+
+fn lock_settings(target: &Path) -> SettingsLock {
+    let name = target
+        .file_name()
+        .map_or_else(|| "settings".into(), |n| n.to_string_lossy().into_owned());
+    let lock = folder_of(target).join(format!(".{name}.lock"));
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock)
+    else {
+        return SettingsLock { _file: None };
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return SettingsLock { _file: Some(file) },
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return SettingsLock { _file: None },
+        }
+    }
+}
+
+/// Temporary files of [`write_atomic`] for `name` in `dir` left by a program that stopped
+/// mid-write, more than an hour ago: removed.
+fn remove_stale_temps(dir: &Path, name: &str) {
+    let prefix = format!(".{name}.");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let hour = std::time::Duration::from_secs(3600);
+    for e in entries.flatten() {
+        let file = e.file_name();
+        let file = file.to_string_lossy();
+        if !file.starts_with(&prefix) || !file.ends_with(".tmp") {
+            continue;
+        }
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > hour);
+        if old {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// `rename`, tried again for a moment on Windows while another program has the file open
+/// without letting it be replaced (a virus scanner, an editor).
+fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(from, to) {
+            Err(e) if cfg!(windows) && tries < 10 && rename_blocked(&e) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Windows' sharing violation, lock violation and access denied (what a file open in
+/// another program gives a rename).
+fn rename_blocked(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Writes `text` to `path` whole or not at all: into a new file beside it (only its owner
+/// can read it until it has the old file's permissions), then renamed over it (which
+/// replaces it, on Windows too), so a crash or a full disk never leaves half a file and a
+/// reader never sees one. A symbolic link's target is written, and the link kept. A
+/// read-only file is refused rather than replaced. Where the folder can't be written to
+/// but the file can (a single file mounted into a container), it is written in place.
+/// Take a [`SettingsLock`] around reading and writing.
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let dir = path
-        .parent()
-        .filter(|d| !d.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let target = write_target(path);
+    let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", target.display());
+    let dir = folder_of(&target);
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let old = std::fs::metadata(path).ok();
+    let old = std::fs::metadata(&target).ok();
     if old.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(shown(&"the file is read-only"));
     }
-    let name = path
+    let name = target
         .file_name()
         .map_or_else(|| "settings".into(), |n| n.to_string_lossy().into_owned());
+    remove_stale_temps(dir, &name);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -251,13 +353,16 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
             ".{name}.{}-{stamp:08x}.tmp",
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-        {
+        let mut open = std::fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+        match open.open(&tmp) {
             Ok(f) => break f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => {
+                return write_in_place(&target, text).map_err(|e| shown(&e));
+            }
             Err(e) => return Err(format!("{}: {e}", tmp.display())),
         }
     };
@@ -269,19 +374,56 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
             None => Ok(()),
         });
     drop(file);
-    let done = written.and_then(|()| std::fs::rename(&tmp, path));
+    let done = written.and_then(|()| rename_retrying(&tmp, &target));
     if let Err(e) = done {
         let _ = std::fs::remove_file(&tmp);
         return Err(shown(&e));
     }
+    // The rename itself is safe on disk once the folder is.
+    #[cfg(unix)]
+    if let Ok(d) = std::fs::File::open(dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
+}
+
+/// The file rewritten where it is (not atomic): for a file whose folder can't be written.
+fn write_in_place(target: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(target)?;
+    f.write_all(text.as_bytes())?;
+    f.sync_all()
+}
+
+/// [`Settings::update_values`] on the file at `path`: `None` when there is no such file,
+/// else whether it changed.
+fn update_file(path: &Path, changes: &[(String, String)]) -> Result<Option<bool>, String> {
+    let target = write_target(path);
+    if read_settings_file(&target)?.is_none() {
+        return Ok(None);
+    }
+    let _lock = lock_settings(&target);
+    // Read again, holding the lock: what another program wrote meanwhile is kept.
+    let Some(text) = read_settings_file(&target)? else {
+        return Ok(None);
+    };
+    let new = edit_values(&text, changes);
+    if new == text {
+        return Ok(Some(false));
+    }
+    write_atomic(&target, &new)?;
+    Ok(Some(true))
 }
 
 impl Settings {
     /// Parse a settings file's text.
     pub fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        for line in text.lines() {
+        // A byte-order mark (some Windows editors write one) isn't the first key's.
+        for line in text.trim_start_matches('\u{feff}').lines() {
             let t = line.trim();
             let kv = (!t.starts_with('#'))
                 .then(|| t.split_once('='))
@@ -340,13 +482,10 @@ impl Settings {
             return Ok(None);
         }
         for path in Self::search_paths() {
-            if let Some(text) = read_settings_file(&path)? {
-                let new = edit_values(&text, &changes);
-                if new == text {
-                    return Ok(None);
-                }
-                write_atomic(&path, &new)?;
-                return Ok(Some(path));
+            match update_file(&path, &changes)? {
+                None => {}
+                Some(false) => return Ok(None),
+                Some(true) => return Ok(Some(path)),
             }
         }
         let mut fresh = Settings::default();
@@ -523,6 +662,10 @@ impl Settings {
 
     fn write_to(&self, path: &Path) -> Result<(), String> {
         let base = path.parent().map(absolute);
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        let _lock = lock_settings(&write_target(path));
         write_atomic(path, &self.text_in(base.as_deref()))
     }
 
@@ -1125,6 +1268,88 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         perm.set_readonly(false);
         std::fs::set_permissions(&ro, perm).unwrap();
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_key() {
+        let s = Settings::parse("\u{feff}content = /c\nplayer.speed = 2\n");
+        assert_eq!(s.content.as_deref(), Some(Path::new("/c")));
+        let t = "\u{feff}player.speed = 2\r\nfoo = bar\r\n";
+        let ch = vec![("player.speed".to_string(), "4".to_string())];
+        assert_eq!(
+            edit_values(t, &ch),
+            "\u{feff}player.speed = 4\r\nfoo = bar\r\n"
+        );
+    }
+
+    #[test]
+    fn writes_tidy_up_and_dont_lose_each_others_changes() {
+        let d = scratch("concurrent");
+        let f = d.join("settings.txt");
+        std::fs::write(&f, "# mine\n").unwrap();
+        // A temporary file left by a crash long ago goes; a fresh one (someone writing
+        // now) stays.
+        let stale = d.join(".settings.txt.7-0.tmp");
+        let fresh = d.join(".settings.txt.8-0.tmp");
+        std::fs::write(&stale, "x").unwrap();
+        std::fs::write(&fresh, "x").unwrap();
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+        // Eight writers at once, each its own key.
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                let f = f.clone();
+                std::thread::spawn(move || {
+                    update_file(&f, &[(format!("k{i}"), i.to_string())]).unwrap()
+                })
+            })
+            .collect();
+        for t in threads {
+            assert_eq!(t.join().unwrap(), Some(true));
+        }
+        let text = std::fs::read_to_string(&f).unwrap();
+        assert!(text.starts_with("# mine\n"));
+        for i in 0..8 {
+            assert!(text.contains(&format!("k{i} = {i}\n")), "{text}");
+        }
+        assert!(!stale.exists() && fresh.exists());
+        assert_eq!(update_file(&d.join("none.txt"), &[]), Ok(None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_settings_file_stays_linked_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("symlink");
+        let real = d.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let target = real.join("settings.txt");
+        std::fs::write(&target, "a = 1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = d.join("settings.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            update_file(&link, &[("a".into(), "2".into())]),
+            Ok(Some(true))
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 2\n");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&target), 0o640);
+        // A new file is its owner's alone.
+        let new = d.join("new.txt");
+        write_atomic(&new, "b = 1\n").unwrap();
+        assert_eq!(mode(&new), 0o600);
     }
 
     #[test]
