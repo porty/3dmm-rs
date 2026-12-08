@@ -112,13 +112,14 @@ cargo run --release -p mm-movie-cli --example community -- addons
 | `size`, `sha256` | the movie file |
 | `title` | the `MVIE` chunk's name |
 | `header` | version, byte order and `osk` of the file |
-| `container` | `v3dmm` for a `.vmm`, whose movie is read from its end (below) |
+| `container` | `v3dmm` for a `.vmm`: the movie behind v3DMM's header and expansions ([formats/vmm.md](formats/vmm.md)) |
+| `v3dmm` | for a `.vmm`: `framing` (`ok`, or `damaged` when the header does not fit and the movie was found by its own header), `packages` and `packages_read`, `files` and `ignored` (zip members taken and left out), `errors`, `external` (libraries named but not carried), `warnings` |
 | `sources`, `saved_by`, `language` | the movie's source list; the title it gives the base product (sid 2), which names the edition that saved it; the language that title is in, when known (`3D Movie Maker`: `en`, `3D Creador de Películas`: `es`, `Mon Atelier de Cinéma en 3D`: `fr`) |
 | `decode` | `ok`, or the error (`MovieFile`, no content needed) |
 | `load` | `ok`, or the error, loading against the retail content |
 | `missing` | content referred to that retail and the movie itself lack: per sid, per chunk tag (`BKGD`, `TMPL`, `MSND`, `MTRL`, `TDF`…), the chunk numbers. Backgrounds, actor templates, costume materials and sounds are checked, and what loading them needed in turn (a 3-D text's font) |
 | `missing_products` | sids whose product the library lacks, with the movie's title for them |
-| `retail_only` | it loads and nothing is missing but the movie's own chunks (sid 0: a damaged file, which retail plays without the part) |
+| `retail_only` | it loads and nothing is missing but the movie's own chunks (for a `.vmm`, with the expansions it carries) (sid 0: a damaged file, which retail plays without the part) |
 | `duration_ms`, `pictures`, `scenes`, `frames` | its length as played |
 | `decode_warnings`, `load_warnings`, `play_warnings` | counts |
 | `played` | pictures, duration, warnings and render errors of the full play |
@@ -179,12 +180,23 @@ First full run, 2026-12-08, against the US retail disc (24 threads, about 9.5 mi
   Atelier de Cinéma en 3D`) editions. Two files have `osk` 0x0505 rather than 0x0303
   and play the same.
 
+`.vmm` files, once read with their expansions (2026-12-08): of the 29, one is an 82-byte
+macOS metadata stub, not a movie. The other 28 parse with the strict reader and carry
+420 expansions (1 to 64 a movie); all read, with no member left out, and no movie misses
+any expansion content (sid 6). All 28 load and play to the end with no render error, but
+none plays complete: every one misses content of `Expansions/EXPANSIONS` (sid 5: word
+textures and 3-D fonts, in some rooms or actors), 8 also of the Nickelodeon expansion and
+5 of the Doraemon kit; none of those libraries is carried by the file. 13 need a room or
+an actor from a product that is absent, so the player and `mmmovie` refuse them until its
+pack is added; 15 open as they are. No `.vmm` is retail-only, so the baseline is
+unchanged.
+
 ### What it found
 
 | Problem | Fix | Test |
 |---|---|---|
 | 4 movies held over 1 GiB once loaded: each has thousands of 3-D text actors, mostly copies, and every 3-D text template was built on its own, with a matrix per character per cel of every action | `mm-movie: copies of a 3-D text actor share one built template` (about a third of the memory; every baseline hash unchanged) | `mm-movie` `load::tests::copies_of_a_3d_text_share_one_template` |
-| `.vmm` files (28 of 29) are not chunky files: v3DMM writes a `v3dmm` header naming the mods the movie uses, the mods' own zips, then the movie as a whole chunky file at the end | the corpus reads the movie at the end (`corpus::v3dmm_movie`); the player and `mmmovie` do not open `.vmm` yet | `corpus::tests::v3dmm_movies_are_found_at_the_end` |
+| `.vmm` files (28 of 29) are not chunky files: v3DMM writes a `v3dmm` header naming the mods the movie uses, the mods' own zips, then the movie as a whole chunky file at the end | `mm_movie::vmm` reads the header and the carried expansions, which load for that movie only; `mmmovie`, the corpus, the movie player and the movie editor open `.vmm` ([formats/vmm.md](formats/vmm.md)) | `mm-movie` `vmm::tests`, fuzz target `vmm` |
 
 `Movie::load` still loads every scene's templates at once, where retail loads one scene
 at a time, so the largest movies still hold hundreds of megabytes after loading.
@@ -201,7 +213,7 @@ expansion adds. Movies needing each (a movie can need several):
 | A community-made expansion pack of fonts, textures and scenes, most likely (`Expansions/EXPANSIONS`) | 151 | 3-D fonts (4: `TDF` 0x10000–0x61a81) and word textures (`MTRL`) above all, rooms `BKGD` 0x40000–0x40003, a few props and sounds. The wiki lists 4 scenes, 4 fonts and 293 textures |
 | Doraemon Character Kit (`Doraemon Character Kit/DORAEMON`), the one official expansion (Japan, 1996) | 95 | rooms `BKGD` 0x20000–0x20008, actors and props `TMPL` 0x21000–0x22004, sounds `MSND` 0x23201–0x2500b. 37 movies need it under its own title; the rest need the same chunk numbers under sid 2 (the kit copied into 3D Movie Maker's own files, apparently) |
 | Nickelodeon Expansion (`N3DMM EXPANSION/N3DMMExp`), a port of Nickelodeon 3D Movie Maker's content | 32 | rooms `BKGD` 0x10003–0x10010, `TMPL` 0x11013–0x1200b, `MSND` 0x131a3–0x1508f |
-| v3DMM mods (`Virtual3dmm/v3dmm`) | 28 | chunk numbers spread over the whole 32-bit range (each mod picks its own); all 28 are `.vmm` files, which carry the mods |
+| v3DMM mods (`Virtual3dmm/v3dmm`) | 28 | chunk numbers spread over the whole 32-bit range (each mod picks its own); all 28 are `.vmm` files, which carry the mods, and none misses any since they are read |
 
 The remaining few need sid-2 content outside these ranges (23 movies need sid-2 sounds
 in 0x2xxxx, most likely Doraemon's too). None of these packs was downloaded.

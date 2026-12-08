@@ -5,7 +5,9 @@ A movie is a Kauai chunky file ([chunky.md](chunky.md)) written by the movie eng
 structures in `INC/ACTOR.H`, `INC/SCENE.H`, `INC/MOVIE.H`, `INC/TBOX.H`, `INC/MSND.H`,
 `INC/TDT.H`; rich text in `kauai/SRC/RTXT.CPP`/`RTXT.H`). `crates/mm-movie` decodes all of it
 (`MovieFile`), resolves what it refers to (`Movie`) and plays it (`Player`, see
-[../playback.md](../playback.md)). `mmmovie info` / `dump --json` print it.
+[../playback.md](../playback.md)). `mmmovie info` / `dump --json` print it. A v3DMM
+movie (`.vmm`) is such a file behind a header and the zips of the expansions it carries:
+see [vmm.md](vmm.md).
 
 Every structure starts with `bo`/`osk` and is read in its own byte order. Types are as in
 [models.md](models.md): `BRS` is 16.16 fixed point, `BRA` a 16-bit angle (0x10000 = a full

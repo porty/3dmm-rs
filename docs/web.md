@@ -182,10 +182,10 @@ changes:
 - **Narrow windows** (under 720 points, phones) start with the movie list closed; opened,
   it takes the whole window and closes again when a movie or scene is picked. The seek bar
   and controls shrink (no start/end buttons under 460 points, no volume slider under 560).
-- **Dropping a `.3mm` file** anywhere on the page opens it (`mm_gui::web::on_drop_file`:
+- **Dropping a `.3mm` or `.vmm` file** anywhere on the page opens it (`mm_gui::web::on_drop_file`:
   capture-phase `dragover`/`drop` listeners on the window, since Rune's canvas refuses drops
   outside a focused text field). Only the first file of a drop counts. A file whose name
-  doesn't end in `.3mm` is refused in the status line without being read; a movie is read
+  doesn't end in `.3mm` or `.vmm` ([formats/vmm.md](formats/vmm.md)) is refused in the status line without being read; a movie is read
   (up to 256 MB) one at a time: a drop while another is being read waits, and only the
   last one waiting is kept (a read still going after 30 s no longer holds the next one
   up, and picking or opening a movie forgets the queue). Every open that finishes later

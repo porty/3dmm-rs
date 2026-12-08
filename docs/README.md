@@ -52,3 +52,5 @@ File formats (`formats/`):
 - [FBX](formats/fbx.md) — FBX as the importer reads it: records, space, transforms,
   geometry, skins, cameras, animation curves, budgets.
 - [Movies](formats/movie.md) — the `.3mm` movie file.
+- [v3DMM movies](formats/vmm.md) — the `.vmm` file: a movie behind v3DMM's header and the
+  expansions (mods) it carries; sources, what we read and what we don't.

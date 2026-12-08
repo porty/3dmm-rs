@@ -8,6 +8,15 @@ may break things).
 
 ### Added
 
+- v3DMM movies (`.vmm`): `mmmovie` (`info`, `render`, `video`, `audio`, `diff`, `dump`),
+  the movie player (Open, drops on the window or web page, movie lists) and the movie
+  editor open them. The expansions a `.vmm` carries (actors, props, rooms, textures and
+  3-D fonts made by users) are read from the file, in memory and within size limits, and
+  are content for that movie only; libraries it names but does not carry (the 3DMM
+  Expansion Pack, Nickelodeon, Doraemon) are reported, and are added as any content pack
+  is. The editor saves a `.vmm` as a `.vmm` with the same expansions. The format is in
+  `docs/formats/vmm.md`; `mm_movie::vmm` reads it, with a fuzz target.
+
 - Movie player (desktop and web): full screen with F, a double-click on the stage or a
   button (Esc leaves); in full screen the controls lie over the stage and hide while the
   movie plays and nothing moves (not while a control in them has the keyboard, or a
