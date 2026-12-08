@@ -257,9 +257,30 @@ impl Renderer {
                 self.options.mode
             )));
         }
-        let mut stats = RenderStats::default();
         self.clear(scene, target);
-        let frame = Frame::new(self, scene, target);
+        self.draw_objects(scene, target)
+    }
+
+    /// [`render`](Self::render) without clearing: draws `scene.objects` over what `target`
+    /// holds. A target cleared once by rendering a scene without objects, and copied
+    /// ([`Target::copy_from`]) before each frame, gives the same pixels as `render` with the
+    /// same background, clear, size and palette, without redoing the background per frame.
+    ///
+    /// Fails, drawing nothing, if the target's colour mode is not `options.mode`.
+    pub fn draw(&self, scene: &SceneDesc<'_>, target: &mut Target) -> Result<RenderStats> {
+        if target.mode() != self.options.mode {
+            return Err(Error::invalid(format!(
+                "target is {:?} but the renderer's options are {:?}",
+                target.mode(),
+                self.options.mode
+            )));
+        }
+        self.draw_objects(scene, target)
+    }
+
+    fn draw_objects(&self, scene: &SceneDesc<'_>, target: &mut Target) -> Result<RenderStats> {
+        let mut stats = RenderStats::default();
+        let mut frame = Frame::new(self, scene, target);
         for obj in scene.objects {
             stats.objects += 1;
             if !frame.draw_object(obj, target, &mut stats) {
@@ -417,6 +438,15 @@ struct Frame<'r> {
     lights: Vec<SceneLight>,
     width: f32,
     height: f32,
+    /// Per-object buffers, kept between objects (no allocation per object).
+    scratch: Scratch,
+}
+
+#[derive(Default)]
+struct Scratch {
+    model_lights: Vec<ActiveLight>,
+    view_lights: Vec<ActiveLight>,
+    verts: Vec<ClipVert>,
 }
 
 /// Per-pixel shading of one triangle.
@@ -490,6 +520,7 @@ impl<'r> Frame<'r> {
             lights,
             width: t.width() as f32,
             height: t.height() as f32,
+            scratch: Scratch::default(),
         }
     }
 
@@ -499,9 +530,11 @@ impl<'r> Frame<'r> {
         model_to_view: &Mat34,
         view_to_model: &Mat34,
         eye_norm: Vec3,
-    ) -> (Vec<ActiveLight>, Vec<ActiveLight>) {
-        let mut model = Vec::new();
-        let mut view = Vec::new();
+        model: &mut Vec<ActiveLight>,
+        view: &mut Vec<ActiveLight>,
+    ) {
+        model.clear();
+        view.clear();
         for l in &self.lights {
             let attenuated = l.attenuation[1] != 0.0 || l.attenuation[2] != 0.0;
             let mut a = ActiveLight {
@@ -541,10 +574,22 @@ impl<'r> Frame<'r> {
             }
             model.push(a);
         }
-        (model, view)
     }
 
-    fn draw_object(&self, obj: &Object<'_>, t: &mut Target, stats: &mut RenderStats) -> bool {
+    fn draw_object(&mut self, obj: &Object<'_>, t: &mut Target, stats: &mut RenderStats) -> bool {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let drawn = self.draw_object_with(obj, t, stats, &mut scratch);
+        self.scratch = scratch;
+        drawn
+    }
+
+    fn draw_object_with(
+        &self,
+        obj: &Object<'_>,
+        t: &mut Target,
+        stats: &mut RenderStats,
+        scratch: &mut Scratch,
+    ) -> bool {
         if !mat_finite(&obj.to_world) {
             return false;
         }
@@ -559,7 +604,19 @@ impl<'r> Frame<'r> {
         let mesh = obj.mesh;
         let eye_m = view_to_model.row(3);
         let eye_norm = eye_m.normalized();
-        let (model_lights, view_lights) = self.activate(&model_to_view, &view_to_model, eye_norm);
+        let Scratch {
+            model_lights,
+            view_lights,
+            verts,
+        } = scratch;
+        self.activate(
+            &model_to_view,
+            &view_to_model,
+            eye_norm,
+            model_lights,
+            view_lights,
+        );
+        let (model_lights, view_lights) = (&*model_lights, &*view_lights);
 
         let textured = mat.texture.as_deref();
         // fw.index_base / fw.index_range (SurfacePerMaterial): +½ so truncation rounds.
@@ -575,13 +632,13 @@ impl<'r> Frame<'r> {
                 };
             }
             let mut l = mat.ka;
-            for a in &model_lights {
+            for a in model_lights {
                 l += light_index(a, mat, p, n, eye_norm);
             }
             if !view_lights.is_empty() {
                 let vp = model_to_view.transform_point(p);
                 let vn = t_apply_v(&view_to_model, n).normalized();
-                for a in &view_lights {
+                for a in view_lights {
                     l += light_index(a, mat, vp, vn, Vec3::new(0.0, 0.0, 1.0));
                 }
             }
@@ -597,30 +654,28 @@ impl<'r> Frame<'r> {
         // Vertex stage: clip coordinates, texel coordinates, Gouraud intensity.
         let (tw, th) = textured.map_or((1.0, 1.0), |t| (t.width as f32, t.height as f32));
         let mt = &mat.map_transform.m;
-        let verts: Vec<ClipVert> = mesh
-            .vertices
-            .iter()
-            .map(|v| {
-                let pv = model_to_view.transform_point(v.position);
-                let [u0, v0] = v.uv;
-                let u = (u0 * mt[0][0] + v0 * mt[1][0] + mt[2][0]) * tw;
-                let vv = (u0 * mt[0][1] + v0 * mt[1][1] + mt[2][1]) * th;
-                let i = if mat.smooth {
-                    light_fn(v.position, v.normal)
-                } else {
-                    0.0
-                };
-                ClipVert {
-                    p: [
-                        pv.x * self.scale_x,
-                        pv.y * self.scale_y,
-                        -(self.depth_a * pv.z + self.depth_b),
-                        -pv.z,
-                    ],
-                    a: [u, vv, i],
-                }
-            })
-            .collect();
+        verts.clear();
+        verts.extend(mesh.vertices.iter().map(|v| {
+            let pv = model_to_view.transform_point(v.position);
+            let [u0, v0] = v.uv;
+            let u = (u0 * mt[0][0] + v0 * mt[1][0] + mt[2][0]) * tw;
+            let vv = (u0 * mt[0][1] + v0 * mt[1][1] + mt[2][1]) * th;
+            let i = if mat.smooth {
+                light_fn(v.position, v.normal)
+            } else {
+                0.0
+            };
+            ClipVert {
+                p: [
+                    pv.x * self.scale_x,
+                    pv.y * self.scale_y,
+                    -(self.depth_a * pv.z + self.depth_b),
+                    -pv.z,
+                ],
+                a: [u, vv, i],
+            }
+        }));
+        let verts = &*verts;
 
         let indexed = t.mode() == ColorMode::Indexed;
         for f in &mesh.faces {
@@ -656,7 +711,10 @@ impl<'r> Frame<'r> {
                 stats.faces_clipped_away += 1;
                 continue;
             }
-            let sv: Vec<ScreenVert> = poly[..n].iter().map(|v| self.project(v)).collect();
+            let mut sv = [ScreenVert::default(); 16];
+            for (s, v) in sv.iter_mut().zip(&poly[..n]) {
+                *s = self.project(v);
+            }
             for k in 1..n - 1 {
                 stats.triangles_rasterised += 1;
                 stats.pixels_written += self.raster([sv[0], sv[k], sv[k + 1]], &shading, t);
@@ -732,8 +790,33 @@ impl<'r> Frame<'r> {
         let width = t.width() as usize;
         let mut written = 0;
         for y in y0..=y1 {
-            let mut e = e_row;
-            for x in x0..=x1 {
+            // The row's run inside all three edges (`e + bias >= 0`, each edge linear in
+            // x): only those pixels are visited, with the same edge values as stepping
+            // from x0.
+            let (mut lo, mut hi) = (0i64, x1 - x0);
+            for k in 0..3 {
+                let (a, st) = (e_row[k] + bias[k], step_x[k]);
+                if st > 0 {
+                    // a + st·j >= 0  ⇔  j >= ceil(-a / st)
+                    lo = lo.max(-(a.div_euclid(st)));
+                } else if st < 0 {
+                    // a + st·j >= 0  ⇔  j <= floor(a / -st)
+                    hi = hi.min(a.div_euclid(-st));
+                } else if a < 0 {
+                    hi = -1;
+                }
+            }
+            if lo > hi {
+                for k in 0..3 {
+                    e_row[k] += step_y[k];
+                }
+                continue;
+            }
+            let mut e = [0i64; 3];
+            for k in 0..3 {
+                e[k] = e_row[k] + step_x[k] * lo;
+            }
+            for x in x0 + lo..=x0 + hi {
                 if e[0] + bias[0] >= 0 && e[1] + bias[1] >= 0 && e[2] + bias[2] >= 0 {
                     let b0 = (e[0] as f64 * inv_area) as f32;
                     let b1 = (e[1] as f64 * inv_area) as f32;

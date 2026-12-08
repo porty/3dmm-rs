@@ -95,40 +95,65 @@ impl Target {
     /// Writes the target as straight-alpha RGBA8 into `out` (`width · height · 4` bytes;
     /// extra bytes are left alone). Indexed targets are expanded through `palette`.
     pub fn write_rgba(&self, palette: &Palette, out: &mut [u8]) {
-        let pal = palette.rgba();
-        for (i, px) in out
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .take(self.depth.len())
-            .enumerate()
-        {
-            *px = self.pixel(i, &pal);
+        let out = out.as_chunks_mut::<4>().0;
+        let n = out.len().min(self.depth.len());
+        let out = &mut out[..n];
+        match self.mode {
+            ColorMode::Indexed => {
+                // Colours as little-endian words without alpha: one OR per pixel.
+                let pal = palette
+                    .colors
+                    .map(|[r, g, b]| u32::from_le_bytes([r, g, b, 0]));
+                for ((px, &i), &a) in out.iter_mut().zip(&self.index).zip(&self.alpha) {
+                    *px = (pal[i as usize] | u32::from(a) << 24).to_le_bytes();
+                }
+            }
+            ColorMode::TrueColor => out.copy_from_slice(&self.rgba[..n]),
         }
     }
 
     /// The target as an RGBA image.
     pub fn to_rgba(&self, palette: &Palette) -> RgbaImage {
-        let mut rgba = vec![0u8; self.depth.len() * 4];
-        self.write_rgba(palette, &mut rgba);
-        RgbaImage {
-            width: self.width,
-            height: self.height,
-            rgba,
-        }
+        let mut img = RgbaImage::default();
+        self.resolve_into(1, palette, &mut img);
+        img
+    }
+
+    /// Makes this target a copy of `other` (size, mode and pixels), reusing its buffers.
+    pub fn copy_from(&mut self, other: &Target) {
+        self.width = other.width;
+        self.height = other.height;
+        self.mode = other.mode;
+        self.index.clone_from(&other.index);
+        self.rgba.clone_from(&other.rgba);
+        self.alpha.clone_from(&other.alpha);
+        self.depth.clone_from(&other.depth);
     }
 
     /// Box-filters `factor × factor` blocks into one pixel (supersampling resolve), averaging
     /// premultiplied colour so transparent samples don't darken edges. `factor` 0 or 1 is a
     /// plain conversion; sizes that don't divide evenly drop the remainder.
     pub fn resolve(&self, factor: u32, palette: &Palette) -> RgbaImage {
+        let mut img = RgbaImage::default();
+        self.resolve_into(factor, palette, &mut img);
+        img
+    }
+
+    /// [`resolve`](Self::resolve) into `out`, reusing its pixel buffer.
+    pub fn resolve_into(&self, factor: u32, palette: &Palette, out: &mut RgbaImage) {
         let f = factor.max(1);
         if f == 1 {
-            return self.to_rgba(palette);
+            out.width = self.width;
+            out.height = self.height;
+            out.rgba.resize(self.depth.len() * 4, 0);
+            self.write_rgba(palette, &mut out.rgba);
+            return;
         }
         let pal = palette.rgba();
         let (w, h) = ((self.width / f).max(1), (self.height / f).max(1));
-        let mut rgba = Vec::with_capacity(w as usize * h as usize * 4);
+        let mut rgba = std::mem::take(&mut out.rgba);
+        rgba.clear();
+        rgba.reserve(w as usize * h as usize * 4);
         for y in 0..h {
             for x in 0..w {
                 let mut acc = [0u32; 4];
@@ -152,11 +177,11 @@ impl Target {
                 rgba.push(((a + n / 2) / n) as u8);
             }
         }
-        RgbaImage {
+        *out = RgbaImage {
             width: w,
             height: h,
             rgba,
-        }
+        };
     }
 
     /// A stable 64-bit FNV-1a hash of the colour and coverage (for golden tests).
