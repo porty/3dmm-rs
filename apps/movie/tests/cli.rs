@@ -263,6 +263,20 @@ fn edition_flags() {
         err.contains("asked for, but its content isn't here"),
         "{err}"
     );
+    // `--edition` decides the voices too: the settings file's `voices = uk` is not asked
+    // for under `--edition us`. A value that isn't an edition is said.
+    std::fs::write(d.join("settings.txt"), "edition = us\nvoices = uk\n").unwrap();
+    let out = bin()
+        .env("MM_SETTINGS", d.join("settings.txt"))
+        .env("MM_VOICES", "welsh")
+        .args(["--edition", "us", "info"])
+        .arg(&m)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("the UK edition's sounds"), "{err}");
+    assert!(err.contains("MM_VOICES = \"welsh\" is not an edition"), "{err}");
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -44,6 +44,16 @@ struct Cli {
     /// Only movies whose key contains one of these (repeatable)
     #[arg(long, global = true)]
     only: Vec<String>,
+    /// The edition whose sounds and 3-D fonts to use, when the content has both (us, uk)
+    /// [default: the content's own; the settings file and $MM_EDITION are not read]
+    #[arg(long, global = true, value_parser = parse_edition)]
+    edition: Option<mm_content::Edition>,
+    /// The edition whose sounds to use, over --edition (us, uk)
+    #[arg(long, global = true, value_parser = parse_edition)]
+    voices: Option<mm_content::Edition>,
+    /// compare: compare with a baseline made with another edition's content
+    #[arg(long, global = true)]
+    across_editions: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -59,6 +69,10 @@ enum Cmd {
     Compare,
     /// Cluster the content retail lacks, from the index
     Addons,
+}
+
+fn parse_edition(s: &str) -> Result<mm_content::Edition, String> {
+    s.parse()
 }
 
 fn main() -> ExitCode {
@@ -109,7 +123,20 @@ fn run(cli: Cli) -> Result<bool, String> {
         .content
         .or_else(|| std::env::var_os("MM_CONTENT_DIR").map(PathBuf::from))
         .ok_or("give --content (the retail ISO or content directory) or set MM_CONTENT_DIR")?;
-    let (lib, _) = mm_content::locate::open_content(&[content])?;
+    // Pinned: what a program remembered (the settings file) or the environment chose
+    // doesn't change a run's output.
+    let choice = mm_content::EditionChoice {
+        edition: cli.edition,
+        voices: cli.voices,
+    };
+    let loc = mm_content::locate::locate(&[content])?;
+    let (lib, used) = loc
+        .open_exact(choice)
+        .map_err(|e| format!("3D Movie Maker content {}: {e}", loc.describe()))?;
+    for n in &used.notes {
+        eprintln!("community: {n}");
+    }
+    let content = corpus::content_json(&used);
     if corpus::movies(&store).is_empty() {
         return Err(format!(
             "no movies under {}: run scripts/community/community.py fetch",
@@ -133,7 +160,10 @@ fn run(cli: Cli) -> Result<bool, String> {
         opts.threads = t;
     }
     let results = corpus::check(&store, Arc::new(lib), &opts);
-    let index = corpus::index_json(&results);
+    let mut index = corpus::index_json(&results);
+    for r in index.as_array_mut().into_iter().flatten() {
+        r[corpus::CONTENT_KEY] = content.clone();
+    }
     if opts.only.is_empty() {
         write_json(&store.join("index.json"), &index)?;
     }
@@ -163,11 +193,19 @@ fn run(cli: Cli) -> Result<bool, String> {
     match cli.cmd {
         Cmd::Baseline => {
             let path = store.join("baseline.json");
-            write_json(&path, &corpus::baseline_json(&results))?;
+            let mut base = corpus::baseline_json(&results);
+            base[corpus::CONTENT_KEY] = content.clone();
+            write_json(&path, &base)?;
             println!("baseline written: {}", path.display());
         }
         Cmd::Compare => {
             let base = read_json(&store.join("baseline.json"))?;
+            if let Some(why) = corpus::content_mismatch(&base, &content) {
+                if !cli.across_editions {
+                    return Err(why);
+                }
+                println!("across editions: {why}");
+            }
             let mut diffs = corpus::compare(&base, &results);
             if !opts.only.is_empty() {
                 diffs.retain(|d| !d.ends_with(": not in this run"));

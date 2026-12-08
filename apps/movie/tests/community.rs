@@ -45,13 +45,18 @@ fn community_corpus_decodes_and_plays() {
         );
         return;
     }
-    let (lib, _) = match mm_content::locate::open_content(&[content]) {
+    // The content as given: not an edition someone chose in a program (settings file) or
+    // the environment.
+    let opened = mm_content::locate::locate(&[content])
+        .and_then(|loc| loc.open_exact(mm_content::EditionChoice::default()));
+    let (lib, used) = match opened {
         Ok(l) => l,
         Err(e) => {
             eprintln!("skipping: no retail content: {e}");
             return;
         }
     };
+    let content = corpus::content_json(&used);
     let opts = CheckOptions {
         only: std::env::var("MM_COMMUNITY_ONLY")
             .ok()
@@ -68,12 +73,16 @@ fn community_corpus_decodes_and_plays() {
     if let Ok(s) = std::fs::read_to_string(store.join("baseline.json"))
         && let Ok(base) = serde_json::from_str(&s)
     {
-        let mut diffs = corpus::compare(&base, &results);
-        if !opts.only.is_empty() {
-            diffs.retain(|d| !d.ends_with(": not in this run"));
-        }
-        for d in &diffs {
-            eprintln!("changed against the baseline: {d}");
+        if let Some(why) = corpus::content_mismatch(&base, &content) {
+            eprintln!("not compared with the baseline: {why}");
+        } else {
+            let mut diffs = corpus::compare(&base, &results);
+            if !opts.only.is_empty() {
+                diffs.retain(|d| !d.ends_with(": not in this run"));
+            }
+            for d in &diffs {
+                eprintln!("changed against the baseline: {d}");
+            }
         }
     }
     let failures = corpus::failures(&results);

@@ -33,11 +33,16 @@ impl EditionArgs {
     }
 }
 
-/// Tell (on stderr, prefixed by `app`) what was asked for and isn't there.
+/// Tell (on stderr, prefixed by `app`) what was asked for and isn't there, and edition
+/// values in the environment or the settings file that were ignored.
 pub fn report(app: &str, used: &EditionUse) {
     for n in &used.notes {
-        eprintln!(
-            "{app}: {n}; add it with a second --content, or content.us / content.uk in the settings file"
-        );
+        if n.ends_with("isn't here") {
+            eprintln!(
+                "{app}: {n}; add it with a second --content, or content.us / content.uk in the settings file"
+            );
+        } else {
+            eprintln!("{app}: {n}");
+        }
     }
 }

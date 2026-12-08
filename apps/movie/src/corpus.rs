@@ -741,15 +741,41 @@ pub fn baseline_json(results: &[Checked]) -> Value {
     )
 }
 
+/// Where `index.json`'s rows and `baseline.json` record the content a run used.
+pub const CONTENT_KEY: &str = "_content";
+
+/// The content a run used, for `index.json` and `baseline.json` ([`CONTENT_KEY`]): the
+/// edition its sounds and its 3-D fonts came from (`us`, `uk`, `null`: not recognised).
+/// The output of a movie with speech or 3-D text depends on it
+/// (`docs/editions.md`).
+pub fn content_json(used: &mm_content::EditionUse) -> Value {
+    let k = |e: Option<mm_content::Edition>| e.map_or(Value::Null, |e| json!(e.key()));
+    json!({ "sounds": k(used.sounds), "fonts": k(used.fonts) })
+}
+
+/// Why a run with `content` ([`content_json`]) can't be compared with `baseline`: it
+/// was made with another edition's sounds or fonts. `None` when they match, or when the
+/// baseline doesn't say (made before editions were recorded).
+pub fn content_mismatch(baseline: &Value, content: &Value) -> Option<String> {
+    let was = baseline.get(CONTENT_KEY)?;
+    (was != content).then(|| {
+        format!(
+            "the baseline was made with other content ({was}) than this run ({content}): \
+             compare with the same edition (--edition, --voices), or pass --across-editions \
+             to list what the other edition changes"
+        )
+    })
+}
+
 /// The movies whose output differs from `baseline`: changed hash, no longer played, or
-/// played now but not then. One line each.
+/// played now but not then. One line each. (The baseline's [`CONTENT_KEY`] is no movie.)
 pub fn compare(baseline: &Value, results: &[Checked]) -> Vec<String> {
     let now = baseline_json(results);
     let (Some(old), Some(new)) = (baseline.as_object(), now.as_object()) else {
         return vec!["baseline is not a JSON object".into()];
     };
     let mut out = Vec::new();
-    for (k, v) in old {
+    for (k, v) in old.iter().filter(|(k, _)| *k != CONTENT_KEY) {
         match new.get(k) {
             None if results.iter().any(|c| &c.key == k) => {
                 out.push(format!("{k}: no longer played"));
@@ -1120,5 +1146,33 @@ mod tests {
         assert_eq!(d.len(), 2, "{d:?}");
         assert!(d[0].starts_with("b: output changed"));
         assert!(d[1].starts_with("c: played now"));
+        // The content the baseline was made with is not a movie.
+        let mut base = base;
+        base[CONTENT_KEY] = json!({"sounds": "us", "fonts": "us"});
+        assert_eq!(compare(&base, &now), d);
+    }
+
+    #[test]
+    fn a_baseline_of_another_edition_is_refused() {
+        use mm_content::{Edition, EditionUse};
+        let used = |s, f| EditionUse {
+            sounds: Some(s),
+            fonts: Some(f),
+            ..EditionUse::default()
+        };
+        let us = content_json(&used(Edition::Us, Edition::Us));
+        assert_eq!(us, json!({"sounds": "us", "fonts": "us"}));
+        let uk_voices = content_json(&used(Edition::Uk, Edition::Us));
+        let mut base = json!({"a": {"hash": "1", "pictures": 1}});
+        // Made before editions were recorded: compared as before.
+        assert_eq!(content_mismatch(&base, &uk_voices), None);
+        base[CONTENT_KEY] = us.clone();
+        assert_eq!(content_mismatch(&base, &us), None);
+        let why = content_mismatch(&base, &uk_voices).unwrap();
+        assert!(why.contains("--across-editions"), "{why}");
+        assert_eq!(
+            content_json(&EditionUse::default()),
+            json!({"sounds": null, "fonts": null})
+        );
     }
 }
