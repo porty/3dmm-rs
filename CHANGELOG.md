@@ -6,6 +6,15 @@ may break things).
 
 ## [Unreleased]
 
+### Changed
+
+- Web apps: playback no longer lags in browsers without WebGPU (such as Firefox and
+  Chromium on Linux). Rune draws through WebGL2 there, and where it still paints on the
+  CPU, the player and the actor viewer show the stage in a canvas of their own, scaled
+  as Rune scales it (nearest neighbour). Movie pictures render with less work and far
+  fewer allocations; see [docs/performance.md](docs/performance.md). The wasm files are
+  about 1 MB larger (gzip) for WebGL.
+
 ### Fixed
 
 - FBX import: a geometry whose polygon index array is over the corner budget is refused

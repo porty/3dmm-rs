@@ -1,9 +1,12 @@
 # Playback performance
 
 Why the web player lagged, how playback cost is measured, and what each optimisation
-bought. All figures come from one machine (below). Every optimisation leaves the output
-pixel-identical: the benchmark hashes every presented picture, and the hashes before and
-after match for every movie and every mode.
+bought. All figures come from one machine (below). Every optimisation leaves the rendered
+pictures pixel-identical: the benchmark hashes every picture the session presents (the
+framebuffer handed to the GUI), and the hashes before and after match for every movie
+and every mode. What the browser then shows is a separate question: how the stage is
+scaled to the screen. The overlay canvas (below) was checked against Rune's own drawing
+with screenshots.
 
 ## Machine
 
@@ -41,9 +44,30 @@ There were three fixes, in order of effect:
 2. **The stage in a canvas of its own.** This covers the case where Rune still paints on the
    CPU, for example with no GPU or WebGL blocklisted. `FramebufferView` with
    `ViewOptions::overlay` puts the picture into a DOM `<canvas>` laid over the stage's
-   place, using `putImageData` at the movie's own size and letting the browser scale it.
-   Rune then repaints only what changes in its own UI, such as the clock text, so a movie
-   picture no longer costs a full-window software paint. Once Rune switches to a GPU
+   place. Rune then repaints only what changes in its own UI, such as the clock text, so
+   a movie picture no longer costs a full-window software paint.
+
+   The canvas has one pixel per device pixel. JavaScript scales the picture into it the
+   way Rune draws an image, then puts it with one `putImageData`:
+   - the image covers the device pixels between its rounded edges;
+   - each pixel shows the texel under its centre (nearest neighbour), using column and
+     row maps computed once per size, with repeated rows copied;
+   - a view that filters linearly is drawn with `drawImage` and smoothing instead.
+
+   The canvas's edges sit on pixels that are whole in both CSS and device units, because
+   Chrome otherwise moves a fractional CSS edge by a device pixel, or stretches the canvas
+   by one. The first version let the browser scale a frame-sized canvas with CSS
+   `image-rendering: pixelated`. That is not exact at fractional scales (544 texels onto
+   816 device pixels): browsers may scale by a whole factor and then smooth the rest,
+   which creates colours that are not in the picture.
+
+   `scripts/web-overlay-check.mjs` compares, at device pixel ratios 1 to 3, the overlay
+   on the CPU canvas with Rune's own drawing through WebGL2 on the same frame:
+   - no overlay pixel has a colour outside the frame;
+   - at 1.25, 1.5, 1.75, 2.5 and 3 the two are identical;
+   - at 1 and 2, 0.12 % and 0.13 % of the stage's pixels differ, all in the columns where
+     a pixel centre falls exactly on a texel edge (x = 122, 367, 612, 857… at 1×), which
+     the GPU's float rounding resolves either way. Once Rune switches to a GPU
    surface, the overlay hides and the picture goes back into Rune's scene. Every poll
    checks for this switch, so it also happens while a movie is paused.
 
@@ -51,8 +75,12 @@ There were three fixes, in order of effect:
    - It sits above Rune's canvas. Anything Rune draws over the stage, such as a popup, is
      hidden under it, so only views with nothing drawn over them use it: the player and
      the actor viewer, but not the editor.
-   - It is placed where the stage was laid out in the previous frame, snapped to device
-     pixels. After a layout change it can lag one frame behind.
+   - It is placed where the stage was laid out in the previous frame. After a layout
+     change it can lag one frame behind, and after a change of device pixel ratio with no
+     layout change it keeps its old size until the next one.
+   - Exact scaling costs: the scaled picture is put whole, 8.6 MB per new picture at 2×
+     DPI. Letting the browser scale cost about a third less main-thread time at 2× (see
+     below), but it was not exact.
    - Its canvas is removed when the view is dropped.
 3. **Less work per picture in our own code.** See the native tables below. This matters
    most in the GPU and overlay cases, where our renderer is now the largest remaining cost.
@@ -66,16 +94,19 @@ work. *After* is the final tree.
 
 | Movie, window | Drawn by | Before: main thread, frames/s | After: main thread, frames/s | After: drawn by |
 |---|---|---|---|---|
-| VENUS31, 1920×1080 @1× | CPU canvas | 516.6 ms/s, 48.8/s (p95 39.6 ms) | 83.2 ms/s, 60/s (p95 2.0 ms) | CPU canvas + overlay |
-| VENUS31, 1920×1080 @2× | CPU canvas | 993.5 ms/s, **7.1/s** (p95 151 ms) | 129.8 ms/s, 60/s (p95 2.2 ms) | CPU canvas + overlay |
-| VENUS31, 1920×1080 @1×, GPU enabled | CPU canvas (WebGPU adapter is software → declined) | 539.9 ms/s, 48.1/s | 67.7 ms/s, 60/s | WebGL2 |
-| HOSPITAL, 1920×1080 @1× | CPU canvas | 292.4 ms/s, 54.6/s (p95 40.8 ms) | 86.2 ms/s, 60/s (p95 2.1 ms) | CPU canvas + overlay |
-| HOSPITAL, 1920×1080 @2× | CPU canvas | 721.8 ms/s, 26.3/s (p95 154 ms) | 141.6 ms/s, 60/s (p95 2.4 ms) | CPU canvas + overlay |
-| HOSPITAL, 1920×1080 @1×, GPU enabled | CPU canvas | 443.0 ms/s, 48.4/s | 69.4 ms/s, 60/s | WebGL2 |
+| VENUS31, 1920×1080 @1× | CPU canvas | 516.6 ms/s, 48.8/s (p95 39.6 ms) | 104.1 ms/s, 60/s (p95 2.9 ms) | CPU canvas + overlay |
+| VENUS31, 1920×1080 @2× | CPU canvas | 993.5 ms/s, **7.1/s** (p95 151 ms) | 206.2 ms/s, 60/s (p95 5.3 ms) | CPU canvas + overlay |
+| VENUS31, 1920×1080 @1×, GPU enabled | CPU canvas (WebGPU adapter is software → declined) | 539.9 ms/s, 48.1/s | 63.9 ms/s, 60/s | WebGL2 |
+| HOSPITAL, 1920×1080 @1× | CPU canvas | 292.4 ms/s, 54.6/s (p95 40.8 ms) | 120.7 ms/s, 60/s (p95 2.9 ms) | CPU canvas + overlay |
+| HOSPITAL, 1920×1080 @2× | CPU canvas | 721.8 ms/s, 26.3/s (p95 154 ms) | 278.9 ms/s, 60/s (p95 5.5 ms) | CPU canvas + overlay |
+| HOSPITAL, 1920×1080 @1×, GPU enabled | CPU canvas | 443.0 ms/s, 48.4/s | 70.9 ms/s, 60/s | WebGL2 |
 
-So the main thread does 3.4–8.0× less work, and the frame rate holds at 60/s in every
-case. Most of the remaining 50–55 ms/s of script time is Rune running its own 60 Hz
-frame loop. The stage render is about 2.4 ms/s of it (see below).
+So the main thread does 2.4–8.4× less work, and the frame rate holds at 60/s in every
+case. The overlay's exact scaling is most of the difference between the CPU-canvas and
+WebGL2 rows. With the browser scaling the overlay instead (not exact), the CPU-canvas rows
+were 83, 130, 86 and 142 ms/s. Most of the remaining 50–55 ms/s of script time in the
+WebGL2 rows is Rune running its own 60 Hz frame loop. The stage render is about 2.4 ms/s
+of it (see below).
 
 Wasm sizes (raw / gzip) grow because of WebGL. For the player, measured on release
 builds of commit 45fc3b7 and of this tree, 11.9 / 4.7 MB becomes 14.8 / 5.7 MB. Earlier
@@ -202,6 +233,11 @@ The buffers that are now reused stay allocated between pictures:
 - `Session` keeps up to seven pictures of the output size: the current and previous
   pictures, the blend scratch, a black picture, two spares and the transition output.
   That is about 4.6 MB at 544×306, but about 230 MB at 4K (3840×2160).
+- `Dissolver` keeps the pixel order for transitions: two `Vec<u32>` (the pixels sorted by
+  rank, and their ranks), 8 bytes per output pixel. That is 1.3 MB at 544×306 and about
+  66 MB at 4K. It builds them only when the output size changes. While sorting, at most
+  two such arrays exist at once (8 bytes per pixel again, plus 16 KiB of counts), and
+  arrays of an old size are freed first.
 
 Changing the render settings frees all of these.
 
@@ -209,7 +245,7 @@ Changing the render settings frees all of these.
 
 | Target | Native | wasm (node / wasmtime) | Browser (main thread, CPU canvas, 1920×1080) |
 |---|---|---|---|
-| CPU per played frame ≤ 20 % of before (5×) | 30 % (3.3×): not reached | 27 % / 25 % (3.7× / 4.0×): not reached | 16 % at 1× (6.2×), 13 % at 2× (7.7×), 13 % with the GPU (8.0×): reached |
+| CPU per played frame ≤ 20 % of before (5×) | 30 % (3.3×): not reached | 27 % / 25 % (3.7× / 4.0×): not reached | WebGL2: 12 % and 16 % (8.4×, 6.2×), reached. CPU canvas with the exact overlay: VENUS31 20 % at 1× and 21 % at 2× (5.0×, 4.8×), HOSPITAL 41 % and 39 % (2.4×, 2.6×), not reached for HOSPITAL |
 | Allocations per frame −50 % | −81 % count, −96 % bytes: reached | −81 %, −96 %: reached | — |
 | Pixel-identical output | identical hashes, every movie and mode | identical | — |
 
@@ -240,8 +276,15 @@ layout.
 
 The *per picture* figure (pic mean, 0.600 → 0.179 ms, 3.4×) tells the same story.
 
-In the browser, which is where the lag was, the target is met by a wide margin, because
-the cost there was Rune's software paint and not our renderer.
+In the browser, which is where the lag was, the target is met by a wide margin through
+WebGL2, because the cost there was Rune's software paint and not our renderer.
+
+On the CPU canvas it is met for VENUS31, but not for HOSPITAL. HOSPITAL's measured window
+includes a fade, which presents a new picture on every 60 Hz frame. Each one is scaled
+and put whole. Against the browser-scaled overlay, that adds 35 ms/s at 1× and 137 ms/s
+at 2×, which is at most about 0.6 ms and 2.3 ms per picture at 60 pictures per second. Without the exact scaling, the
+overlay was at 29 % and 20 % of before. Either way the lag is gone: 60 frames/s, with a
+p95 frame under 6 ms against 40–154 ms before.
 
 The remaining allocations (82 per picture on average) were not traced to their sources.
 VENUS31 still makes about 86 allocations per tick, more than any other movie. That was not
@@ -289,6 +332,8 @@ npm install playwright-core      # or point PLAYWRIGHT at an existing copy
 BASE=http://localhost:8000/ node scripts/web-perf.mjs VENUS31 --secs 15 --size 1920x1080 --scale 1
 BASE=http://localhost:8000/ node scripts/web-perf.mjs VENUS31 --secs 15 --size 1920x1080 --scale 2
 BASE=http://localhost:8000/ node scripts/web-perf.mjs VENUS31 --secs 15 --size 1920x1080 --gpu
+# The overlay's scaling against Rune's own drawing (needs the GPU run to work)
+BASE=http://localhost:8000/ node scripts/web-overlay-check.mjs HOSPITAL --dpr 1,1.25,1.5,2,3
 ```
 
 `--gpu` launches Chromium with `--use-angle=gl --ignore-gpu-blocklist --enable-gpu`, so

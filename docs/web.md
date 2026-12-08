@@ -232,8 +232,8 @@ mechanism carries downloads and folder picks.
   first frame). Rune's WebGL2 fallback adds about 2.9 / 1.0 MB to each.
 - **Frame time** (headless Chromium, 1920×1080, playing Venus31 faithful 1×; details and
   method in [performance.md](performance.md)): 60 frames/s with the main thread busy
-  ~83 ms/s on the CPU canvas (the stage in its overlay canvas), ~130 ms/s at 2× DPI, and
-  ~68 ms/s through WebGL2. Before the overlay and WebGL2, the CPU canvas repainted the
+  ~104 ms/s on the CPU canvas (the stage in its overlay canvas), ~206 ms/s at 2× DPI, and
+  ~64 ms/s through WebGL2. Before the overlay and WebGL2, the CPU canvas repainted the
   whole scaled stage for every new picture: 517 ms/s at 1× and a saturated 7 frames/s at
   2×. Start-up long tasks: wasm instantiation ~150 ms, opening a movie (timeline
   precompute, sound decoding) 50–100 ms. The actor viewer indexes the library (opens every
