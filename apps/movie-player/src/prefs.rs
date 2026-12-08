@@ -3,6 +3,10 @@
 //! storage is blocked); on the desktop the settings file
 //! ([`mm_content::locate::Settings`], next to `content =`), not read or written in headless
 //! runs (`--snap`, scripts), so those don't depend on the machine.
+//!
+//! Only what this run changed is written ([`Prefs::changed_from`]), into the file as it is
+//! then: two players open at once each keep the other's choices, and the file's other lines
+//! stay as they are ([`mm_content::locate::Settings::update_values`]).
 
 use crate::SPEEDS;
 
@@ -40,6 +44,33 @@ impl Prefs {
         }
     }
 
+    /// The values of `self` that differ from `old` (the others unset).
+    pub fn changed_from(&self, old: &Prefs) -> Prefs {
+        fn diff<T: PartialEq + Copy>(new: Option<T>, old: Option<T>) -> Option<T> {
+            new.filter(|_| new != old)
+        }
+        Prefs {
+            sidebar: diff(self.sidebar, old.sidebar),
+            speed: diff(self.speed, old.speed),
+            volume: diff(self.volume, old.volume),
+            muted: diff(self.muted, old.muted),
+        }
+    }
+
+    /// `self` with the values `other` sets.
+    pub fn merged(&self, other: &Prefs) -> Prefs {
+        Prefs {
+            sidebar: other.sidebar.or(self.sidebar),
+            speed: other.speed.or(self.speed),
+            volume: other.volume.or(self.volume),
+            muted: other.muted.or(self.muted),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == Prefs::default()
+    }
+
     /// The values to store (unset ones are left as they are).
     fn values(&self) -> Vec<(&'static str, String)> {
         let flag = |b: bool| if b { "yes" } else { "no" }.to_string();
@@ -71,6 +102,7 @@ pub fn load() -> Prefs {
     Prefs::from_values(|k| mm_gui::web::pref(&web_key(k)))
 }
 
+/// Stores the values `p` sets (only those).
 #[cfg(target_arch = "wasm32")]
 pub fn save(p: &Prefs) -> Result<(), String> {
     for (k, v) in p.values() {
@@ -88,20 +120,15 @@ pub fn load() -> Prefs {
     Prefs::from_values(|k| s.get(k).map(str::to_string))
 }
 
+/// Stores the values `p` sets (only those), each in its own line of the settings file.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save(p: &Prefs) -> Result<(), String> {
     if mm_gui::rune::is_headless() {
         return Ok(());
     }
-    let mut s = mm_content::locate::Settings::load();
     let values = p.values();
-    if values.iter().all(|(k, v)| s.get(k) == Some(v.as_str())) {
-        return Ok(());
-    }
-    for (k, v) in values {
-        s.set(k, &v);
-    }
-    s.save().map(|_| ())
+    let changes: Vec<(&str, &str)> = values.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    mm_content::locate::Settings::update_values(&changes).map(|_| ())
 }
 
 #[cfg(test)]
@@ -126,5 +153,41 @@ mod tests {
             Prefs::default()
         );
         assert!(Prefs::default().values().is_empty());
+    }
+
+    #[test]
+    fn only_changes_are_written() {
+        let loaded = Prefs {
+            sidebar: Some(true),
+            speed: Some(1.0),
+            volume: None,
+            muted: Some(false),
+        };
+        let now = Prefs {
+            speed: Some(2.0),
+            volume: Some(0.5),
+            ..loaded
+        };
+        let d = now.changed_from(&loaded);
+        assert_eq!(
+            d,
+            Prefs {
+                speed: Some(2.0),
+                volume: Some(0.5),
+                ..Prefs::default()
+            }
+        );
+        assert_eq!(d.values().len(), 2);
+        assert!(loaded.changed_from(&loaded).is_empty());
+        // Changes pile up until written.
+        let more = Prefs {
+            muted: Some(true),
+            ..Prefs::default()
+        };
+        let all = d.merged(&more);
+        assert_eq!(
+            (all.speed, all.muted, all.sidebar),
+            (Some(2.0), Some(true), None)
+        );
     }
 }

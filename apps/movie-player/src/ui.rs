@@ -8,6 +8,11 @@ const SEEK_H: f32 = 30.0;
 const CONTROLS_H: f32 = 44.0;
 /// Width of the time labels either side of the seek bar.
 const TIME_W: f32 = 58.0;
+/// Where the tooltips of the bars above and below the stage go: beside their button
+/// (flipped to its other side at the window's edge), inside the bar. Above or below they
+/// would land on the stage, which on the web may be a canvas laid over the page that hides
+/// them.
+const BESIDE: Side = Side::Right;
 
 impl Player {
     pub(crate) fn ui(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
@@ -16,14 +21,18 @@ impl Player {
         self.narrow.set(narrow);
         let fullscreen = mm_gui::is_fullscreen(cx);
         self.fullscreen.set(fullscreen);
+        self.hover_none.set(cx.hover_none());
+        let layout = (self.is_fullscreen(), narrow);
+        self.layout_seen.set(layout);
         let root = if self.is_fullscreen() {
             self.fullscreen_layout(cx, theme)
         } else {
             self.window_layout(cx, theme, narrow)
         };
+        // A menu opened in another layout has lost its button: closed on the next tick.
         let root = match self.menu {
-            Some(m) => root.child(self.menu_el(theme, m)),
-            None => root,
+            Some(m) if self.menu_layout == layout => root.child(self.menu_el(theme, m)),
+            _ => root,
         };
         // A movie dropped on the window opens (the web build has its own, page-wide).
         #[cfg(not(target_arch = "wasm32"))]
@@ -118,7 +127,16 @@ impl Player {
                     .pt(4.0)
                     .fill(theme.panel)
                     .border(1.0, theme.panel_border)
-                    .on_hover_change(|s: &mut Player, inside, _| s.over_controls = inside)
+                    .on_hover_change(|s: &mut Player, inside, tx| {
+                        s.over_controls = inside;
+                        s.activity(tx.clock());
+                    })
+                    // While a control here has the keyboard they stay; when it leaves, the
+                    // wait starts again.
+                    .on_focus_within_change(|s: &mut Player, within, tx| {
+                        s.focus_in_controls = within;
+                        s.activity(tx.clock());
+                    })
                     .child(self.seek_row(cx, theme))
                     .child(self.controls_row(theme, w, true)),
             );
@@ -140,11 +158,14 @@ impl Player {
         );
         sidebar
             .child(heading(theme, "Movies"))
-            .child(list(
+            .child(list_with(
                 theme,
                 "movies",
                 n_movies,
                 self.selected_movie,
+                // A click leaves the keys to the player: Up and Down are the volume, not
+                // the next movie to load.
+                true,
                 |s: &Player, i| {
                     s.movies
                         .get(i)
@@ -165,11 +186,12 @@ impl Player {
                 },
             ))
             .child(heading(theme, "Scenes"))
-            .child(list(
+            .child(list_with(
                 theme,
                 "scenes",
                 n_scenes,
                 cur_scene,
+                true,
                 |s: &Player, i| {
                     s.session
                         .as_ref()
@@ -209,19 +231,22 @@ impl Player {
             .gap(8.0)
             .center_y()
             .fill(theme.panel)
-            .child(icon_button(
-                theme,
-                "sidebar-toggle",
-                &icons::SIDEBAR,
-                if shown {
-                    "Hide the movie list"
-                } else {
-                    "Show the movie list"
-                },
-                &[],
-                false,
-                |s: &mut Player| s.toggle_sidebar(),
-            ))
+            .child(
+                icon_button(
+                    theme,
+                    "sidebar-toggle",
+                    &icons::SIDEBAR,
+                    if shown {
+                        "Hide the movie list"
+                    } else {
+                        "Show the movie list"
+                    },
+                    &[],
+                    false,
+                    |s: &mut Player| s.toggle_sidebar(),
+                )
+                .help_side(BESIDE),
+            )
             .child(
                 text(title)
                     .font(theme.title)
@@ -231,20 +256,21 @@ impl Player {
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(menu_button(
-                theme,
-                "options",
-                if main_w < 420.0 {
-                    "View"
-                } else {
-                    "View options"
-                },
-                "Picture and sound options",
-                self.menu == Some(Menu::Options),
-                |s: &mut Player| {
-                    s.menu = (s.menu != Some(Menu::Options)).then_some(Menu::Options);
-                },
-            ));
+            .child(
+                menu_button(
+                    theme,
+                    "options",
+                    if main_w < 420.0 {
+                        "View"
+                    } else {
+                        "View options"
+                    },
+                    "Picture and sound options",
+                    self.menu == Some(Menu::Options),
+                    |s: &mut Player| s.toggle_menu(Menu::Options),
+                )
+                .help_side(BESIDE),
+            );
         #[cfg(not(target_arch = "wasm32"))]
         if self.session.is_some() && !narrow {
             bar = bar.child(toggle_button(
@@ -281,7 +307,7 @@ impl Player {
             return self.empty_stage(theme, narrow);
         }
         let smooth = self.mode == Mode::Smooth;
-        self.view.element_with(
+        let stage = self.view.element_with(
             cx,
             "stage",
             ViewOptions {
@@ -301,7 +327,10 @@ impl Player {
             },
             theme.stage,
             |s: &mut Player, e, input| s.on_view(e, input),
-        )
+        );
+        // The picture's own presses are `on_view`'s; a double-click on the bars around it
+        // goes full screen too.
+        stage.on_double_press(|s: &mut Player| s.toggle_fullscreen())
     }
 
     /// Before a movie is open: what to do next.
@@ -328,7 +357,8 @@ impl Player {
         };
         let mut buttons = row().gap(8.0).center();
         let list_hidden = if narrow { !self.drawer } else { !self.sidebar };
-        if list_hidden {
+        // Full screen has no movie list to show.
+        if list_hidden && !self.is_fullscreen() {
             buttons = buttons.child(button(
                 theme,
                 "empty-list",
@@ -390,20 +420,23 @@ impl Player {
             .center_y()
             .fill(theme.panel)
             .child(time(self.pos_ms, "time-now"))
-            .child(slider_with(
-                theme,
-                "timeline",
-                "Position in the movie",
-                format!("{} of {}", fmt_time(self.pos_ms), fmt_time(total_ms)),
-                (
-                    (self.pos_ms / 1000.0) as f32,
-                    0.0,
-                    ((total_ms / 1000.0) as f32).max(0.001),
-                    5.0,
-                ),
-                width,
-                |s: &mut Player, v| s.seek_time(f64::from(v) * 1000.0),
-            ))
+            .child(
+                slider_with(
+                    theme,
+                    "timeline",
+                    "Position in the movie",
+                    format!("{} of {}", fmt_time(self.pos_ms), fmt_time(total_ms)),
+                    (
+                        (self.pos_ms / 1000.0) as f32,
+                        0.0,
+                        ((total_ms / 1000.0) as f32).max(0.001),
+                        5.0,
+                    ),
+                    width,
+                    |s: &mut Player, v| s.seek_time(f64::from(v) * 1000.0),
+                )
+                .disabled(self.session.is_none()),
+            )
             .child(time(total_ms, "time-total").align(Align::End))
             // Nothing to seek in yet.
             .opacity(if self.session.is_some() { 1.0 } else { 0.4 })
@@ -423,69 +456,86 @@ impl Player {
             .role("toolbar")
             .label("Playback");
         if !tiny {
-            bar = bar.child(icon_button(
-                theme,
-                "rewind",
-                &icons::START,
-                "Back to the start",
-                &["Home"],
-                false,
-                |s: &mut Player| s.stop(),
-            ));
+            bar = bar.child(
+                icon_button(
+                    theme,
+                    "rewind",
+                    &icons::START,
+                    "Back to the start",
+                    &["Home"],
+                    false,
+                    |s: &mut Player| s.stop(),
+                )
+                .help_side(BESIDE),
+            );
         }
         bar = bar
-            .child(icon_button(
-                theme,
-                "prev",
-                &icons::FRAME_BACK,
-                "Previous frame",
-                &["←"],
-                false,
-                |s: &mut Player| s.step_frame(false),
-            ))
-            .child(icon_button(
-                theme,
-                "play",
-                if self.playing {
-                    &icons::PAUSE
-                } else {
-                    &icons::PLAY
-                },
-                if self.playing { "Pause" } else { "Play" },
-                &["Space"],
-                self.playing,
-                |s: &mut Player| s.toggle_play(),
-            ))
-            .child(icon_button(
-                theme,
-                "next",
-                &icons::FRAME_ON,
-                "Next frame",
-                &["→"],
-                false,
-                |s: &mut Player| s.step_frame(true),
-            ));
+            .child(
+                icon_button(
+                    theme,
+                    "prev",
+                    &icons::FRAME_BACK,
+                    "Previous frame",
+                    &["←"],
+                    false,
+                    |s: &mut Player| s.step_frame(false),
+                )
+                .help_side(BESIDE),
+            )
+            .child(
+                icon_button(
+                    theme,
+                    "play",
+                    if self.playing {
+                        &icons::PAUSE
+                    } else {
+                        &icons::PLAY
+                    },
+                    if self.playing { "Pause" } else { "Play" },
+                    &["Space"],
+                    self.playing,
+                    |s: &mut Player| s.toggle_play(),
+                )
+                .help_side(BESIDE),
+            )
+            .child(
+                icon_button(
+                    theme,
+                    "next",
+                    &icons::FRAME_ON,
+                    "Next frame",
+                    &["→"],
+                    false,
+                    |s: &mut Player| s.step_frame(true),
+                )
+                .help_side(BESIDE),
+            );
         if !tiny {
-            bar = bar.child(icon_button(
-                theme,
-                "end",
-                &icons::END,
-                "To the end",
-                &["End"],
-                false,
-                |s: &mut Player| s.go_end(),
-            ));
+            bar = bar.child(
+                icon_button(
+                    theme,
+                    "end",
+                    &icons::END,
+                    "To the end",
+                    &["End"],
+                    false,
+                    |s: &mut Player| s.go_end(),
+                )
+                .help_side(BESIDE),
+            );
         }
-        bar = bar.child(el().w(6.0)).child(menu_button(
-            theme,
-            "speed",
-            &speed_label(self.speed),
-            "Playback speed",
-            self.menu == Some(Menu::Speed),
-            |s: &mut Player| {
-                s.menu = (s.menu != Some(Menu::Speed)).then_some(Menu::Speed);
-            },
-        ));
+        // Named with its value ("Playback speed: 2×"), which its label alone doesn't say.
+        bar = bar.child(el().w(6.0)).child(
+            menu_button(
+                theme,
+                "speed",
+                &speed_label(self.speed),
+                &format!("Playback speed: {}", speed_label(self.speed)),
+                self.menu == Some(Menu::Speed),
+                |s: &mut Player| s.toggle_menu(Menu::Speed),
+            )
+            .help_side(BESIDE),
+        );
         bar = bar.child(el().w(6.0));
         #[cfg(target_arch = "wasm32")]
         if self.audio.is_none() || mm_gui::web::audio_waits_for_gesture() {
@@ -493,80 +543,92 @@ impl Player {
             bar = bar.child(button(
                 theme,
                 "sound-on",
-                if tiny {
-                    "🔇 Sound"
-                } else {
-                    "🔇 Turn sound on"
-                },
+                if tiny { "Sound on" } else { "Turn sound on" },
                 |s: &mut Player| {
                     s.web.audio_tried = false;
                 },
             ));
         }
         if let Some(a) = &self.audio {
-            bar = bar.child(icon_button(
-                theme,
-                "mute",
-                if a.muted {
-                    &icons::MUTED
-                } else {
-                    &icons::VOLUME
-                },
-                if a.muted { "Unmute" } else { "Mute" },
-                &["M"],
-                false,
-                |s: &mut Player| s.toggle_mute(),
-            ));
-            if width >= 560.0 {
-                let v = if a.muted { 0.0 } else { a.volume };
-                bar = bar.child(slider_with(
+            bar = bar.child(
+                icon_button(
                     theme,
-                    "volume",
-                    "Volume",
-                    format!("{:.0} %", v * 100.0),
-                    (v, 0.0, 1.0, 0.1),
-                    90.0,
-                    |s: &mut Player, v| s.set_volume(v),
-                ));
-            }
-        }
-        bar = bar.child(spacer());
-        if fullscreen && !tiny {
-            // The status line is hidden in full screen: the scene and frame here instead.
-            if let Some(s) = &self.session {
+                    "mute",
+                    if a.muted {
+                        &icons::MUTED
+                    } else {
+                        &icons::VOLUME
+                    },
+                    if a.muted { "Unmute" } else { "Mute" },
+                    &["M"],
+                    false,
+                    |s: &mut Player| s.toggle_mute(),
+                )
+                .help_side(BESIDE),
+            );
+            if width >= 560.0 {
+                // The volume set, muted or not (the button says which): a step from it
+                // moves it, not from nothing.
+                let v = a.volume;
                 bar = bar.child(
-                    caption(
+                    slider_with(
                         theme,
-                        format!(
-                            "scene {}/{} · frame {}",
-                            s.cur.scene + 1,
-                            s.scenes.len(),
-                            s.cur.frame
-                        ),
+                        "volume",
+                        "Volume",
+                        format!("{:.0} %{}", v * 100.0, if a.muted { ", muted" } else { "" }),
+                        (v, 0.0, 1.0, 0.1),
+                        90.0,
+                        |s: &mut Player, v| s.set_volume(v, true),
                     )
-                    .max_lines(1)
-                    .truncate()
-                    .min_w(0.0),
+                    .opacity(if a.muted { 0.5 } else { 1.0 })
+                    .help_side(BESIDE),
                 );
             }
         }
-        bar.child(icon_button(
-            theme,
-            "fullscreen",
-            if fullscreen {
-                &icons::EXIT_FULL_SCREEN
+        bar = bar.child(spacer());
+        if fullscreen && let Some(s) = &self.session {
+            // The status line is hidden in full screen: a click pause, and the scene and
+            // frame, here instead.
+            let mut what = if self.waits_for_click() {
+                "Click the picture to go on".to_string()
             } else {
-                &icons::FULL_SCREEN
-            },
-            if fullscreen {
-                "Leave full screen"
-            } else {
-                "Full screen"
-            },
-            &[if fullscreen { "Esc" } else { "F" }],
-            false,
-            |s: &mut Player| s.toggle_fullscreen(),
-        ))
+                String::new()
+            };
+            if !tiny {
+                if !what.is_empty() {
+                    what += " · ";
+                }
+                what += &format!(
+                    "scene {}/{} · frame {}",
+                    s.cur.scene + 1,
+                    s.scenes.len(),
+                    s.cur.frame
+                );
+            }
+            if !what.is_empty() {
+                bar = bar.child(caption(theme, what).max_lines(1).truncate().min_w(0.0));
+            }
+        }
+        bar.child(
+            icon_button(
+                theme,
+                "fullscreen",
+                if fullscreen {
+                    &icons::EXIT_FULL_SCREEN
+                } else {
+                    &icons::FULL_SCREEN
+                },
+                if fullscreen {
+                    "Leave full screen"
+                } else {
+                    "Full screen"
+                },
+                &[if fullscreen { "Esc" } else { "F" }],
+                false,
+                |s: &mut Player| s.toggle_fullscreen(),
+            )
+            .help_side(BESIDE),
+        )
     }
 
     /// Where the movie is, problems, the sound, and the last message.
@@ -613,12 +675,12 @@ impl Player {
                     .iter()
                     .enumerate()
                     .map(|(i, &v)| {
-                        menu_item(
+                        menu_choice(
                             theme,
                             &format!("speed-{i}"),
                             &speed_label(v),
                             &(i + 1).to_string(),
-                            Some(self.speed == v),
+                            self.speed == v,
                             move |s: &mut Player, _| {
                                 s.set_speed(v);
                                 s.menu = None;
@@ -683,12 +745,12 @@ impl Player {
                     menu_heading(theme, "Render resolution"),
                 ];
                 for n in 1..=3u32 {
-                    items.push(menu_item(
+                    items.push(menu_choice(
                         theme,
                         &format!("opt-res-{n}"),
                         &format!("{n}× ({}×{})", 544 * n, 306 * n),
                         "",
-                        Some(self.render_scale == n),
+                        self.render_scale == n,
                         move |s: &mut Player, _| {
                             s.render_scale = n;
                             s.apply_settings();
