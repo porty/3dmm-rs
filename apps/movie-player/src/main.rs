@@ -23,7 +23,7 @@
 //! volume, full screen). Full screen (F, double-click the stage, the button) shows only the
 //! stage, with the controls over it hiding while the movie plays and nothing moves (not
 //! while a control has the keyboard, the pointer rests on them, or a wait-for-click pause
-//! waits).
+//! waits); Tab shows them again.
 //!
 //! Keys: Space or K play/pause, Left/Right previous/next frame, Shift+Left/Right 5 s back
 //! or on, Home rewind, End the end, PageUp/PageDown previous/next scene, Up/Down volume
@@ -65,7 +65,7 @@ use std::sync::Arc;
 use audio::Audio;
 use controls::{Action, HideState, controls_hiding, key_action};
 use mm_content::Library;
-use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
+use mm_gui::files::{FileRequest, OpenedResult, open_file_button_tagged};
 use mm_gui::icons;
 use mm_gui::rune::{Align, Side};
 #[cfg(not(target_arch = "wasm32"))]
@@ -207,8 +207,9 @@ struct Player {
     loads: u64,
     movies: Vec<MovieEntry>,
     selected_movie: Option<usize>,
-    /// Bumped by every movie the user picks: a download for an earlier pick that lands
-    /// late is dropped instead of replacing the later one.
+    /// Bumped by every open that finishes later (a movie picked in the list, a file chosen
+    /// with Open…, a drop, the page's `?movie=`): a download or read for an earlier one that
+    /// lands late is dropped instead of replacing the later one ([`Player::begin_open`]).
     picks: u64,
     session: Option<Session>,
     /// Movie time on screen (ms).
@@ -272,6 +273,9 @@ struct Player {
     now: f64,
     /// The last press on the stage (`time, x, y`), for double-clicks.
     last_press: Option<(f64, f32, f32)>,
+    /// When a double-click last toggled full screen (the picture's and the bars' own
+    /// detections may both see one double-click).
+    last_double_click: Option<f64>,
     /// What is remembered (as loaded, then as changed), what this run changed and hasn't
     /// written yet, and when it last changed (written a moment later on the desktop).
     prefs: prefs::Prefs,
@@ -678,11 +682,7 @@ impl Player {
             return;
         }
         self.selected_movie = Some(i);
-        self.picks += 1;
-        #[cfg(target_arch = "wasm32")]
-        {
-            self.dropping = None;
-        }
+        self.begin_open();
         let Some(m) = self.movies.get(i) else {
             return;
         };
@@ -719,14 +719,39 @@ impl Player {
         }
     }
 
+    /// An open that lands later starts (a pick, a file chosen, a drop): earlier ones still
+    /// on their way are stale from now. Returns its number, for [`Self::picks`].
+    fn begin_open(&mut self) -> u64 {
+        self.picks += 1;
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.dropping = None;
+            // A `?movie=` waiting for the content gives way too.
+            self.web.want_movie = None;
+        }
+        self.picks
+    }
+
+    /// [`Self::begin_open`] for an open by the user other than a drop: drops being read
+    /// or waiting are forgotten.
+    fn begin_user_open(&mut self) -> u64 {
+        #[cfg(target_arch = "wasm32")]
+        mm_gui::web::forget_drops();
+        self.begin_open()
+    }
+
+    /// A file chosen with Open…: `token` is its [`Self::begin_open`] number (`None`:
+    /// nothing was chosen). Something opened since it was chosen wins.
+    fn on_picked(&mut self, token: Option<u64>, r: OpenedResult) {
+        if token.is_some_and(|t| t != self.picks) {
+            return;
+        }
+        self.on_opened(r);
+    }
+
     fn on_opened(&mut self, r: OpenedResult) {
         match r {
             Ok(Some(f)) => {
-                self.picks += 1;
-                #[cfg(target_arch = "wasm32")]
-                {
-                    self.dropping = None;
-                }
                 self.selected_movie = f
                     .path
                     .as_ref()
@@ -748,7 +773,7 @@ impl Player {
                 self.status = format!("{name}: not a 3D Movie Maker movie (.3mm)");
             }
             Dropped::Started { drop, name } => {
-                self.picks += 1;
+                self.begin_open();
                 self.dropping = Some(drop);
                 self.status = format!("Reading {name}…");
             }
@@ -913,6 +938,15 @@ impl Player {
         self.fs_request = Some(!self.is_fullscreen());
     }
 
+    /// A double-click on the stage (the picture's, or the bars'): full screen on or off,
+    /// once however many detections saw it.
+    fn double_click_fullscreen(&mut self, t: f64) {
+        if controls::fresh_double_click(self.last_double_click, t) {
+            self.last_double_click = Some(t);
+            self.toggle_fullscreen();
+        }
+    }
+
     /// Opens menu `m`, or closes it if it is open.
     fn toggle_menu(&mut self, m: Menu) {
         self.menu = (self.menu != Some(m)).then_some(m);
@@ -944,12 +978,9 @@ impl Player {
             return;
         }
         let now = self.current_prefs();
-        let changed = now.changed_from(&self.prefs);
-        if changed.is_empty() {
+        if !self.prefs.note(&mut self.prefs_dirty, &now) {
             return;
         }
-        self.prefs = self.prefs.merged(&now);
-        self.prefs_dirty = self.prefs_dirty.merged(&changed);
         if cfg!(target_arch = "wasm32") {
             self.save_prefs();
         } else {
@@ -995,7 +1026,7 @@ impl Player {
             && (x - px).abs() < 8.0
             && (y - py).abs() < 8.0
         {
-            self.toggle_fullscreen();
+            self.double_click_fullscreen(input.time);
             return;
         }
         self.last_press = Some((input.time, x, y));
@@ -1185,6 +1216,12 @@ impl Player {
             match Audio::open(None, None) {
                 Ok(mut a) => {
                     self.restore_volume(&mut a);
+                    // What it opened with is what is remembered (not a change to write).
+                    self.prefs = self.prefs.merged(&prefs::Prefs {
+                        volume: Some(a.volume),
+                        muted: Some(a.muted),
+                        ..prefs::Prefs::default()
+                    });
                     if let Some(s) = &self.session {
                         a.reload(&s.timeline);
                     }
@@ -1409,6 +1446,7 @@ impl App for Player {
             menu_layout: (false, false),
             now: 0.0,
             last_press: None,
+            last_double_click: None,
             prefs,
             prefs_dirty: prefs::Prefs::default(),
             prefs_changed: None,
@@ -1454,6 +1492,8 @@ impl App for Player {
             }
             p.playing = !args.paused;
         }
+        // The values in effect are the baseline: only what changes from here is written.
+        p.prefs = p.current_prefs();
         p
     }
 
@@ -1599,6 +1639,9 @@ impl App for Player {
             return false;
         };
         match action {
+            // Tab shows hidden full-screen controls (the next Tab moves into them).
+            Action::Reveal if self.is_fullscreen() && self.controls_hidden => {}
+            Action::Reveal => return false,
             Action::Seek(d) => self.seek_by(d),
             Action::Frame(forward) => self.step_frame(forward),
             Action::Volume(d) => self.step_volume(d),

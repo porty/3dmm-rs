@@ -67,6 +67,18 @@ impl Prefs {
         }
     }
 
+    /// `now`'s values that differ from the baseline `self` are added to `dirty` (what to
+    /// write) and become the baseline. Returns whether anything changed.
+    pub fn note(&mut self, dirty: &mut Prefs, now: &Prefs) -> bool {
+        let changed = now.changed_from(self);
+        if changed.is_empty() {
+            return false;
+        }
+        *self = self.merged(now);
+        *dirty = dirty.merged(&changed);
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         *self == Prefs::default()
     }
@@ -189,5 +201,37 @@ mod tests {
             (all.speed, all.muted, all.sidebar),
             (Some(2.0), Some(true), None)
         );
+    }
+
+    #[test]
+    fn the_first_change_writes_one_key() {
+        // Nothing stored: the baseline is what the player starts with.
+        let mut baseline = Prefs {
+            sidebar: Some(true),
+            speed: Some(1.0),
+            volume: Some(1.0),
+            muted: Some(false),
+        };
+        let mut dirty = Prefs::default();
+        let now = Prefs {
+            speed: Some(2.0),
+            ..baseline
+        };
+        assert!(baseline.note(&mut dirty, &now));
+        assert_eq!(dirty.values(), vec![(SPEED, "2".to_string())]);
+        assert!(!baseline.note(&mut dirty, &now));
+        // Before the sound opens there is no volume: nothing about it is written.
+        let mut baseline = Prefs {
+            volume: None,
+            muted: None,
+            ..baseline
+        };
+        let mut dirty = Prefs::default();
+        let now = Prefs {
+            sidebar: Some(false),
+            ..baseline
+        };
+        assert!(baseline.note(&mut dirty, &now));
+        assert_eq!(dirty.values(), vec![(SIDEBAR, "hidden".to_string())]);
     }
 }

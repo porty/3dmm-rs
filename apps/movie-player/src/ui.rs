@@ -281,12 +281,13 @@ impl Player {
                 |s: &mut Player| s.export.open = !s.export.open,
             ));
         }
-        bar = bar.child(open_file_button(
+        bar = bar.child(open_file_button_tagged(
             theme,
             "open",
             "Open…",
             FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
-            |s: &mut Player, r| s.on_opened(r),
+            |s: &mut Player| s.begin_user_open(),
+            |s: &mut Player, token, r| s.on_picked(token, r),
         ));
         bar
     }
@@ -330,7 +331,7 @@ impl Player {
         );
         // The picture's own presses are `on_view`'s; a double-click on the bars around it
         // goes full screen too.
-        stage.on_double_press(|s: &mut Player| s.toggle_fullscreen())
+        stage.on_double_press_tx(|s: &mut Player, tx| s.double_click_fullscreen(tx.clock()))
     }
 
     /// Before a movie is open: what to do next.
@@ -367,12 +368,13 @@ impl Player {
             ));
         }
         if self.lib.is_some() && self.loading.is_none() {
-            buttons = buttons.child(open_file_button(
+            buttons = buttons.child(open_file_button_tagged(
                 theme,
                 "empty-open",
                 "Open a movie…",
                 FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm"]),
-                |s: &mut Player, r| s.on_opened(r),
+                |s: &mut Player| s.begin_user_open(),
+                |s: &mut Player, token, r| s.on_picked(token, r),
             ));
         }
         col()
@@ -795,7 +797,7 @@ impl Player {
     /// A file dropped on the window (only `.3mm` files are accepted).
     fn open_dropped_path(&mut self, p: &std::path::Path) {
         self.selected_movie = self.movies.iter().position(|m| m.path() == Some(p));
-        self.picks += 1;
+        self.begin_user_open();
         if self.narrow.get() {
             self.drawer = false;
         }

@@ -27,6 +27,8 @@ pub enum Action {
     Mute,
     Motion,
     Text,
+    /// Tab: shows hidden full-screen controls (otherwise left to focus movement).
+    Reveal,
 }
 
 impl Action {
@@ -65,6 +67,7 @@ pub fn key_action(e: &KeyEvent, info: KeyInfo) -> Option<Action> {
         Key::PageUp if !info.focused => Action::Scene(-1),
         Key::PageDown if !info.focused => Action::Scene(1),
         Key::Escape => Action::Escape,
+        Key::Tab => Action::Reveal,
         Key::Text(s) if s == " " || s.eq_ignore_ascii_case("k") => Action::Play,
         Key::Text(s) if s.eq_ignore_ascii_case("f") => Action::FullScreen,
         Key::Text(s) if s == "<" || s == "," && shift => Action::Speed(-1),
@@ -79,6 +82,12 @@ pub fn key_action(e: &KeyEvent, info: KeyInfo) -> Option<Action> {
         _ => return None,
     };
     (!info.repeat || a.repeats()).then_some(a)
+}
+
+/// Whether a double-click at `t` toggles full screen, `last` being when one last did: not
+/// within the double-click interval of it (the same double-click, seen twice).
+pub fn fresh_double_click(last: Option<f64>, t: f64) -> bool {
+    last.is_none_or(|l| (t - l).abs() >= crate::DOUBLE_CLICK_S)
 }
 
 /// What decides whether the full-screen controls hide.
@@ -178,6 +187,18 @@ mod tests {
             Some(Action::Scene(-1))
         );
         assert_eq!(key_action(&key(text("q"), none), KeyInfo::default()), None);
+    }
+
+    #[test]
+    fn tab_reveals_and_one_double_click_toggles_once() {
+        let none = Modifiers::default();
+        assert_eq!(
+            key_action(&key(Key::Tab, none), KeyInfo::default()),
+            Some(Action::Reveal)
+        );
+        assert!(fresh_double_click(None, 3.0));
+        assert!(!fresh_double_click(Some(3.0), 3.1));
+        assert!(fresh_double_click(Some(3.0), 3.5));
     }
 
     #[test]
