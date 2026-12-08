@@ -125,7 +125,7 @@ fn corners_over_the_budget_are_refused_before_they_are_expanded() {
         parse(&bytes, &Limits::default()).expect("parses");
     });
     let converting = peak_of(&|| {
-        let e = mm_gltf::fbx::convert(
+        let r = mm_gltf::fbx::convert(
             Named {
                 name: "",
                 data: &bytes,
@@ -133,10 +133,9 @@ fn corners_over_the_budget_are_refused_before_they_are_expanded() {
             &[],
             None,
             &mm_gltf::fbx::ConvertOptions::default(),
-        )
-        .err()
-        .expect("refused")
-        .to_string();
+        );
+        let Err(e) = r else { panic!("accepted") };
+        let e = e.to_string();
         assert!(e.contains("polygon corners"), "{e}");
     });
     // Expanding the corners would add at least 64 MiB (8 Mi i64s); refused before, the
