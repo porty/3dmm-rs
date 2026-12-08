@@ -17,8 +17,10 @@
 //! it rewrote ([`detect`]): the US disc's `SOUND.3TH` and `TDFS.3CN` were written by 3D
 //! Movie Maker's build tools (creator `CHMP`, as every other content file), the UK
 //! disc's by the chunky file editor (`CHED`), where its sound names and letters were
-//! changed. `TDFS.3CN`'s chunk count (the UK file keeps five models no font uses) is a
-//! third signal. When they disagree, the edition is unknown.
+//! changed. The two creators must name the same edition. `TDFS.3CN`'s chunk count (1,120
+//! on the US disc, 1,125 on the UK disc, which keeps five models no font uses) can only
+//! rule one out: a count of the other disc makes the edition unknown, and any other count
+//! is accepted, as a copy rebuilt by other tools may have one.
 
 use std::sync::{Arc, OnceLock};
 
@@ -265,10 +267,10 @@ fn by_creator(creator: ChunkTag) -> Option<Edition> {
 }
 
 /// The edition of a copy of 3D Movie Maker's content: `SOUND.3TH`'s and `TDFS.3CN`'s
-/// creators must name the same edition, and `TDFS.3CN`'s chunk count, when it is one of
-/// the two discs', must too. `None` for anything else: another product, a copy whose
-/// files were saved again by other programs, signals that disagree, a file that doesn't
-/// open.
+/// creators must name the same edition, and `TDFS.3CN`'s chunk count must not be the
+/// other disc's (a count that is neither disc's is accepted). `None` for anything else:
+/// another product, a copy whose files were saved again by other programs, creators
+/// that disagree or a contradicting count, a file that doesn't open.
 pub fn detect(p: &Product) -> Option<Edition> {
     if !is_copy(p) {
         return None;

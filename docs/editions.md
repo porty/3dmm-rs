@@ -82,9 +82,12 @@ View options → *Edition*:
 
 - with both editions: **US**, **UK**, and the current edition with the other's voices
   ("US, UK voices"). The open movie (`.3mm`, or `.vmm` with the expansions it carries)
-  opens again at the same place, on the loading thread, playing on as it was until then;
-  if it doesn't open with the other edition's files, the previous choice comes back. A
-  movie still loading is loaded again with the new files when it is done. The choice is
+  opens again on the loading thread, then goes to where it is when the new one is ready,
+  playing or paused as it is then (a pause or seek during the reopen is kept). If it
+  doesn't open with the other edition's files, the choice from before the change comes
+  back (with several changes in a row, the first one's). A movie still loading when the
+  edition changes is loaded again with the new files when it is done, whether it opened
+  or failed, and then, if it was opened with older files, reopened as above. The choice is
   remembered (`edition` and `voices` in the settings file, only those lines changed; in a
   browser, its storage).
 - with one: which one it is, and on the desktop **Add the UK CD or folder…** and **Add the
@@ -102,11 +105,12 @@ ISO of the other added after it works the same way.
 
 - An edition is recognised from the two small files the UK disc rewrote: `SOUND.3TH`'s
   and `TDFS.3CN`'s creator, `CHMP` on the US disc (as on every other shipped content
-  file, and McZee's Cut's copy), `CHED` on the UK disc, must name the same edition; and
+  file, and McZee's Cut's copy), `CHED` on the UK disc, must name the same edition.
   `TDFS.3CN`'s chunk count, 1,120 on the US disc and 1,125 on the UK disc (5 more models no
-  font uses), must not name the other one (a copy rebuilt by other tools may have another
-  count). When they disagree, the edition is unknown: the content is used as found, with
-  no edition to choose. A copy of the content must also have `SNDS.3CN`. Other localised
+  font uses), can only rule an edition out: the other disc's count makes it unknown, and
+  any other count is accepted (a copy rebuilt by other tools may have one). When the
+  creators disagree or the count contradicts them, the edition is unknown: the content is
+  used as found, with no edition to choose. A copy of the content must also have `SNDS.3CN`. Other localised
   editions were not available to check.
 - `Library::with_edition(choice)` keeps 3D Movie Maker's product (sid 2) and its place,
   and swaps the file slots of `SNDS.3CN` and `SOUND.3TH` (sounds) and `TDFS.3CN` (fonts)

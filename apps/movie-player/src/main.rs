@@ -164,6 +164,7 @@ fn read_movie(path: &std::path::Path) -> Result<Vec<u8>, String> {
 }
 
 /// Where a movie to load comes from.
+#[derive(Clone)]
 enum LoadSource {
     Path(PathBuf),
     Bytes(Vec<u8>),
@@ -187,12 +188,14 @@ struct Loading {
     name: String,
     /// Which load this is (a newer one supersedes it).
     id: u64,
-    /// [`Player::lib_gen`] when it started: a load made with a library since replaced (other
-    /// edition files) is done again with the new one.
+    /// The library's generation when it started ([`edition::EditionSync`]): a load made
+    /// with a library since replaced (other edition files) is done again with the new one,
+    /// from `src`, whether it worked or not.
     lib_gen: u64,
-    /// The open movie opened again (with other edition files): where to go on from, and
-    /// what to put back if it fails.
-    resume: Option<edition::Resume>,
+    #[cfg(not(target_arch = "wasm32"))]
+    src: LoadSource,
+    /// The open movie opened again with another library ([`Player::settle_edition`]).
+    reload: bool,
     /// Set when a newer load supersedes this one: the thread drops its result.
     #[cfg(not(target_arch = "wasm32"))]
     cancel: Arc<std::sync::atomic::AtomicBool>,
@@ -214,8 +217,9 @@ struct Player {
     /// What `lib` has and uses (in a browser: `web.content.edition`).
     #[cfg(not(target_arch = "wasm32"))]
     edition_use: mm_content::EditionUse,
-    /// Counts the libraries `lib` has held (a load started with an older one is redone).
-    lib_gen: u64,
+    /// Whether the open movie was opened with `lib`, and what to put back if an edition
+    /// change can't be followed ([`edition::EditionSync`]).
+    sync: edition::EditionSync<edition::Snapshot>,
     /// Edition values that were ignored (`edition = fr`), shown in the *Edition* menu.
     edition_problems: Vec<String>,
     /// Other copies of the content that may be the other edition, not looked at yet:
@@ -347,9 +351,11 @@ struct Web {
     autoplay: bool,
     /// The editions `content.edition` had when its library was last taken over.
     edition_seen: mm_content::EditionUse,
-    /// The edition choice before the menu changed it: put back if the open movie doesn't
-    /// open with the new one.
-    edition_rollback: Option<mm_content::EditionChoice>,
+    /// The edition choice before the menu changed it, until the content's library follows.
+    edition_before: Option<mm_content::EditionChoice>,
+    /// The content was asked for the edition the open movie was opened with (an edition it
+    /// didn't open with was put back): its next library is that one.
+    edition_restored: bool,
 }
 
 fn fmt_time(ms: f64) -> String {
@@ -528,14 +534,16 @@ impl Player {
         };
         let spec = self.audio.as_ref().map(|a| a.spec_maker()());
         let r = Session::open(&lib, name.clone(), bytes, self.settings(), spec);
-        self.opened(&name, r);
+        if self.opened(&name, r) {
+            self.sync.loaded(self.sync.lib_gen());
+        }
     }
 
     /// Open the open movie again from `bytes` (on the loading thread), keeping the picture
-    /// and the sound going until it is there ([`Player::reopen`]).
-    fn reload(&mut self, name: String, bytes: Vec<u8>, resume: edition::Resume) {
+    /// and the sound going until it is there ([`Player::settle_edition`]).
+    fn reload(&mut self, name: String, bytes: Vec<u8>) {
         self.loads += 1;
-        self.start_load(name, self.loads, LoadSource::Bytes(bytes), Some(resume));
+        self.start_load(name, self.loads, LoadSource::Bytes(bytes), true);
     }
 
     fn no_library(&mut self, name: &str) {
@@ -566,17 +574,11 @@ impl Player {
             self.pending = Some((name, self.loads, src));
             return;
         }
-        self.start_load(name, self.loads, src, None);
+        self.start_load(name, self.loads, src, false);
     }
 
-    fn start_load(
-        &mut self,
-        name: String,
-        id: u64,
-        src: LoadSource,
-        resume: Option<edition::Resume>,
-    ) {
-        let lib_gen = self.lib_gen;
+    fn start_load(&mut self, name: String, id: u64, src: LoadSource, reload: bool) {
+        let lib_gen = self.sync.lib_gen();
         let Some(lib) = self.lib.clone() else {
             self.no_library(&name);
             return;
@@ -590,6 +592,7 @@ impl Player {
             let cancel = Arc::new(AtomicBool::new(false));
             let c = cancel.clone();
             let spec = self.audio.as_ref().map(|a| a.spec_maker());
+            let again = src.clone();
             let spawned = std::thread::Builder::new()
                 .name("load-movie".into())
                 .spawn(move || {
@@ -613,7 +616,8 @@ impl Player {
                 name,
                 id,
                 lib_gen,
-                resume,
+                src: again,
+                reload,
                 cancel,
                 rx,
             });
@@ -627,7 +631,7 @@ impl Player {
                         name,
                         id,
                         lib_gen,
-                        resume,
+                        reload,
                         bytes: Some(bytes),
                     })
                 }
@@ -655,6 +659,8 @@ impl Player {
             let Some(bytes) = l.bytes.take() else {
                 return false;
             };
+            // Made now, with the library as it is now.
+            l.lib_gen = self.sync.lib_gen();
             match self.lib.clone() {
                 Some(lib) => {
                     let spec = self.audio.as_ref().map(|a| a.spec_maker()());
@@ -667,30 +673,26 @@ impl Player {
             return false;
         };
         if l.id == self.loads {
-            match r {
-                // Made with edition files since replaced: again, with the new ones. (In a
-                // browser it was made just now, with the library as it is.)
-                Ok(s)
-                    if cfg!(not(target_arch = "wasm32"))
-                        && l.lib_gen != self.lib_gen
-                        && self.pending.is_none() =>
-                {
-                    let bytes = edition::file_bytes(&s);
-                    drop(s);
-                    self.start_load(l.name, l.id, LoadSource::Bytes(bytes), l.resume);
-                    return true;
-                }
-                r => match l.resume {
-                    Some(resume) => self.reopened(&l.name, r, resume),
-                    None => {
-                        self.opened(&l.name, r);
-                    }
-                },
+            // Made with edition files since replaced: again, with the new ones, whether it
+            // worked or not (it may have failed for want of them).
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.sync.stale(l.lib_gen) && self.pending.is_none() {
+                drop(r);
+                self.start_load(l.name, l.id, l.src, l.reload);
+                return true;
+            }
+            if l.reload {
+                self.reloaded(&l.name, l.lib_gen, r);
+            } else if self.opened(&l.name, r) {
+                self.sync.loaded(l.lib_gen);
             }
         }
         if let Some((name, id, src)) = self.pending.take() {
-            self.start_load(name, id, src, None);
+            self.start_load(name, id, src, false);
         }
+        // Nothing loading now: the open movie follows the library if it changed (an
+        // edition chosen while another movie loaded, which then failed).
+        self.settle_edition();
         true
     }
 
@@ -1278,7 +1280,6 @@ impl Player {
             );
             self.web.edition_seen = self.web.content.edition.clone();
             self.lib = self.web.content.lib.clone();
-            self.lib_gen += 1;
             self.movies = self
                 .web
                 .content
@@ -1297,12 +1298,15 @@ impl Player {
             // Other sounds or fonts: the open movie plays with them from where it was.
             let (was, now) = edition_was;
             if had && (was.sounds, was.fonts) != (now.sounds, now.fonts) {
-                let rollback = self
-                    .web
-                    .edition_rollback
-                    .take()
-                    .map(|edition| edition::Rollback { edition });
-                self.reopen(rollback);
+                if std::mem::take(&mut self.web.edition_restored) {
+                    // The edition the open movie was opened with, put back.
+                    self.sync.adopted();
+                } else {
+                    let prev = self.web.edition_before.take().unwrap_or(self.edition);
+                    let before = self.snapshot(prev);
+                    self.sync.changed(|| before);
+                    self.settle_edition();
+                }
             }
             changed = true;
         }
@@ -1561,7 +1565,7 @@ impl App for Player {
             edition,
             #[cfg(not(target_arch = "wasm32"))]
             edition_use,
-            lib_gen: 0,
+            sync: edition::EditionSync::default(),
             edition_problems: ignored,
             #[cfg(not(target_arch = "wasm32"))]
             alternates: found.alternates,

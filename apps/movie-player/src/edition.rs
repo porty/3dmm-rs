@@ -64,17 +64,102 @@ fn wrapped(movie: &[u8], vmm: Option<&mm_movie::vmm::VmmInfo>) -> Vec<u8> {
     vmm.map_or_else(|| movie.to_vec(), |v| v.wrap(movie))
 }
 
-/// What to put back when the open movie doesn't open with another edition's files.
-pub struct Rollback {
-    pub edition: EditionChoice,
+/// Whether the open movie was opened with the library the player has, and what to put
+/// back if it can't be opened with a new one: the edition changes as a small state
+/// machine, kept apart from any load (a load may be of another movie, may fail, may
+/// finish after the library changed again).
+///
+/// Generations count the libraries: `lib` is the one the player has now, `session` the
+/// one the open movie was opened with. When they differ (and nothing is loading) the open
+/// movie is opened again ([`behind`](Self::behind)). `confirmed` is what the open movie
+/// was opened with, from the first change that left it behind until it catches up or
+/// that fails ([`reopen_failed`](Self::reopen_failed) gives it back).
+#[derive(Debug)]
+pub struct EditionSync<T> {
+    lib: u64,
+    session: Option<u64>,
+    confirmed: Option<T>,
 }
 
-/// The open movie, opened again ([`Player::reopen`]): where it was, and what to put back
-/// if that fails.
-pub struct Resume {
-    pos_ms: f64,
-    playing: bool,
-    rollback: Option<Rollback>,
+impl<T> Default for EditionSync<T> {
+    fn default() -> Self {
+        EditionSync {
+            lib: 0,
+            session: None,
+            confirmed: None,
+        }
+    }
+}
+
+impl<T> EditionSync<T> {
+    /// The library's generation: what a load started now is made with.
+    pub fn lib_gen(&self) -> u64 {
+        self.lib
+    }
+
+    /// The library changed (other edition files). `before` is what the player had: kept
+    /// if the open movie was opened with it (and nothing older is kept already).
+    pub fn changed(&mut self, before: impl FnOnce() -> T) {
+        if self.confirmed.is_none() && self.session == Some(self.lib) {
+            self.confirmed = Some(before());
+        }
+        self.lib += 1;
+    }
+
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    /// The library changed back to what the open movie was opened with (a browser
+    /// putting the previous edition back): nothing to open again.
+    pub fn adopted(&mut self) {
+        self.lib += 1;
+        if self.session.is_some() {
+            self.session = Some(self.lib);
+        }
+        self.confirmed = None;
+    }
+
+    /// A load made with library `made_with` ended, but the library has changed since: it must
+    /// be done again (from its source) with the new one.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub fn stale(&self, made_with: u64) -> bool {
+        made_with != self.lib
+    }
+
+    /// A movie made with library `made_with` (the current one) is open now.
+    pub fn loaded(&mut self, made_with: u64) {
+        self.session = Some(made_with);
+        if made_with == self.lib {
+            self.confirmed = None;
+        }
+    }
+
+    /// The open movie was opened with another library than the player's: open it again.
+    pub fn behind(&self) -> bool {
+        self.session.is_some_and(|g| g != self.lib)
+    }
+
+    /// Opening the open movie again with the current library failed: what it was opened
+    /// with, to put back (the library becomes that again, a new generation the open
+    /// movie matches). `None` when nothing was kept; the open movie is taken as it is.
+    pub fn reopen_failed(&mut self) -> Option<T> {
+        let back = self.confirmed.take();
+        if back.is_some() {
+            self.lib += 1;
+        }
+        if self.session.is_some() {
+            self.session = Some(self.lib);
+        }
+        back
+    }
+}
+
+/// What the player had before an edition change: put back if the open movie doesn't
+/// open with the new files.
+pub struct Snapshot {
+    edition: EditionChoice,
+    #[cfg(not(target_arch = "wasm32"))]
+    lib: Option<std::sync::Arc<mm_content::Library>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    used: EditionUse,
 }
 
 impl Player {
@@ -86,9 +171,20 @@ impl Player {
         &self.edition_use
     }
 
+    /// What the player has now, with `edition` as the choice that made it.
+    pub fn snapshot(&self, edition: EditionChoice) -> Snapshot {
+        Snapshot {
+            edition,
+            #[cfg(not(target_arch = "wasm32"))]
+            lib: self.lib.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            used: self.edition_use.clone(),
+        }
+    }
+
     /// Choose the editions (from the menu): the library is made again and the open movie
-    /// opened again where it was (on the loading thread). If it doesn't open with them,
-    /// the previous choice comes back.
+    /// opened again where it is (on the loading thread, once nothing else is loading). If
+    /// it doesn't open with them, the choice it was opened with comes back.
     pub fn set_edition(&mut self, choice: EditionChoice) {
         if choice == self.edition {
             return;
@@ -97,14 +193,11 @@ impl Player {
         self.edition = choice;
         self.remember_edition();
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            let rollback = Rollback { edition: prev };
-            self.rebuild_library(Some(rollback));
-        }
+        self.rebuild_library(Some(prev));
         #[cfg(target_arch = "wasm32")]
         {
-            // The new library comes with the next tick (`web_tick` opens the movie again).
-            self.web.edition_rollback = Some(prev);
+            // The new library comes with a later tick (`web_tick`).
+            self.web.edition_before.get_or_insert(prev);
             self.web.content.set_edition_choice(choice);
         }
     }
@@ -144,57 +237,58 @@ impl Player {
         self.rebuild_library(None);
     }
 
-    /// The library made again from [`Player::full_lib`] with the choice, and the open movie
-    /// opened again with it when its sounds or fonts change.
+    /// The library made again from [`Player::full_lib`] with the choice; when its sounds
+    /// or fonts change, the open movie is opened again with it. `prev`: the choice before
+    /// (`None`: unchanged).
     #[cfg(not(target_arch = "wasm32"))]
-    fn rebuild_library(&mut self, rollback: Option<Rollback>) {
+    fn rebuild_library(&mut self, prev: Option<EditionChoice>) {
         let Some(full) = self.full_lib.clone() else {
             return;
         };
         let (lib, used) = full.with_edition(self.edition);
         let same = self.lib.is_some()
             && (used.sounds, used.fonts) == (self.edition_use.sounds, self.edition_use.fonts);
-        self.edition_use = used;
         if same {
+            self.edition_use = used;
             return;
         }
+        let before = self.snapshot(prev.unwrap_or(self.edition));
+        self.sync.changed(|| before);
+        self.edition_use = used;
         self.lib = Some(std::sync::Arc::new(lib));
-        self.lib_gen += 1;
-        self.reopen(rollback);
+        self.settle_edition();
     }
 
-    /// Open the movie that is open again with the library as it is now, at the same place
-    /// (its sounds and 3-D text come from the library), on the loading thread: the movie
-    /// plays on as it was until then. A load already running is done again with the new
-    /// library when it ends ([`Loading::lib_gen`](crate::Loading)).
-    pub fn reopen(&mut self, rollback: Option<Rollback>) {
-        if self.loading.is_some() || self.pending.is_some() {
+    /// When the open movie was opened with another library than the player's and nothing
+    /// is loading, open it again with this one, where it is (on the loading thread: it
+    /// plays on until then). A load running now is checked when it ends.
+    pub fn settle_edition(&mut self) {
+        if self.loading.is_some() || self.pending.is_some() || !self.sync.behind() {
             return;
         }
         let Some(s) = self.session.as_ref() else {
             return;
         };
         let (name, bytes) = (s.name.clone(), file_bytes(s));
-        let resume = Resume {
-            pos_ms: self.pos_ms,
-            playing: self.playing,
-            rollback,
-        };
-        self.reload(name, bytes, resume);
+        self.reload(name, bytes);
     }
 
-    /// The end of [`reopen`](Self::reopen).
-    pub fn reopened(
+    /// A reload of the open movie ([`settle_edition`](Self::settle_edition)) ended. The
+    /// place and play state are the open movie's now (it kept playing, or was paused or
+    /// moved, while this loaded).
+    pub fn reloaded(
         &mut self,
         name: &str,
+        made_with: u64,
         r: Result<mm_playback::Session, String>,
-        resume: Resume,
     ) {
+        let (pos_ms, playing) = (self.pos_ms, self.playing);
         let e = match r {
             Ok(s) => {
                 if self.opened(name, Ok(s)) {
-                    self.seek_time(resume.pos_ms);
-                    self.playing = resume.playing;
+                    self.sync.loaded(made_with);
+                    self.seek_time(pos_ms);
+                    self.playing = playing;
                     let d = self.edition_use().describe();
                     if !d.is_empty() {
                         self.status += &format!(" · {d}");
@@ -205,24 +299,32 @@ impl Player {
             }
             Err(e) => e,
         };
-        // The movie that was open stays; so does the edition it was open with.
-        match resume.rollback {
-            Some(rb) => {
-                self.edition = rb.edition;
-                self.remember_edition();
-                // The library the open movie plays with (not opened again).
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Some(full) = self.full_lib.clone() {
-                    let (lib, used) = full.with_edition(self.edition);
-                    self.lib = Some(std::sync::Arc::new(lib));
-                    self.edition_use = used;
-                    self.lib_gen += 1;
-                }
-                #[cfg(target_arch = "wasm32")]
-                self.web.content.set_edition_choice(rb.edition);
+        // The movie that was open stays; so does the edition it was opened with.
+        match self.sync.reopen_failed() {
+            Some(back) => {
+                self.restore(back);
                 self.status = format!("{e} · the edition was left as it was");
             }
             None => self.status = e,
+        }
+    }
+
+    /// Put back what the player had ([`Snapshot`]): the choice (remembered again), the
+    /// library and what it uses.
+    fn restore(&mut self, back: Snapshot) {
+        self.edition = back.edition;
+        self.remember_edition();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.lib = back.lib;
+            self.edition_use = back.used;
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            // The content gives the library back on a later tick: the open movie's own.
+            self.web.edition_restored = true;
+            self.web.edition_before = None;
+            self.web.content.set_edition_choice(back.edition);
         }
     }
 
@@ -472,6 +574,82 @@ impl Player {
 mod tests {
     use super::*;
     use mm_movie::vmm;
+
+    /// The edition state as the player drives it: `us` stands for what the open movie
+    /// was opened with.
+    fn opened() -> EditionSync<&'static str> {
+        let mut s = EditionSync::default();
+        let g = s.lib_gen();
+        s.loaded(g);
+        assert!(!s.behind());
+        s
+    }
+
+    /// Movie A open with the US files; B starts loading; UK is chosen; B fails. The open
+    /// movie is behind the library, so it is opened again with the UK files; when that
+    /// fails too, the US choice comes back, and choosing UK again is a change again.
+    #[test]
+    fn an_edition_chosen_while_another_movie_loads_is_followed_or_put_back() {
+        let mut s = opened();
+        let b = s.lib_gen();
+        s.changed(|| "us");
+        // B was made with the old files: done again (failed or not) with the new ones.
+        assert!(s.stale(b));
+        let b = s.lib_gen();
+        assert!(!s.stale(b));
+        // B fails again: A is still open, with the US files.
+        assert!(s.behind());
+        // A opened again with the UK files fails: the US choice back, and A matches it.
+        assert_eq!(s.reopen_failed(), Some("us"));
+        assert!(!s.behind());
+        // A loader still running with the UK files is done again.
+        assert!(s.stale(b));
+        // Choosing UK again is a change again (kept: what A has now).
+        s.changed(|| "us again");
+        assert!(s.behind());
+        let a = s.lib_gen();
+        s.loaded(a);
+        assert!(!s.behind());
+        assert_eq!(s.reopen_failed(), None);
+    }
+
+    /// B, loaded after the change, opens with the new files: settled, nothing to put back.
+    #[test]
+    fn a_movie_opened_with_the_new_files_settles_the_change() {
+        let mut s = opened();
+        s.changed(|| "us");
+        let b = s.lib_gen();
+        s.loaded(b);
+        assert!(!s.behind());
+        assert_eq!(s.reopen_failed(), None);
+    }
+
+    /// Two changes before the open movie follows: what it was opened with is kept, not
+    /// the choice in between.
+    #[test]
+    fn the_first_of_several_changes_is_what_comes_back() {
+        let mut s = opened();
+        s.changed(|| "us");
+        s.changed(|| "us, uk voices");
+        assert!(s.behind());
+        assert_eq!(s.reopen_failed(), Some("us"));
+        assert!(!s.behind());
+    }
+
+    /// Nothing open: a change needs nothing opened again, and nothing to put back.
+    #[test]
+    fn with_no_movie_open_a_change_is_just_made() {
+        let mut s = EditionSync::<&str>::default();
+        s.changed(|| "us");
+        assert!(!s.behind());
+        assert_eq!(s.reopen_failed(), None);
+        // A browser putting back the edition the open movie has: nothing to open again.
+        let mut s = opened();
+        s.changed(|| "us");
+        assert_eq!(s.reopen_failed(), Some("us"));
+        s.adopted();
+        assert!(!s.behind());
+    }
 
     /// A `.vmm` around `movie`, carrying one expansion and naming another.
     fn container(movie: &[u8]) -> Vec<u8> {
