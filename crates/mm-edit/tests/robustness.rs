@@ -77,3 +77,11 @@ fn synthetic_survives_every_single_byte_change() {
         }
     }
 }
+
+/// A v3DMM movie is refused with a reason, not opened without its expansions.
+#[test]
+fn vmm_movies_are_refused() {
+    let v = mm_movie::vmm::Container::write(&[(b"3dmm", None)], synthetic()).unwrap();
+    let e = MovieDoc::open(v).unwrap_err().to_string();
+    assert!(e.contains("v3DMM"), "{e}");
+}

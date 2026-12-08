@@ -220,8 +220,15 @@ pub(crate) fn kid_of(doc: &ChunkyDoc, id: ChunkId, chid: u32, tag: ChunkTag) -> 
 }
 
 impl MovieDoc {
-    /// Open a movie held in memory.
+    /// Open a movie held in memory. A v3DMM movie (`.vmm`) is refused: its expansions
+    /// would be lost when it is saved (the movie editor opens it and keeps them).
     pub fn open(bytes: impl Into<Vec<u8>>) -> Result<MovieDoc> {
+        let bytes = bytes.into();
+        if mm_movie::vmm::is_vmm(&bytes) {
+            return Err(Error::unsupported(
+                "a v3DMM movie (.vmm): open it in the movie editor, which keeps the expansions it carries",
+            ));
+        }
         Self::from_file(ChunkyFile::from_bytes(bytes)?)
     }
 
