@@ -688,9 +688,17 @@ export function setLeaveWarning(on) {
 // Where the browser offers neither WebGPU nor WebGL2 on a real GPU, Rune paints the whole
 // page on the CPU, every pixel of an image in wasm: a movie picture scaled up to a large
 // stage costs tens of milliseconds per frame (100+ at 2x DPI). A view that allows it shows
-// its frames in a canvas of its own instead, the frame's size, laid over its place in the
-// page and scaled by the browser's compositor (`mm_gui::FramebufferView`). It takes no
-// input (`pointer-events: none`): the stage under it, which Rune draws empty, keeps it.
+// its frames in a canvas of its own instead, laid over its place in the page
+// (`mm_gui::FramebufferView`). It takes no input (`pointer-events: none`): the stage under
+// it, which Rune draws empty, keeps it.
+//
+// The canvas has one pixel per device pixel, and the frame is scaled into it here as Rune
+// draws it: over the device pixels between the image's rounded edges, each pixel showing
+// the texel under its centre (nearest neighbour), or bilinear for a linear filter
+// (`drawImage` with smoothing). Letting the browser scale a frame-sized canvas with CSS
+// `image-rendering: pixelated` would not do: at a fractional scale (544 → 816 device
+// pixels) it may scale by a whole factor, then smooth the rest, making colours the frame
+// doesn't have, and it lands texel edges on other pixels than Rune.
 
 // Whether Rune draws the page on its CPU canvas right now.
 export function cpuCanvas() {
@@ -705,15 +713,82 @@ function overlay(id) {
         const canvas = document.createElement("canvas");
         canvas.dataset.mmStage = String(id);
         canvas.setAttribute("aria-hidden", "true");
+        canvas.width = canvas.height = 0;
         canvas.style.cssText = "position:fixed;left:0;top:0;width:0;height:0;" +
             "pointer-events:none;z-index:1;display:none";
         // Right after Rune's canvas: above it, below anything later in the page.
         const rune = document.querySelector("canvas[data-rune-canvas]");
         if (rune) rune.after(canvas); else document.body.append(canvas);
-        o = { canvas, ctx: canvas.getContext("2d", { alpha: false }), image: null, seen: false };
+        o = {
+            canvas, ctx: canvas.getContext("2d"),
+            // The image's device rectangle relative to the canvas: [x, y, w, h].
+            at: [0, 0, 0, 0], smooth: false, seen: false,
+            // The frame (`frame`, an ImageData) and, for the linear filter, a canvas of it.
+            frame: null, src: null,
+            // Nearest neighbour, for this frame size and place: the texel column and row of
+            // each canvas column and row (-1 outside the image), and the scaled picture.
+            out: null, cols: null, rows: null, mapped: "",
+        };
         overlays.set(id, o);
     }
     return o;
+}
+
+// Draws the frame on the visible canvas.
+function blit(o) {
+    const { canvas, ctx, frame } = o;
+    const [ax, ay, aw, ah] = o.at;
+    if (!frame || canvas.width === 0 || canvas.height === 0 || aw <= 0 || ah <= 0) return;
+    if (o.smooth) {
+        if (!o.src) o.src = document.createElement("canvas");
+        if (o.src.width !== frame.width || o.src.height !== frame.height) {
+            o.src.width = frame.width;
+            o.src.height = frame.height;
+        }
+        o.src.getContext("2d").putImageData(frame, 0, 0);
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "low";
+        ctx.drawImage(o.src, ax, ay, aw, ah);
+        return;
+    }
+    const cw = canvas.width, ch = canvas.height;
+    const key = `${cw} ${ch} ${o.at} ${frame.width} ${frame.height}`;
+    if (o.mapped !== key) {
+        // The texel under each pixel centre, as Rune samples it.
+        const map = (n, a, span, texels) => {
+            const m = new Int32Array(n);
+            for (let i = 0; i < n; i++) {
+                const t = Math.floor((i + 0.5 - a) * texels / span);
+                m[i] = i < a || i >= a + span ? -1 : Math.min(texels - 1, Math.max(0, t));
+            }
+            return m;
+        };
+        o.cols = map(cw, ax, aw, frame.width);
+        o.rows = map(ch, ay, ah, frame.height);
+        o.out = new ImageData(cw, ch);
+        o.mapped = key;
+    }
+    const src = new Uint32Array(frame.data.buffer);
+    const out = new Uint32Array(o.out.data.buffer);
+    const { cols, rows } = o;
+    const fw = frame.width;
+    for (let y = 0; y < ch; y++) {
+        const sy = rows[y], row = y * cw;
+        if (sy < 0) {
+            out.fill(0, row, row + cw);
+        } else if (y > 0 && sy === rows[y - 1]) {
+            // The same texel row as the row above: a copy.
+            out.copyWithin(row, row - cw, row);
+        } else {
+            const from = sy * fw;
+            for (let x = 0; x < cw; x++) {
+                const sx = cols[x];
+                out[row + x] = sx < 0 ? 0 : src[from + sx];
+            }
+        }
+    }
+    ctx.putImageData(o.out, 0, 0);
 }
 
 // A view build starts: overlays not placed during it are hidden at its end.
@@ -749,30 +824,52 @@ export function overlayPlace(id, x, y, w, h, smooth) {
     const o = overlay(id);
     o.seen = true;
     const at = document.querySelector("canvas[data-rune-canvas]")?.getBoundingClientRect();
-    // On whole device pixels, as Rune lays out the image.
+    // Rune draws the image over the device pixels between its rounded edges, stretched.
     const dpr = globalThis.devicePixelRatio || 1;
-    const snap = v => Math.round(v * dpr) / dpr;
-    const left = snap((at?.left ?? 0) + x), top = snap((at?.top ?? 0) + y);
+    const dev = v => Math.round(v * dpr);
+    const xa = dev((at?.left ?? 0) + x), ya = dev((at?.top ?? 0) + y);
+    const xb = dev((at?.left ?? 0) + x + w), yb = dev((at?.top ?? 0) + y + h);
+    // The canvas's edges are whole CSS pixels that are also whole device pixels (browsers
+    // may put a fractional CSS edge on another device pixel than asked, or stretch the
+    // canvas by a pixel), with one canvas pixel per device pixel; the image goes at its
+    // device offset inside, and the canvas around it stays transparent.
+    const aligned = (v, step) => {
+        for (let c = step < 0 ? Math.floor(v / dpr) : Math.ceil(v / dpr), k = 0; k < 32; c += step, k++) {
+            if (Math.abs(c * dpr - Math.round(c * dpr)) < 1e-6) return Math.round(c * dpr);
+        }
+        return v;
+    };
+    const x0 = aligned(xa, -1), y0 = aligned(ya, -1);
+    const cw = Math.max(0, aligned(xb, 1) - x0), ch = Math.max(0, aligned(yb, 1) - y0);
     const s = o.canvas.style;
-    s.left = `${left}px`;
-    s.top = `${top}px`;
-    s.width = `${snap((at?.left ?? 0) + x + w) - left}px`;
-    s.height = `${snap((at?.top ?? 0) + y + h) - top}px`;
-    s.imageRendering = smooth ? "auto" : "pixelated";
+    s.left = `${x0 / dpr}px`;
+    s.top = `${y0 / dpr}px`;
+    s.width = `${cw / dpr}px`;
+    s.height = `${ch / dpr}px`;
     s.display = "";
+    const place = [xa - x0, ya - y0, xb - xa, yb - ya];
+    const moved = place.some((v, i) => v !== o.at[i]);
+    const resized = o.canvas.width !== cw || o.canvas.height !== ch;
+    if (resized) {
+        o.canvas.width = cw;
+        o.canvas.height = ch;
+    }
+    if (resized || moved || o.smooth !== !!smooth) {
+        o.at = place;
+        o.smooth = !!smooth;
+        blit(o);
+    }
 }
 
-// Put a frame (`width * height * 4` RGBA bytes, a view of wasm memory) on overlay `id`,
-// through an ImageData in the JS heap (one put of wasm-backed ImageData is far slower).
+// Put a frame (`width * height * 4` RGBA bytes, a view of wasm memory) on overlay `id`
+// (copied into an ImageData in the JS heap first: wasm-backed ones are far slower).
 export function overlayPut(id, width, height, rgba) {
     const o = overlay(id);
-    if (o.canvas.width !== width || o.canvas.height !== height) {
-        o.canvas.width = width;
-        o.canvas.height = height;
-        o.image = null;
+    if (width === 0 || height === 0) {
+        o.frame = null;
+        return;
     }
-    if (width === 0 || height === 0) return;
-    o.image ??= new ImageData(width, height);
-    o.image.data.set(rgba);
-    o.ctx.putImageData(o.image, 0, 0);
+    if (o.frame?.width !== width || o.frame?.height !== height) o.frame = new ImageData(width, height);
+    o.frame.data.set(rgba);
+    blit(o);
 }

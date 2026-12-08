@@ -117,13 +117,16 @@ self.view.element(cx, "stage", ViewOptions { scaling: Scaling::Integer, filter: 
   the browser has neither WebGPU nor WebGL2 on a GPU, Rune paints the page on its CPU canvas,
   every pixel of a scaled image in wasm (a stage of ~1.5 Mpx costs ~37 ms per new frame, 6 Mpx
   at 2× DPI ~145 ms). A view with `overlay` then shows its frames in a `<canvas>` of its own
-  (`canvas[data-mm-stage]`, `web.js`), the frame's size, placed over the image's
-  `Cx::window_layout` and scaled by the browser (`image-rendering: pixelated` for
-  `Filter::Nearest`), with `pointer-events: none` so input still reaches Rune. Rune draws the
-  image element empty meanwhile. `present` puts each frame there (one `putImageData` through a
-  JS-heap `ImageData`) and asks for a view rebuild when Rune goes to or from the CPU canvas (the
-  GPU taking over after start-up, a lost GPU); overlays a view build doesn't place are hidden
-  (`view_tramp`). Anything Rune draws over the image would be hidden, so views with on-stage
+  (`canvas[data-mm-stage]`, `web.js`), one pixel per device pixel, placed over the image's
+  `Cx::window_layout`, with `pointer-events: none` so input still reaches Rune. Rune draws the
+  image element empty meanwhile. `present` hands each frame to `web.js`, which scales it as
+  Rune draws an image: over the device pixels between the image's rounded edges,
+  nearest neighbour at pixel centres for `Filter::Nearest` (column and row maps, one
+  `putImageData`), `drawImage` with smoothing for `Filter::Linear`. Overlay and Rune's own
+  drawing were compared at device pixel ratios 1–3 (`scripts/web-overlay-check.mjs`). The view
+  is rebuilt when Rune goes to or from the CPU canvas (the GPU taking over after start-up, a
+  lost GPU), also while nothing is presented (checked each poll); overlays a view build
+  doesn't place are hidden (`view_tramp`), and dropped views remove theirs. Anything Rune draws over the image would be hidden, so views with on-stage
   UI (the editor's text tool) leave it off. See [performance.md](performance.md).
 - Palettized 8-bit frames (3DMM's native format): `Framebuffer::blit_indexed(w, h, indices,
   palette)` expands to RGBA on the CPU. Rune has no indexed texture format.
