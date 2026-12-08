@@ -197,10 +197,19 @@ list it: thumbnails come only from the product directory under `Microsoft Kids`.
   `player.muted` (`yes`/`no`); an unknown or out-of-range value is ignored. The player
   writes only the keys it changed in that run, into the file as it is then (so two
   players open at once keep each other's choices), not at all in headless runs, with
-  `--no-prefs` or `--audio-capture`. Every write goes to a new file beside it that is
-  then renamed over it, so the file is never half written. A file that is there but
-  can't be read, or isn't UTF-8 text, is never written over (the apps say so once), nor
-  is a read-only one.
+  `--no-prefs` or `--audio-capture`. Every write goes to a new file beside it (readable
+  only by its owner until it takes the old file's permissions; a new settings file keeps
+  owner-only, 0600 on Unix) that is then renamed over it, so the file is never half
+  written; temporary files a crash left behind are removed after an hour. A symbolic link
+  is followed: its target is written and the link stays. Reading, changing and writing
+  happen under an advisory lock on a `.NAME.lock` file beside the settings file, so two
+  programs saving at once each keep their change (a program that can't get it within two
+  seconds, or can't make the lock file, goes on without). Where the folder can't be
+  written to but the file can (a single file mounted into a container), the file is
+  rewritten in place instead. On Windows a rename that another program's open handle
+  blocks is tried again for half a second. A file that is there but can't be read, or
+  isn't UTF-8 text, is never written over (the apps say so once), nor is a read-only one.
+  A byte-order mark at the start of the file is ignored (and kept).
 * `SourceTable` holds `sid = "Long/Short"` registrations. `SourceTable::builtin()` has the
   ones listed above (2 is authoritative; 3–6 apply only when a directory of that name
   exists). `Library::open_dir` uses it, overridden by a `products.tsv` in the opened

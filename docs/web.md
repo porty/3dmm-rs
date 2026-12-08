@@ -169,7 +169,8 @@ changes:
   request down (`requestFullscreen`'s promise rejects: a frame without `allowfullscreen`, a
   policy), the player uses the full-screen layout inside the window. In full screen the
   controls lie over the stage's bottom edge and hide after 2.5 s without pointer movement
-  or a key while the movie plays; they stay while a control in them has the keyboard, a
+  or a key while the movie plays (Tab, or any other key the player uses, shows them
+  again); they stay while a control in them has the keyboard, a
   menu is open, the pointer rests on them (not on touch screens, where nothing hovers), or a
   wait-for-click pause waits (they say so). Paused, nothing wakes the page to check.
 - **Remembered** in `localStorage` (`3dmm-rs.player.sidebar`, `.speed`, `.volume`,
@@ -186,9 +187,12 @@ changes:
   outside a focused text field). Only the first file of a drop counts. A file whose name
   doesn't end in `.3mm` is refused in the status line without being read; a movie is read
   (up to 256 MB) one at a time: a drop while another is being read waits, and only the
-  last one waiting is kept. Each drop is numbered as it arrives; a movie picked from the
-  list, opened with **Open…** or dropped since makes an earlier drop's file stale, and it
-  is not opened when its read finishes.
+  last one waiting is kept (a read still going after 30 s no longer holds the next one
+  up, and picking or opening a movie forgets the queue). Every open that finishes later
+  — a movie picked in the list (downloaded), a file chosen with **Open…** (read once
+  chosen), a drop, the page's `?movie=` waiting for the content — takes a number when it
+  starts; one that lands after a newer one started is not opened, and a `?movie=` still
+  waiting is given up.
 - **Keys** with Ctrl, Alt or ⌘ are never the player's, so Ctrl+F, Ctrl+R and the like stay
   the browser's (except `<` and `>` typed with AltGr, which Windows reports as Ctrl+Alt).
   A held key repeats steps (frames, seeking, the volume) but not toggles (play, mute, full

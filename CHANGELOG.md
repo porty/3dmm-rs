@@ -42,8 +42,9 @@ may break things).
   Found by playing about 1,400 movies from the community gallery; see
   [docs/community-corpus.md](docs/community-corpus.md).
 - The settings file is written whole or not at all (a new file, renamed over the old
-  one), and a settings file that is there but can't be read is no longer replaced by a
-  new one.
+  one; a symbolic link stays a link), under a lock so programs saving at once don't lose
+  each other's changes, and a settings file that is there but can't be read is no longer
+  replaced by a new one. A byte-order mark no longer hides its first line.
 
 - Framebuffer views (player, viewers) shrink with their space: the picture, sized from
   the previous frame, could hold a shrinking view at its old size (found leaving full
