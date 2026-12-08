@@ -6,8 +6,10 @@
 //!   parallel and delivered in order.
 //! * [`media`] — `video`: the audio track, ffmpeg encoders, PNG sequences.
 //! * [`audio`] — the built-in mix.
+//! * [`corpus`] — the local community-movie corpus: index, robustness check, baseline.
 
 pub mod audio;
+pub mod corpus;
 pub mod dump;
 pub mod export;
 pub mod info;
