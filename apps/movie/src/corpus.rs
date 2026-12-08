@@ -309,6 +309,32 @@ fn last_tag(msg: &str) -> Option<(i32, String, u32)> {
     found
 }
 
+/// Where the movie is in a `.vmm`, a movie saved by v3DMM (the mod loader): after a
+/// `v3dmm` header naming the mods it uses and the mods' own zips comes a whole chunky
+/// file, the movie, which ends the file. Found as the `CHN2` whose header's file size
+/// (`fpMac`, little-endian) reaches exactly to the end.
+pub fn v3dmm_movie(b: &[u8]) -> Option<std::ops::Range<usize>> {
+    if !b.starts_with(b"v3dmm") {
+        return None;
+    }
+    let mut from = 5;
+    while let Some(i) = b[from..]
+        .windows(4)
+        .position(|w| w == b"CHN2")
+        .map(|i| i + from)
+    {
+        from = i + 4;
+        let Some(fp) = b.get(i + 16..i + 20) else {
+            break;
+        };
+        let fp_mac = u32::from_le_bytes([fp[0], fp[1], fp[2], fp[3]]) as usize;
+        if b[i + 12..i + 14] == [1, 0] && i.checked_add(fp_mac) == Some(b.len()) {
+            return Some(i..b.len());
+        }
+    }
+    None
+}
+
 fn sha256_hex(b: &[u8]) -> String {
     hex(&Sha256::digest(b))
 }
@@ -350,6 +376,13 @@ pub fn index_row(m: &MovieRef, lib: &Library) -> Value {
     };
     row["size"] = json!(bytes.len());
     row["sha256"] = json!(sha256_hex(&bytes));
+    let bytes = match v3dmm_movie(&bytes) {
+        Some(r) => {
+            row["container"] = json!("v3dmm");
+            bytes[r].to_vec()
+        }
+        None => bytes,
+    };
     let mf = match MovieFile::from_bytes(bytes.clone()) {
         Ok((_, mf)) => mf,
         Err(e) => {
@@ -506,8 +539,8 @@ impl Default for CheckOptions {
     }
 }
 
-/// The result for one movie: its index row (`row`), and for a movie that plays on
-/// retail content alone, what playing it gave.
+/// The result for one movie: its index row (`row`), and for a movie that loads, what
+/// playing it gave.
 #[derive(Debug, Clone)]
 pub struct Checked {
     pub key: String,
@@ -517,8 +550,14 @@ pub struct Checked {
     pub failure: Option<String>,
 }
 
-/// Decode and index every movie of the store, and play every `retail_only` one to the
-/// end. Results are in key order.
+impl Checked {
+    pub fn retail_only(&self) -> bool {
+        self.row["retail_only"] == json!(true)
+    }
+}
+
+/// Decode and index every movie of the store, and play every one that loads to the end
+/// (with the content it lacks left out). Results are in key order.
 pub fn check(store: &Path, lib: Arc<Library>, opts: &CheckOptions) -> Vec<Checked> {
     let mut list = movies(store);
     if !opts.only.is_empty() {
@@ -555,8 +594,15 @@ pub fn check(store: &Path, lib: Arc<Library>, opts: &CheckOptions) -> Vec<Checke
             }
             let t0 = Instant::now();
             let row = index_row(&m, &lib);
-            let played = if row["retail_only"] == json!(true) {
-                let bytes = std::fs::read(&m.path).map_err(|e| e.to_string());
+            // Every movie that loads is played (a panic there is a bug too); only the
+            // retail-only ones must play and go into the baseline.
+            let played = if row["load"] == json!("ok") {
+                let bytes = std::fs::read(&m.path)
+                    .map(|b| match v3dmm_movie(&b) {
+                        Some(r) => b[r].to_vec(),
+                        None => b,
+                    })
+                    .map_err(|e| e.to_string());
                 Some(bytes.and_then(|b| {
                     let movie = Movie::load_bytes(&lib, b).map_err(|e| e.to_string())?;
                     play(Arc::new(movie))
@@ -641,6 +687,7 @@ pub fn baseline_json(results: &[Checked]) -> Value {
     Value::Object(
         results
             .iter()
+            .filter(|c| c.retail_only())
             .filter_map(|c| match &c.played {
                 Some(Ok(p)) => Some((
                     c.key.clone(),
@@ -688,44 +735,68 @@ pub fn failures(results: &[Checked]) -> Vec<String> {
         .iter()
         .filter_map(|c| match (&c.failure, &c.played) {
             (Some(f), _) => Some(format!("{}: {f}", c.key)),
-            (None, Some(Err(e))) => Some(format!("{}: play: {e}", c.key)),
+            (None, Some(Err(e))) if c.retail_only() => Some(format!("{}: play: {e}", c.key)),
             _ => None,
         })
         .collect()
 }
 
 /// Cluster the movies that need content retail lacks by what they need, to tell
-/// add-on packs apart. Products are keyed by the title the movie's source list gives
-/// the missing sid (add-on sids differ between installs); content missing from the base
-/// product (sid 2, content added to 3D Movie Maker's own directory) by chunk tag and
-/// the chunk number's top 16 bits.
+/// add-on packs apart, with the number of movies needing each. Add-on sids differ between
+/// installs, so a product is known by the title the movie's source list gives its sid
+/// (`Long/Short`). Content missing under a sid without such a title (the base product,
+/// sid 2, when a pack was copied into 3D Movie Maker's own files; or a source list entry
+/// such as "Copy of") is put with the one titled product whose movies miss the same
+/// chunk tag and number, else by tag and the number's top 16 bits.
 pub fn addon_clusters(index: &Value) -> Vec<(String, usize)> {
-    let mut count: BTreeMap<String, usize> = BTreeMap::new();
-    for row in index.as_array().into_iter().flatten() {
-        let Some(missing) = row["missing"].as_object() else {
-            continue;
-        };
-        let mut keys: Vec<String> = Vec::new();
-        for (sid, by) in missing {
+    let rows: Vec<&Value> = index.as_array().into_iter().flatten().collect();
+    let titled = |row: &Value, sid: &str| {
+        row["sources"][sid]
+            .as_str()
+            .filter(|t| sid != "2" && t.contains('/'))
+            .map(str::to_string)
+    };
+    // Each sid's missing (tag, number)s.
+    let missing = |row: &Value| -> Vec<(String, String, u32)> {
+        let mut out = Vec::new();
+        for (sid, by) in row["missing"].as_object().into_iter().flatten() {
             if sid == "0" {
                 continue; // the movie's own chunks: a damaged file, not an add-on
             }
-            let title = row["sources"][sid.as_str()].as_str().unwrap_or("");
-            if sid == "2" {
-                for (ctg, cnos) in by.as_object().into_iter().flatten() {
-                    for c in cnos.as_array().into_iter().flatten() {
-                        let c = c
-                            .as_str()
-                            .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-                            .unwrap_or(0);
-                        keys.push(format!("sid 2 {ctg} {:#x}xxxx", c >> 16));
+            for (ctg, cnos) in by.as_object().into_iter().flatten() {
+                for c in cnos.as_array().into_iter().flatten() {
+                    if let Some(c) = c
+                        .as_str()
+                        .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                    {
+                        out.push((sid.clone(), ctg.clone(), c));
                     }
                 }
-            } else if title.is_empty() {
-                keys.push(format!("sid {sid} (unnamed)"));
-            } else {
-                keys.push(format!("product \"{title}\""));
             }
+        }
+        out
+    };
+    let mut known: BTreeMap<(String, u32), std::collections::BTreeSet<String>> = BTreeMap::new();
+    for row in &rows {
+        for (sid, ctg, c) in missing(row) {
+            if let Some(t) = titled(row, &sid) {
+                known.entry((ctg, c)).or_default().insert(t);
+            }
+        }
+    }
+    let mut count: BTreeMap<String, usize> = BTreeMap::new();
+    for row in &rows {
+        let mut keys: Vec<String> = Vec::new();
+        for (sid, ctg, c) in missing(row) {
+            keys.push(match titled(row, &sid) {
+                Some(t) => format!("\"{t}\""),
+                None => match known.get(&(ctg.clone(), c)) {
+                    Some(ts) if ts.len() == 1 => {
+                        format!("\"{}\" (by chunk number)", ts.iter().next().unwrap_or(&sid))
+                    }
+                    _ => format!("sid {sid} {ctg} {:#x}xxxx", c >> 16),
+                },
+            });
         }
         keys.sort();
         keys.dedup();
@@ -878,6 +949,44 @@ mod tests {
     }
 
     #[test]
+    fn v3dmm_movies_are_found_at_the_end() {
+        let mut chunky = b"CHN2CHMP\x05\x00\x04\x00\x01\x00\x03\x03".to_vec();
+        chunky.extend(0u32.to_le_bytes()); // fpMac, set below
+        chunky.extend([0u8; 12]);
+        let n = chunky.len() as u32;
+        chunky[16..20].copy_from_slice(&n.to_le_bytes());
+        // A decoy CHN2 (inside a mod's zip) whose size does not reach the end.
+        let mut vmm =
+            b"v3dmm\x01 mods... CHN2CHMP\x05\x00\x04\x00\x01\x00\x03\x03\x08\x00\x00\x00".to_vec();
+        let at = vmm.len();
+        vmm.extend(&chunky);
+        assert_eq!(v3dmm_movie(&vmm), Some(at..vmm.len()));
+        assert_eq!(v3dmm_movie(&chunky), None);
+        assert_eq!(v3dmm_movie(b"v3dmm"), None);
+        vmm.push(0);
+        assert_eq!(v3dmm_movie(&vmm), None);
+    }
+
+    #[test]
+    fn clusters_put_untitled_content_with_the_pack_that_has_it() {
+        let index = json!([
+            {"sources": {"2": "3D Movie Maker/3DMovie", "4": "Pack/PACK"},
+             "missing": {"4": {"TMPL": ["0x21000"]}}},
+            {"sources": {"2": "3D Movie Maker/3DMovie"},
+             "missing": {"2": {"TMPL": ["0x21000"], "BKGD": ["0x90001"]}}},
+            {"sources": {"0": "This movie document"}, "missing": {"0": {"MSND": ["0x4"]}}},
+        ]);
+        assert_eq!(
+            addon_clusters(&index),
+            vec![
+                ("\"Pack/PACK\"".to_string(), 1),
+                ("\"Pack/PACK\" (by chunk number)".to_string(), 1),
+                ("sid 2 BKGD 0x9xxxx".to_string(), 1),
+            ]
+        );
+    }
+
+    #[test]
     fn languages() {
         assert_eq!(language_of("3D Movie Maker/3DMovie"), Some("en"));
         assert_eq!(language_of("3D Creador de Películas/3DMovie"), Some("es"));
@@ -888,7 +997,7 @@ mod tests {
     fn compare_lists_changes() {
         let played = |k: &str, h: &str| Checked {
             key: k.into(),
-            row: json!({}),
+            row: json!({"retail_only": true}),
             played: Some(Ok(Played {
                 pictures: 1,
                 duration_ms: 0.0,

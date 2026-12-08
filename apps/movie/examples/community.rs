@@ -133,7 +133,7 @@ fn run(cli: Cli) -> Result<bool, String> {
         index.as_array().unwrap().iter().filter(|r| f(r)).count()
     };
     println!(
-        "{} movies: decoded {}, loaded {}, retail-only {}, played {}",
+        "{} movies: decoded {}, loaded {}, retail-only {}, played {} (retail-only {})",
         results.len(),
         count(&|r| r["decode"] == "ok"),
         count(&|r| r["load"] == "ok"),
@@ -141,6 +141,10 @@ fn run(cli: Cli) -> Result<bool, String> {
         results
             .iter()
             .filter(|c| matches!(c.played, Some(Ok(_))))
+            .count(),
+        results
+            .iter()
+            .filter(|c| c.retail_only() && matches!(c.played, Some(Ok(_))))
             .count()
     );
     let failures = corpus::failures(&results);
