@@ -37,6 +37,10 @@ may break things).
 
 ### Fixed
 
+- Movies with many 3-D text actors load with far less memory: copies of a text actor
+  share one built template (about a third of the memory for the largest such movies).
+  Found by playing about 1,400 movies from the community gallery; see
+  [docs/community-corpus.md](docs/community-corpus.md).
 - The settings file is written whole or not at all (a new file, renamed over the old
   one), and a settings file that is there but can't be read is no longer replaced by a
   new one.
