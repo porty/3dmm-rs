@@ -102,6 +102,17 @@ pub enum Step {
     File(String, Vec<u8>),
 }
 
+/// An entry as [`ZipFiles::with_filter`]'s filter sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct Entry<'a> {
+    /// Its path in the archive, as stored.
+    pub name: &'a str,
+    /// Its declared uncompressed size (checked again while inflating).
+    pub size: u64,
+    /// The path leaves the archive (a `..` part): it is skipped.
+    pub leaves_archive: bool,
+}
+
 /// The entries of a zip archive that a filter wants, read one at a time.
 pub struct ZipFiles {
     bytes: Shared,
@@ -126,6 +137,18 @@ impl ZipFiles {
     pub fn with_limits(
         bytes: Vec<u8>,
         want: impl Fn(&str) -> bool,
+        limits: Limits,
+    ) -> Result<ZipFiles> {
+        Self::with_filter(bytes, |e| !e.leaves_archive && want(e.name), limits)
+    }
+
+    /// [`with_limits`](Self::with_limits) with a filter that also sees each entry's
+    /// declared size, so it can refuse an entry before anything is inflated, and is told
+    /// of the entries whose path leaves the archive (a `..` part), which are skipped
+    /// whatever it answers. Directories are not passed to it.
+    pub fn with_filter(
+        bytes: Vec<u8>,
+        mut want: impl FnMut(&Entry) -> bool,
         limits: Limits,
     ) -> Result<ZipFiles> {
         if bytes.len() as u64 > limits.archive_bytes {
@@ -156,7 +179,16 @@ impl ZipFiles {
                 |_| String::from_utf8_lossy(f.name_raw()).into_owned(),
                 |n| n.into_owned(),
             );
-            if f.is_dir() || crate::memory::checked_components(&name)?.is_none() || !want(&name) {
+            if f.is_dir() {
+                continue;
+            }
+            let leaves_archive = crate::memory::checked_components(&name)?.is_none();
+            let entry = Entry {
+                name: &name,
+                size: f.size(),
+                leaves_archive,
+            };
+            if !want(&entry) || leaves_archive {
                 continue;
             }
             let deflated = match f.compression() {

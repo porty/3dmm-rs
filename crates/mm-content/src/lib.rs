@@ -796,6 +796,47 @@ impl Library {
         added
     }
 
+    /// Give product `sid` the registry title (`"Long/Short"`) movies record for it
+    /// ([`Product::registered_title`]), as a `products.tsv` would. False when no product
+    /// has that sid.
+    pub fn register(&mut self, sid: i32, title: &str) -> bool {
+        let Some(p) = self.products.iter_mut().find(|p| p.sid == sid) else {
+            return false;
+        };
+        p.registration = Some(title.to_string());
+        true
+    }
+
+    /// Put `front`'s files in front of product `sid`'s, as one product: a file of the
+    /// same name (ignoring case) is `front`'s, the others are added; the product keeps
+    /// its sid, name and registration. `front`'s files keep their own source and any file
+    /// it has already opened. Returns how many of `sid`'s files `front` hid; fails when
+    /// no product has that sid.
+    pub fn layer_product(&mut self, sid: i32, front: &Product) -> Result<usize> {
+        let p = self
+            .products
+            .iter_mut()
+            .find(|p| p.sid == sid)
+            .ok_or_else(|| Error::not_found(format!("product sid {sid}")))?;
+        let names: std::collections::HashSet<String> = front
+            .files
+            .iter()
+            .map(|f| f.name.to_ascii_lowercase())
+            .collect();
+        let before = p.files.len();
+        p.files
+            .retain(|f| !names.contains(&f.name.to_ascii_lowercase()));
+        let hidden = before - p.files.len();
+        p.files.extend(front.files.iter().map(|f| FileSlot {
+            source: Some(f.source.clone().unwrap_or_else(|| front.source.clone())),
+            ..f.clone()
+        }));
+        p.files.sort_by_key(|f| f.name.to_ascii_lowercase());
+        self.index = OnceLock::new();
+        self.thumbs = OnceLock::new();
+        Ok(hidden)
+    }
+
     /// The products, in the order added.
     pub fn products(&self) -> &[Product] {
         &self.products
