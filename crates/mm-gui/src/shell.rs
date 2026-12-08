@@ -44,6 +44,17 @@ impl Ticker<'_> {
         self.tx.close_window();
     }
 
+    /// Takes the window full screen (`true`) or back: on the desktop a borderless window over
+    /// its display (Rune, winit); in a browser the whole page, through the Fullscreen API
+    /// (allowed only shortly after a click or key press). Read the state with
+    /// [`is_fullscreen`]. Does nothing in headless runs.
+    pub fn set_fullscreen(&mut self, on: bool) {
+        #[cfg(target_arch = "wasm32")]
+        crate::web::set_fullscreen(on);
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tx.set_full_screen(on);
+    }
+
     /// The underlying Rune transaction, for anything this wrapper doesn't cover.
     pub fn rune(&mut self) -> &mut Tx {
         self.tx
@@ -97,6 +108,29 @@ pub trait App: Sized + 'static {
     }
 }
 
+/// Whether the window is full screen ([`Ticker::set_fullscreen`], or the system's own way on
+/// the desktop). A view that reads it is rebuilt when it changes.
+pub fn is_fullscreen<S>(cx: &Cx<S>) -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = cx;
+        crate::web::is_fullscreen()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    cx.is_full_screen()
+}
+
+/// Whether [`Ticker::set_fullscreen`] can do anything here (a browser may refuse: iPhone
+/// Safari, a frame without `allowfullscreen`).
+pub fn fullscreen_available() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::web::fullscreen_available()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    true
+}
+
 fn view_tramp<A: App>(s: &A, cx: &mut Cx<A>) -> El {
     let theme = Theme::new(s.dark());
     // Framebuffer views' overlays (web, CPU canvas) that this view no longer places hide.
@@ -113,6 +147,15 @@ fn poll_tramp<A: App>(s: &mut A, clock: f64, tx: &mut Tx) -> bool {
     // Rune moved to the GPU while overlays show (and no new frame noticed): rebuild.
     #[cfg(target_arch = "wasm32")]
     let changed = crate::web::overlays_stale() || changed;
+    // The page entered or left full screen (Esc, the browser's own controls): rebuild.
+    #[cfg(target_arch = "wasm32")]
+    let changed = {
+        thread_local! {
+            static FLIPS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        }
+        let flips = crate::web::fullscreen_flips();
+        FLIPS.with(|f| f.replace(flips)) != flips || changed
+    };
     changed
 }
 

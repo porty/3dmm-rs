@@ -111,6 +111,10 @@ pub struct ViewOptions {
     /// nothing drawn over the image: the overlay covers whatever Rune draws there. Ignored
     /// elsewhere.
     pub overlay: bool,
+    /// Keys of elements drawn over the view (a menu, controls laid over a full-screen
+    /// stage): the overlay leaves their places uncovered, so they show. Rune draws the view
+    /// empty under them, so they should be opaque. Elements not in the window are skipped.
+    pub covers: &'static [&'static str],
 }
 
 /// Owns the GPU-facing image handle for one framebuffer view. Keep it in app state; it is
@@ -298,11 +302,16 @@ impl FramebufferView {
         on_event: impl Fn(&mut S, ViewEvent, ViewInput) + 'static,
     ) -> El {
         let (fw, fh) = self.size();
+        // No minimum size: the image is sized from the space the view had last frame, and
+        // must not hold the view at that size when the space shrinks (leaving full screen,
+        // a smaller window), or the view never learns it has less.
         let outer = el()
             .key(key)
             .grow(1.0)
             .w_full()
             .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
             .fill(background)
             .center();
         if fw == 0 || fh == 0 {
@@ -335,10 +344,17 @@ impl FramebufferView {
         if overlaid {
             // Where the image was laid out last (reading it rebuilds the view when it moves).
             if let Some(rect) = cx.window_layout(&image_key) {
+                let holes: Vec<f32> = options
+                    .covers
+                    .iter()
+                    .filter_map(|k| cx.window_layout(k))
+                    .flatten()
+                    .collect();
                 crate::web::overlay_place(
                     self.overlay.id(),
                     rect,
                     options.filter == Filter::Linear,
+                    &holes,
                 );
                 self.put_overlay();
             }

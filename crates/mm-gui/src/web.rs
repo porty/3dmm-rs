@@ -103,13 +103,27 @@ extern "C" {
     #[wasm_bindgen(js_name = overlaysEnd)]
     fn js_overlays_end();
     #[wasm_bindgen(js_name = overlayPlace)]
-    fn js_overlay_place(id: u32, x: f32, y: f32, w: f32, h: f32, smooth: bool);
+    fn js_overlay_place(id: u32, x: f32, y: f32, w: f32, h: f32, smooth: bool, holes: &[f32]);
     #[wasm_bindgen(js_name = overlayPut)]
     fn js_overlay_put(id: u32, width: u32, height: u32, rgba: &[u8]);
     #[wasm_bindgen(js_name = overlaysStale)]
     fn js_overlays_stale() -> bool;
     #[wasm_bindgen(js_name = overlayRemove)]
     fn js_overlay_remove(id: u32);
+    #[wasm_bindgen(js_name = isFullscreen)]
+    fn js_is_fullscreen() -> bool;
+    #[wasm_bindgen(js_name = fullscreenAvailable)]
+    fn js_fullscreen_available() -> bool;
+    #[wasm_bindgen(js_name = fullscreenFlipCount)]
+    fn js_fullscreen_flip_count() -> u32;
+    #[wasm_bindgen(js_name = setFullscreen)]
+    fn js_set_fullscreen(on: bool);
+    #[wasm_bindgen(js_name = prefGet)]
+    fn js_pref_get(key: &str) -> Option<String>;
+    #[wasm_bindgen(js_name = prefSet)]
+    fn js_pref_set(key: &str, value: &str);
+    #[wasm_bindgen(js_name = onDropFile)]
+    fn js_on_drop_file(f: &Function);
 }
 
 thread_local! {
@@ -805,9 +819,10 @@ pub(crate) fn overlays_end() {
     js_overlays_end();
 }
 
-/// Shows overlay `id` over `[x, y, w, h]` (points, the window's coordinates).
-pub(crate) fn overlay_place(id: u32, [x, y, w, h]: [f32; 4], smooth: bool) {
-    js_overlay_place(id, x, y, w, h, smooth);
+/// Shows overlay `id` over `[x, y, w, h]` (points, the window's coordinates), leaving the
+/// rectangles in `holes` (`x, y, w, h` each, same coordinates) uncovered.
+pub(crate) fn overlay_place(id: u32, [x, y, w, h]: [f32; 4], smooth: bool, holes: &[f32]) {
+    js_overlay_place(id, x, y, w, h, smooth, holes);
 }
 
 /// Puts a frame on overlay `id`.
@@ -824,4 +839,60 @@ pub(crate) fn overlays_stale() -> bool {
 /// Removes overlay `id` (its view was dropped).
 pub(crate) fn overlay_remove(id: u32) {
     js_overlay_remove(id);
+}
+
+// --- Full screen, preferences, dropped files ----------------------------------------------
+
+/// Whether the page is full screen through the Fullscreen API ([`set_fullscreen`]). The
+/// browser's own full screen (F11) doesn't count: the page can't leave that one.
+pub fn is_fullscreen() -> bool {
+    js_is_fullscreen()
+}
+
+/// Whether the browser lets the page go full screen (iPhone Safari doesn't).
+pub fn fullscreen_available() -> bool {
+    js_fullscreen_available()
+}
+
+/// Counts the page's full-screen changes (Esc, the browser's own controls): a view that
+/// depends on [`is_fullscreen`] is rebuilt when it moves.
+pub(crate) fn fullscreen_flips() -> u32 {
+    js_fullscreen_flip_count()
+}
+
+/// Takes the whole page full screen (the Fullscreen API on the document, so the stage
+/// overlay stays visible) or back. Browsers allow it only shortly after a click or key
+/// press; otherwise nothing happens.
+pub fn set_fullscreen(on: bool) {
+    js_set_fullscreen(on);
+}
+
+/// A preference remembered in this browser (`localStorage`), if storage works here.
+pub fn pref(key: &str) -> Option<String> {
+    js_pref_get(key)
+}
+
+/// Remembers a preference in this browser; dropped where storage is unavailable or full.
+pub fn set_pref(key: &str, value: &str) {
+    js_pref_set(key, value);
+}
+
+/// Files dropped on the page: the first one's name and bytes (at most `max` bytes, else an
+/// error) land in app state `S` through `land`. A later call replaces the handler.
+pub fn on_drop_file<S: 'static>(
+    max: u64,
+    land: impl Fn(&mut S, Result<(String, Vec<u8>), String>) + Clone + 'static,
+) {
+    let f = Closure::<dyn FnMut(String, JsValue)>::new(move |name: String, file: JsValue| {
+        let land = land.clone();
+        spawn::<S, _, _>(async move {
+            let r = read_js_file(&file, max)
+                .await
+                .map(|b| (name.clone(), b))
+                .map_err(|e| format!("{name}: {e}"));
+            move |s: &mut S| land(s, r)
+        });
+    });
+    js_on_drop_file(f.as_ref().unchecked_ref());
+    f.forget();
 }

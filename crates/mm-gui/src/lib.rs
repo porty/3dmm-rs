@@ -5,8 +5,9 @@
 //!   linear) and reports drags and wheel turns as [`ViewEvent`]s.
 //! - [`App`] + [`run`]: the app shell (title, size, theme, per-frame [`App::tick`], keys).
 //! - [`Image`]: a still picture (thumbnails) from RGBA pixels.
-//! - [`widgets`]: buttons, slider, virtualized selectable list, picture tiles,
-//!   sidebar/toolbar layout.
+//! - [`widgets`]: buttons, icon buttons, menus, sliders, virtualized selectable list,
+//!   picture tiles, sidebar/toolbar layout; [`icons`] for the icon buttons.
+//! - [`is_fullscreen`] / [`Ticker::set_fullscreen`]: full screen on the desktop and the web.
 //! - [`files`]: Open/Save dialogs; [`files::open_file_button`] hands over bytes + name and
 //!   works on the web too (in every browser; no JSPI needed).
 //! - `web` (wasm32 only): async work landing in app state, downloads with progress and
@@ -22,6 +23,7 @@
 pub mod content;
 pub mod files;
 mod framebuffer;
+pub mod icons;
 mod image;
 mod shell;
 mod theme;
@@ -32,7 +34,7 @@ pub mod widgets;
 
 pub use framebuffer::{Framebuffer, SizeError};
 pub use image::Image;
-pub use shell::{App, Scenes, Ticker, run, spec};
+pub use shell::{App, Scenes, Ticker, fullscreen_available, is_fullscreen, run, spec};
 pub use theme::Theme;
 pub use view::{
     Filter, FramebufferView, Modifiers, MouseButton, Scaling, ViewEvent, ViewInput, ViewOptions,

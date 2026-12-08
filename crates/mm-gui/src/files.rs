@@ -97,23 +97,32 @@ pub fn open_file_button<S: 'static>(
     on_result: impl Fn(&mut S, OpenedResult) + Clone + 'static,
 ) -> El {
     dialog_button(theme, key, label, move |tx| {
-        let on_result = on_result.clone();
-        tx.pick_file(request.clone().options(), move |s: &mut S, r, _| match r {
-            #[cfg(target_arch = "wasm32")]
-            Ok(Some(h)) if h.path().is_none() => {
-                crate::web::spawn::<S, _, _>(async move {
-                    let r = read_handle_async(&h).await.map(Some);
-                    move |s: &mut S| on_result(s, r)
-                });
-            }
-            r => {
-                let r = r
-                    .map_err(|e| e.to_string())
-                    .and_then(|h| h.map(|h| read_handle(&h)).transpose());
-                on_result(s, r)
-            }
-        });
+        pick_file(tx, request.clone(), on_result.clone());
     })
+}
+
+/// What [`open_file_button`] does when pressed, for a control of another kind (a menu item):
+/// shows the Open dialog and hands the chosen file's name and bytes to `on_result` later.
+pub fn pick_file<S: 'static>(
+    tx: &mut Tx,
+    request: FileRequest,
+    on_result: impl Fn(&mut S, OpenedResult) + 'static,
+) {
+    tx.pick_file(request.options(), move |s: &mut S, r, _| match r {
+        #[cfg(target_arch = "wasm32")]
+        Ok(Some(h)) if h.path().is_none() => {
+            crate::web::spawn::<S, _, _>(async move {
+                let r = read_handle_async(&h).await.map(Some);
+                move |s: &mut S| on_result(s, r)
+            });
+        }
+        r => {
+            let r = r
+                .map_err(|e| e.to_string())
+                .and_then(|h| h.map(|h| read_handle(&h)).transpose());
+            on_result(s, r)
+        }
+    });
 }
 
 /// Reads a browser-picked file without blocking (no JSPI needed), capped at

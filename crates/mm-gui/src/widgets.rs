@@ -40,6 +40,7 @@ pub fn button<S: 'static>(
     styled_button(key, label, theme.track, theme.hover, theme.text, theme)
         .on_press(on_press)
         .focusable(true)
+        .keyboard_focus_only()
 }
 
 /// A button drawn in the accent colour while `on` (play/pause, tool toggles).
@@ -62,7 +63,10 @@ pub fn toggle_button<S: 'static>(
     } else {
         styled_button(key, label, theme.track, theme.hover, theme.text, theme)
     };
-    b.checked(on).on_press(on_press).focusable(true)
+    b.checked(on)
+        .on_press(on_press)
+        .focusable(true)
+        .keyboard_focus_only()
 }
 
 /// A button whose handler gets Rune's `Tx` (for dialogs, clipboard, window actions).
@@ -75,6 +79,7 @@ pub fn button_tx(
     styled_button(key, label, theme.track, theme.hover, theme.text, theme)
         .on_press_tx_any(on_press)
         .focusable(true)
+        .keyboard_focus_only()
 }
 
 fn styled_button(
@@ -144,6 +149,216 @@ pub fn slider<S: 'static>(
                 .radius(knob / 2.0)
                 .fill(theme.knob),
         )
+}
+
+/// [`slider`] for the keyboard and assistive technology: `name` is its accessible name,
+/// `value_text` how its value reads ("1:02.5", "80 %"). It takes keyboard focus (Tab, not a
+/// click): Left/Down and Right/Up move it by `step`, Home and End to its ends.
+#[allow(clippy::too_many_arguments)]
+pub fn slider_with<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    name: &str,
+    value_text: String,
+    (value, min, max, step): (f32, f32, f32, f32),
+    width: f32,
+    on_change: impl Fn(&mut S, f32) + 'static,
+) -> El {
+    let on_change = Rc::new(on_change);
+    let drag = on_change.clone();
+    slider(theme, key, value, min, max, width, move |s: &mut S, v| {
+        drag(s, v)
+    })
+    .label(name)
+    .help(name)
+    .a11y_value(value_text)
+    .range_value(f64::from(value), f64::from(min), f64::from(max))
+    .range_step(f64::from(step))
+    .focusable(true)
+    .keyboard_focus_only()
+    .on_key(move |s: &mut S, e, _tx| {
+        if e.mods.cmd || e.mods.ctrl || e.mods.alt {
+            return false;
+        }
+        let v = match e.key {
+            Key::Left | Key::Down => value - step,
+            Key::Right | Key::Up => value + step,
+            Key::Home => min,
+            Key::End => max,
+            _ => return false,
+        };
+        on_change(s, v.clamp(min, max));
+        true
+    })
+}
+
+/// A square button showing `icon` (tinted like text; in the accent colour while `on`), with
+/// `label` as its accessible name and tooltip, and `keys` (if any) as the tooltip's keycaps.
+/// A click doesn't give it keyboard focus (so Space after a click isn't another press of it);
+/// Tab does.
+pub fn icon_button<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    icon: &'static rune::Icon,
+    label: &str,
+    keys: &[&str],
+    on: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    let (fill, hover, ink) = if on {
+        (theme.accent, theme.accent, theme.on_accent)
+    } else {
+        (rune::Color::TRANSPARENT, theme.hover, theme.text)
+    };
+    el().key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .help_keys(keys.iter().copied())
+        .size(34.0, 32.0)
+        .radius(6.0)
+        .center()
+        .fill(fill)
+        .hover_fill(hover)
+        .press_fill(theme.press)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(on_press)
+        .focusable(true)
+        .keyboard_focus_only()
+        .child(rune::icon(icon, 20.0).color(ink))
+}
+
+/// A button that opens a menu: `label` and a chevron. `open` marks it expanded (for assistive
+/// technology) and highlights it. `key` is what [`menu`] anchors to.
+pub fn menu_button<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    tooltip: &str,
+    open: bool,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(tooltip)
+        .help(tooltip)
+        .has_popup(rune::HasPopup::Menu)
+        .expanded(open)
+        .h(32.0)
+        .pl(10.0)
+        .pr(6.0)
+        .gap(2.0)
+        .radius(6.0)
+        .center()
+        .fill(if open { theme.hover } else { theme.track })
+        .hover_fill(theme.hover)
+        .press_fill(theme.press)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(on_press)
+        .focusable(true)
+        .keyboard_focus_only()
+        .child(text(label.to_string()).font(theme.label).color(theme.text))
+        .child(rune::icon(&crate::icons::CHEVRON_DOWN, 16.0).color(theme.text_dim))
+}
+
+/// A pop-up menu next to the element keyed `anchor` (on `side` of it, flipped when there is
+/// no room, its `align` edge lined up with the anchor's), holding `items` ([`menu_item`],
+/// [`menu_heading`]). Add it as the last child of
+/// the window's root element. A click outside or Escape calls `dismiss`; Up and Down move
+/// between items. Keyed `key`, so a stage overlay can leave its place uncovered
+/// ([`crate::ViewOptions::covers`]). `width` in points.
+#[allow(clippy::too_many_arguments)]
+pub fn menu<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    anchor: &str,
+    (side, align): (rune::Side, rune::Align),
+    width: f32,
+    items: Vec<El>,
+    dismiss: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut m = col()
+        .key(key)
+        .role("menu")
+        .w(width)
+        .padding(4.0)
+        .gap(1.0)
+        .radius(8.0)
+        .fill(theme.panel)
+        .border(1.0, theme.panel_border)
+        .shadow(4.0, 16.0, rune::Color::BLACK.alpha(0.35))
+        .focus_group()
+        .modal(true, dismiss)
+        .anchored(anchor, side, align, 6.0);
+    for i in items {
+        m = m.child(i);
+    }
+    m
+}
+
+/// A menu item: a check mark while `checked` is `Some(true)` (room for one with
+/// `Some(false)`; `None` for a plain command), `label`, and `hint` (a key) at the end.
+pub fn menu_item<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    hint: &str,
+    checked: Option<bool>,
+    on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+) -> El {
+    let mark = match checked {
+        Some(true) => rune::icon(&crate::icons::CHECK, 16.0).color(theme.accent),
+        _ => el().size(16.0, 16.0),
+    };
+    let mut item = row()
+        .key(key)
+        .role(match checked {
+            Some(_) => "menuitemcheckbox",
+            None => "menuitem",
+        })
+        .label(label)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(8.0)
+        .radius(5.0)
+        .center_y()
+        .hover_fill(theme.hover)
+        .press_fill(theme.press)
+        .cursor(rune::Cursor::Pointer)
+        .on_press_tx(on_press)
+        .focusable(true)
+        .focus_fill(theme.hover);
+    if let Some(c) = checked {
+        item = item.checked(c);
+    }
+    item = item.child(mark).child(
+        text(label.to_string())
+            .font(theme.body)
+            .color(theme.text)
+            .max_lines(1)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0),
+    );
+    if !hint.is_empty() {
+        item = item.shortcut_hint(hint.to_string()).child(
+            text(hint.to_string())
+                .font(theme.label)
+                .color(theme.text_dim),
+        );
+    }
+    item
+}
+
+/// A small heading between groups of [`menu_item`]s.
+pub fn menu_heading(theme: &Theme, s: &str) -> El {
+    row()
+        .w_full()
+        .h(24.0)
+        .px(8.0)
+        .center_y()
+        .child(heading(theme, s))
 }
 
 /// A scrolling, virtualized list of `count` text rows with single selection. Only the rows in

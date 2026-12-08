@@ -722,7 +722,7 @@ function overlay(id) {
         o = {
             canvas, ctx: canvas.getContext("2d"),
             // The image's device rectangle relative to the canvas: [x, y, w, h].
-            at: [0, 0, 0, 0], smooth: false, seen: false,
+            at: [0, 0, 0, 0], smooth: false, seen: false, clip: "",
             // The frame (`frame`, an ImageData) and, for the linear filter, a canvas of it.
             frame: null, src: null,
             // Nearest neighbour, for this frame size and place: the texel column and row of
@@ -819,8 +819,10 @@ export function overlayRemove(id) {
     overlays.delete(id);
 }
 
-// Show overlay `id` over the rectangle `x, y, w, h` (CSS pixels, relative to Rune's canvas).
-export function overlayPlace(id, x, y, w, h, smooth) {
+// Show overlay `id` over the rectangle `x, y, w, h` (CSS pixels, relative to Rune's canvas),
+// leaving `holes` (a Float32Array of `x, y, w, h` rectangles, same coordinates) uncovered:
+// elements Rune draws over the view (a menu, full-screen controls) show through them.
+export function overlayPlace(id, x, y, w, h, smooth, holes) {
     const o = overlay(id);
     o.seen = true;
     const at = document.querySelector("canvas[data-rune-canvas]")?.getBoundingClientRect();
@@ -847,6 +849,22 @@ export function overlayPlace(id, x, y, w, h, smooth) {
     s.width = `${cw / dpr}px`;
     s.height = `${ch / dpr}px`;
     s.display = "";
+    // The holes, in the canvas's own CSS pixels, cut out of its box (even-odd).
+    let clip = "";
+    if (holes && holes.length >= 4) {
+        const ox = x0 / dpr - (at?.left ?? 0), oy = y0 / dpr - (at?.top ?? 0);
+        const n = v => Math.round(v * 100) / 100;
+        clip = `M0 0H${n(cw / dpr)}V${n(ch / dpr)}H0Z`;
+        for (let i = 0; i + 3 < holes.length; i += 4) {
+            const hx = holes[i] - ox, hy = holes[i + 1] - oy;
+            clip += `M${n(hx)} ${n(hy)}h${n(holes[i + 2])}v${n(holes[i + 3])}h${n(-holes[i + 2])}Z`;
+        }
+        clip = `path(evenodd, "${clip}")`;
+    }
+    if (o.clip !== clip) {
+        o.clip = clip;
+        s.clipPath = clip;
+    }
     const place = [xa - x0, ya - y0, xb - xa, yb - ya];
     const moved = place.some((v, i) => v !== o.at[i]);
     const resized = o.canvas.width !== cw || o.canvas.height !== ch;
@@ -872,4 +890,95 @@ export function overlayPut(id, width, height, rgba) {
     if (o.frame?.width !== width || o.frame?.height !== height) o.frame = new ImageData(width, height);
     o.frame.data.set(rgba);
     blit(o);
+}
+
+// --- Full screen ---------------------------------------------------------------------
+//
+// The whole page goes full screen (not Rune's canvas, which winit would pick): the stage
+// overlay canvas beside it must stay visible. Esc is the browser's own way out.
+
+let fullscreenFlips = 0;
+globalThis.document?.addEventListener?.("fullscreenchange", () => { fullscreenFlips++; });
+globalThis.document?.addEventListener?.("webkitfullscreenchange", () => { fullscreenFlips++; });
+
+export function isFullscreen() {
+    const d = globalThis.document;
+    return !!(d?.fullscreenElement || d?.webkitFullscreenElement);
+}
+
+// Whether the browser lets the page go full screen (iPhone Safari doesn't).
+export function fullscreenAvailable() {
+    const d = globalThis.document;
+    return !!(d?.fullscreenEnabled || d?.webkitFullscreenEnabled);
+}
+
+// How many times the page entered or left full screen (the app compares).
+export function fullscreenFlipCount() {
+    return fullscreenFlips;
+}
+
+export function setFullscreen(on) {
+    const d = globalThis.document;
+    if (!d) return;
+    try {
+        if (on && !isFullscreen()) {
+            const e = d.documentElement;
+            const p = (e.requestFullscreen || e.webkitRequestFullscreen)?.call(e, { navigationUI: "hide" });
+            p?.catch?.(() => {});
+        } else if (!on && isFullscreen()) {
+            const p = (d.exitFullscreen || d.webkitExitFullscreen)?.call(d);
+            p?.catch?.(() => {});
+        }
+    } catch {
+        // Not allowed (no user gesture, an iframe without allowfullscreen): stay as is.
+    }
+}
+
+// --- Small per-browser preferences (localStorage) --------------------------------------
+//
+// Storage can be missing or throw (private windows, blocked site data, sandboxed frames):
+// reads then give nothing and writes are dropped.
+
+export function prefGet(key) {
+    try {
+        return globalThis.localStorage?.getItem(key) ?? undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+export function prefSet(key, value) {
+    try {
+        globalThis.localStorage?.setItem(key, value);
+    } catch {
+        // Full, or not allowed: not remembered.
+    }
+}
+
+// --- Dropping a file on the page ---------------------------------------------------------
+//
+// `f(name, file)` gets the first file dropped anywhere on the page. Rune's canvas would
+// refuse the drop (it takes drops only into a focused text field), so these listeners run
+// first, in the capture phase, and keep file drags from it.
+
+let dropTarget = null;
+
+export function onDropFile(f) {
+    const first = dropTarget === null;
+    dropTarget = f;
+    if (!first) return;
+    const files = e => e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files");
+    globalThis.addEventListener?.("dragover", e => {
+        if (!files(e)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        e.dataTransfer.dropEffect = "copy";
+    }, { capture: true });
+    globalThis.addEventListener?.("drop", e => {
+        if (!files(e)) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        const file = e.dataTransfer.files?.[0];
+        if (file && dropTarget) dropTarget(file.name, file);
+    }, { capture: true });
 }

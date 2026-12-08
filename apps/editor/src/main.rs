@@ -1742,6 +1742,7 @@ impl App for Studio {
                 filter: Filter::Nearest,
                 // The text tool's editor is drawn over the stage: no web overlay.
                 overlay: false,
+                ..Default::default()
             },
             theme.stage,
             |s: &mut Studio, e, inp| s.on_stage(e, inp),
