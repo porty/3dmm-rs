@@ -55,10 +55,39 @@ impl Ticker<'_> {
         self.tx.set_full_screen(on);
     }
 
+    /// [`Self::set_fullscreen`], and `refused` on app state `S` if the browser turns the
+    /// request down (no recent click or key press, a frame without `allowfullscreen`, a
+    /// policy): the app can lay itself out full screen inside the page instead. Never called
+    /// on the desktop.
+    pub fn request_fullscreen<S: 'static>(
+        &mut self,
+        on: bool,
+        refused: impl FnOnce(&mut S) + 'static,
+    ) {
+        #[cfg(target_arch = "wasm32")]
+        crate::web::request_fullscreen::<S>(on, refused);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = refused;
+            self.tx.set_full_screen(on);
+        }
+    }
+
     /// The underlying Rune transaction, for anything this wrapper doesn't cover.
     pub fn rune(&mut self) -> &mut Tx {
         self.tx
     }
+}
+
+/// What [`App::key_input`] knows about a key besides the key itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyInfo {
+    /// The system's auto-repeat of a held key (not the first press): a toggle (play, mute,
+    /// full screen) should ignore it; a step (an arrow, the volume) takes each one.
+    pub repeat: bool,
+    /// A control has keyboard focus (it passed the key on): keys it might reasonably be
+    /// expected to keep, such as Page Up and Down in a text field, are better left alone.
+    pub focused: bool,
 }
 
 /// A GUI app. Implement this and call [`run`].
@@ -90,6 +119,12 @@ pub trait App: Sized + 'static {
         false
     }
 
+    /// [`Self::key`] with what else is known about the key (auto-repeat, focus). Calls
+    /// [`Self::key`] unless implemented.
+    fn key_input(&mut self, key: &KeyEvent, _info: KeyInfo) -> bool {
+        self.key(key)
+    }
+
     /// Named initial-state tweaks for headless snapshots (`--snap out.png --scene NAME`).
     fn scenes() -> Scenes<Self> {
         &[]
@@ -106,6 +141,11 @@ pub trait App: Sized + 'static {
     fn close_requested(&mut self) -> bool {
         true
     }
+
+    /// The window is closing, or the app quitting, by any way (its close button, the
+    /// system's Quit, a logout): write what must not be lost. Native windows only (a page
+    /// can be closed at any moment: save as you go there).
+    fn closing(&mut self) {}
 }
 
 /// Whether the window is full screen ([`Ticker::set_fullscreen`], or the system's own way on
@@ -159,8 +199,16 @@ fn poll_tramp<A: App>(s: &mut A, clock: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn key_tramp<A: App>(s: &mut A, key: &KeyEvent, _tx: &mut Tx) -> bool {
-    s.key(key)
+fn key_tramp<A: App>(s: &mut A, key: &KeyEvent, tx: &mut Tx) -> bool {
+    let info = KeyInfo {
+        repeat: tx.key_repeat(),
+        focused: tx.focused().is_some(),
+    };
+    s.key_input(key, info)
+}
+
+fn closing_tramp<A: App>(s: &mut A, _tx: &mut Tx) {
+    s.closing();
 }
 
 fn close_tramp<A: App>(s: &mut A, _tx: &mut Tx) -> rune::CloseResponse {
@@ -188,7 +236,11 @@ pub fn spec<A: App>() -> AppSpec<A> {
 /// `--script`, `--video`, `--size WxH`, `--scale N`, `--scene NAME`.
 pub fn run<A: App>() {
     rune::set_app_id(A::APP_ID);
-    let app = rune::App::new(spec::<A>()).on_close_request(close_tramp::<A>);
+    let app = rune::App::new(spec::<A>())
+        .on_close_request(close_tramp::<A>)
+        .on_close(closing_tramp::<A>);
+    #[cfg(not(target_arch = "wasm32"))]
+    let app = app.on_quit(closing_tramp::<A>);
     #[cfg(target_arch = "wasm32")]
     crate::web::set_handle(app.handle());
     app.run();

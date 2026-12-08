@@ -849,7 +849,9 @@ export function overlayPlace(id, x, y, w, h, smooth, holes) {
     s.width = `${cw / dpr}px`;
     s.height = `${ch / dpr}px`;
     s.display = "";
-    // The holes, in the canvas's own CSS pixels, cut out of its box (even-odd).
+    // The holes, in the canvas's own CSS pixels, cut out of its box (even-odd: the holes
+    // must not overlap, or an overlap would be covered again; the caller makes them
+    // disjoint).
     let clip = "";
     if (holes && holes.length >= 4) {
         const ox = x0 / dpr - (at?.left ?? 0), oy = y0 / dpr - (at?.top ?? 0);
@@ -917,20 +919,29 @@ export function fullscreenFlipCount() {
     return fullscreenFlips;
 }
 
+// Resolves to whether the page is now as asked: false when the browser refused (no user
+// gesture, an iframe without allowfullscreen, a policy) or has no Fullscreen API.
 export function setFullscreen(on) {
     const d = globalThis.document;
-    if (!d) return;
+    if (!d) return Promise.resolve(false);
+    const settled = p => (p && typeof p.then === "function")
+        ? p.then(() => isFullscreen() === on, () => false)
+        // Old WebKit returns nothing: look once the change had a moment to happen.
+        : new Promise(r => setTimeout(() => r(isFullscreen() === on), 250));
     try {
         if (on && !isFullscreen()) {
             const e = d.documentElement;
-            const p = (e.requestFullscreen || e.webkitRequestFullscreen)?.call(e, { navigationUI: "hide" });
-            p?.catch?.(() => {});
+            const go = e.requestFullscreen || e.webkitRequestFullscreen;
+            if (!go) return Promise.resolve(false);
+            return settled(go.call(e, { navigationUI: "hide" }));
         } else if (!on && isFullscreen()) {
-            const p = (d.exitFullscreen || d.webkitExitFullscreen)?.call(d);
-            p?.catch?.(() => {});
+            const go = d.exitFullscreen || d.webkitExitFullscreen;
+            if (!go) return Promise.resolve(false);
+            return settled(go.call(d));
         }
+        return Promise.resolve(true);
     } catch {
-        // Not allowed (no user gesture, an iframe without allowfullscreen): stay as is.
+        return Promise.resolve(false);
     }
 }
 
@@ -957,7 +968,8 @@ export function prefSet(key, value) {
 
 // --- Dropping a file on the page ---------------------------------------------------------
 //
-// `f(name, file)` gets the first file dropped anywhere on the page. Rune's canvas would
+// `f(name, file)` gets the first file dropped anywhere on the page (as it arrives: reading
+// it is up to `f`). Rune's canvas would
 // refuse the drop (it takes drops only into a focused text field), so these listeners run
 // first, in the capture phase, and keep file drags from it.
 

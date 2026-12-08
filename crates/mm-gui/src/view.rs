@@ -344,12 +344,12 @@ impl FramebufferView {
         if overlaid {
             // Where the image was laid out last (reading it rebuilds the view when it moves).
             if let Some(rect) = cx.window_layout(&image_key) {
-                let holes: Vec<f32> = options
+                let covers: Vec<[f32; 4]> = options
                     .covers
                     .iter()
                     .filter_map(|k| cx.window_layout(k))
-                    .flatten()
                     .collect();
+                let holes = disjoint_holes(rect, &covers);
                 crate::web::overlay_place(
                     self.overlay.id(),
                     rect,
@@ -493,9 +493,101 @@ pub fn image_size(scaling: Scaling, fb: (u32, u32), space: (f32, f32), scale: f3
     }
 }
 
+/// The parts of `rect` (`x, y, w, h`) that `covers` cover, as rectangles that don't overlap
+/// (flattened, four numbers each): the overlay cuts them out with an even-odd clip path,
+/// where two holes overlapping would cover their overlap again. The covered area is split
+/// along every cover's edges; each band's covered cells are merged into runs.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn disjoint_holes(rect: [f32; 4], covers: &[[f32; 4]]) -> Vec<f32> {
+    let [rx, ry, rw, rh] = rect;
+    let clipped: Vec<[f32; 4]> = covers
+        .iter()
+        .filter_map(|&[x, y, w, h]| {
+            let (x0, y0) = (x.max(rx), y.max(ry));
+            let (x1, y1) = ((x + w).min(rx + rw), (y + h).min(ry + rh));
+            (x1 > x0 && y1 > y0).then_some([x0, y0, x1, y1])
+        })
+        .collect();
+    let edges = |a: usize, b: usize| {
+        let mut v: Vec<f32> = clipped.iter().flat_map(|c| [c[a], c[b]]).collect();
+        v.sort_by(f32::total_cmp);
+        v.dedup();
+        v
+    };
+    let (xs, ys) = (edges(0, 2), edges(1, 3));
+    let mut out = Vec::new();
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0], band[1]);
+        let mut run: Option<f32> = None;
+        for (i, cell) in xs.windows(2).enumerate() {
+            let covered = clipped
+                .iter()
+                .any(|c| c[0] <= cell[0] && cell[1] <= c[2] && c[1] <= y0 && y1 <= c[3]);
+            match (covered, run) {
+                (true, None) => run = Some(cell[0]),
+                (false, Some(x0)) => {
+                    out.extend([x0, y0, cell[0] - x0, y1 - y0]);
+                    run = None;
+                }
+                _ => {}
+            }
+            if i + 2 == xs.len()
+                && let Some(x0) = run.take()
+            {
+                out.extend([x0, y0, cell[1] - x0, y1 - y0]);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_holes_never_overlap() {
+        let area = |v: &[f32]| v.chunks(4).map(|c| c[2] * c[3]).sum::<f32>();
+        let stage = [0.0, 0.0, 1280.0, 800.0];
+        // The full-screen controls and a menu over them (overlapping by 34 points).
+        let fs = [0.0, 722.0, 1280.0, 78.0];
+        let menu = [208.0, 625.0, 120.0, 131.0];
+        let h = disjoint_holes(stage, &[fs, menu]);
+        assert_eq!(area(&h), 1280.0 * 78.0 + 120.0 * (722.0 - 625.0));
+        let rects: Vec<&[f32]> = h.chunks(4).collect();
+        for (i, a) in rects.iter().enumerate() {
+            for b in &rects[i + 1..] {
+                let ox = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
+                let oy = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
+                assert!(ox <= 0.0 || oy <= 0.0, "{a:?} overlaps {b:?}");
+            }
+        }
+        // Every point of both covers is in a hole.
+        for (x, y) in [
+            (10.0, 790.0),
+            (300.0, 740.0),
+            (210.0, 630.0),
+            (1270.0, 723.0),
+        ] {
+            assert!(
+                rects
+                    .iter()
+                    .any(|r| r[0] <= x && x < r[0] + r[2] && r[1] <= y && y < r[1] + r[3])
+            );
+        }
+        // Clipped to the stage; outside it, nothing; none, none.
+        assert_eq!(
+            disjoint_holes(
+                [100.0, 100.0, 100.0, 100.0],
+                &[[150.0, 150.0, 500.0, 500.0]]
+            ),
+            vec![150.0, 150.0, 50.0, 50.0]
+        );
+        assert!(disjoint_holes(stage, &[[2000.0, 0.0, 10.0, 10.0]]).is_empty());
+        assert!(disjoint_holes(stage, &[]).is_empty());
+        // The same cover twice is one hole.
+        assert_eq!(disjoint_holes(stage, &[fs, fs]), fs.to_vec());
+    }
 
     #[test]
     fn integer_scaling_picks_largest_whole_factor() {

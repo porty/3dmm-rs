@@ -34,7 +34,7 @@ pub mod widgets;
 
 pub use framebuffer::{Framebuffer, SizeError};
 pub use image::Image;
-pub use shell::{App, Scenes, Ticker, fullscreen_available, is_fullscreen, run, spec};
+pub use shell::{App, KeyInfo, Scenes, Ticker, fullscreen_available, is_fullscreen, run, spec};
 pub use theme::Theme;
 pub use view::{
     Filter, FramebufferView, Modifiers, MouseButton, Scaling, ViewEvent, ViewInput, ViewOptions,

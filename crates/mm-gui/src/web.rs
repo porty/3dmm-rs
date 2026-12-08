@@ -117,7 +117,7 @@ extern "C" {
     #[wasm_bindgen(js_name = fullscreenFlipCount)]
     fn js_fullscreen_flip_count() -> u32;
     #[wasm_bindgen(js_name = setFullscreen)]
-    fn js_set_fullscreen(on: bool);
+    fn js_set_fullscreen(on: bool) -> Promise;
     #[wasm_bindgen(js_name = prefGet)]
     fn js_pref_get(key: &str) -> Option<String>;
     #[wasm_bindgen(js_name = prefSet)]
@@ -864,7 +864,18 @@ pub(crate) fn fullscreen_flips() -> u32 {
 /// overlay stays visible) or back. Browsers allow it only shortly after a click or key
 /// press; otherwise nothing happens.
 pub fn set_fullscreen(on: bool) {
-    js_set_fullscreen(on);
+    let _ = js_set_fullscreen(on);
+}
+
+/// [`set_fullscreen`], then `refused` on app state `S` if the browser turned it down.
+pub fn request_fullscreen<S: 'static>(on: bool, refused: impl FnOnce(&mut S) + 'static) {
+    let p = js_set_fullscreen(on);
+    wasm_bindgen_futures::spawn_local(async move {
+        let done = JsFuture::from(p).await.ok().and_then(|v| v.as_bool());
+        if done != Some(true) {
+            land::<S>(refused);
+        }
+    });
 }
 
 /// A preference remembered in this browser (`localStorage`), if storage works here.
@@ -877,21 +888,95 @@ pub fn set_pref(key: &str, value: &str) {
     js_pref_set(key, value);
 }
 
-/// Files dropped on the page: the first one's name and bytes (at most `max` bytes, else an
-/// error) land in app state `S` through `land`. A later call replaces the handler.
+/// What happens to a file dropped on the page ([`on_drop_file`]). Each drop has a number,
+/// higher for later ones: an app that also opens files other ways ignores a `Read` whose
+/// drop was superseded since its `Started`.
+#[derive(Debug)]
+pub enum Dropped {
+    /// Not a kind the app takes (its name failed the `accept` test); nothing is read.
+    Refused { drop: u64, name: String },
+    /// Being read (it may wait for an earlier drop's read to finish first).
+    Started { drop: u64, name: String },
+    /// Read: the bytes, or why not.
+    Read {
+        drop: u64,
+        name: String,
+        bytes: Result<Vec<u8>, String>,
+    },
+}
+
+/// The drops waiting to be read: one is read at a time, and of those that come meanwhile
+/// only the last waits (the others are dropped: a later drop replaces them anyway).
+#[derive(Default)]
+struct DropQueue {
+    next: u64,
+    reading: bool,
+    waiting: Option<(u64, String, JsValue)>,
+}
+
+thread_local! {
+    static DROPS: RefCell<DropQueue> = RefCell::new(DropQueue::default());
+}
+
+/// Files dropped on the page: the first file of each drop, if `accept` takes its name, is
+/// read (at most `max` bytes, else an error) and lands in app state `S` through `land`
+/// ([`Dropped`]). One file is read at a time. A later call replaces the handler.
 pub fn on_drop_file<S: 'static>(
     max: u64,
-    land: impl Fn(&mut S, Result<(String, Vec<u8>), String>) + Clone + 'static,
+    accept: impl Fn(&str) -> bool + 'static,
+    land: impl Fn(&mut S, Dropped) + Clone + 'static,
 ) {
+    fn read_next<S: 'static>(
+        max: u64,
+        land: impl Fn(&mut S, Dropped) + Clone + 'static,
+        (drop, name, file): (u64, String, JsValue),
+    ) {
+        spawn::<S, _, _>(async move {
+            let bytes = read_js_file(&file, max)
+                .await
+                .map_err(|e| format!("{name}: {e}"));
+            // The next one waiting, if any, starts as this one lands.
+            let next = DROPS.with(|q| {
+                let mut q = q.borrow_mut();
+                let next = q.waiting.take();
+                q.reading = next.is_some();
+                next
+            });
+            if let Some(n) = next {
+                read_next::<S>(max, land.clone(), n);
+            }
+            move |s: &mut S| land(s, Dropped::Read { drop, name, bytes })
+        });
+    }
     let f = Closure::<dyn FnMut(String, JsValue)>::new(move |name: String, file: JsValue| {
         let land = land.clone();
-        spawn::<S, _, _>(async move {
-            let r = read_js_file(&file, max)
-                .await
-                .map(|b| (name.clone(), b))
-                .map_err(|e| format!("{name}: {e}"));
-            move |s: &mut S| land(s, r)
+        let drop = DROPS.with(|q| {
+            let mut q = q.borrow_mut();
+            q.next += 1;
+            q.next
         });
+        if !accept(&name) {
+            crate::web::land::<S>(move |s| land(s, Dropped::Refused { drop, name }));
+            return;
+        }
+        let start = {
+            let (land, name) = (land.clone(), name.clone());
+            move |s: &mut S| land(s, Dropped::Started { drop, name })
+        };
+        crate::web::land::<S>(start);
+        let now = DROPS.with(|q| {
+            let mut q = q.borrow_mut();
+            if q.reading {
+                q.waiting = Some((drop, name.clone(), file.clone()));
+                false
+            } else {
+                q.reading = true;
+                true
+            }
+        });
+        if now {
+            read_next::<S>(max, land, (drop, name, file));
+        }
     });
     js_on_drop_file(f.as_ref().unchecked_ref());
     f.forget();

@@ -153,7 +153,9 @@ pub fn slider<S: 'static>(
 
 /// [`slider`] for the keyboard and assistive technology: `name` is its accessible name,
 /// `value_text` how its value reads ("1:02.5", "80 %"). It takes keyboard focus (Tab, not a
-/// click): Left/Down and Right/Up move it by `step`, Home and End to its ends.
+/// click): Left/Down and Right/Up move it by `step` (Page Up and Down by ten), Home and End
+/// to its ends; assistive technology's increment, decrement and set-value do the same.
+/// Every change goes through `on_change`, clamped to `min..=max`. Its tooltip is under it.
 #[allow(clippy::too_many_arguments)]
 pub fn slider_with<S: 'static>(
     theme: &Theme,
@@ -164,32 +166,22 @@ pub fn slider_with<S: 'static>(
     width: f32,
     on_change: impl Fn(&mut S, f32) + 'static,
 ) -> El {
-    let on_change = Rc::new(on_change);
-    let drag = on_change.clone();
+    let set = Rc::new(move |s: &mut S, v: f32| on_change(s, v.clamp(min, max)));
+    let (drag, step_by, limit, set_value) = (set.clone(), set.clone(), set.clone(), set);
     slider(theme, key, value, min, max, width, move |s: &mut S, v| {
         drag(s, v)
     })
     .label(name)
     .help(name)
+    .help_side(rune::Side::Bottom)
     .a11y_value(value_text)
     .range_value(f64::from(value), f64::from(min), f64::from(max))
     .range_step(f64::from(step))
     .focusable(true)
     .keyboard_focus_only()
-    .on_key(move |s: &mut S, e, _tx| {
-        if e.mods.cmd || e.mods.ctrl || e.mods.alt {
-            return false;
-        }
-        let v = match e.key {
-            Key::Left | Key::Down => value - step,
-            Key::Right | Key::Up => value + step,
-            Key::Home => min,
-            Key::End => max,
-            _ => return false,
-        };
-        on_change(s, v.clamp(min, max));
-        true
-    })
+    .on_step(move |s: &mut S, n, _tx| step_by(s, value + n as f32 * step))
+    .on_step_limit(move |s: &mut S, end, _tx| limit(s, if end { max } else { min }))
+    .on_set_value(move |s: &mut S, v, _tx| set_value(s, v as f32))
 }
 
 /// A square button showing `icon` (tinted like text; in the accent colour while `on`), with
@@ -306,16 +298,42 @@ pub fn menu_item<S: 'static>(
     checked: Option<bool>,
     on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
 ) -> El {
+    let role = match checked {
+        Some(_) => "menuitemcheckbox",
+        None => "menuitem",
+    };
+    menu_item_as(theme, key, role, label, hint, checked, on_press)
+}
+
+/// A [`menu_item`] that is one of a set of choices, only one of which is on (a speed, a
+/// resolution): checked while `on`, read as a radio item.
+pub fn menu_choice<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    hint: &str,
+    on: bool,
+    on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+) -> El {
+    menu_item_as(theme, key, "menuitemradio", label, hint, Some(on), on_press)
+}
+
+fn menu_item_as<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    role: &'static str,
+    label: &str,
+    hint: &str,
+    checked: Option<bool>,
+    on_press: impl Fn(&mut S, &mut rune::Tx) + 'static,
+) -> El {
     let mark = match checked {
         Some(true) => rune::icon(&crate::icons::CHECK, 16.0).color(theme.accent),
         _ => el().size(16.0, 16.0),
     };
     let mut item = row()
         .key(key)
-        .role(match checked {
-            Some(_) => "menuitemcheckbox",
-            None => "menuitem",
-        })
+        .role(role)
         .label(label)
         .w_full()
         .h(30.0)
@@ -372,6 +390,23 @@ pub fn list<S: 'static>(
     row_label: impl Fn(&S, usize) -> String + 'static,
     on_select: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    list_with(theme, key, count, selected, false, row_label, on_select)
+}
+
+/// [`list`]; with `click_lets_go`, a click on a row doesn't leave the list holding the
+/// keyboard: the app's own keys (arrows, Space) work after it, rather than Up and Down
+/// picking the next row (a list whose rows are slow to open, as movies are). The list still
+/// takes the keyboard when Tab reaches it.
+#[allow(clippy::too_many_arguments)]
+pub fn list_with<S: 'static>(
+    theme: &Theme,
+    key: &'static str,
+    count: usize,
+    selected: Option<usize>,
+    click_lets_go: bool,
+    row_label: impl Fn(&S, usize) -> String + 'static,
+    on_select: impl Fn(&mut S, usize) + 'static,
+) -> El {
     let theme = *theme;
     let on_select = Rc::new(on_select);
     let select_row = on_select.clone();
@@ -399,7 +434,12 @@ pub fn list<S: 'static>(
                         rune::Color::TRANSPARENT
                     })
                     .hover_fill(if picked { theme.accent } else { theme.hover })
-                    .on_press(move |s: &mut S| on_select(s, i))
+                    .on_press_tx(move |s: &mut S, tx| {
+                        on_select(s, i);
+                        if click_lets_go {
+                            tx.blur();
+                        }
+                    })
                     .child(
                         text(row_label(s, i))
                             .font(theme.body)
@@ -408,13 +448,19 @@ pub fn list<S: 'static>(
                     )
             },
         );
-    col()
+    let rows_box = col()
         .key(format!("{key}-scroll").as_str())
         .role("listbox")
         .scroll(ScrollSpec::default())
         .grow(1.0)
         .w_full()
-        .focusable(true)
+        .focusable(true);
+    let rows_box = if click_lets_go {
+        rows_box.keyboard_focus_only()
+    } else {
+        rows_box
+    };
+    rows_box
         .on_key(move |s: &mut S, e, tx| {
             let next = match (&e.key, selected) {
                 (Key::Down, Some(i)) if i + 1 < count => i + 1,
