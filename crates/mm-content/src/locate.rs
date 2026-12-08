@@ -1673,7 +1673,7 @@ mod tests {
 
     #[test]
     fn editions_in_the_settings_file() {
-        let dir = std::env::temp_dir().join(format!("mm-locate-editions-{}", std::process::id()));
+        let dir = scratch("editions");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("discs/uk")).unwrap();
         let file = dir.join("settings.txt");
@@ -1703,7 +1703,12 @@ mod tests {
             path_value(&dir.join("discs").join("uk.iso"), Some(&file)),
             Path::new("discs").join("uk.iso").to_string_lossy()
         );
-        let elsewhere = std::env::temp_dir().join("elsewhere.iso");
+        let elsewhere = dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("elsewhere.iso");
         assert_eq!(
             path_value(&elsewhere, Some(&file)),
             absolute(&elsewhere).to_string_lossy()
