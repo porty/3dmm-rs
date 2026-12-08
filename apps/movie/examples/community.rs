@@ -116,6 +116,14 @@ fn run(cli: Cli) -> Result<bool, String> {
             store.join("x").display()
         ));
     }
+    if cli.cmd == Cmd::Baseline && !cli.only.is_empty() {
+        return Err(
+            "baseline --only would replace the whole baseline with a part of it: \
+             write the baseline from a full run, or use compare --only"
+                .into(),
+        );
+    }
+    corpus::prepare_store(&store).map_err(|e| format!("{}: {e}", store.display()))?;
     let mut opts = CheckOptions {
         limit: Duration::from_secs(cli.timeout),
         only: cli.only,

@@ -31,6 +31,26 @@ pub fn default_store() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/community")
 }
 
+/// Make the store directory and keep it out of git: inside a git checkout (any parent
+/// with a `.git`), write a `.gitignore` of `*` into it before anything else, unless it
+/// has one. Nothing of the corpus may be committed, and `--store` or `MM_COMMUNITY_DIR`
+/// can point anywhere.
+pub fn prepare_store(store: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(store)?;
+    let ignore = store.join(".gitignore");
+    if ignore.exists() {
+        return Ok(());
+    }
+    let abs = store.canonicalize()?;
+    if abs.ancestors().any(|d| d.join(".git").exists()) {
+        std::fs::write(
+            &ignore,
+            "# The community movie corpus: never commit any of it.\n*\n",
+        )?;
+    }
+    Ok(())
+}
+
 /// One movie file of the corpus.
 #[derive(Debug, Clone)]
 pub struct MovieRef {
@@ -85,7 +105,9 @@ pub enum Outcome<T> {
     Panicked(String),
     TimedOut,
     /// The thread held more than its [`Budget`] at some point (bytes at the peak).
-    OverBudget(usize),
+    OverBudget(u64),
+    /// Not started: timed-out jobs' threads, still running, held every slot.
+    NotRun,
 }
 
 impl<T> Outcome<T> {
@@ -95,14 +117,17 @@ impl<T> Outcome<T> {
             Outcome::Panicked(m) => Some(format!("panic: {m}")),
             Outcome::TimedOut => Some("timed out".into()),
             Outcome::OverBudget(n) => Some(format!("held {} MiB", n >> 20)),
+            Outcome::NotRun => Some("not run: timed-out movies still hold every worker".into()),
         }
     }
 }
 
 /// Run `jobs` on `threads` threads at a time, each job on a thread of its own, giving
-/// each at most `limit` before reporting it [`Outcome::TimedOut`] (its thread is then
-/// left running, detached, and stops counting against `threads`). `done` gets each
-/// result as it comes, in completion order.
+/// each at most `limit` before reporting it [`Outcome::TimedOut`]. A thread can't be
+/// stopped, so a timed-out one is left running and still counts against `threads` until
+/// it ends; when timed-out threads hold every slot for another `limit`, the jobs not yet
+/// started are reported [`Outcome::NotRun`]. `done` gets each result as it comes, in
+/// completion order.
 pub fn guarded<J, T, F>(
     jobs: Vec<J>,
     threads: usize,
@@ -116,18 +141,18 @@ pub fn guarded<J, T, F>(
 {
     let work = Arc::new(work);
     let (tx, rx) = mpsc::channel::<(usize, Outcome<T>)>();
-    let mut pending: BTreeMap<usize, Instant> = BTreeMap::new();
-    let mut jobs = jobs.into_iter().enumerate();
+    let mut pending: BTreeMap<usize, (Instant, std::thread::JoinHandle<()>)> = BTreeMap::new();
+    let mut stuck: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    let mut jobs = jobs.into_iter().enumerate().peekable();
     let threads = threads.max(1);
-    let mut exhausted = false;
+    let mut blocked_since: Option<Instant> = None;
     loop {
-        while !exhausted && pending.len() < threads {
+        stuck.retain(|h| !h.is_finished());
+        while jobs.peek().is_some() && pending.len() + stuck.len() < threads {
             let Some((i, job)) = jobs.next() else {
-                exhausted = true;
                 break;
             };
             let (tx, work) = (tx.clone(), work.clone());
-            pending.insert(i, Instant::now());
             let spawned = std::thread::Builder::new()
                 .name(format!("corpus-{i}"))
                 .stack_size(64 << 20)
@@ -142,18 +167,33 @@ pub fn guarded<J, T, F>(
                     };
                     let _ = tx.send((i, out));
                 });
-            if let Err(e) = spawned {
-                pending.remove(&i);
-                done(
+            match spawned {
+                Ok(h) => {
+                    pending.insert(i, (Instant::now(), h));
+                }
+                Err(e) => done(
                     i,
                     Outcome::Panicked(format!("could not start a thread: {e}")),
-                );
+                ),
             }
         }
         if pending.is_empty() {
-            break;
+            if jobs.peek().is_none() {
+                break;
+            }
+            // Every slot is held by a timed-out thread.
+            let since = *blocked_since.get_or_insert_with(Instant::now);
+            if since.elapsed() > limit {
+                for (i, _) in jobs.by_ref() {
+                    done(i, Outcome::NotRun);
+                }
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            continue;
         }
-        match rx.recv_timeout(Duration::from_millis(100)) {
+        blocked_since = None;
+        match rx.recv_timeout(Duration::from_millis(20)) {
             Ok((i, out)) => {
                 if pending.remove(&i).is_some() {
                     done(i, out);
@@ -164,11 +204,13 @@ pub fn guarded<J, T, F>(
         }
         let late: Vec<usize> = pending
             .iter()
-            .filter(|(_, t)| t.elapsed() > limit)
+            .filter(|(_, (t, _))| t.elapsed() > limit)
             .map(|(i, _)| *i)
             .collect();
         for i in late {
-            pending.remove(&i);
+            if let Some((_, h)) = pending.remove(&i) {
+                stuck.push(h);
+            }
             done(i, Outcome::TimedOut);
         }
     }
@@ -566,7 +608,12 @@ pub fn check(store: &Path, lib: Arc<Library>, opts: &CheckOptions) -> Vec<Checke
     let n = list.len();
     let keys: Vec<String> = list.iter().map(|m| m.key.clone()).collect();
     let progress = store.join("check.progress");
-    let _ = std::fs::write(&progress, "");
+    match prepare_store(store) {
+        Ok(()) => {
+            let _ = std::fs::write(&progress, "");
+        }
+        Err(e) => eprintln!("{}: {e}; no progress file", store.display()),
+    }
     let started = Mutex::new(
         std::fs::OpenOptions::new()
             .append(true)
@@ -828,21 +875,24 @@ mod budget {
     use std::cell::Cell;
 
     /// Over this the run is reported against the movie ([`super::Outcome::OverBudget`]).
-    pub const SOFT: usize = 1 << 30;
-    /// Over this an allocation is refused.
-    pub const HARD: usize = 6 << 30;
+    pub const SOFT: u64 = 1 << 30;
+    /// Over this an allocation is refused: 6 GiB, or 3 GiB where addresses are 32-bit.
+    /// Counted in 64 bits on every target (on i686, `6 << 30` as an `isize` is negative
+    /// and refused every allocation).
+    pub const HARD: u64 = if usize::BITS >= 64 { 6 << 30 } else { 3 << 30 };
+    const _: () = assert!(HARD > SOFT);
 
     thread_local! {
-        static LIVE: Cell<isize> = const { Cell::new(0) };
-        static PEAK: Cell<isize> = const { Cell::new(0) };
+        static LIVE: Cell<i64> = const { Cell::new(0) };
+        static PEAK: Cell<i64> = const { Cell::new(0) };
     }
 
     pub struct Budget;
 
-    fn grow(n: usize) -> bool {
+    pub(super) fn grow(n: usize) -> bool {
         LIVE.try_with(|l| {
-            let now = l.get().saturating_add(n as isize);
-            if now > HARD as isize {
+            let now = l.get().saturating_add(n as i64);
+            if now > HARD as i64 {
                 return false;
             }
             l.set(now);
@@ -852,8 +902,8 @@ mod budget {
         .unwrap_or(true)
     }
 
-    fn shrink(n: usize) {
-        let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(n as isize)));
+    pub(super) fn shrink(n: usize) {
+        let _ = LIVE.try_with(|l| l.set(l.get().saturating_sub(n as i64)));
     }
 
     pub fn reset() {
@@ -861,8 +911,8 @@ mod budget {
         let _ = PEAK.try_with(|p| p.set(0));
     }
 
-    pub fn peak() -> usize {
-        PEAK.try_with(|p| p.get().max(0) as usize).unwrap_or(0)
+    pub fn peak() -> u64 {
+        PEAK.try_with(|p| p.get().max(0) as u64).unwrap_or(0)
     }
 
     pub fn exceeded() -> bool {
@@ -984,6 +1034,87 @@ mod tests {
                 ("sid 2 BKGD 0x9xxxx".to_string(), 1),
             ]
         );
+    }
+
+    #[test]
+    fn budget_counts_in_64_bits_on_every_target() {
+        std::thread::spawn(|| {
+            budget::reset();
+            assert!(budget::grow(1 << 20), "a small allocation is allowed");
+            // Half the address space: within 3 GiB on 32-bit targets, refused on 64-bit.
+            let half = usize::MAX / 2;
+            assert_eq!(budget::grow(half), half as u64 + (1 << 20) <= budget::HARD);
+            budget::reset();
+            assert!(budget::grow(1000));
+            budget::shrink(1000);
+            assert_eq!(budget::peak(), 1000);
+            assert!(!budget::exceeded());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn timed_out_threads_still_count_against_the_limit() {
+        use std::sync::atomic::AtomicUsize;
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let mut got = BTreeMap::new();
+        guarded(
+            // Times out at 200 ms, ends at 300: before the slot counts as lost for good.
+            vec![300u64, 0, 0, 0],
+            1,
+            Duration::from_millis(200),
+            |ms| {
+                let n = ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
+                MOST.fetch_max(n, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(ms));
+                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            },
+            |i, o| {
+                got.insert(i, o);
+            },
+        );
+        assert_eq!(got[&0], Outcome::TimedOut);
+        for i in 1..4 {
+            assert_eq!(got[&i], Outcome::Done(()));
+        }
+        assert_eq!(
+            MOST.load(Ordering::SeqCst),
+            1,
+            "never two at once with threads = 1"
+        );
+    }
+
+    #[test]
+    fn jobs_behind_a_thread_that_never_ends_are_not_run() {
+        let mut got = BTreeMap::new();
+        let t0 = Instant::now();
+        guarded(
+            vec![20_000u64, 0],
+            1,
+            Duration::from_millis(100),
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+            |i, o| {
+                got.insert(i, o);
+            },
+        );
+        assert_eq!(got[&0], Outcome::TimedOut);
+        assert_eq!(got[&1], Outcome::NotRun);
+        assert!(t0.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn stores_in_a_checkout_are_ignored() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("repo/.git")).unwrap();
+        let store = t.path().join("repo/a/store");
+        prepare_store(&store).unwrap();
+        let g = std::fs::read_to_string(store.join(".gitignore")).unwrap();
+        assert_eq!(g.lines().last(), Some("*"));
+        let plain = t.path().join("plain");
+        prepare_store(&plain).unwrap();
+        assert!(!plain.join(".gitignore").exists());
     }
 
     #[test]
