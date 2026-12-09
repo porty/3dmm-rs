@@ -10,7 +10,7 @@
   {"t": 3.7, "type": "tap", "key": "t3d-new-font-next"},
   {"t": 3.9, "type": "tap", "key": "t3d-add"},
   {"t": 4.6, "type": "mark", "name": "browser"},
-  {"t": 4.7, "type": "tap", "x": 700, "y": 560},
+  {"t": 4.7, "type": "tap", "x": 745, "y": 490},
   {"t": 5.2, "type": "tap", "key": "t3d-edit-shape-next"},
   {"t": 5.4, "type": "tap", "key": "t3d-edit-shape-next"},
   {"t": 5.6, "type": "tap", "key": "t3d-apply"},

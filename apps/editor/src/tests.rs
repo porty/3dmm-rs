@@ -346,7 +346,7 @@ fn projects_have_their_own_generations() {
     s.extend_scene();
     let (bytes, _) = s.project.save_bytes(s.lib.as_deref()).unwrap();
     let g = s.project.generation;
-    s.panel = Panel::Sounds;
+    s.lib_tab = LibTab::Sounds;
     let (first, last) = s.frames().unwrap();
     s.set_frame(first);
     s.refresh_sounds_here();

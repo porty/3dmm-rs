@@ -425,7 +425,7 @@ fn sounds() {
         .unwrap()
         .tag;
     let fx2 = effects[effects.len() / 2].tag;
-    s.panel = Panel::Sounds;
+    s.lib_tab = LibTab::Sounds;
     // The filter narrows the list.
     s.sound.filter = mm_gui::rune::TextEdit::new("zzzz-no-such-sound");
     assert!(s.sound_list().is_empty());

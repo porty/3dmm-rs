@@ -895,13 +895,6 @@ impl Studio {
         self.gesture = Gesture::None;
         self.scratch = None;
         self.tool = tool;
-        if matches!(
-            tool,
-            Tool::Select | Tool::Record | Tool::Points | Tool::Text { .. }
-        ) && matches!(self.panel, Panel::Actors)
-        {
-            self.panel = Panel::Inspector;
-        }
         self.overlay += 1;
         self.status = self.tool_help().to_string();
     }

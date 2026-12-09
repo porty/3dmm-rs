@@ -1,0 +1,69 @@
+//! The window's own state (no content needed): the layout and its preferences, the
+//! library's tabs, the menus and their commands, the keys.
+
+use super::*;
+
+fn bare() -> Studio {
+    Studio::new(None, String::new())
+}
+
+fn key(k: Key) -> KeyEvent {
+    KeyEvent {
+        key: k,
+        mods: Default::default(),
+    }
+}
+
+fn text(s: &str) -> KeyEvent {
+    key(Key::Text(s.into()))
+}
+
+#[test]
+fn panels_hide_show_and_reset() {
+    let mut s = bare();
+    assert!(s.layout.library && s.layout.inspector);
+    assert!(s.key(&text("[")));
+    assert!(!s.layout.library);
+    assert!(s.key(&text("]")));
+    assert!(!s.layout.inspector);
+    s.set_library_w(9999.0);
+    assert_eq!(s.layout.library_w, prefs::PANEL_MAX_W);
+    s.reset_layout();
+    assert_eq!(s.layout, prefs::Layout::default());
+    // With preferences off (tests, --no-prefs), nothing is noted to be written.
+    assert!(s.prefs_dirty.is_empty() && s.prefs_changed.is_none());
+}
+
+#[test]
+fn layout_changes_are_remembered_once() {
+    let mut s = bare();
+    s.prefs_on = true;
+    s.prefs = s.layout.prefs();
+    s.toggle_library();
+    assert_eq!(s.prefs_dirty.library, Some(false));
+    assert!(s.prefs_changed.is_some());
+    s.toggle_library();
+    // Back to what was stored: the pending value follows (it is written as shown).
+    assert_eq!(s.prefs_dirty.library, Some(true));
+    s.set_inspector_w(400.4);
+    assert_eq!(s.prefs_dirty.inspector_w, Some(400.0));
+}
+
+#[test]
+fn library_tabs_open_the_library() {
+    let mut s = bare();
+    s.toggle_library();
+    assert!(!s.library_shows(LibTab::Actors));
+    assert!(s.key(&text("n")));
+    assert!(s.library_shows(LibTab::Sounds));
+    assert!(s.key(&text("a")));
+    assert!(s.library_shows(LibTab::Actors));
+    s.ask_new_scene();
+    assert!(s.library_shows(LibTab::Backgrounds));
+    assert_eq!(s.bg_choice, None);
+    s.open_library(LibTab::Text);
+    assert!(s.library_shows(LibTab::Text));
+    assert!(library::filter_keeps("", "Bella"));
+    assert!(library::filter_keeps(" bel ", "Bella"));
+    assert!(!library::filter_keeps("zz", "Bella"));
+}

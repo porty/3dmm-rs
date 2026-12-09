@@ -11,7 +11,7 @@
   {"t": 3.3, "type": "tap", "key": "tool-actor"},
   {"t": 3.6, "type": "tap", "key": "tmpl-2"},
   {"t": 4.4, "type": "mark", "name": "actors"},
-  {"t": 4.5, "type": "tap", "x": 700, "y": 560},
+  {"t": 4.5, "type": "tap", "x": 745, "y": 490},
   {"t": 4.9, "type": "tap", "key": "actions-row-1"},
   {"t": 5.3, "type": "tap", "key": "save-as"},
   {"t": 5.5, "type": "file-dialog", "path": "target/movie-editor-demo.3mm"},

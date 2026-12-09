@@ -11,7 +11,7 @@ use mm_core::Tag;
 use mm_edit::{SoundCommand, SoundHere, SoundOp, SoundTarget};
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
 use mm_gui::rune::{TextEdit, text_input};
-use mm_gui::widgets::{button, caption, heading, label, list, spacer, toggle_button};
+use mm_gui::widgets::{button, caption, heading, label, list, toggle_button};
 use mm_gui::{El, Theme, col, el, row};
 use mm_movie::file::SoundType;
 
@@ -248,16 +248,7 @@ impl Studio {
     }
 
     pub(crate) fn sound_panel(&self, theme: &Theme) -> El {
-        let mut c = col().w_full().gap(8.0).child(
-            row()
-                .w_full()
-                .center_y()
-                .child(heading(theme, "Sounds"))
-                .child(spacer())
-                .child(button(theme, "browser-close", "Close", |s: &mut Studio| {
-                    s.panel = crate::Panel::Inspector
-                })),
-        );
+        let mut c = col().w_full().gap(8.0);
         let tabs = [
             (SoundTab::Class(SoundType::Effect), "Effects"),
             (SoundTab::Class(SoundType::Music), "Music"),

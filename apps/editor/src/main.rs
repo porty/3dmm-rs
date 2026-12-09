@@ -36,12 +36,15 @@ mod audio;
 mod autosave;
 mod browse;
 mod clipboard;
+mod inspector;
+mod library;
 mod prefs;
 mod project;
 mod sound_panel;
 mod stage;
 mod text3d_panel;
 mod text_tool;
+mod timeline;
 mod tools;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -50,6 +53,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use browse::Catalog;
+use library::LibTab;
 use mm_content::Library;
 use mm_core::Tag;
 use mm_edit::{
@@ -74,8 +78,6 @@ use mm_movie::{FrameState, PartMaterial, Transition};
 use project::Project;
 use stage::Preview;
 
-/// Scene thumbnails (`THUM`) are 144 × 81.
-const THUMB: (f32, f32) = (144.0, 81.0);
 /// Browser tiles.
 const TILE: (f32, f32) = (136.0, 77.0);
 /// The stage keeps at least this width (points) when the side panels are wide.
@@ -109,28 +111,16 @@ enum Placing {
     Text3d,
 }
 
-/// What the right-hand column shows.
+/// What the inspector (right) shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Panel {
-    /// The selected actor, or the current scene.
+    /// The selected actor or text box, or the current scene.
     Inspector,
-    /// The background browser, for a new scene or to replace the scene's background.
-    Backgrounds(BgFor),
-    /// The actor and prop browser, with the cast (roll call).
-    Actors,
-    /// The sound browser and the listener.
-    Sounds,
     /// Generic materials for the selected actor's body part set.
     Materials,
     /// The site's sample movies (in a browser).
     #[cfg(target_arch = "wasm32")]
     Samples,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BgFor {
-    NewScene,
-    Replace,
 }
 
 /// The menu that is open.
@@ -302,8 +292,12 @@ struct Studio {
     selected: Option<i32>,
     tool: Tool,
     panel: Panel,
-    /// The background chosen in the background browser (its cameras are shown).
+    /// The background chosen in the library (its cameras are shown).
     bg_choice: Option<Tag>,
+    /// The library's tab, and its filters.
+    lib_tab: LibTab,
+    actor_filter: mm_gui::rune::TextEdit,
+    bg_filter: mm_gui::rune::TextEdit,
     /// The next placement point "Place at the camera's spot" uses (retail's cycle).
     place_point: usize,
     /// Where the last actor was placed.
@@ -412,6 +406,9 @@ impl Studio {
             tool: Tool::Select,
             panel: Panel::Inspector,
             bg_choice: None,
+            lib_tab: LibTab::Actors,
+            actor_filter: Default::default(),
+            bg_filter: Default::default(),
             place_point: 0,
             last_place: None,
             playing: false,
@@ -1129,6 +1126,7 @@ impl Studio {
         {
             self.selected = None;
             self.panel = Panel::Inspector;
+            self.bg_choice = None;
         }
     }
 
@@ -1790,7 +1788,7 @@ impl App for Studio {
             t.rune().focus("tbox-input", false);
             changed = true;
         }
-        if self.panel == Panel::Sounds {
+        if self.library_shows(LibTab::Sounds) {
             changed |= self.refresh_sounds_here();
         }
         // The camera views of the current scene's background, for the scene panel.
@@ -1906,6 +1904,7 @@ impl App for Studio {
                 } else {
                     self.set_tool(Tool::Select);
                     self.panel = Panel::Inspector;
+                    self.bg_choice = None;
                     self.cancel_pending();
                 }
             }
@@ -1916,8 +1915,8 @@ impl App for Studio {
                 "p" => self.set_tool(Tool::Points),
                 "t" => self.set_tool(Tool::Text { story: true }),
                 "c" => self.set_tool(Tool::Text { story: false }),
-                "a" => self.panel = Panel::Actors,
-                "n" => self.panel = Panel::Sounds,
+                "a" => self.open_library(LibTab::Actors),
+                "n" => self.open_library(LibTab::Sounds),
                 "g" => {
                     self.ground = !self.ground;
                     self.status =
@@ -2011,12 +2010,11 @@ impl App for Studio {
             .h_full()
             .child(self.tool_bar(theme))
             .child(stage_box)
-            .child(self.transport(theme))
-            .child(self.timeline(cx, theme));
+            .child(self.transport(theme));
         let mut body = row().w_full().grow(1.0).min_h(0.0);
         if self.layout.library {
             body = body
-                .child(self.scene_strip(theme, library_w))
+                .child(self.library_panel(theme, library_w))
                 .child(resize_grip(
                     theme,
                     "library-grip",
@@ -2041,6 +2039,12 @@ impl App for Studio {
                 ))
                 .child(self.right_panel(theme, inspector_w));
         }
+        let body = col()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(body)
+            .child(self.bottom(cx, theme));
         let status = row()
             .w_full()
             .h(26.0)
@@ -2144,37 +2148,28 @@ impl Studio {
                 &["Ctrl", "Y"],
             ),
             el().w(12.0),
-            toggle_button(
-                theme,
-                "tool-actor",
-                "Add Actor…",
-                self.panel == Panel::Actors || matches!(self.tool, Tool::Place(_)),
-                |s: &mut Studio| {
-                    if s.panel == Panel::Actors {
-                        s.set_tool(Tool::Select);
-                        s.panel = Panel::Inspector;
-                    } else {
-                        s.panel = Panel::Actors;
-                    }
-                },
-            )
-            .help("Put an actor or a prop on stage")
-            .help_keys(["A"]),
-            toggle_button(
-                theme,
-                "tool-sound",
-                "Sounds…",
-                self.panel == Panel::Sounds,
-                |s: &mut Studio| {
-                    s.panel = if s.panel == Panel::Sounds {
-                        Panel::Inspector
-                    } else {
-                        Panel::Sounds
-                    };
-                },
-            )
-            .help("Add sounds to the scene or an actor")
-            .help_keys(["N"]),
+            tip(
+                toggle_button(
+                    theme,
+                    "tool-actor",
+                    "Actors",
+                    self.library_shows(LibTab::Actors),
+                    |s: &mut Studio| s.open_library(LibTab::Actors),
+                ),
+                "Put an actor or a prop on stage (the library's Actors tab)",
+                &["A"],
+            ),
+            tip(
+                toggle_button(
+                    theme,
+                    "tool-sound",
+                    "Sounds",
+                    self.library_shows(LibTab::Sounds),
+                    |s: &mut Studio| s.open_library(LibTab::Sounds),
+                ),
+                "Add sounds to the scene or an actor (the library's Sounds tab)",
+                &["N"],
+            ),
             spacer(),
             heading(theme, self.project.title()),
             menu_button(
@@ -2595,837 +2590,6 @@ impl Studio {
             .fill(theme.hover)
             .children(items)
     }
-
-    fn scene_strip(&self, theme: &Theme, width: f32) -> El {
-        let cur = self.cursor().scene;
-        let tools = row()
-            .gap(4.0)
-            .child(
-                toggle_button(
-                    theme,
-                    "scene-add",
-                    "+ Scene",
-                    self.panel == Panel::Backgrounds(BgFor::NewScene),
-                    |s: &mut Studio| {
-                        s.set_tool(Tool::Select);
-                        s.panel = Panel::Backgrounds(BgFor::NewScene);
-                        s.bg_choice = None;
-                    },
-                )
-                .help("Add a scene: choose a background and a camera view"),
-            )
-            .child(tip(
-                button(theme, "scene-dup", "Dup", |s: &mut Studio| {
-                    s.duplicate_scene()
-                }),
-                "Duplicate this scene",
-                &[],
-            ))
-            .child(tip(
-                button(theme, "scene-del", "Del", |s: &mut Studio| s.delete_scene()),
-                "Delete this scene",
-                &[],
-            ));
-        let order = row()
-            .gap(4.0)
-            .child(tip(
-                button(theme, "scene-up", "▲ Move", |s: &mut Studio| {
-                    s.move_scene(-1)
-                }),
-                "Move this scene earlier",
-                &[],
-            ))
-            .child(tip(
-                button(theme, "scene-down", "▼ Move", |s: &mut Studio| {
-                    s.move_scene(1)
-                }),
-                "Move this scene later",
-                &[],
-            ));
-        let mut tiles = col().gap(4.0).w_full();
-        for i in 0..self.scene_count() {
-            let name = self
-                .project
-                .doc()
-                .scene_info(i)
-                .map(|s| s.name)
-                .unwrap_or_default();
-            let caption = format!("{}. {}", i + 1, name.trim());
-            let img = self.thumbs.get(i).and_then(|t| t.0.as_ref());
-            tiles = tiles.child(tile(
-                theme,
-                &format!("scene-{i}"),
-                img,
-                &caption,
-                cur == Some(i),
-                THUMB,
-                move |s: &mut Studio| s.goto_scene(i),
-            ));
-        }
-        if self.scene_count() == 0 {
-            tiles = tiles.child(caption(theme, "No scenes yet").wrap());
-        }
-        let strip = col()
-            .key("scenes")
-            .w(width)
-            .h_full()
-            .padding(8.0)
-            .gap(6.0)
-            .fill(theme.panel)
-            .border(1.0, theme.panel_border);
-        // In a browser: the content loader (the original content, a zip or a folder).
-        #[cfg(target_arch = "wasm32")]
-        let strip = strip.child(
-            self.web
-                .content
-                .view::<Studio>(theme, |s| &mut s.web.content),
-        );
-        // On the desktop: add a content pack (`mmactor import`) to the library.
-        #[cfg(not(target_arch = "wasm32"))]
-        let strip = strip.child(mm_gui::files::open_folder_button(
-            theme,
-            "content-pack",
-            "Add content pack…",
-            "Add a content pack (a folder made by mmactor import)",
-            mm_content::memory::is_content_file,
-            |s: &mut Studio, r| s.add_content_pack(r),
-        ));
-        strip
-            .child(heading(theme, "Scenes"))
-            .child(tools)
-            .child(order)
-            .child(
-                col()
-                    .key("scene-list")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .scroll(ScrollSpec::default())
-                    .child(tiles),
-            )
-    }
-
-    fn timeline(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
-        let width = cx
-            .layout_size("timeline")
-            .map_or(600.0, |[w, _]| w - 20.0)
-            .max(200.0);
-        let Some((first, last)) = self.frames() else {
-            return col()
-                .key("timeline")
-                .w_full()
-                .h(44.0)
-                .padding(10.0)
-                .fill(theme.panel)
-                .child(caption(theme, "Add a scene to start the movie"));
-        };
-        let frame = self.cursor().frame;
-        let slider_w = width;
-        let scrub = slider(
-            theme,
-            "scrub",
-            frame as f32,
-            first as f32,
-            (last as f32).max(first as f32 + 0.001),
-            slider_w,
-            |s: &mut Studio, v| s.set_frame(v.round() as i32),
-        );
-        // One lane per actor: its lifetime in the scene.
-        let mut lanes = col().w_full().gap(2.0);
-        let actors: Vec<(i32, i32, i32)> = self
-            .preview
-            .as_ref()
-            .and_then(|p| p.movie.data.scenes.get(self.cursor().scene?))
-            .map(|s| {
-                s.actors
-                    .iter()
-                    .map(|a| (a.arid, a.first_frame, a.last_frame.unwrap_or(a.first_frame)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let span = (last - first).max(1) as f32;
-        let name_w = 120.0;
-        let bar_w = (slider_w - name_w - 8.0).max(50.0);
-        let at = |f: i32| ((f - first) as f32 / span).clamp(0.0, 1.0) * bar_w;
-        for (arid, a, b) in actors {
-            let picked = self.selected == Some(arid);
-            let (x0, x1) = (at(a), at(b.max(a)));
-            let color = if picked { theme.accent } else { theme.text_dim };
-            let bar = el()
-                .w(bar_w)
-                .h(12.0)
-                .radius(3.0)
-                .fill(theme.track)
-                .child(
-                    el().absolute(x0, 0.0)
-                        .size((x1 - x0).max(4.0), 12.0)
-                        .radius(3.0)
-                        .fill(color),
-                )
-                .child(
-                    el().absolute(at(frame).min(bar_w - 2.0), 0.0)
-                        .size(2.0, 12.0)
-                        .fill(theme.stage),
-                );
-            lanes = lanes.child(
-                row()
-                    .key(format!("lane-{arid}").as_str())
-                    .w_full()
-                    .h(16.0)
-                    .gap(8.0)
-                    .center_y()
-                    .cursor(mm_gui::rune::Cursor::Pointer)
-                    .on_press(move |s: &mut Studio| {
-                        s.select_actor(arid);
-                        if let Some(sc) = s.cursor().scene {
-                            let f = s.cursor().frame;
-                            if f < a || f > b {
-                                s.goto(sc, a);
-                            }
-                        }
-                    })
-                    .child(caption(theme, self.actor_name(arid)).max_lines(1).w(name_w))
-                    .child(bar),
-            );
-        }
-        col()
-            .key("timeline")
-            .w_full()
-            .padding(10.0)
-            .gap(6.0)
-            .fill(theme.panel)
-            .child(scrub)
-            .child(
-                col()
-                    .w_full()
-                    .max_h(110.0)
-                    .scroll(ScrollSpec::default())
-                    .child(lanes),
-            )
-    }
-
-    fn right_panel(&self, theme: &Theme, width: f32) -> El {
-        let content = match self.panel {
-            Panel::Backgrounds(why) => self.background_browser(theme, why),
-            Panel::Actors => self.actor_browser(theme),
-            Panel::Sounds => self.sound_panel(theme),
-            Panel::Materials => self.material_browser(theme),
-            #[cfg(target_arch = "wasm32")]
-            Panel::Samples => self.samples_panel(theme),
-            Panel::Inspector => match (self.selected_text, self.selected) {
-                (Some(t), _) => self.text_panel(theme, t),
-                (None, Some(arid)) => self.actor_panel(theme, arid),
-                (None, None) => self.scene_panel(theme),
-            },
-        };
-        col()
-            .key("inspector")
-            .w(width)
-            .h_full()
-            .padding(10.0)
-            .gap(8.0)
-            .fill(theme.panel)
-            .border(1.0, theme.panel_border)
-            .child(
-                col()
-                    .key("inspector-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .gap(8.0)
-                    .scroll(ScrollSpec::default())
-                    .child(content),
-            )
-    }
-
-    /// Tiles two to a row.
-    fn grid(tiles: Vec<El>) -> El {
-        let mut out = col().w_full().gap(4.0);
-        let mut it = tiles.into_iter();
-        while let Some(a) = it.next() {
-            let mut r = row().gap(4.0).child(a);
-            if let Some(b) = it.next() {
-                r = r.child(b);
-            }
-            out = out.child(r);
-        }
-        out
-    }
-
-    fn camera_tiles(
-        &self,
-        theme: &Theme,
-        bkgd: &Tag,
-        current: Option<i32>,
-        on_pick: fn(&mut Studio, i32),
-    ) -> El {
-        let cams = self.catalog.cameras_of(bkgd);
-        let n = if cams.is_empty() {
-            self.camera_count(bkgd)
-        } else {
-            cams.len()
-        };
-        let tiles = (0..n)
-            .map(|i| {
-                let img = cams
-                    .iter()
-                    .find(|c| c.index == i)
-                    .and_then(|c| c.image.as_ref());
-                tile(
-                    theme,
-                    &format!("cam-{i}"),
-                    img,
-                    &format!("Camera {}", i + 1),
-                    current == Some(i as i32),
-                    TILE,
-                    move |s: &mut Studio| on_pick(s, i as i32),
-                )
-            })
-            .collect();
-        Self::grid(tiles)
-    }
-
-    fn background_browser(&self, theme: &Theme, why: BgFor) -> El {
-        let title = match why {
-            BgFor::NewScene => "New scene: background",
-            BgFor::Replace => "Replace the background",
-        };
-        let tiles = self
-            .catalog
-            .backgrounds
-            .iter()
-            .enumerate()
-            .map(|(i, b)| {
-                let tag = b.tag;
-                tile(
-                    theme,
-                    &format!("bg-{i}"),
-                    b.image.as_ref(),
-                    &b.name,
-                    self.bg_choice == Some(tag),
-                    TILE,
-                    move |s: &mut Studio| s.choose_background(tag, why),
-                )
-            })
-            .collect();
-        let close = button(theme, "browser-close", "Close", |s: &mut Studio| {
-            s.panel = Panel::Inspector
-        });
-        // Step 2 of a new scene: the chosen background's camera views.
-        if why == BgFor::NewScene
-            && let Some(tag) = self.bg_choice
-        {
-            let name = self
-                .catalog
-                .background(&tag)
-                .map_or_else(String::new, |b| b.name.clone());
-            return col()
-                .w_full()
-                .gap(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .center_y()
-                        .child(button(
-                            theme,
-                            "bg-back",
-                            "◀ Backgrounds",
-                            |s: &mut Studio| s.bg_choice = None,
-                        ))
-                        .child(spacer())
-                        .child(close),
-                )
-                .child(heading(theme, format!("{name}: camera view")))
-                .child(caption(theme, "Click a view to add the scene.").wrap())
-                .child(self.camera_tiles(theme, &tag, None, |s, cam| {
-                    if let Some(tag) = s.bg_choice {
-                        s.add_scene(tag, cam);
-                    }
-                }));
-        }
-        let mut c = col()
-            .w_full()
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(heading(theme, title))
-                    .child(spacer())
-                    .child(close),
-            )
-            .child(Self::grid(tiles));
-        if self.catalog.backgrounds.is_empty() {
-            c = c.child(caption(theme, "No backgrounds: load the content library").wrap());
-        }
-        c
-    }
-
-    fn choose_background(&mut self, tag: Tag, why: BgFor) {
-        match why {
-            BgFor::Replace => self.replace_background(tag),
-            BgFor::NewScene => {
-                self.bg_choice = Some(tag);
-                if let Some(lib) = self.lib.clone() {
-                    let n = self.camera_count(&tag);
-                    self.catalog.cameras(&lib, &tag, n);
-                }
-            }
-        }
-    }
-
-    fn actor_browser(&self, theme: &Theme) -> El {
-        let chosen = match self.tool {
-            Tool::Place(Placing::Template(t)) => Some(t),
-            _ => None,
-        };
-        let cast_chosen = match self.tool {
-            Tool::Place(Placing::Cast(a)) => Some(a),
-            _ => None,
-        };
-        let mut c = col().w_full().gap(8.0).child(
-            row()
-                .w_full()
-                .center_y()
-                .child(heading(theme, "Actors and props"))
-                .child(spacer())
-                .child(button(theme, "browser-close", "Close", |s: &mut Studio| {
-                    s.set_tool(Tool::Select);
-                    s.panel = Panel::Inspector;
-                })),
-        );
-        if chosen.is_some() || cast_chosen.is_some() {
-            c = c
-                .child(caption(theme, "Click the floor on the stage to place it, or:").wrap())
-                .child(button(
-                    theme,
-                    "place-point",
-                    "Place at the camera's spot",
-                    |s: &mut Studio| s.place_at_point(),
-                ));
-        }
-        c = c.child(self.text3d_add_section(theme));
-        for (prop, title) in [(false, "Actors"), (true, "Props")] {
-            let tiles: Vec<El> = self
-                .catalog
-                .templates
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.prop == prop)
-                .map(|(i, t)| {
-                    let tag = t.tag;
-                    tile(
-                        theme,
-                        &format!("tmpl-{i}"),
-                        t.image.as_ref(),
-                        &t.name,
-                        chosen == Some(tag),
-                        TILE,
-                        move |s: &mut Studio| s.choose_template(tag),
-                    )
-                })
-                .collect();
-            if !tiles.is_empty() {
-                c = c.child(heading(theme, title)).child(Self::grid(tiles));
-            }
-        }
-        // The cast: the movie's actors (roll call, `BRWR`) not in this scene.
-        let here = self.scene_arids();
-        let cast: Vec<El> = self
-            .project
-            .doc()
-            .roll_call()
-            .iter()
-            .filter(|e| !here.contains(&e.arid))
-            .map(|e| {
-                let arid = e.arid;
-                let img = self
-                    .catalog
-                    .templates
-                    .iter()
-                    .find(|t| t.tag == e.template)
-                    .and_then(|t| t.image.as_ref());
-                tile(
-                    theme,
-                    &format!("cast-{arid}"),
-                    img,
-                    &e.name,
-                    cast_chosen == Some(arid),
-                    TILE,
-                    move |s: &mut Studio| s.choose_cast(arid),
-                )
-            })
-            .collect();
-        if !cast.is_empty() {
-            c = c
-                .child(heading(theme, "Cast (other scenes)"))
-                .child(Self::grid(cast));
-        }
-        c
-    }
-
-    /// Generic materials (`mtrl.3th`) for the selected actor's body part set.
-    fn material_browser(&self, theme: &Theme) -> El {
-        let tiles = self
-            .catalog
-            .materials
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let tag = m.tag;
-                tile(
-                    theme,
-                    &format!("mtrl-{i}"),
-                    m.image.as_ref(),
-                    "",
-                    false,
-                    (64.0, 64.0),
-                    move |s: &mut Studio| s.set_material(tag),
-                )
-            })
-            .collect::<Vec<_>>();
-        let mut grid = col().w_full().gap(4.0);
-        let mut it = tiles.into_iter().peekable();
-        while it.peek().is_some() {
-            grid = grid.child(row().gap(4.0).children(it.by_ref().take(4)));
-        }
-        col()
-            .w_full()
-            .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(heading(theme, "Materials"))
-                    .child(spacer())
-                    .child(button(theme, "browser-close", "Close", |s: &mut Studio| {
-                        s.panel = Panel::Inspector
-                    })),
-            )
-            .child(
-                caption(
-                    theme,
-                    format!(
-                        "Click a material for body part {} of the selected actor.",
-                        self.costume_set_here() + 1
-                    ),
-                )
-                .wrap(),
-            )
-            .child(grid)
-    }
-
-    fn scene_panel(&self, theme: &Theme) -> El {
-        let Some(scene) = self.cursor().scene else {
-            return col()
-                .w_full()
-                .gap(8.0)
-                .child(heading(theme, "Movie"))
-                .child(
-                    caption(
-                        theme,
-                        "Add a scene with + Scene (left), choosing a background and a camera view.",
-                    )
-                    .wrap(),
-                );
-        };
-        let info = self.project.doc().scene_info(scene).ok();
-        let name = info.as_ref().map_or_else(String::new, |i| i.name.clone());
-        let transition = info.as_ref().map_or(Transition::Dissolve, |i| i.transition);
-        let camera = self.shown.as_ref().map(|s| s.state.camera);
-        let mut c = col()
-            .w_full()
-            .gap(8.0)
-            .child(heading(theme, format!("Scene {}", scene + 1)))
-            .child(label(theme, name.trim().to_string()))
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(button(
-                        theme,
-                        "scene-bkgd",
-                        "Background…",
-                        |s: &mut Studio| {
-                            s.panel = Panel::Backgrounds(BgFor::Replace);
-                        },
-                    ))
-                    .child(button(
-                        theme,
-                        "scene-transition",
-                        &format!("Transition: {}", transition_name(transition)),
-                        |s: &mut Studio| s.cycle_transition(),
-                    )),
-            )
-            .child(
-                caption(
-                    theme,
-                    "Click an actor on the stage to select it; Add Actor… puts a new one on stage.",
-                )
-                .wrap(),
-            );
-        if let Some(tag) = self.scene_background() {
-            if let Some(b) = self.catalog.background(&tag) {
-                c = c.child(caption(theme, format!("Background: {}", b.name)));
-            }
-            c = c
-                .child(heading(theme, "Camera view at this frame"))
-                .child(self.camera_tiles(theme, &tag, camera, |s, cam| s.set_camera(cam)));
-        }
-        c
-    }
-
-    fn actor_panel(&self, theme: &Theme, arid: i32) -> El {
-        let mut c = col().w_full().gap(8.0).child(
-            row()
-                .w_full()
-                .center_y()
-                .child(heading(theme, self.actor_name(arid)))
-                .child(spacer())
-                .child(button(theme, "actor-deselect", "Done", |s: &mut Studio| {
-                    s.selected = None
-                })),
-        );
-        let Some(a) = self.selected_frame() else {
-            return c
-                .child(caption(theme, "Not on stage at this frame.").wrap())
-                .child(button(
-                    theme,
-                    "actor-delete",
-                    "Delete actor",
-                    |s: &mut Studio| s.delete_actor(),
-                ));
-        };
-        let body = a.body.clone();
-        let template = &body.template;
-        let frozen = a.frozen;
-        let action = a.action;
-        c = c
-            .child(caption(
-                theme,
-                format!(
-                    "{} · {}",
-                    template.name.trim(),
-                    if frozen { "frozen" } else { "moving" }
-                ),
-            ))
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(button(theme, "actor-cut", "Cut", |s: &mut Studio| {
-                        s.copy(true, false)
-                    }))
-                    .child(button(theme, "actor-copy", "Copy", |s: &mut Studio| {
-                        s.copy(false, false)
-                    }))
-                    .child(button(
-                        theme,
-                        "actor-copy-path",
-                        "Copy path",
-                        |s: &mut Studio| s.copy_path(false),
-                    ))
-                    .child(button(theme, "actor-paste", "Paste", |s: &mut Studio| {
-                        s.paste()
-                    })),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(button(theme, "rot-left", "⟲ 45°", |s: &mut Studio| {
-                        s.rotate(0.0, 45.0)
-                    }))
-                    .child(button(theme, "rot-right", "⟳ 45°", |s: &mut Studio| {
-                        s.rotate(0.0, -45.0)
-                    }))
-                    .child(button(theme, "tilt", "Tilt", |s: &mut Studio| {
-                        s.rotate(-30.0, 0.0)
-                    })),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(button(theme, "size-down", "Smaller", |s: &mut Studio| {
-                        s.resize(0.8)
-                    }))
-                    .child(button(theme, "size-up", "Bigger", |s: &mut Studio| {
-                        s.resize(1.25)
-                    }))
-                    .child(button(
-                        theme,
-                        "normalize",
-                        "Reset",
-                        move |s: &mut Studio| {
-                            s.selected_op(|arid| ActorOp::Normalize {
-                                arid,
-                                size: true,
-                                rotate: true,
-                            })
-                        },
-                    )),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(toggle_button(
-                        theme,
-                        "freeze",
-                        "Freeze",
-                        frozen,
-                        move |s: &mut Studio| {
-                            s.selected_op(|arid| ActorOp::Freeze {
-                                arid,
-                                frozen: !frozen,
-                            })
-                        },
-                    ))
-                    .child(button(
-                        theme,
-                        "actor-exit",
-                        "Exit stage",
-                        |s: &mut Studio| s.selected_op(|arid| ActorOp::RemoveFromStage { arid }),
-                    ))
-                    .child(button(theme, "actor-delete", "Delete", |s: &mut Studio| {
-                        s.delete_actor()
-                    })),
-            );
-        if body.is_text() {
-            c = c.child(self.text3d_edit_section(theme, arid));
-        }
-        // Squash and stretch (`toolSquashStretch`).
-        c = c.child(
-            row()
-                .gap(6.0)
-                .child(button(theme, "squash", "Squash", |s: &mut Studio| {
-                    s.squash(1.25)
-                }))
-                .child(button(theme, "stretch", "Stretch", |s: &mut Studio| {
-                    s.squash(0.8)
-                })),
-        );
-        // The path: record from this frame (re-recording the rest), points, what a drag
-        // moves.
-        let scope = match self.move_scope {
-            MoveScope::FromHere => "from here",
-            MoveScope::Subroute => "this subroute",
-            MoveScope::Scene => "whole scene",
-        };
-        c = c
-            .child(heading(theme, "Path"))
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(toggle_button(
-                        theme,
-                        "path-record",
-                        "● Record from here",
-                        self.tool == Tool::Record,
-                        |s: &mut Studio| s.set_tool(Tool::Record),
-                    ))
-                    .child(toggle_button(
-                        theme,
-                        "path-points",
-                        "Points",
-                        self.tool == Tool::Points,
-                        |s: &mut Studio| s.set_tool(Tool::Points),
-                    )),
-            )
-            .child(button(
-                theme,
-                "move-scope",
-                &format!("Drag moves: {scope}"),
-                |s: &mut Studio| {
-                    s.move_scope = match s.move_scope {
-                        MoveScope::FromHere => MoveScope::Subroute,
-                        MoveScope::Subroute => MoveScope::Scene,
-                        MoveScope::Scene => MoveScope::FromHere,
-                    }
-                },
-            ));
-        // Actions (the template's named ACTNs).
-        let names: Vec<String> = template
-            .actions
-            .iter()
-            .map(|a| a.name.trim().to_string())
-            .collect();
-        let n = names.len();
-        c = c.child(heading(theme, "Action")).child(
-            col().w_full().h((n.min(8) as f32) * 26.0 + 4.0).child(list(
-                theme,
-                "actions",
-                n,
-                usize::try_from(action).ok().filter(|&i| i < n),
-                move |_: &Studio, i| names.get(i).cloned().unwrap_or_default(),
-                |s: &mut Studio, i| s.set_action(i as i32),
-            )),
-        );
-        // Costumes: each body part set's custom materials (GGCM), as the costume tool
-        // cycles them.
-        let mut costumes = col().w_full().gap(4.0);
-        let mut any = false;
-        for (set, cmids) in template.costumes.iter().enumerate() {
-            if cmids.len() < 2 {
-                continue;
-            }
-            any = true;
-            let cur = a.parts.iter().find_map(|p| match p.material {
-                PartMaterial::Custom { cmid, .. } if p.set == set => Some(cmid),
-                _ => None,
-            });
-            let k = cur
-                .and_then(|c| cmids.iter().position(|&m| m == c))
-                .unwrap_or(0);
-            let prev = cmids[(k + cmids.len() - 1) % cmids.len()] as i32;
-            let next = cmids[(k + 1) % cmids.len()] as i32;
-            costumes = costumes.child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        caption(
-                            theme,
-                            format!("Part {} ({}/{})", set + 1, k + 1, cmids.len()),
-                        )
-                        .w(110.0),
-                    )
-                    .child(button(
-                        theme,
-                        &format!("cost-{set}-prev"),
-                        "◀",
-                        move |s: &mut Studio| s.set_costume(prev),
-                    ))
-                    .child(button(
-                        theme,
-                        &format!("cost-{set}-next"),
-                        "▶",
-                        move |s: &mut Studio| s.set_costume(next),
-                    )),
-            );
-        }
-        if any {
-            c = c.child(heading(theme, "Costume")).child(costumes);
-        }
-        // Generic materials on a body part set (`Costume::Generic`).
-        let sets = template.costumes.len().max(1);
-        let set = self.costume_set_here().min(sets - 1);
-        c.child(heading(theme, "Material")).child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(button(theme, "set-prev", "◀", move |s: &mut Studio| {
-                    s.costume_set = (Some(arid), (set + sets - 1) % sets)
-                }))
-                .child(caption(theme, format!("Body part {} of {sets}", set + 1)))
-                .child(button(theme, "set-next", "▶", move |s: &mut Studio| {
-                    s.costume_set = (Some(arid), (set + 1) % sets)
-                }))
-                .child(button(
-                    theme,
-                    "materials",
-                    "Materials…",
-                    |s: &mut Studio| s.panel = Panel::Materials,
-                )),
-        )
-    }
 }
 
 /// Whether a key's text is typed text rather than a shortcut: no Ctrl/Cmd, or Ctrl+Alt
@@ -3475,3 +2639,6 @@ mod tests;
 
 #[cfg(test)]
 mod tool_tests;
+
+#[cfg(test)]
+mod ux_tests;
