@@ -2082,14 +2082,18 @@ impl Studio {
                 |s: &mut Studio| s.toggle_library(),
             )
             .help_side(Side::Right),
-            button(theme, "new", "New", |s: &mut Studio| {
-                if s.guard(Pending::New) {
-                    s.new_movie();
-                }
-            }),
-            open,
-            save,
-            save_as,
+            tip(
+                button(theme, "new", "New", |s: &mut Studio| {
+                    if s.guard(Pending::New) {
+                        s.new_movie();
+                    }
+                }),
+                "Start a new movie",
+                &[],
+            ),
+            tip(open, "Open a movie (.3mm, .vmm)", &[]),
+            tip(save, "Save the movie", &["Ctrl", "S"]),
+            tip(save_as, "Save the movie under another name", &[]),
         ];
         #[cfg(target_arch = "wasm32")]
         items.push(toggle_button(
@@ -2107,8 +2111,16 @@ impl Studio {
         ));
         items.extend([
             el().w(12.0),
-            button(theme, "undo", &undo, |s: &mut Studio| s.undo()),
-            button(theme, "redo", &redo, |s: &mut Studio| s.redo()),
+            tip(
+                button(theme, "undo", &undo, |s: &mut Studio| s.undo()),
+                "Undo the last step",
+                &["Ctrl", "Z"],
+            ),
+            tip(
+                button(theme, "redo", &redo, |s: &mut Studio| s.redo()),
+                "Redo the step undone",
+                &["Ctrl", "Y"],
+            ),
             el().w(12.0),
             toggle_button(
                 theme,
@@ -2120,7 +2132,9 @@ impl Studio {
                 },
                 self.playing,
                 |s: &mut Studio| s.toggle_play(),
-            ),
+            )
+            .help("Play from here, or pause")
+            .help_keys(["Space"]),
             el().w(12.0),
             toggle_button(
                 theme,
@@ -2135,7 +2149,9 @@ impl Studio {
                         s.panel = Panel::Actors;
                     }
                 },
-            ),
+            )
+            .help("Put an actor or a prop on stage")
+            .help_keys(["A"]),
             toggle_button(
                 theme,
                 "tool-sound",
@@ -2148,7 +2164,9 @@ impl Studio {
                         Panel::Sounds
                     };
                 },
-            ),
+            )
+            .help("Add sounds to the scene or an actor")
+            .help_keys(["N"]),
             spacer(),
             heading(theme, self.project.title()),
             menu_button(
@@ -2287,11 +2305,41 @@ impl Studio {
     /// The stage tools, over the stage.
     fn tool_bar(&self, theme: &Theme) -> El {
         let tools = [
-            ("tool-select", "Select", Tool::Select),
-            ("tool-record", "● Record", Tool::Record),
-            ("tool-points", "Points", Tool::Points),
-            ("tool-text", "Story Text", Tool::Text { story: true }),
-            ("tool-credits", "Credits", Tool::Text { story: false }),
+            (
+                "tool-select",
+                "Select",
+                Tool::Select,
+                "Select and move actors and text boxes",
+                "V",
+            ),
+            (
+                "tool-record",
+                "● Record",
+                Tool::Record,
+                "Drag to record the selected actor's walk",
+                "R",
+            ),
+            (
+                "tool-points",
+                "Points",
+                Tool::Points,
+                "Click the points of a walk (Enter finishes)",
+                "P",
+            ),
+            (
+                "tool-text",
+                "Story Text",
+                Tool::Text { story: true },
+                "Drag a rectangle for a story text box",
+                "T",
+            ),
+            (
+                "tool-credits",
+                "Credits",
+                Tool::Text { story: false },
+                "Drag a rectangle for scrolling credits",
+                "C",
+            ),
         ];
         let mut r = row()
             .key("tools")
@@ -2301,39 +2349,51 @@ impl Studio {
             .gap(6.0)
             .center_y()
             .fill(theme.panel);
-        for (key, name, tool) in tools {
-            r = r.child(toggle_button(
-                theme,
-                key,
-                name,
-                self.tool == tool,
-                move |s: &mut Studio| s.set_tool(tool),
+        for (key, name, tool, help, k) in tools {
+            r = r.child(tip(
+                toggle_button(
+                    theme,
+                    key,
+                    name,
+                    self.tool == tool,
+                    move |s: &mut Studio| s.set_tool(tool),
+                ),
+                help,
+                &[k],
             ));
         }
         if let Some(p) = &self.points {
             r = r
-                .child(button(
-                    theme,
-                    "points-finish",
-                    &format!("Finish ({})", p.points.len()),
-                    |s: &mut Studio| {
-                        s.finish_points();
-                    },
-                ))
-                .child(button(
-                    theme,
-                    "points-hold",
-                    "Stand 1 s",
-                    |s: &mut Studio| s.hold_point(),
-                ));
+                .child(
+                    button(
+                        theme,
+                        "points-finish",
+                        &format!("Finish ({})", p.points.len()),
+                        |s: &mut Studio| {
+                            s.finish_points();
+                        },
+                    )
+                    .help("Record the walk through the points clicked")
+                    .help_keys(["Enter"]),
+                )
+                .child(
+                    button(theme, "points-hold", "Stand 1 s", |s: &mut Studio| {
+                        s.hold_point()
+                    })
+                    .help("Stand still for a second at the last point"),
+                );
         }
-        r.child(spacer()).child(toggle_button(
-            theme,
-            "ground",
-            "Respect ground",
-            self.ground,
-            |s: &mut Studio| s.ground = !s.ground,
-        ))
+        r.child(spacer()).child(
+            toggle_button(
+                theme,
+                "ground",
+                "Respect ground",
+                self.ground,
+                |s: &mut Studio| s.ground = !s.ground,
+            )
+            .help("Paths stay on or above the floor")
+            .help_keys(["G"]),
+        )
     }
 
     fn prompt_bar(&self, theme: &Theme, p: Pending) -> El {
@@ -2423,31 +2483,48 @@ impl Studio {
         let cur = self.cursor().scene;
         let tools = row()
             .gap(4.0)
-            .child(toggle_button(
-                theme,
-                "scene-add",
-                "+ Scene",
-                self.panel == Panel::Backgrounds(BgFor::NewScene),
-                |s: &mut Studio| {
-                    s.set_tool(Tool::Select);
-                    s.panel = Panel::Backgrounds(BgFor::NewScene);
-                    s.bg_choice = None;
-                },
+            .child(
+                toggle_button(
+                    theme,
+                    "scene-add",
+                    "+ Scene",
+                    self.panel == Panel::Backgrounds(BgFor::NewScene),
+                    |s: &mut Studio| {
+                        s.set_tool(Tool::Select);
+                        s.panel = Panel::Backgrounds(BgFor::NewScene);
+                        s.bg_choice = None;
+                    },
+                )
+                .help("Add a scene: choose a background and a camera view"),
+            )
+            .child(tip(
+                button(theme, "scene-dup", "Dup", |s: &mut Studio| {
+                    s.duplicate_scene()
+                }),
+                "Duplicate this scene",
+                &[],
             ))
-            .child(button(theme, "scene-dup", "Dup", |s: &mut Studio| {
-                s.duplicate_scene()
-            }))
-            .child(button(theme, "scene-del", "Del", |s: &mut Studio| {
-                s.delete_scene()
-            }));
+            .child(tip(
+                button(theme, "scene-del", "Del", |s: &mut Studio| s.delete_scene()),
+                "Delete this scene",
+                &[],
+            ));
         let order = row()
             .gap(4.0)
-            .child(button(theme, "scene-up", "▲ Move", |s: &mut Studio| {
-                s.move_scene(-1)
-            }))
-            .child(button(theme, "scene-down", "▼ Move", |s: &mut Studio| {
-                s.move_scene(1)
-            }));
+            .child(tip(
+                button(theme, "scene-up", "▲ Move", |s: &mut Studio| {
+                    s.move_scene(-1)
+                }),
+                "Move this scene earlier",
+                &[],
+            ))
+            .child(tip(
+                button(theme, "scene-down", "▼ Move", |s: &mut Studio| {
+                    s.move_scene(1)
+                }),
+                "Move this scene later",
+                &[],
+            ));
         let mut tiles = col().gap(4.0).w_full();
         for i in 0..self.scene_count() {
             let name = self
@@ -2530,15 +2607,25 @@ impl Studio {
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(button(theme, "frame-prev", "◀", |s: &mut Studio| {
-                s.step_frame(-1)
-            }))
-            .child(button(theme, "frame-next", "▶", |s: &mut Studio| {
-                s.step_frame(1)
-            }))
-            .child(button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
-                s.extend_scene()
-            }))
+            .child(tip(
+                button(theme, "frame-prev", "◀", |s: &mut Studio| {
+                    s.step_frame(-1)
+                }),
+                "One frame back",
+                &["←"],
+            ))
+            .child(tip(
+                button(theme, "frame-next", "▶", |s: &mut Studio| s.step_frame(1)),
+                "One frame on",
+                &["→"],
+            ))
+            .child(tip(
+                button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
+                    s.extend_scene()
+                }),
+                "Add a frame at the end of the scene",
+                &["+"],
+            ))
             .child(label(theme, format!("Frame {frame}  ({first}–{last})")))
             .child(spacer());
         let slider_w = width;
@@ -3255,6 +3342,11 @@ impl Studio {
 /// on many layouts).
 fn is_typed_text(e: &KeyEvent) -> bool {
     !e.mods.cmd || e.mods.alt
+}
+
+/// A tooltip saying what `e` does, with its keys (if any) as keycaps.
+fn tip(e: El, text: &str, keys: &[&str]) -> El {
+    e.help(text).help_keys(keys.iter().copied())
 }
 
 fn transition_name(t: Transition) -> &'static str {

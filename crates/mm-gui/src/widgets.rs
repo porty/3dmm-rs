@@ -561,19 +561,25 @@ pub fn resize_grip<S: 'static>(
         .on_step(move |s: &mut S, n, _tx| step(s, width + sign * 16.0 * n as f32))
 }
 
-/// A row of mutually exclusive choices drawn as one control (a segmented control): each
-/// item is `(key, icon, label, tooltip, keys)`; the one at `selected` is drawn in the accent
-/// colour. `on_pick` gets the index of the item pressed.
+/// One choice of a [`segmented`] control.
+#[derive(Clone, Debug, Default)]
+pub struct Segment {
+    /// The element's key (scripts tap it).
+    pub key: String,
+    pub icon: Option<&'static rune::Icon>,
+    pub label: String,
+    /// Its tooltip, and the keys shown in it.
+    pub tip: String,
+    pub keys: Vec<String>,
+}
+
+/// A row of mutually exclusive choices drawn as one control (a segmented control): the one
+/// at `selected` is drawn in the accent colour. `on_pick` gets the index of the item
+/// pressed.
 pub fn segmented<S: 'static>(
     theme: &Theme,
     key: &str,
-    items: &[(
-        String,
-        Option<&'static rune::Icon>,
-        String,
-        String,
-        Vec<String>,
-    )],
+    items: &[Segment],
     selected: Option<usize>,
     on_pick: impl Fn(&mut S, usize) + 'static,
 ) -> El {
@@ -587,7 +593,14 @@ pub fn segmented<S: 'static>(
         .radius(8.0)
         .fill(theme.track)
         .center_y();
-    for (i, (k, icon, label, tip, keys)) in items.iter().enumerate() {
+    for (i, seg) in items.iter().enumerate() {
+        let Segment {
+            key: k,
+            icon,
+            label,
+            tip,
+            keys,
+        } = seg;
         let on = selected == Some(i);
         let ink = if on { theme.on_accent } else { theme.text };
         let pick = on_pick.clone();
