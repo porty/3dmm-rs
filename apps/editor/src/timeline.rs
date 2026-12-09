@@ -236,7 +236,7 @@ impl Studio {
                     .h(LANE_H)
                     .center_y()
                     .child(
-                        el().w_full().h(12.0).radius(3.0).fill(theme.track).child(
+                        el().w(lanes_w).h(12.0).radius(3.0).fill(theme.track).child(
                             el().absolute(x0, 0.0)
                                 .size((x1 - x0).max(4.0), 12.0)
                                 .radius(3.0)

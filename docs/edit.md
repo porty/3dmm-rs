@@ -628,8 +628,8 @@ browser (street level camera), Bella placed by a click on the pavement, then Cra
 headless with `movie-editor --script apps/editor/scripts/new-movie.json --snap
 docs/img/editor.png --at mark:end --size 1400x860 --scale 1`; the marks `backgrounds` and
 `actors` give [editor-backgrounds.png](img/editor-backgrounds.png) and
-[editor-actors.png](img/editor-actors.png). An opened sample:
-[editor-venus.png](img/editor-venus.png).*
+[editor-actors.png](img/editor-actors.png). An opened sample (`movie-editor VENUS31.3MM
+--seek 3:30`, scene 4): [editor-venus.png](img/editor-venus.png).*
 
 | Part | What it does |
 |---|---|
