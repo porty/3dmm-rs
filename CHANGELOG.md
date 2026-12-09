@@ -41,6 +41,22 @@ may break things).
   (volume), F, `<` and `>`; a held key repeats steps but not toggles. Tooltips with the
   keys on the controls, and a note on the stage saying what to do before a movie is open.
 
+- Movie editor (desktop and web): a new layout. A tabbed library on the left (Actors &
+  Props, Backgrounds, Sounds, Text, each with a filter), an inspector on the right with
+  the selection's properties in collapsible sections (Transform, Path, Action, Costume,
+  Material, Sounds), and the scene strip and actor lanes across the bottom. Both side
+  panels hide, show (`[`, `]`) and resize, and the editor remembers that (`editor.*` in
+  the settings file, the browser's storage; `--no-prefs` turns that off). File, Edit and
+  View menus, undo/redo/save buttons, the tools as a segmented control, a transport bar
+  under the stage (first, back, play, on, last, *Scene 2/5 · Frame 37/120*), tooltips
+  with the keys on every button, and a list of all the keys (? or H). Unsaved changes
+  show as • after the name (and in the window title); saving says *Saved*. Right-click
+  menus on actors, the stage, scene thumbnails and sounds. The stage says what to do
+  first when there is no content, scene or movie. A playhead line across the lanes,
+  click or drag on them to seek, Ctrl+wheel to zoom them. Movies, sounds and content
+  pack zips dropped on the window or page open. More keys: J/K/L, Ctrl+N, Ctrl+O,
+  Ctrl+Shift+S; a held key repeats steps but not toggles. Saved movies are unchanged.
+
 ### Changed
 
 - Content given twice (`--content US --content UK`, or the same edition twice) no longer

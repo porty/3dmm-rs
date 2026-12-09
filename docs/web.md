@@ -128,7 +128,7 @@ tab (from IndexedDB) and in the editor's panel.
 
 Packs carry imported rooms too ([import.md](import.md#rooms)). A second check (2026-12-03,
 local build) added a `Rooms.zip` holding the imported `room.glb` and the robot: the
-editor's **+ Scene** browser listed *Test Room* after the 12 shipped backgrounds, with
+editor's background browser (then **+ Scene**, now the library's Backgrounds tab) listed *Test Room* after the 12 shipped backgrounds, with
 both camera thumbnails, and made a scene in its second view; the player opened a movie
 made in it with `mmedit` (the robot walking behind the cube) and drew the robot hidden
 behind the cube.
@@ -236,9 +236,13 @@ picked from the list after a drop wins over the drop.
 
 ## The editor
 
-`editor/` is `movie-editor` ([edit.md](edit.md#in-a-browser-m8)): the same content panel, and
-the site's samples under *Samples…* (`editor/?movie=JUNGLE` opens one). What the browser
-adds, all in `mm_gui::web` (`web.js`):
+`editor/` is `movie-editor` ([edit.md](edit.md#in-a-browser-m8)): the same content panel
+(*File ▸ Content…*, or the stage before any content is loaded), and the site's samples
+under *File ▸ Samples…* (`editor/?movie=JUNGLE` opens one). The layout is the desktop's
+(library, inspector, scene strip and lanes, menus, tooltips, the shortcuts list); the
+side panels' state and widths are kept in `localStorage` (`3dmm-rs.editor.*`). A movie,
+WAVE or MIDI sound, or content pack `.zip` dropped anywhere on the page opens (the
+first file of a drop). What the browser adds, all in `mm_gui::web` (`web.js`):
 
 - **Saving.** Where the File System Access API exists (Chromium-based browsers),
   Save As… shows the system's save dialog (`showSaveFilePicker`) and the page keeps the
