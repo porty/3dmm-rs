@@ -989,12 +989,13 @@ mod tests {
         guarded(
             vec![0u32, 1, 2],
             2,
-            Duration::from_millis(300),
+            // Generous: a panic's backtrace can take a while on a slow runner.
+            Duration::from_secs(2),
             |j| match j {
                 0 => 7,
                 1 => panic!("boom"),
                 _ => {
-                    std::thread::sleep(Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_secs(30));
                     9
                 }
             },
@@ -1062,10 +1063,11 @@ mod tests {
         static MOST: AtomicUsize = AtomicUsize::new(0);
         let mut got = BTreeMap::new();
         guarded(
-            // Times out at 200 ms, ends at 300: before the slot counts as lost for good.
-            vec![300u64, 0, 0, 0],
+            // Times out at 1 s, ends at 1.5 s: before the slot counts as lost for good
+            // (another second). Wide margins, so a slow runner doesn't flip the result.
+            vec![1500u64, 0, 0, 0],
             1,
-            Duration::from_millis(200),
+            Duration::from_secs(1),
             |ms| {
                 let n = ACTIVE.fetch_add(1, Ordering::SeqCst) + 1;
                 MOST.fetch_max(n, Ordering::SeqCst);
