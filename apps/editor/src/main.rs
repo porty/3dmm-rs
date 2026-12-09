@@ -2217,6 +2217,9 @@ impl App for Studio {
             }
             Key::Text(s) if s == " " => self.toggle_play(),
             Key::Text(s) if !e.mods.cmd && !e.mods.alt => match s.to_lowercase().as_str() {
+                "j" => self.step_frame(-1),
+                "l" => self.step_frame(1),
+                "k" => self.toggle_play(),
                 "v" => self.set_tool(Tool::Select),
                 "r" => self.set_tool(Tool::Record),
                 "p" => self.set_tool(Tool::Points),
@@ -2238,6 +2241,26 @@ impl App for Studio {
             _ => return false,
         }
         true
+    }
+
+    fn key_input(&mut self, e: &KeyEvent, info: mm_gui::KeyInfo) -> bool {
+        // A held key repeats only the steps (frames, scenes, lifting a walk, typing, undo
+        // and redo); a toggle (play, a tool, a panel, a dialog) or Delete happens once.
+        if info.repeat && self.editing.is_none() && !repeats(e) {
+            // Still taken (a held Space mustn't press the focused button).
+            return matches!(
+                e.key,
+                Key::Text(_)
+                    | Key::Delete
+                    | Key::Backspace
+                    | Key::Enter
+                    | Key::Escape
+                    | Key::Home
+                    | Key::End
+                    | Key::Command(_)
+            );
+        }
+        self.key(e)
     }
 
     fn key_tx(&mut self, e: &KeyEvent, info: mm_gui::KeyInfo, tx: &mut mm_gui::rune::Tx) -> bool {
@@ -2460,6 +2483,19 @@ fn is_typed_text(e: &KeyEvent) -> bool {
 }
 
 /// A tooltip saying what `e` does, with its keys (if any) as keycaps.
+/// Whether holding `e` repeats it: the steps (frames, scenes, lifting a walk, adding
+/// frames, undo and redo), not the toggles.
+fn repeats(e: &KeyEvent) -> bool {
+    match &e.key {
+        Key::Left | Key::Right | Key::Up | Key::Down | Key::PageUp | Key::PageDown => true,
+        Key::Command('z' | 'y') => true,
+        Key::Text(t) if !e.mods.cmd && !e.mods.alt => {
+            matches!(t.to_lowercase().as_str(), "j" | "l" | "+" | "=")
+        }
+        _ => false,
+    }
+}
+
 fn tip(e: El, text: &str, keys: &[&str]) -> El {
     e.help(text).help_keys(keys.iter().copied())
 }

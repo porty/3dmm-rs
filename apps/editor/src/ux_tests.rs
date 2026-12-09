@@ -94,3 +94,31 @@ fn inspector_sections_collapse() {
     s.toggle_inspector();
     assert!(!s.inspector_shows_sounds());
 }
+
+#[test]
+fn held_keys_repeat_only_steps() {
+    let held = mm_gui::KeyInfo {
+        repeat: true,
+        focused: false,
+    };
+    let mut s = bare();
+    // Toggles happen once: a held "[" or "?" is taken but does nothing more.
+    assert!(s.key_input(&text("["), held));
+    assert!(s.layout.library);
+    assert!(s.key_input(&text("?"), held));
+    assert!(s.dialog.is_none());
+    assert!(s.key_input(&text(" "), held));
+    assert!(s.key_input(&text("k"), held));
+    assert!(!s.playing);
+    // Steps repeat.
+    assert!(repeats(&text("j")) && repeats(&text("L")) && repeats(&key(Key::Right)));
+    assert!(repeats(&key(Key::PageDown)) && !repeats(&key(Key::Delete)));
+    assert!(!repeats(&text("v")) && !repeats(&text("k")));
+    // A first press works as before.
+    let first = mm_gui::KeyInfo {
+        repeat: false,
+        focused: false,
+    };
+    assert!(s.key_input(&text("["), first));
+    assert!(!s.layout.library);
+}
