@@ -21,7 +21,7 @@
 //!   loop, queue, motion match, the listener; sound during Play.
 //!
 //! The stage plays the document from its saved form with the movie player's renderer, so
-//! what is shown is what would be saved. Keys: see [`KEYS_HELP`] (H in the app).
+//! what is shown is what would be saved. Keys: see [`SHORTCUTS`] (? or H in the app).
 //!
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`. Command line (besides Rune's
 //! headless flags): `movie-editor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]
@@ -135,7 +135,8 @@ enum Menu {
     /// A scene's thumbnail was right-clicked.
     Scene(usize),
     /// A sound of the listener (the sounds at this frame) was right-clicked.
-    Sound(usize),
+    /// A sound at this frame (its index), opened in the inspector (true) or the library.
+    Sound(usize, bool),
 }
 
 /// A dialog over the window.
@@ -627,11 +628,8 @@ impl Studio {
             Cmd::ResetLayout => self.reset_layout(),
             Cmd::Shortcuts => self.toggle_dialog(Dialog::Shortcuts),
             #[cfg(target_arch = "wasm32")]
-            Cmd::Samples => {
-                if self.guard(Pending::Open) {
-                    self.toggle_dialog(Dialog::Samples);
-                }
-            }
+            // A sample chosen there asks about unsaved changes (`on_opened`).
+            Cmd::Samples => self.toggle_dialog(Dialog::Samples),
             #[cfg(target_arch = "wasm32")]
             Cmd::Content => self.toggle_dialog(Dialog::Content),
             Cmd::Freeze => {
@@ -1163,6 +1161,10 @@ impl Studio {
     pub(crate) fn dropped(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
         match drop_kind(&name) {
             Some(DropKind::Movie) => {
+                // Not the file a pending Open… picked: its save-in-place handle is dropped.
+                #[cfg(target_arch = "wasm32")]
+                self.web.drop_picked();
+                self.dialog = None;
                 self.on_opened(Ok(Some(mm_gui::files::OpenedFile { name, path, bytes })))
             }
             Some(DropKind::Sound) => {
@@ -1188,9 +1190,12 @@ impl Studio {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
                     let _ = path;
-                    let files = mm_content::archive::ZipFiles::new(bytes, |_| true)
-                        .and_then(|z| z.read_all())
-                        .map_err(|e| format!("{name}: {e}"));
+                    let files = mm_content::archive::ZipFiles::new(
+                        bytes,
+                        mm_content::memory::is_content_file,
+                    )
+                    .and_then(|z| z.read_all())
+                    .map_err(|e| format!("{name}: {e}"));
                     self.add_content_pack(files.map(Some));
                 }
             }
@@ -1210,8 +1215,17 @@ impl Studio {
             || p.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        if drop_kind(&name).is_none() {
+        let Some(kind) = drop_kind(&name) else {
             return self.dropped(name, None, Vec::new());
+        };
+        // As much as an open of that kind takes (a pack zip: the archive limit).
+        let max = match kind {
+            DropKind::Movie | DropKind::Sound => project::MAX_MOVIE_BYTES,
+            DropKind::Pack => mm_content::archive::NATIVE_LIMITS.archive_bytes,
+        };
+        if std::fs::metadata(p).is_ok_and(|m| m.len() > max) {
+            self.status = format!("{name}: larger than {} MB", max >> 20);
+            return;
         }
         match std::fs::read(p) {
             Ok(bytes) => self.dropped(name, Some(p.to_path_buf()), bytes),
@@ -2143,7 +2157,10 @@ impl App for Studio {
             t.rune().scroll_into_view_in("lanes-scroll", "playhead");
         }
         self.playhead_shown = shown;
-        if self.library_shows(LibTab::Sounds) || self.inspector_shows_sounds() {
+        if (self.library_shows(LibTab::Sounds) || self.inspector_shows_sounds())
+            && !self.playing
+            && matches!(self.gesture, tools::Gesture::None)
+        {
             changed |= self.refresh_sounds_here();
         }
         // The camera views of the current scene's background, for the scene panel.
@@ -2167,7 +2184,7 @@ impl App for Studio {
         // A context menu whose scene or sound has gone closes.
         let stale = match self.menu {
             Some(Menu::Scene(i)) => i >= self.scene_count(),
-            Some(Menu::Sound(i)) => self.sound_here(i).is_none(),
+            Some(Menu::Sound(i, _)) => self.sound_here(i).is_none(),
             Some(Menu::Stage(..)) => self.cursor().scene.is_none() || self.playing,
             _ => false,
         };
@@ -2282,10 +2299,20 @@ impl App for Studio {
                     self.overlay += 1;
                     self.status = "Points cancelled".into();
                 } else {
+                    // Nothing else to cancel: the selection goes (the inspector shows the
+                    // scene).
+                    let idle = self.tool == Tool::Select
+                        && self.panel == Panel::Inspector
+                        && self.bg_choice.is_none();
                     self.set_tool(Tool::Select);
                     self.panel = Panel::Inspector;
                     self.bg_choice = None;
                     self.cancel_pending();
+                    if idle {
+                        self.selected = None;
+                        self.selected_text = None;
+                        self.overlay += 1;
+                    }
                 }
             }
             Key::Text(s) if s == " " => self.toggle_play(),
@@ -2317,6 +2344,19 @@ impl App for Studio {
     }
 
     fn key_input(&mut self, e: &KeyEvent, info: mm_gui::KeyInfo) -> bool {
+        // A focused control (a filter field) keeps the keys it might be expected to own.
+        if info.focused
+            && matches!(
+                e.key,
+                Key::Command('x' | 'c' | 'v' | 'a')
+                    | Key::PageUp
+                    | Key::PageDown
+                    | Key::Home
+                    | Key::End
+            )
+        {
+            return false;
+        }
         // A held key repeats only the steps (frames, scenes, lifting a walk, typing, undo
         // and redo); a toggle (play, a tool, a panel, a dialog) or Delete happens once.
         if info.repeat && self.editing.is_none() && !repeats(e) {
@@ -2337,6 +2377,11 @@ impl App for Studio {
     }
 
     fn key_tx(&mut self, e: &KeyEvent, info: mm_gui::KeyInfo, tx: &mut mm_gui::rune::Tx) -> bool {
+        // A dialog or menu is up: the movie behind it takes no shortcuts (Rune closes it on
+        // Escape).
+        if self.dialog.is_some() || self.menu.is_some() {
+            return false;
+        }
         #[cfg(not(target_arch = "wasm32"))]
         if self.picker.is_some() {
             return false;
@@ -2487,7 +2532,9 @@ impl App for Studio {
                     theme,
                     "library-grip",
                     "Drag to resize the library (double-click: usual width)",
-                    library_w,
+                    // The stored width (a narrow window shows less of it): dragging
+                    // changes it, rather than storing the shrunken width.
+                    self.layout.library_w,
                     true,
                     |s: &mut Studio, w| s.set_library_w(w),
                     |s: &mut Studio| s.set_library_w(prefs::LIBRARY_W),
@@ -2500,7 +2547,7 @@ impl App for Studio {
                     theme,
                     "inspector-grip",
                     "Drag to resize the inspector (double-click: usual width)",
-                    inspector_w,
+                    self.layout.inspector_w,
                     false,
                     |s: &mut Studio, w| s.set_inspector_w(w),
                     |s: &mut Studio| s.set_inspector_w(prefs::INSPECTOR_W),
@@ -2549,7 +2596,16 @@ impl App for Studio {
         #[cfg(not(target_arch = "wasm32"))]
         let root = root
             .on_drop_files(|s: &mut Studio, files, _| {
-                if let Some(p) = files.first() {
+                // Sounds and packs all go in; of movies, the first opens.
+                let mut movie = false;
+                for p in files {
+                    let name = p.file_name().map(|n| n.to_string_lossy().into_owned());
+                    if name.as_deref().and_then(drop_kind) == Some(DropKind::Movie) {
+                        if movie {
+                            continue;
+                        }
+                        movie = true;
+                    }
                     s.dropped_path(p);
                 }
             })

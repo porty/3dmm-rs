@@ -582,7 +582,7 @@ impl Studio {
             col()
                 .w_full()
                 .gap(6.0)
-                .child(self.sounds_here_view(theme, only))
+                .child(self.sounds_here_view(theme, only, true))
                 .child(button(
                     theme,
                     "insp-add-sound",

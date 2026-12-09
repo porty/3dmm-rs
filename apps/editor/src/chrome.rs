@@ -326,8 +326,12 @@ impl Studio {
                 v.push(item("ctx-scene-del", "Delete", "", Cmd::DeleteScene(i)));
                 (format!("scene-{i}"), Side::Top, 200.0, v)
             }
-            Menu::Sound(i) => (
-                format!("here-{i}"),
+            Menu::Sound(i, inspector) => (
+                if inspector {
+                    format!("insp-here-{i}")
+                } else {
+                    format!("here-{i}")
+                },
                 Side::Bottom,
                 200.0,
                 vec![

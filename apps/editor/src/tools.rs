@@ -285,6 +285,7 @@ impl Studio {
                     self.end_text_edit();
                     self.selected = None;
                     self.selected_text = None;
+                    self.points = None;
                     self.overlay += 1;
                 }
             }

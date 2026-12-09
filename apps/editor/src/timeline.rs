@@ -50,7 +50,9 @@ impl Studio {
                 )
                 .help(caption.as_str())
                 .on_secondary_press(move |s: &mut Studio, _, _| {
-                    s.goto_scene(i);
+                    if s.cursor().scene != Some(i) {
+                        s.goto_scene(i);
+                    }
                     s.menu = Some(Menu::Scene(i));
                 }),
             );

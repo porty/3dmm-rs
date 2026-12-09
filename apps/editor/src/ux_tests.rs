@@ -148,3 +148,25 @@ fn timeline_zoom_and_drops() {
     s.dropped("pack.zip".into(), None, b"not a zip".to_vec());
     assert!(s.status.contains("pack.zip"), "{}", s.status);
 }
+
+#[test]
+fn focused_fields_keep_their_keys() {
+    let focused = mm_gui::KeyInfo {
+        repeat: false,
+        focused: true,
+    };
+    let mut s = bare();
+    let cut = KeyEvent {
+        key: Key::Command('x'),
+        mods: Default::default(),
+    };
+    assert!(
+        !s.key_input(&cut, focused),
+        "a field's Ctrl+X is the field's"
+    );
+    assert!(!s.key_input(&key(Key::PageDown), focused));
+    // Esc with nothing to cancel deselects.
+    s.selected = Some(7);
+    assert!(s.key(&key(Key::Escape)));
+    assert!(s.selected.is_none());
+}

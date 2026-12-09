@@ -14,6 +14,11 @@ use crate::{Panel, Studio, Tool};
 impl Studio {
     /// Ctrl+C (`cut` false) or Ctrl+X: the selected text box, actor or the scene.
     pub(crate) fn copy(&mut self, cut: bool, whole: bool) {
+        if cut && self.selected_text.is_some() {
+            // The box goes: its typing ends first (as Delete does), so the field isn't
+            // left editing the box that takes its number.
+            self.end_text_edit();
+        }
         self.commit_text();
         let Some(scene) = self.cursor().scene else {
             self.status = "Nothing to copy: the movie has no scene".into();
@@ -68,6 +73,9 @@ impl Studio {
             self.clipboard = Some(c);
         }
         if cut {
+            if matches!(what, CutWhat::TextBox(_)) {
+                self.selected_text = None;
+            }
             self.check_selection();
         }
     }

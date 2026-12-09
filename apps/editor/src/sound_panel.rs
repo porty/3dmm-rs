@@ -382,7 +382,9 @@ impl Studio {
 
     /// The listener: the sounds at this frame (only actor `only`'s, if given), each with
     /// its volume, Louder, Quieter and Delete (and a menu with them on a right-click).
-    pub(crate) fn sounds_here_view(&self, theme: &Theme, only: Option<i32>) -> El {
+    /// `inspector`: shown in the inspector (its keys start `insp-`), else in the library.
+    pub(crate) fn sounds_here_view(&self, theme: &Theme, only: Option<i32>, inspector: bool) -> El {
+        let pre = if inspector { "insp-here" } else { "here" };
         let mut c = col().w_full().gap(6.0);
         // The listener.
         let here = self.sound.here.as_ref().map_or(&[][..], |h| &h.1[..]);
@@ -413,14 +415,14 @@ impl Studio {
             let (hd, hu, hx) = (h.clone(), h.clone(), h.clone());
             c = c.child(
                 col()
-                    .key(format!("here-{i}").as_str())
+                    .key(format!("{pre}-{i}").as_str())
                     .w_full()
                     .gap(2.0)
                     .padding(6.0)
                     .radius(6.0)
                     .fill(theme.track)
                     .on_secondary_press(move |s: &mut Studio, _, _| {
-                        s.menu = Some(crate::Menu::Sound(i))
+                        s.menu = Some(crate::Menu::Sound(i, inspector))
                     })
                     .child(label(theme, what.join(" → ")).truncate())
                     .child(caption(
@@ -436,19 +438,19 @@ impl Studio {
                             .gap(4.0)
                             .child(button(
                                 theme,
-                                &format!("here-{i}-down"),
+                                &format!("{pre}-{i}-down"),
                                 "Vol −",
                                 move |s: &mut Studio| s.here_volume(&hd, -VOLUME_STEP),
                             ))
                             .child(button(
                                 theme,
-                                &format!("here-{i}-up"),
+                                &format!("{pre}-{i}-up"),
                                 "Vol +",
                                 move |s: &mut Studio| s.here_volume(&hu, VOLUME_STEP),
                             ))
                             .child(button(
                                 theme,
-                                &format!("here-{i}-del"),
+                                &format!("{pre}-{i}-del"),
                                 "Delete",
                                 move |s: &mut Studio| s.here_delete(&hx),
                             )),

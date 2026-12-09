@@ -107,7 +107,7 @@ impl Studio {
                 .gap(8.0)
                 .child(self.sound_panel(theme))
                 .child(heading(theme, "Sounds at this frame"))
-                .child(self.sounds_here_view(theme, None)),
+                .child(self.sounds_here_view(theme, None, false)),
             LibTab::Text => self.text_tab(theme),
         };
         col()
@@ -259,6 +259,7 @@ impl Studio {
             return c;
         }
         let f = self.bg_filter.text.clone();
+        let current = self.scene_background();
         let tiles: Vec<_> = self
             .catalog
             .backgrounds
@@ -272,7 +273,7 @@ impl Studio {
                     format!("bg-{i}"),
                     b.image.as_ref(),
                     b.name.clone(),
-                    self.scene_background() == Some(tag),
+                    current == Some(tag),
                     pick,
                 )
             })
