@@ -4,6 +4,8 @@
 use mm_gui::text;
 use mm_gui::widgets::{Segment, menu_heading, segmented};
 
+use crate::sound_panel::VOLUME_STEP;
+
 use super::*;
 
 impl Studio {
@@ -162,7 +164,7 @@ impl Studio {
                     "",
                     Cmd::ContentPack,
                 ));
-                ("menu-file", Side::Bottom, 260.0, v)
+                ("menu-file".to_string(), Side::Bottom, 260.0, v)
             }
             Menu::Edit => {
                 let undo = match self.project.editor.undo_label() {
@@ -174,7 +176,7 @@ impl Studio {
                     None => "Redo".into(),
                 };
                 (
-                    "menu-edit",
+                    "menu-edit".to_string(),
                     Side::Bottom,
                     240.0,
                     vec![
@@ -188,7 +190,7 @@ impl Studio {
                 )
             }
             Menu::View => (
-                "menu-view",
+                "menu-view".to_string(),
                 Side::Bottom,
                 240.0,
                 vec![
@@ -218,11 +220,123 @@ impl Studio {
                     item("view-keys", "Keyboard shortcuts", "?", Cmd::Shortcuts),
                 ],
             ),
+            Menu::Stage(..) => {
+                let clip = |v: &mut Vec<El>| {
+                    v.extend([
+                        item("ctx-cut", "Cut", "Ctrl+X", Cmd::Cut),
+                        item("ctx-copy", "Copy", "Ctrl+C", Cmd::Copy),
+                        item("ctx-paste", "Paste", "Ctrl+V", Cmd::Paste),
+                        item("ctx-delete", "Delete", "Del", Cmd::Delete),
+                    ])
+                };
+                let mut v = Vec::new();
+                if self.selected_text.is_some() {
+                    v.push(item("ctx-edit-text", "Edit text", "Enter", Cmd::EditText));
+                    clip(&mut v);
+                } else if let Some(arid) = self.selected {
+                    v.push(menu_heading(theme, &self.actor_name(arid)));
+                    clip(&mut v);
+                    let frozen = self.selected_frame().map(|a| a.frozen);
+                    if let Some(frozen) = frozen {
+                        v.push(menu_item(
+                            theme,
+                            "ctx-freeze",
+                            "Frozen (keeps its pose)",
+                            "",
+                            Some(frozen),
+                            |s: &mut Studio, _| {
+                                s.menu = None;
+                                s.run_cmd(Cmd::Freeze);
+                            },
+                        ));
+                        v.push(item("ctx-exit", "Exit stage", "", Cmd::ExitStage));
+                    }
+                    v.push(item("ctx-record", "Record from here", "R", Cmd::RecordHere));
+                } else {
+                    v.push(item("ctx-paste", "Paste", "Ctrl+V", Cmd::Paste));
+                    v.push(menu_item(
+                        theme,
+                        "ctx-add-actor",
+                        "Add an actor or prop…",
+                        "A",
+                        None,
+                        |s: &mut Studio, _| {
+                            s.menu = None;
+                            s.open_library(LibTab::Actors);
+                        },
+                    ));
+                    v.push(menu_item(
+                        theme,
+                        "ctx-add-text",
+                        "Add a text box",
+                        "T",
+                        None,
+                        |s: &mut Studio, _| {
+                            s.menu = None;
+                            s.set_tool(Tool::Text { story: true });
+                        },
+                    ));
+                }
+                ("stage-menu-anchor".to_string(), Side::Bottom, 230.0, v)
+            }
+            Menu::Scene(i) => {
+                let n = self.scene_count();
+                let mut v = vec![
+                    menu_heading(theme, &format!("Scene {}", i + 1)),
+                    item("ctx-scene-dup", "Duplicate", "", Cmd::DuplicateScene(i)),
+                ];
+                if i > 0 {
+                    v.push(item(
+                        "ctx-scene-left",
+                        "Move left",
+                        "",
+                        Cmd::MoveScene(i, -1),
+                    ));
+                }
+                if i + 1 < n {
+                    v.push(item(
+                        "ctx-scene-right",
+                        "Move right",
+                        "",
+                        Cmd::MoveScene(i, 1),
+                    ));
+                }
+                v.push(menu_item(
+                    theme,
+                    "ctx-scene-bkgd",
+                    "Change background…",
+                    "",
+                    None,
+                    move |s: &mut Studio, _| {
+                        s.menu = None;
+                        s.goto_scene(i);
+                        s.bg_choice = None;
+                        s.open_library(LibTab::Backgrounds);
+                    },
+                ));
+                v.push(item("ctx-scene-del", "Delete", "", Cmd::DeleteScene(i)));
+                (format!("scene-{i}"), Side::Top, 200.0, v)
+            }
+            Menu::Sound(i) => (
+                format!("here-{i}"),
+                Side::Bottom,
+                200.0,
+                vec![
+                    item("ctx-snd-up", "Louder", "", Cmd::SoundVolume(i, VOLUME_STEP)),
+                    item(
+                        "ctx-snd-down",
+                        "Quieter",
+                        "",
+                        Cmd::SoundVolume(i, -VOLUME_STEP),
+                    ),
+                    item("ctx-snd-del", "Delete", "", Cmd::SoundDelete(i)),
+                ],
+            ),
         };
         menu(
             theme,
             "menu",
-            anchor,
+            &anchor,
             (side, Align::Start),
             width,
             items,

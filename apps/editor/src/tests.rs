@@ -500,3 +500,55 @@ fn vmm_expansions_join_an_installed_v3dmm_folder() {
     assert_eq!(names, ["installed.3cn", "x.3cn"]);
     assert!(Arc::ptr_eq(s.own_lib.as_ref().unwrap(), &own));
 }
+
+/// The context menus' commands: a right-click on an actor selects it and opens its menu;
+/// its commands, and a scene thumbnail's, do what the panels' buttons do.
+#[test]
+fn context_menu_commands() {
+    let Some(mut s) = studio() else { return };
+    let (a, b) = (s.catalog.backgrounds[0].tag, s.catalog.backgrounds[1].tag);
+    s.add_scene(a, 0);
+    s.add_scene(b, 0);
+    assert_eq!(s.scene_count(), 2);
+    let name = |s: &Studio, i: usize| s.project.doc().scene_info(i).unwrap().name;
+    let (first, second) = (name(&s, 0), name(&s, 1));
+    assert!(s.run_cmd(Cmd::DuplicateScene(0)));
+    assert_eq!(s.scene_count(), 3);
+    assert_eq!(name(&s, 1), first);
+    assert!(s.run_cmd(Cmd::MoveScene(2, -1)));
+    assert_eq!((name(&s, 1), s.cursor().scene), (second, Some(1)));
+    assert!(s.run_cmd(Cmd::DeleteScene(1)));
+    assert_eq!(s.scene_count(), 2);
+    assert_eq!(s.project.editor.undo_label(), Some("Delete Scene"));
+
+    // An actor on stage: a right-click on its chest selects it and opens the stage menu.
+    s.goto_scene(0);
+    let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
+    s.choose_template(actor);
+    s.click_stage(272.0, 250.0);
+    let arid = s.selected.expect("placed");
+    s.selected = None;
+    s.present();
+    let (cam, _) = s.shown_camera().unwrap();
+    let r = stage::bounds(&s.shown.as_ref().unwrap().state, arid, &cam).unwrap();
+    let (x, y) = ((r[0] + r[2]) / 2.0, r[1] * 0.67 + r[3] * 0.33);
+    s.context_at(x, y);
+    assert_eq!(s.selected, Some(arid));
+    assert_eq!(s.menu, Some(Menu::Stage(x, y)));
+    s.present();
+    let frozen = s.selected_frame().unwrap().frozen;
+    assert!(s.run_cmd(Cmd::Freeze));
+    s.present();
+    assert_eq!(s.selected_frame().unwrap().frozen, !frozen);
+    assert!(s.run_cmd(Cmd::RecordHere));
+    assert_eq!(s.tool, Tool::Record);
+    s.set_tool(Tool::Select);
+    assert!(s.run_cmd(Cmd::Copy));
+    assert!(s.run_cmd(Cmd::Delete));
+    assert!(!s.scene_arids().contains(&arid));
+    assert!(s.run_cmd(Cmd::Paste));
+    assert_eq!(s.scene_arids().len(), 1);
+    // A right-click on the sky: nothing selected, the stage's own menu.
+    s.context_at(2.0, 2.0);
+    assert_eq!((s.selected, s.selected_text), (None, None));
+}

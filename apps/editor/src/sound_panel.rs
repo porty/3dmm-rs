@@ -27,7 +27,7 @@ pub enum SoundTab {
 }
 
 /// One step of the listener's volume (an eighth of full).
-const VOLUME_STEP: i32 = mm_edit::sound::VOLUME_FULL / 8;
+pub const VOLUME_STEP: i32 = mm_edit::sound::VOLUME_FULL / 8;
 
 pub fn class_name(t: SoundType) -> &'static str {
     match t {
@@ -399,11 +399,15 @@ impl Studio {
             let (hd, hu, hx) = (h.clone(), h.clone(), h.clone());
             c = c.child(
                 col()
+                    .key(format!("here-{i}").as_str())
                     .w_full()
                     .gap(2.0)
                     .padding(6.0)
                     .radius(6.0)
                     .fill(theme.track)
+                    .on_secondary_press(move |s: &mut Studio, _, _| {
+                        s.menu = Some(crate::Menu::Sound(i))
+                    })
                     .child(label(theme, what.join(" → ")).truncate())
                     .child(caption(
                         theme,

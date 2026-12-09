@@ -129,6 +129,13 @@ enum Menu {
     File,
     Edit,
     View,
+    /// Right-clicked at this stage pixel: the selection's menu (an actor's, a text box's),
+    /// or the stage's.
+    Stage(f32, f32),
+    /// A scene's thumbnail was right-clicked.
+    Scene(usize),
+    /// A sound of the listener (the sounds at this frame) was right-clicked.
+    Sound(usize),
 }
 
 /// A dialog over the window.
@@ -165,6 +172,19 @@ enum Cmd {
     Delete,
     ResetLayout,
     Shortcuts,
+    /// The selected actor: freeze or unfreeze, leave the stage, record from this frame.
+    Freeze,
+    ExitStage,
+    RecordHere,
+    /// The selected text box: type in it.
+    EditText,
+    /// Scene `i`: duplicate, delete, move by a place either way.
+    DuplicateScene(usize),
+    DeleteScene(usize),
+    MoveScene(usize, isize),
+    /// Sound `i` of the listener: a volume step up or down, delete.
+    SoundVolume(usize, i32),
+    SoundDelete(usize),
 }
 
 /// What waits for an answer about unsaved changes.
@@ -605,9 +625,56 @@ impl Studio {
             }
             #[cfg(target_arch = "wasm32")]
             Cmd::Content => self.toggle_dialog(Dialog::Content),
+            Cmd::Freeze => {
+                let frozen = self.selected_frame().map(|a| a.frozen);
+                if let Some(frozen) = frozen {
+                    self.selected_op(|arid| ActorOp::Freeze {
+                        arid,
+                        frozen: !frozen,
+                    });
+                }
+            }
+            Cmd::ExitStage => self.selected_op(|arid| ActorOp::RemoveFromStage { arid }),
+            Cmd::RecordHere => {
+                if self.selected.is_some() {
+                    self.set_tool(Tool::Record);
+                }
+            }
+            Cmd::EditText => {
+                if let Some(t) = self.selected_text {
+                    self.begin_text_edit(t);
+                }
+            }
+            Cmd::DuplicateScene(i) => {
+                self.goto_scene(i);
+                self.duplicate_scene();
+            }
+            Cmd::DeleteScene(i) => {
+                self.goto_scene(i);
+                self.delete_scene();
+            }
+            Cmd::MoveScene(i, d) => {
+                self.goto_scene(i);
+                self.move_scene(d);
+            }
+            Cmd::SoundVolume(i, d) => {
+                if let Some(h) = self.sound_here(i) {
+                    self.here_volume(&h, d);
+                }
+            }
+            Cmd::SoundDelete(i) => {
+                if let Some(h) = self.sound_here(i) {
+                    self.here_delete(&h);
+                }
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Sound `i` of the listener (the sounds at this frame).
+    fn sound_here(&self, i: usize) -> Option<mm_edit::SoundHere> {
+        self.sound.here.as_ref()?.1.get(i).cloned()
     }
 
     /// Delete: the selected text box, else the selected actor.
@@ -2021,6 +2088,17 @@ impl App for Studio {
             // More may be stale: come back next frame.
             t.next_frame();
         }
+        // A context menu whose scene or sound has gone closes.
+        let stale = match self.menu {
+            Some(Menu::Scene(i)) => i >= self.scene_count(),
+            Some(Menu::Sound(i)) => self.sound_here(i).is_none(),
+            Some(Menu::Stage(..)) => self.cursor().scene.is_none() || self.playing,
+            _ => false,
+        };
+        if stale {
+            self.menu = None;
+            changed = true;
+        }
         if let Some((_, until)) = &self.toast {
             if now >= *until {
                 self.toast = None;
@@ -2252,6 +2330,20 @@ impl App for Studio {
             .grow(1.0)
             .min_h(0.0)
             .child(stage);
+        // A context menu opened on the stage hangs from where it was right-clicked.
+        if let Some(Menu::Stage(x, y)) = self.menu {
+            let (bw, bh) = cx
+                .layout_size("stage-box")
+                .map_or((0.0, 0.0), |[w, h]| (w, h));
+            let (fw, fh) = stage::stage_size();
+            let k = (bw / fw as f32).min(bh / fh as f32).max(0.0);
+            let (ox, oy) = ((bw - fw as f32 * k) / 2.0, (bh - fh as f32 * k) / 2.0);
+            stage_box = stage_box.child(
+                el().key("stage-menu-anchor")
+                    .absolute(ox + x * k, oy + y * k)
+                    .size(1.0, 1.0),
+            );
+        }
         if let Some((msg, _)) = &self.toast {
             stage_box = stage_box.child(
                 row()

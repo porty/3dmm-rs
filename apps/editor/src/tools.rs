@@ -27,7 +27,7 @@ use mm_movie::play::actor::MoveScope;
 use mm_render::Camera;
 
 use crate::stage::{self, Preview};
-use crate::{Panel, Studio, Tool, fixed};
+use crate::{Menu, Panel, Studio, Tool, fixed};
 
 /// `kdtsFrame` in seconds: how often the record tool hands on the mouse.
 pub const FRAME_S: f64 = mm_edit::path::FRAME_MS as f64 / 1000.0;
@@ -242,6 +242,11 @@ impl Studio {
                 button: MouseButton::Left,
                 cancelled,
             } => self.release(cancelled),
+            ViewEvent::DragStart {
+                button: MouseButton::Right,
+                x,
+                y,
+            } if matches!(self.gesture, Gesture::None) => self.context_at(x, y),
             _ => {}
         }
     }
@@ -255,6 +260,36 @@ impl Studio {
         };
         self.press(x, y, inp);
         self.release(false);
+    }
+
+    /// A right-click at stage pixel `(x, y)`: what is under it (a text box, else an
+    /// actor) is selected, and its menu opens there; over neither, the stage's own menu.
+    pub(crate) fn context_at(&mut self, x: f32, y: f32) {
+        self.playing = false;
+        self.refresh_shown();
+        if self.cursor().scene.is_none() {
+            return;
+        }
+        if let Some((tbox, _)) = self.text_hit(x, y) {
+            if self.selected_text != Some(tbox) {
+                self.select_text(tbox);
+            }
+        } else {
+            let picked = self.shown_camera().and_then(|(cam, depth)| {
+                let s = self.shown.as_ref()?;
+                stage::pick(&s.state, &cam, depth.as_deref(), x, y)
+            });
+            match picked {
+                Some(a) => self.select_actor(a),
+                None => {
+                    self.end_text_edit();
+                    self.selected = None;
+                    self.selected_text = None;
+                    self.overlay += 1;
+                }
+            }
+        }
+        self.menu = Some(Menu::Stage(x, y));
     }
 
     /// The text box (index) shown under `(x, y)`, and what dragging it there does.

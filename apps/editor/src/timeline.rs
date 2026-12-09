@@ -45,7 +45,11 @@ impl Studio {
                     STRIP_THUMB,
                     move |s: &mut Studio| s.goto_scene(i),
                 )
-                .help(caption.as_str()),
+                .help(caption.as_str())
+                .on_secondary_press(move |s: &mut Studio, _, _| {
+                    s.goto_scene(i);
+                    s.menu = Some(Menu::Scene(i));
+                }),
             );
         }
         let add_on = self.library_shows(LibTab::Backgrounds);
