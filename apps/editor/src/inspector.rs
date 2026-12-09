@@ -371,15 +371,26 @@ impl Studio {
                 .child(
                     row()
                         .gap(6.0)
-                        .child(button(theme, "rot-left", "⟲ 45°", |s: &mut Studio| {
-                            s.rotate(0.0, 45.0)
-                        }))
-                        .child(button(theme, "rot-right", "⟳ 45°", |s: &mut Studio| {
-                            s.rotate(0.0, -45.0)
-                        }))
-                        .child(button(theme, "tilt", "Tilt", |s: &mut Studio| {
-                            s.rotate(-30.0, 0.0)
-                        })),
+                        // Words, not ⟲ ⟳: the web build's fonts lack those.
+                        .child(tip(
+                            button(theme, "rot-left", "Turn left", |s: &mut Studio| {
+                                s.rotate(0.0, 45.0)
+                            }),
+                            "Turn 45° to the left",
+                            &[],
+                        ))
+                        .child(tip(
+                            button(theme, "rot-right", "Turn right", |s: &mut Studio| {
+                                s.rotate(0.0, -45.0)
+                            }),
+                            "Turn 45° to the right",
+                            &[],
+                        ))
+                        .child(tip(
+                            button(theme, "tilt", "Tilt", |s: &mut Studio| s.rotate(-30.0, 0.0)),
+                            "Tilt 30° forward",
+                            &[],
+                        )),
                 )
                 .child(
                     row()

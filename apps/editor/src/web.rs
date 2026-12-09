@@ -63,7 +63,7 @@ pub struct Web {
     /// Bumped when the document is replaced (New, Open, Restore).
     serial: u64,
     /// The file Save writes in place (File System Access API).
-    handle: Option<FileHandleId>,
+    pub(crate) handle: Option<FileHandleId>,
     /// The handle of the file just chosen in Open…, taken over once that file opened.
     picked: Option<FileHandleId>,
     /// A save dialog or write is under way.

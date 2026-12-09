@@ -128,6 +128,15 @@ impl Studio {
         }
     }
 
+    /// Save, or Save… when saving asks where (the movie has no file to write in place).
+    pub(crate) fn save_label(&self) -> &'static str {
+        #[cfg(target_arch = "wasm32")]
+        let in_place = self.web.handle.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        let in_place = self.project.path.is_some();
+        if in_place { "Save" } else { "Save…" }
+    }
+
     /// The open menu, as the last child of the window's root.
     pub(crate) fn menu_el(&self, theme: &Theme, m: Menu) -> El {
         let close = |s: &mut Studio| s.menu = None;
@@ -146,7 +155,7 @@ impl Studio {
                 #[cfg(target_arch = "wasm32")]
                 v.push(item("samples", "Sample movies…", "", Cmd::Samples));
                 v.extend([
-                    item("save-file", "Save", "Ctrl+S", Cmd::Save),
+                    item("save-file", self.save_label(), "Ctrl+S", Cmd::Save),
                     item("save-as", "Save As…", "Ctrl+Shift+S", Cmd::SaveAs),
                     menu_heading(theme, "Content"),
                 ]);
@@ -720,7 +729,7 @@ impl Studio {
             );
         el().key("dialog-scrim")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .fill(mm_gui::Color::BLACK.alpha(0.35))
+            .fill(mm_gui::Color::BLACK.alpha(0.55))
             .center()
             .child(card)
     }

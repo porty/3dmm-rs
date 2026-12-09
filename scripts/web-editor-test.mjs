@@ -12,7 +12,11 @@ const BASE = process.env.BASE || 'http://localhost:8000/';
 
 async function launch() {
   const { chromium } = await import(process.env.PLAYWRIGHT || 'playwright-core');
-  return chromium.launch({ executablePath: process.env.CHROMIUM || '/usr/bin/chromium', headless: true });
+  return chromium.launch({
+    executablePath: process.env.CHROMIUM || '/usr/bin/chromium',
+    headless: true,
+    args: ['--mute-audio', '--disable-audio-output'],
+  });
 }
 async function open(ctx, query = '', init) {
   const page = await ctx.newPage({ viewport: { width: 1400, height: 860 } });
@@ -35,13 +39,31 @@ async function waitText(page, re, ms = 60000) {
     await page.waitForTimeout(200);
   }
 }
-async function click(page, name) {
+// The File menu's items (the toolbar's File button opens it), by the names the checks use.
+const FILE_ITEMS = { 'New': 'New movie', 'Samples…': 'Sample movies…', 'Open…': 'Open…', 'Save': 'Save', 'Save…': 'Save…', 'Save As…': 'Save As…' };
+function roles(page, name) {
   const opts = typeof name === 'string' ? { name, exact: true } : { name };
-  await page.getByRole('button', opts).first().click({ force: true });
+  return page.getByRole('button', opts).or(page.getByRole('menuitem', opts));
+}
+const FILE_MENU = 'New, open and save movies';
+async function click(page, name) {
+  if ((await roles(page, name).count()) === 0 && (typeof name !== 'string' || FILE_ITEMS[name])) {
+    await page.getByRole('button', { name: FILE_MENU, exact: true }).first().click({ force: true });
+    await page.waitForTimeout(300);
+    if (typeof name === 'string') name = FILE_ITEMS[name];
+  }
+  await roles(page, name).first().click({ force: true });
 }
 async function has(page, name) {
-  const opts = typeof name === 'string' ? { name, exact: true } : { name };
-  return (await page.getByRole('button', opts).count()) > 0;
+  if ((await roles(page, name).count()) > 0) return true;
+  if (typeof name !== 'string' || !FILE_ITEMS[name]) return false;
+  // Look in the File menu, then close it.
+  await page.getByRole('button', { name: FILE_MENU, exact: true }).first().click({ force: true });
+  await page.waitForTimeout(300);
+  const found = (await roles(page, FILE_ITEMS[name]).count()) > 0;
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(200);
+  return found;
 }
 // Keys go to the canvas.
 async function key(page, k) {
