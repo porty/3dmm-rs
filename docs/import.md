@@ -281,8 +281,9 @@ missing product.
   `Movie::require_products` names the product, and so does a failed lookup through
   `SourceOverlay::missing_message`. Retail asks for the product's CD by its long name
   instead (`TAGM::_FRetry` → `APP::FInsertCD`).
-- **Editor.** The content panel has **Add content pack…**, which picks a pack folder and
-  adds it to the open library (`Library::add_files`).
+- **Editor.** **File ▸ Add content pack…** picks a pack folder and adds it to the open
+  library (`Library::add_files`); a `.zip` of a pack folder dropped on the window does the
+  same.
 - **Web.** The content panel of the player, editor and actor viewer has **Pack…** (a
   `.zip` of a pack folder) and **Pack folder…**.
   - A pack added this way is kept in IndexedDB (`pack:<name>`, at most 256 MB) and

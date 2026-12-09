@@ -410,22 +410,6 @@ impl Studio {
         if !any {
             c = c.child(caption(theme, "Nothing has that name."));
         }
-        // On the desktop: add a content pack (`mmactor import`) to the library.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            c = c.child(tip(
-                mm_gui::files::open_folder_button(
-                    theme,
-                    "content-pack",
-                    "Add content pack…",
-                    "Add a content pack (a folder made by mmactor import)",
-                    mm_content::memory::is_content_file,
-                    |s: &mut Studio, r| s.add_content_pack(r),
-                ),
-                "Add the actors and props of a content pack (a folder made by mmactor import)",
-                &[],
-            ));
-        }
         c
     }
 
