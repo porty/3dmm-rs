@@ -10,6 +10,9 @@ use super::*;
 const STRIP_THUMB: (f32, f32) = (112.0, 63.0);
 /// The actor names left of the lanes.
 const NAME_W: f32 = 120.0;
+/// A lane's height, and the room between lanes.
+const LANE_H: f32 = 16.0;
+const LANE_GAP: f32 = 2.0;
 
 impl Studio {
     /// The scene strip and the timeline.
@@ -122,6 +125,8 @@ impl Studio {
                 .child(caption(theme, "Add a scene to start the movie"));
         };
         let frame = self.cursor().frame;
+        // The zoom controls' room at the scrub bar's end.
+        let zoom_w = 120.0;
         let bar_w = (width - NAME_W - 8.0).max(50.0);
         let scrub = row()
             .w_full()
@@ -138,11 +143,45 @@ impl Studio {
                 frame as f32,
                 first as f32,
                 (last as f32).max(first as f32 + 0.001),
-                bar_w,
+                (bar_w - zoom_w - 8.0).max(50.0),
                 |s: &mut Studio, v| s.set_frame(v.round() as i32),
-            ));
-        // One lane per actor: its lifetime in the scene.
-        let mut lanes = col().w_full().gap(2.0);
+            ))
+            .child(
+                row()
+                    .w(zoom_w)
+                    .gap(2.0)
+                    .center_y()
+                    .child(icon_button(
+                        theme,
+                        "zoom-out",
+                        &icons::MINUS,
+                        "Zoom the lanes out",
+                        &["Ctrl+Wheel"],
+                        false,
+                        |s: &mut Studio| s.zoom_timeline(0.5),
+                    ))
+                    .child(icon_button(
+                        theme,
+                        "zoom-in",
+                        &icons::PLUS,
+                        "Zoom the lanes in",
+                        &["Ctrl+Wheel"],
+                        false,
+                        |s: &mut Studio| s.zoom_timeline(2.0),
+                    ))
+                    .child(icon_button(
+                        theme,
+                        "zoom-fit",
+                        &icons::FIT,
+                        "Fit the scene in the lanes",
+                        &[],
+                        self.zoom <= 1.0,
+                        |s: &mut Studio| s.zoom = 1.0,
+                    )),
+            );
+        // One lane per actor: its lifetime in the scene. The names stay put; the bars
+        // scroll sideways when zoomed in. A press or drag on the bars seeks (and selects
+        // the lane's actor).
         let actors: Vec<(i32, i32, i32)> = self
             .preview
             .as_ref()
@@ -154,34 +193,31 @@ impl Studio {
                     .collect()
             })
             .unwrap_or_default();
+        if actors.is_empty() {
+            return col()
+                .key("timeline")
+                .w_full()
+                .px(10.0)
+                .pb(8.0)
+                .gap(6.0)
+                .child(scrub)
+                .child(caption(theme, "No actors in this scene yet."));
+        }
+        let lanes_w = bar_w * self.zoom;
         let span = (last - first).max(1) as f32;
-        let at = |f: i32| ((f - first) as f32 / span).clamp(0.0, 1.0) * bar_w;
-        for (arid, a, b) in actors {
+        let at = |f: i32| ((f - first) as f32 / span).clamp(0.0, 1.0) * (lanes_w - 2.0);
+        let mut names = col().w(NAME_W).gap(LANE_GAP);
+        let mut bars = col().w(lanes_w).gap(LANE_GAP);
+        for &(arid, a, b) in &actors {
             let picked = self.selected == Some(arid);
             let (x0, x1) = (at(a), at(b.max(a)));
             let color = if picked { theme.accent } else { theme.text_dim };
-            let bar = el()
-                .w(bar_w)
-                .h(12.0)
-                .radius(3.0)
-                .fill(theme.track)
-                .child(
-                    el().absolute(x0, 0.0)
-                        .size((x1 - x0).max(4.0), 12.0)
-                        .radius(3.0)
-                        .fill(color),
-                )
-                .child(
-                    el().absolute(at(frame).min(bar_w - 2.0), 0.0)
-                        .size(2.0, 12.0)
-                        .fill(theme.stage),
-                );
-            lanes = lanes.child(
-                row()
+            names = names.child(
+                caption(theme, self.actor_name(arid))
                     .key(format!("lane-{arid}").as_str())
-                    .w_full()
-                    .h(16.0)
-                    .gap(8.0)
+                    .max_lines(1)
+                    .w(NAME_W)
+                    .h(LANE_H)
                     .center_y()
                     .cursor(mm_gui::rune::Cursor::Pointer)
                     .on_press(move |s: &mut Studio| {
@@ -192,11 +228,51 @@ impl Studio {
                                 s.goto(sc, a);
                             }
                         }
-                    })
-                    .child(caption(theme, self.actor_name(arid)).max_lines(1).w(NAME_W))
-                    .child(bar),
+                    }),
+            );
+            bars = bars.child(
+                el().key(format!("lane-{arid}-bar").as_str())
+                    .w(lanes_w)
+                    .h(LANE_H)
+                    .center_y()
+                    .child(
+                        el().w_full().h(12.0).radius(3.0).fill(theme.track).child(
+                            el().absolute(x0, 0.0)
+                                .size((x1 - x0).max(4.0), 12.0)
+                                .radius(3.0)
+                                .fill(color),
+                        ),
+                    ),
             );
         }
+        // The playhead: a line across every lane.
+        let n = actors.len() as f32;
+        let lanes_h = n * LANE_H + (n - 1.0) * LANE_GAP;
+        bars = bars.child(
+            el().key("playhead")
+                .absolute(at(frame), 0.0)
+                .size(2.0, lanes_h)
+                .fill(theme.text),
+        );
+        let seek = move |s: &mut Studio, x: f32| {
+            let f = first + ((x / lanes_w.max(1.0)) * span).round() as i32;
+            s.set_frame(f.clamp(first, last));
+        };
+        let arids: Vec<i32> = actors.iter().map(|a| a.0).collect();
+        let bars = bars
+            .key("lanes")
+            .cursor(mm_gui::rune::Cursor::Pointer)
+            .on_drag(move |s: &mut Studio, d, _tx| match d.phase {
+                mm_gui::rune::Phase::Down => {
+                    let lane = (d.y / (LANE_H + LANE_GAP)).max(0.0) as usize;
+                    if let Some(&arid) = arids.get(lane) {
+                        s.select_actor(arid);
+                    }
+                    seek(s, d.x);
+                }
+                mm_gui::rune::Phase::Move => seek(s, d.x),
+                mm_gui::rune::Phase::Up => {}
+            });
         col()
             .key("timeline")
             .w_full()
@@ -205,11 +281,33 @@ impl Studio {
             .gap(6.0)
             .child(scrub)
             .child(
-                col()
+                row()
+                    .key("lanes-box")
                     .w_full()
                     .max_h(90.0)
+                    .gap(8.0)
                     .scroll(ScrollSpec::default())
-                    .child(lanes),
+                    .on_wheel(|s: &mut Studio, e: mm_gui::rune::WheelEvent, _tx| {
+                        if !(e.mods.cmd || e.mods.ctrl) || e.dy == 0.0 {
+                            return false;
+                        }
+                        s.zoom_timeline(if e.dy > 0.0 { 1.25 } else { 0.8 });
+                        true
+                    })
+                    .child(names)
+                    .child(
+                        col()
+                            .key("lanes-scroll")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .scroll_x()
+                            .child(bars),
+                    ),
             )
+    }
+
+    /// Zooms the lanes by `by` (1 fits the scene; up to 32 times).
+    pub(crate) fn zoom_timeline(&mut self, by: f32) {
+        self.zoom = (self.zoom * by).clamp(1.0, 32.0);
     }
 }

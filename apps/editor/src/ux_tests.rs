@@ -122,3 +122,29 @@ fn held_keys_repeat_only_steps() {
     assert!(s.key_input(&text("["), first));
     assert!(!s.layout.library);
 }
+
+#[test]
+fn timeline_zoom_and_drops() {
+    let mut s = bare();
+    s.zoom_timeline(4.0);
+    assert_eq!(s.zoom, 4.0);
+    s.zoom_timeline(100.0);
+    assert_eq!(s.zoom, 32.0);
+    s.zoom_timeline(0.001);
+    assert_eq!(s.zoom, 1.0, "zooming out stops at a fit");
+    assert_eq!(drop_kind("Jungle.3MM"), Some(DropKind::Movie));
+    assert_eq!(drop_kind("a.vmm"), Some(DropKind::Movie));
+    assert_eq!(drop_kind("boom.Wav"), Some(DropKind::Sound));
+    assert_eq!(drop_kind("song.mid"), Some(DropKind::Sound));
+    assert_eq!(drop_kind("pack.zip"), Some(DropKind::Pack));
+    assert_eq!(drop_kind("notes.txt"), None);
+    assert_eq!(drop_kind("noext"), None);
+    // Something else is refused with a note; a sound needs a scene.
+    s.dropped("notes.txt".into(), None, Vec::new());
+    assert!(s.status.contains("drop a movie"));
+    s.dropped("boom.wav".into(), None, vec![0; 8]);
+    assert!(s.status.contains("add a scene first"));
+    // A zip that isn't one says so.
+    s.dropped("pack.zip".into(), None, b"not a zip".to_vec());
+    assert!(s.status.contains("pack.zip"), "{}", s.status);
+}

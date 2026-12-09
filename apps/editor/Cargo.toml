@@ -22,7 +22,7 @@ mm-core = { path = "../../crates/mm-core" }
 mm-chunky = { path = "../../crates/mm-chunky" }
 mm-math = { path = "../../crates/mm-math" }
 mm-image = { path = "../../crates/mm-image" }
-mm-content = { path = "../../crates/mm-content" }
+mm-content = { path = "../../crates/mm-content", features = ["zip"] }
 mm-render = { path = "../../crates/mm-render" }
 mm-movie = { path = "../../crates/mm-movie" }
 mm-edit = { path = "../../crates/mm-edit", features = ["render"] }

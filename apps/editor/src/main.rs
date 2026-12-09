@@ -399,6 +399,10 @@ struct Studio {
     selected: Option<i32>,
     tool: Tool,
     panel: Panel,
+    /// The timeline lanes' zoom (1 fits the scene).
+    zoom: f32,
+    /// The frame and zoom the lanes were last scrolled to show the playhead at.
+    playhead_shown: (i32, f32),
     /// The inspector's collapsed sections.
     collapsed: Vec<inspector::Section>,
     /// The background chosen in the library (its cameras are shown).
@@ -519,6 +523,8 @@ impl Studio {
             selected: None,
             tool: Tool::Select,
             panel: Panel::Inspector,
+            zoom: 1.0,
+            playhead_shown: (0, 1.0),
             collapsed: Vec::new(),
             bg_choice: None,
             lib_tab: LibTab::Actors,
@@ -1149,6 +1155,67 @@ impl Studio {
                 self.prompt = Some(Pending::Open);
             }
             r => self.on_opened_confirmed(r),
+        }
+    }
+
+    /// A file dropped on the window: a movie opens (asking about unsaved changes first),
+    /// a sound joins the movie's sounds, a zip of a content pack joins the library.
+    pub(crate) fn dropped(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
+        match drop_kind(&name) {
+            Some(DropKind::Movie) => {
+                self.on_opened(Ok(Some(mm_gui::files::OpenedFile { name, path, bytes })))
+            }
+            Some(DropKind::Sound) => {
+                if self.cursor().scene.is_none() {
+                    self.status = format!("{name}: add a scene first, then drop the sound");
+                } else if self.import_sound(&name, bytes).is_some() {
+                    self.open_library(LibTab::Sounds);
+                    self.notify(format!("Imported {name}"));
+                }
+            }
+            Some(DropKind::Pack) => {
+                #[cfg(target_arch = "wasm32")]
+                {
+                    let f = mm_gui::files::OpenedFile { name, path, bytes };
+                    let get: fn(&mut Studio) -> &mut mm_web::Content = |s| &mut s.web.content;
+                    // A pack joins loaded content; without content, the zip is the content.
+                    if self.own_lib.is_some() {
+                        self.web.content.open_pack_zip(get, Ok(Some(f)));
+                    } else {
+                        self.web.content.open_zip(get, Ok(Some(f)));
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = path;
+                    let files = mm_content::archive::ZipFiles::new(bytes, |_| true)
+                        .and_then(|z| z.read_all())
+                        .map_err(|e| format!("{name}: {e}"));
+                    self.add_content_pack(files.map(Some));
+                }
+            }
+            None => {
+                self.status = format!(
+                    "{name}: drop a movie (.3mm, .vmm), a sound (.wav, .mid) or a content \
+                     pack (.zip)"
+                )
+            }
+        }
+    }
+
+    /// A file dropped on the window (not in a browser): read, then [`Self::dropped`].
+    #[cfg(not(target_arch = "wasm32"))]
+    fn dropped_path(&mut self, p: &std::path::Path) {
+        let name = p.file_name().map_or_else(
+            || p.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        if drop_kind(&name).is_none() {
+            return self.dropped(name, None, Vec::new());
+        }
+        match std::fs::read(p) {
+            Ok(bytes) => self.dropped(name, Some(p.to_path_buf()), bytes),
+            Err(e) => self.status = format!("{name}: {e}"),
         }
     }
 
@@ -2070,6 +2137,12 @@ impl App for Studio {
             t.rune().focus("tbox-input", false);
             changed = true;
         }
+        // Zoomed in, the lanes follow the playhead.
+        let shown = (self.cursor().frame, self.zoom);
+        if self.zoom > 1.0 && shown != self.playhead_shown {
+            t.rune().scroll_into_view_in("lanes-scroll", "playhead");
+        }
+        self.playhead_shown = shown;
         if self.library_shows(LibTab::Sounds) || self.inspector_shows_sounds() {
             changed |= self.refresh_sounds_here();
         }
@@ -2468,10 +2541,20 @@ impl App for Studio {
         if let Some(d) = self.dialog {
             root = root.child(self.dialog_el(theme, d));
         }
-        match self.menu {
+        let root = match self.menu {
             Some(m) => root.child(self.menu_el(theme, m)),
             None => root,
-        }
+        };
+        // A file dropped on the window (the web build has its own, page-wide).
+        #[cfg(not(target_arch = "wasm32"))]
+        let root = root
+            .on_drop_files(|s: &mut Studio, files, _| {
+                if let Some(p) = files.first() {
+                    s.dropped_path(p);
+                }
+            })
+            .accepts_extensions(&["3mm", "vmm", "wav", "mid", "midi", "zip"]);
+        root
     }
 }
 
@@ -2482,7 +2565,24 @@ fn is_typed_text(e: &KeyEvent) -> bool {
     !e.mods.cmd || e.mods.alt
 }
 
-/// A tooltip saying what `e` does, with its keys (if any) as keycaps.
+/// What a dropped file is, by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DropKind {
+    Movie,
+    Sound,
+    Pack,
+}
+
+fn drop_kind(name: &str) -> Option<DropKind> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    match ext.as_str() {
+        "3mm" | "vmm" => Some(DropKind::Movie),
+        "wav" | "mid" | "midi" => Some(DropKind::Sound),
+        "zip" => Some(DropKind::Pack),
+        _ => None,
+    }
+}
+
 /// Whether holding `e` repeats it: the steps (frames, scenes, lifting a walk, adding
 /// frames, undo and redo), not the toggles.
 fn repeats(e: &KeyEvent) -> bool {
@@ -2496,6 +2596,7 @@ fn repeats(e: &KeyEvent) -> bool {
     }
 }
 
+/// A tooltip saying what `e` does, with its keys (if any) as keycaps.
 fn tip(e: El, text: &str, keys: &[&str]) -> El {
     e.help(text).help_keys(keys.iter().copied())
 }

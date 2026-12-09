@@ -1301,3 +1301,22 @@ fn cut_copy_paste_and_place() {
     assert_eq!(s.scene_count(), 2);
     same_file(&s, ed, lib);
 }
+
+/// Files dropped on the window: a sound is imported and shown in the library; a movie
+/// opens, asking about unsaved changes first.
+#[test]
+fn dropped_files() {
+    let Some((mut s, _ed, _lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    s.lib_tab = LibTab::Actors;
+    s.dropped("drum.wav".into(), None, wave());
+    assert_eq!(s.lib_tab, LibTab::Sounds);
+    assert_eq!(s.sound_list().len(), 1);
+    assert!(s.toast.as_ref().is_some_and(|t| t.0.contains("drum.wav")));
+    // A movie waits for the unsaved changes' answer.
+    let bytes = s.project.save_bytes(s.lib.as_deref()).unwrap().0;
+    s.dropped("other.3mm".into(), None, bytes);
+    assert_eq!(s.prompt, Some(Pending::Open));
+    assert!(s.waiting_open.is_some());
+}

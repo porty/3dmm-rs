@@ -174,6 +174,19 @@ impl Studio {
     /// records of tabs that are gone, the page-hidden hook and the page's query string.
     pub(crate) fn web_init(&mut self) {
         self.web.content.start::<Studio>(|s| &mut s.web.content);
+        // A movie, sound or content pack dropped anywhere on the page.
+        web::on_drop_file::<Studio>(
+            mm_web::MAX_PACK_BYTES as u64,
+            |name| crate::drop_kind(name).is_some(),
+            |s, d| match d {
+                web::Dropped::Refused { name, .. } => s.dropped(name, None, Vec::new()),
+                web::Dropped::Started { name, .. } => s.status = format!("Reading {name}…"),
+                web::Dropped::Read { name, bytes, .. } => match bytes {
+                    Ok(bytes) => s.dropped(name, None, bytes),
+                    Err(e) => s.status = e,
+                },
+            },
+        );
         self.web.want_movie = web::query("movie");
         if self.web.want_movie.is_some() {
             // `?movie=NAME` needs the content: the original, unless it is loading already.

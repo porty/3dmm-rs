@@ -172,6 +172,12 @@ icon!(
     r#"<path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
 );
 icon!(
+    /// A minus sign: remove, less, zoom out.
+    MINUS,
+    "minus",
+    r#"<path d="M5 12H19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+icon!(
     /// A waste bin: delete.
     TRASH,
     "trash",
