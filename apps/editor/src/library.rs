@@ -99,22 +99,12 @@ impl Studio {
             .unwrap_or(0);
         // The room inside the panel's padding.
         let inner = (width - 20.0).max(100.0);
-        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
-        let mut content = match self.lib_tab {
+        let content = match self.lib_tab {
             LibTab::Actors => self.actors_tab(theme, inner),
             LibTab::Backgrounds => self.backgrounds_tab(theme, inner),
             LibTab::Sounds => self.sound_panel(theme),
             LibTab::Text => self.text_tab(theme),
         };
-        // In a browser, before there is content: the ways to load it.
-        #[cfg(target_arch = "wasm32")]
-        if self.lib.is_none() {
-            content = col().w_full().gap(8.0).child(
-                self.web
-                    .content
-                    .view::<Studio>(theme, |s| &mut s.web.content),
-            );
-        }
         col()
             .key("library")
             .w(width)

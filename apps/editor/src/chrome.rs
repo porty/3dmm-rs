@@ -648,3 +648,89 @@ impl Studio {
             .child(column(&SHORTCUTS[half..]))
     }
 }
+
+impl Studio {
+    /// What the stage shows instead of a picture when there is nothing to show yet: the
+    /// way to load the content (in a browser; the desktop has its content picker), or to
+    /// start the first scene or open a movie.
+    pub(crate) fn empty_state(&self, theme: &Theme) -> Option<El> {
+        let with_tx = |key: &str, label: &str, f: fn(&mut Studio, &mut mm_gui::rune::Tx)| {
+            button(theme, key, label, |_: &mut Studio| {}).on_press_tx(f)
+        };
+        let card = |title: &str, body: &str| {
+            col()
+                .key("empty")
+                .w(440.0)
+                .padding(24.0)
+                .gap(12.0)
+                .radius(12.0)
+                .fill(theme.panel)
+                .border(1.0, theme.panel_border)
+                .child(text(title.to_string()).font(theme.title).color(theme.text))
+                .child(caption(theme, body.to_string()).wrap())
+        };
+        let c = if self.lib.is_none() {
+            #[cfg(not(target_arch = "wasm32"))]
+            return None;
+            #[cfg(target_arch = "wasm32")]
+            card(
+                "Load 3D Movie Maker content…",
+                "The editor needs 3D Movie Maker's actors, props, backgrounds and sounds: the \
+                 original content from this site, or your own CD's ISO image, a zip or a \
+                 folder.",
+            )
+            .child(
+                self.web
+                    .content
+                    .view::<Studio>(theme, |s| &mut s.web.content),
+            )
+        } else if self.scene_count() == 0 {
+            let mut buttons = row()
+                .gap(8.0)
+                .child(tip(
+                    toggle_button(
+                        theme,
+                        "empty-new-scene",
+                        "Choose a background",
+                        true,
+                        |s: &mut Studio| s.ask_new_scene(),
+                    ),
+                    "The library's Backgrounds tab: a background, then a camera view",
+                    &[],
+                ))
+                .child(with_tx("empty-open", "Open a movie…", |s, tx| {
+                    s.file_open(tx)
+                }));
+            #[cfg(target_arch = "wasm32")]
+            if !self.web.content.movies.is_empty() {
+                buttons = buttons.child(button(
+                    theme,
+                    "empty-samples",
+                    "Open a sample movie…",
+                    |s: &mut Studio| {
+                        s.run_cmd(Cmd::Samples);
+                    },
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            let _ = &mut buttons;
+            card(
+                "Pick a background to start your first scene",
+                "A movie is a list of scenes; each scene has a background seen through one \
+                 of its camera views. Put actors and props on it from the library, then \
+                 record their walks, add sounds and text.",
+            )
+            .child(buttons)
+        } else {
+            return None;
+        };
+        Some(
+            el().key("stage")
+                .w_full()
+                .h_full()
+                .fill(theme.stage)
+                .center()
+                .child(c),
+        )
+    }
+}

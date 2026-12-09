@@ -236,7 +236,7 @@ impl Studio {
             {
                 self.set_library(lib);
                 if self.scene_count() == 0 {
-                    self.status = "Content loaded: add a scene (Scenes ▸ + Scene)".into();
+                    self.status = "Content loaded: add a scene (Add scene, under the stage)".into();
                 }
             }
             changed = true;

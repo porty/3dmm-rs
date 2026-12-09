@@ -1,5 +1,5 @@
 //! The bottom of the window, across its whole width: the scenes as a strip of thumbnails
-//! (with + Scene at its end), then the current scene's frames: the scrubber and a lane
+//! (with Add scene at its end), then the current scene's frames: the scrubber and a lane
 //! per actor with its lifetime.
 
 use mm_gui::rune::ScrollSpec;

@@ -772,7 +772,7 @@ impl Studio {
                 self.picker = None;
                 self.status = match mm_content::locate::Settings::remember_content(&path) {
                     Ok(f) => format!(
-                        "Content: {} (remembered in {}) · add a scene (Scenes ▸ + Scene)",
+                        "Content: {} (remembered in {}) · add a scene (Add scene, under the stage)",
                         path.display(),
                         f.display()
                     ),
@@ -1034,7 +1034,7 @@ impl Studio {
         match Project::new_movie() {
             Ok(p) => {
                 self.replace_project(p);
-                self.status = "New movie: add a scene (Scenes ▸ + Scene)".into();
+                self.status = "New movie: add a scene (Add scene, under the stage)".into();
             }
             Err(e) => self.status = e,
         }
@@ -1908,7 +1908,7 @@ impl App for Studio {
         let (lib, mut status) = match load_library(&args.content) {
             Ok(l) => (
                 Some(l),
-                "New movie: add a scene (Scenes ▸ + Scene)".to_string(),
+                "New movie: add a scene (Add scene, under the stage)".to_string(),
             ),
             Err(e) => (None, e),
         };
@@ -2232,6 +2232,10 @@ impl App for Studio {
             theme.stage,
             |s: &mut Studio, e, inp| s.on_stage(e, inp),
         );
+        let stage = match self.empty_state(theme) {
+            Some(e) => e,
+            None => stage,
+        };
         #[cfg(not(target_arch = "wasm32"))]
         let stage = match &self.picker {
             Some(p) => mm_gui::content::content_picker(
