@@ -35,6 +35,7 @@
 mod audio;
 mod autosave;
 mod browse;
+mod chrome;
 mod clipboard;
 mod inspector;
 mod library;
@@ -118,15 +119,50 @@ enum Panel {
     Inspector,
     /// Generic materials for the selected actor's body part set.
     Materials,
-    /// The site's sample movies (in a browser).
-    #[cfg(target_arch = "wasm32")]
-    Samples,
 }
 
 /// The menu that is open.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Menu {
+    File,
+    Edit,
     View,
+}
+
+/// A dialog over the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    /// The keys.
+    Shortcuts,
+    /// The site's sample movies.
+    #[cfg(target_arch = "wasm32")]
+    Samples,
+    /// The ways to load the content (and content packs).
+    #[cfg(target_arch = "wasm32")]
+    Content,
+}
+
+/// What a menu item (or its key) does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cmd {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    #[cfg(target_arch = "wasm32")]
+    Samples,
+    #[cfg(target_arch = "wasm32")]
+    Content,
+    #[cfg(not(target_arch = "wasm32"))]
+    ContentPack,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Delete,
+    ResetLayout,
+    Shortcuts,
 }
 
 /// What waits for an answer about unsaved changes.
@@ -249,11 +285,60 @@ type Track = ((u64, usize, i32), Vec<(i32, mm_math::Vec3)>);
 /// `(generation, scene, frame, overlay, selected actor, selected text box)`.
 type PresentKey = (u64, usize, i32, u64, Option<i32>, Option<usize>);
 
-/// The keyboard shortcuts, for the status line (H or ?).
-const KEYS_HELP: &str = "Keys: V select · R record · P points (Enter finishes) · T story text · \
-C credits text · A actors · N sounds · G respect ground · Space play · ←/→ frame · Home/End · \
-+ add frame · PgUp/PgDn scene · Del delete · Ctrl+X/C/V cut/copy/paste (Shift: all of the actor) · \
-Ctrl+Z/Y undo/redo · Ctrl+S save · Esc cancel";
+/// The keyboard shortcuts, by group, as the shortcuts dialog (? or H) lists them.
+const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "Playback",
+        &[
+            ("Space · K", "Play or pause"),
+            ("← → · J L", "A frame back or on (held: repeats)"),
+            ("Home · End", "The scene's first or last frame"),
+            ("Page Up · Page Down", "The scene before or after"),
+            ("+", "Add a frame at the end of the scene"),
+        ],
+    ),
+    (
+        "Tools",
+        &[
+            ("V", "Select"),
+            ("R", "Record a walk (↑ ↓ raise or lower it)"),
+            ("P", "Points (Enter finishes)"),
+            ("T · C", "Story text · credits"),
+            ("G", "Respect ground"),
+            ("Esc", "Cancel a gesture, typing, points or a tool"),
+        ],
+    ),
+    (
+        "Editing",
+        &[
+            ("Ctrl+Z", "Undo"),
+            ("Ctrl+Y · Ctrl+Shift+Z", "Redo"),
+            (
+                "Ctrl+X · C · V",
+                "Cut, copy, paste (Shift: all of the actor)",
+            ),
+            ("Delete", "Delete the selected actor or text box"),
+            ("Enter", "Type in the selected text box"),
+        ],
+    ),
+    (
+        "File",
+        &[
+            ("Ctrl+N", "New movie"),
+            ("Ctrl+O", "Open…"),
+            ("Ctrl+S", "Save"),
+            ("Ctrl+Shift+S", "Save As…"),
+        ],
+    ),
+    (
+        "Panels",
+        &[
+            ("A · N", "The library's actors · sounds"),
+            ("[ · ]", "Show or hide the library · the inspector"),
+            ("? · H", "These shortcuts"),
+        ],
+    ),
+];
 
 /// The picture shown and what it was made for.
 struct Shown {
@@ -367,8 +452,9 @@ struct Studio {
     /// Remember anything at all (not with `--no-prefs`, nor in tests).
     prefs_on: bool,
     prefs_error_shown: bool,
-    /// The menu that is open.
+    /// The menu that is open, and the dialog that shows.
     menu: Option<Menu>,
+    dialog: Option<Dialog>,
     /// The browser side (`web`).
     #[cfg(target_arch = "wasm32")]
     web: web::Web,
@@ -450,8 +536,115 @@ impl Studio {
             prefs_on: false,
             prefs_error_shown: false,
             menu: None,
+            dialog: None,
             #[cfg(target_arch = "wasm32")]
             web: web::Web::default(),
+        }
+    }
+
+    // ---- commands ----
+
+    /// Runs a menu command (or a key's): those that show a system dialog need `tx`.
+    fn command(&mut self, cmd: Cmd, tx: &mut mm_gui::rune::Tx) {
+        match cmd {
+            Cmd::Open => self.file_open(tx),
+            Cmd::Save => self.file_save(tx),
+            Cmd::SaveAs => self.file_save_as(tx),
+            #[cfg(not(target_arch = "wasm32"))]
+            Cmd::ContentPack => mm_gui::files::pick_folder(
+                tx,
+                "Add a content pack (a folder made by mmactor import)",
+                mm_content::memory::is_content_file,
+                |s: &mut Studio, r| s.add_content_pack(r),
+            ),
+            cmd => {
+                self.run_cmd(cmd);
+            }
+        }
+    }
+
+    /// The commands that need no system dialog. Returns whether it ran.
+    fn run_cmd(&mut self, cmd: Cmd) -> bool {
+        match cmd {
+            Cmd::New => {
+                if self.guard(Pending::New) {
+                    self.new_movie();
+                }
+            }
+            Cmd::Undo => self.undo(),
+            Cmd::Redo => self.redo(),
+            Cmd::Cut => self.copy(true, false),
+            Cmd::Copy => self.copy(false, false),
+            Cmd::Paste => self.paste(),
+            Cmd::Delete => self.delete_selection(),
+            Cmd::ResetLayout => self.reset_layout(),
+            Cmd::Shortcuts => self.toggle_dialog(Dialog::Shortcuts),
+            #[cfg(target_arch = "wasm32")]
+            Cmd::Samples => {
+                if self.guard(Pending::Open) {
+                    self.toggle_dialog(Dialog::Samples);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            Cmd::Content => self.toggle_dialog(Dialog::Content),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Delete: the selected text box, else the selected actor.
+    fn delete_selection(&mut self) {
+        if self.selected_text.is_some() {
+            self.delete_text();
+        } else if self.selected.is_some() {
+            self.delete_actor();
+        } else {
+            self.status = "Select an actor or a text box to delete it".into();
+        }
+    }
+
+    /// Open…: a file dialog (asking first when there are unsaved changes).
+    fn file_open(&mut self, tx: &mut mm_gui::rune::Tx) {
+        if !self.guard(Pending::Open) {
+            return;
+        }
+        #[cfg(target_arch = "wasm32")]
+        Studio::web_pick_open(tx, Studio::on_opened);
+        #[cfg(not(target_arch = "wasm32"))]
+        mm_gui::files::pick_file(tx, open_request(), |s: &mut Studio, r| s.on_opened(r));
+    }
+
+    /// Save: to the movie's file, or Save As… when it has none.
+    fn file_save(&mut self, tx: &mut mm_gui::rune::Tx) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tx;
+            self.web_save();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.project.path.is_some() {
+            if self.save() {
+                self.finish_pending();
+            }
+        } else {
+            self.file_save_as(tx);
+        }
+    }
+
+    fn file_save_as(&mut self, tx: &mut mm_gui::rune::Tx) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = tx;
+            self.web_save_as();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if !self.commit_text() {
+                return;
+            }
+            mm_gui::files::pick_save_path(tx, self.save_request(), |s: &mut Studio, r| {
+                s.on_save_as(r)
+            });
         }
     }
 
@@ -1925,10 +2118,30 @@ impl App for Studio {
                 "+" | "=" => self.extend_scene(),
                 "[" => self.toggle_library(),
                 "]" => self.toggle_inspector(),
-                "?" | "h" => self.status = KEYS_HELP.into(),
+                "?" | "h" => self.toggle_dialog(Dialog::Shortcuts),
                 _ => return false,
             },
             _ => return false,
+        }
+        true
+    }
+
+    fn key_tx(&mut self, e: &KeyEvent, info: mm_gui::KeyInfo, tx: &mut mm_gui::rune::Tx) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.picker.is_some() {
+            return false;
+        }
+        // The file keys show dialogs; a held key doesn't ask again.
+        let cmd = match &e.key {
+            Key::Command('o') => Cmd::Open,
+            Key::Command('n') => Cmd::New,
+            Key::Command('s') if e.mods.shift => Cmd::SaveAs,
+            Key::Command('s') => Cmd::Save,
+            _ => return self.key_input(e, info),
+        };
+        if !info.repeat {
+            self.menu = None;
+            self.command(cmd, tx);
         }
         true
     }
@@ -1949,6 +2162,9 @@ impl App for Studio {
                 s.layout.inspector = false;
             }),
             ("view-menu", |s| s.menu = Some(Menu::View)),
+            ("file-menu", |s| s.menu = Some(Menu::File)),
+            ("edit-menu", |s| s.menu = Some(Menu::Edit)),
+            ("shortcuts", |s| s.dialog = Some(Dialog::Shortcuts)),
         ]
     }
 
@@ -2069,526 +2285,14 @@ impl App for Studio {
         #[cfg(not(target_arch = "wasm32"))]
         let sound = self.audio.notice.clone();
         let status = status.child(caption(theme, sound).truncate());
-        let root = main.child(body).child(status);
+        let mut root = main.child(body).child(status);
+        if let Some(d) = self.dialog {
+            root = root.child(self.dialog_el(theme, d));
+        }
         match self.menu {
             Some(m) => root.child(self.menu_el(theme, m)),
             None => root,
         }
-    }
-}
-
-/// Views.
-impl Studio {
-    fn toolbar(&self, theme: &Theme) -> El {
-        #[cfg(target_arch = "wasm32")]
-        let [open, save, save_as] = self.web_file_buttons(theme);
-        #[cfg(not(target_arch = "wasm32"))]
-        let [open, save, save_as] = self.file_buttons(theme);
-        let undo = match self.project.editor.undo_label() {
-            Some(l) => format!("↶ Undo {l}"),
-            None => "↶ Undo".into(),
-        };
-        let redo = match self.project.editor.redo_label() {
-            Some(l) => format!("↷ Redo {l}"),
-            None => "↷ Redo".into(),
-        };
-        #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
-        let mut items = vec![
-            icon_button(
-                theme,
-                "library-toggle",
-                &icons::SIDEBAR,
-                if self.layout.library {
-                    "Hide the library"
-                } else {
-                    "Show the library"
-                },
-                &["["],
-                false,
-                |s: &mut Studio| s.toggle_library(),
-            )
-            .help_side(Side::Right),
-            tip(
-                button(theme, "new", "New", |s: &mut Studio| {
-                    if s.guard(Pending::New) {
-                        s.new_movie();
-                    }
-                }),
-                "Start a new movie",
-                &[],
-            ),
-            tip(open, "Open a movie (.3mm, .vmm)", &[]),
-            tip(save, "Save the movie", &["Ctrl", "S"]),
-            tip(save_as, "Save the movie under another name", &[]),
-        ];
-        #[cfg(target_arch = "wasm32")]
-        items.push(toggle_button(
-            theme,
-            "samples",
-            "Samples…",
-            self.panel == Panel::Samples,
-            |s: &mut Studio| {
-                s.panel = if s.panel == Panel::Samples {
-                    Panel::Inspector
-                } else {
-                    Panel::Samples
-                };
-            },
-        ));
-        items.extend([
-            el().w(12.0),
-            tip(
-                button(theme, "undo", &undo, |s: &mut Studio| s.undo()),
-                "Undo the last step",
-                &["Ctrl", "Z"],
-            ),
-            tip(
-                button(theme, "redo", &redo, |s: &mut Studio| s.redo()),
-                "Redo the step undone",
-                &["Ctrl", "Y"],
-            ),
-            el().w(12.0),
-            tip(
-                toggle_button(
-                    theme,
-                    "tool-actor",
-                    "Actors",
-                    self.library_shows(LibTab::Actors),
-                    |s: &mut Studio| s.open_library(LibTab::Actors),
-                ),
-                "Put an actor or a prop on stage (the library's Actors tab)",
-                &["A"],
-            ),
-            tip(
-                toggle_button(
-                    theme,
-                    "tool-sound",
-                    "Sounds",
-                    self.library_shows(LibTab::Sounds),
-                    |s: &mut Studio| s.open_library(LibTab::Sounds),
-                ),
-                "Add sounds to the scene or an actor (the library's Sounds tab)",
-                &["N"],
-            ),
-            spacer(),
-            heading(theme, self.project.title()),
-            menu_button(
-                theme,
-                "menu-view",
-                "View",
-                "The panels and the layout",
-                self.menu == Some(Menu::View),
-                |s: &mut Studio| s.toggle_menu(Menu::View),
-            ),
-            icon_button(
-                theme,
-                "inspector-toggle",
-                &icons::SIDEBAR_RIGHT,
-                if self.layout.inspector {
-                    "Hide the inspector"
-                } else {
-                    "Show the inspector"
-                },
-                &["]"],
-                false,
-                |s: &mut Studio| s.toggle_inspector(),
-            )
-            .help_side(Side::Left),
-        ]);
-        toolbar(theme, items)
-    }
-
-    /// The open menu, as the last child of the window's root.
-    fn menu_el(&self, theme: &Theme, m: Menu) -> El {
-        let close = |s: &mut Studio| s.menu = None;
-        match m {
-            Menu::View => menu(
-                theme,
-                "menu",
-                "menu-view",
-                (Side::Bottom, Align::End),
-                240.0,
-                vec![
-                    menu_item(
-                        theme,
-                        "view-library",
-                        "Library",
-                        "[",
-                        Some(self.layout.library),
-                        |s: &mut Studio, _| {
-                            s.menu = None;
-                            s.toggle_library();
-                        },
-                    ),
-                    menu_item(
-                        theme,
-                        "view-inspector",
-                        "Inspector",
-                        "]",
-                        Some(self.layout.inspector),
-                        |s: &mut Studio, _| {
-                            s.menu = None;
-                            s.toggle_inspector();
-                        },
-                    ),
-                    menu_item(
-                        theme,
-                        "view-reset",
-                        "Reset layout",
-                        "",
-                        None,
-                        |s: &mut Studio, _| {
-                            s.menu = None;
-                            s.reset_layout();
-                        },
-                    ),
-                ],
-                close,
-            ),
-        }
-    }
-
-    /// Opens menu `m`, or closes it if it is open.
-    fn toggle_menu(&mut self, m: Menu) {
-        self.menu = (self.menu != Some(m)).then_some(m);
-    }
-
-    /// The Save As… dialog: a movie carrying v3DMM expansions saves as a `.vmm`.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn save_request(&self) -> FileRequest {
-        match self.project.extension() {
-            "vmm" => FileRequest::new("Save the movie").filter("v3DMM movies", &["vmm"]),
-            _ => FileRequest::new("Save the movie").filter("3DMM movies", &["3mm"]),
-        }
-    }
-
-    /// Open…, Save and Save As… on the desktop (the system's dialogs).
-    #[cfg(not(target_arch = "wasm32"))]
-    fn file_buttons(&self, theme: &Theme) -> [El; 3] {
-        let movie_req = || {
-            FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm", "vmm"])
-        };
-        let save_req = self.save_request().file_name_opt(self.project.name.clone());
-        let open = if self.modified() {
-            button(theme, "open", "Open…", |s: &mut Studio| {
-                s.guard(Pending::Open);
-            })
-        } else {
-            open_file_button(
-                theme,
-                "open",
-                "Open…",
-                movie_req(),
-                |s: &mut Studio, r| s.on_opened(r),
-            )
-        };
-        let save = if self.project.path.is_some() {
-            button(theme, "save", "Save", |s: &mut Studio| {
-                s.save();
-            })
-        } else {
-            save_button(
-                theme,
-                "save",
-                "Save",
-                save_req.clone(),
-                |s: &mut Studio, r| s.on_save_as(r),
-            )
-        };
-        let save_as = save_button(
-            theme,
-            "save-as",
-            "Save As…",
-            save_req,
-            |s: &mut Studio, r| s.on_save_as(r),
-        );
-        [open, save, save_as]
-    }
-
-    /// The stage tools, over the stage.
-    fn tool_bar(&self, theme: &Theme) -> El {
-        let tools = [
-            (
-                "tool-select",
-                "Select",
-                Tool::Select,
-                "Select and move actors and text boxes",
-                "V",
-            ),
-            (
-                "tool-record",
-                "● Record",
-                Tool::Record,
-                "Drag to record the selected actor's walk",
-                "R",
-            ),
-            (
-                "tool-points",
-                "Points",
-                Tool::Points,
-                "Click the points of a walk (Enter finishes)",
-                "P",
-            ),
-            (
-                "tool-text",
-                "Story Text",
-                Tool::Text { story: true },
-                "Drag a rectangle for a story text box",
-                "T",
-            ),
-            (
-                "tool-credits",
-                "Credits",
-                Tool::Text { story: false },
-                "Drag a rectangle for scrolling credits",
-                "C",
-            ),
-        ];
-        let mut r = row()
-            .key("tools")
-            .w_full()
-            .h(40.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .fill(theme.panel);
-        for (key, name, tool, help, k) in tools {
-            r = r.child(tip(
-                toggle_button(
-                    theme,
-                    key,
-                    name,
-                    self.tool == tool,
-                    move |s: &mut Studio| s.set_tool(tool),
-                ),
-                help,
-                &[k],
-            ));
-        }
-        if let Some(p) = &self.points {
-            r = r
-                .child(
-                    button(
-                        theme,
-                        "points-finish",
-                        &format!("Finish ({})", p.points.len()),
-                        |s: &mut Studio| {
-                            s.finish_points();
-                        },
-                    )
-                    .help("Record the walk through the points clicked")
-                    .help_keys(["Enter"]),
-                )
-                .child(
-                    button(theme, "points-hold", "Stand 1 s", |s: &mut Studio| {
-                        s.hold_point()
-                    })
-                    .help("Stand still for a second at the last point"),
-                );
-        }
-        r.child(spacer()).child(
-            toggle_button(
-                theme,
-                "ground",
-                "Respect ground",
-                self.ground,
-                |s: &mut Studio| s.ground = !s.ground,
-            )
-            .help("Paths stay on or above the floor")
-            .help_keys(["G"]),
-        )
-    }
-
-    /// The transport bar under the stage: where the cursor is, start, a frame back,
-    /// play/pause, a frame on, end, and + Frame.
-    fn transport(&self, theme: &Theme) -> El {
-        let has = self.frames().is_some();
-        let b = |key: &str,
-                 icon: &'static mm_gui::rune::Icon,
-                 help: &str,
-                 keys: &[&str],
-                 f: fn(&mut Studio)| {
-            icon_button(
-                theme,
-                key,
-                icon,
-                help,
-                keys,
-                false,
-                move |s: &mut Studio| {
-                    if s.frames().is_some() {
-                        f(s)
-                    }
-                },
-            )
-            .help_side(Side::Top)
-        };
-        let play = icon_button(
-            theme,
-            "play",
-            if self.playing {
-                &icons::PAUSE
-            } else {
-                &icons::PLAY
-            },
-            if self.playing {
-                "Pause"
-            } else {
-                "Play from here"
-            },
-            &["Space"],
-            self.playing,
-            |s: &mut Studio| s.toggle_play(),
-        )
-        .help_side(Side::Top);
-        let buttons = row()
-            .key("transport-buttons")
-            .gap(2.0)
-            .center_y()
-            .child(b(
-                "frame-first",
-                &icons::START,
-                "The scene's first frame",
-                &["Home"],
-                Studio::goto_first_frame,
-            ))
-            .child(b(
-                "frame-prev",
-                &icons::FRAME_BACK,
-                "One frame back",
-                &["←"],
-                |s| s.step_frame(-1),
-            ))
-            .child(play)
-            .child(b(
-                "frame-next",
-                &icons::FRAME_ON,
-                "One frame on",
-                &["→"],
-                |s| s.step_frame(1),
-            ))
-            .child(b(
-                "frame-last",
-                &icons::END,
-                "The scene's last frame",
-                &["End"],
-                Studio::goto_last_frame,
-            ));
-        let side = |e: El| row().w(0.0).grow(1.0).min_w(0.0).center_y().child(e);
-        let mut right = row().w(0.0).grow(1.0).min_w(0.0).center_y().child(spacer());
-        if has {
-            right = right.child(
-                tip(
-                    button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
-                        s.extend_scene()
-                    }),
-                    "Add a frame at the end of the scene",
-                    &["+"],
-                )
-                .help_side(Side::Top),
-            );
-        }
-        row()
-            .key("transport")
-            .w_full()
-            .h(44.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .fill(theme.panel)
-            .border_sides([1.0, 0.0, 0.0, 0.0], theme.panel_border)
-            .child(side(
-                label(theme, self.position_text())
-                    .key("position")
-                    .font(theme.mono)
-                    .max_lines(1)
-                    .truncate(),
-            ))
-            .child(buttons)
-            .child(right)
-    }
-
-    fn prompt_bar(&self, theme: &Theme, p: Pending) -> El {
-        let what = match p {
-            Pending::New => "before starting a new movie",
-            Pending::Open => "before opening another movie",
-            Pending::Quit => "before quitting",
-            #[cfg(target_arch = "wasm32")]
-            Pending::Restore => "before restoring the changes kept in this browser",
-        };
-        let mut items = vec![label(
-            theme,
-            format!("Save the changes to {} {what}?", self.project.name),
-        )];
-        #[cfg(target_arch = "wasm32")]
-        items.push(button(theme, "prompt-save", "Save…", |s: &mut Studio| {
-            s.web_save()
-        }));
-        #[cfg(not(target_arch = "wasm32"))]
-        items.push(if self.project.path.is_some() {
-            button(theme, "prompt-save", "Save", |s: &mut Studio| {
-                if s.save() {
-                    s.finish_pending();
-                }
-            })
-        } else {
-            save_button(
-                theme,
-                "prompt-save",
-                "Save As…",
-                self.save_request(),
-                |s: &mut Studio, r| s.on_save_as(r),
-            )
-        });
-        items.push(match p {
-            Pending::Open if self.waiting_open.is_some() => button(
-                theme,
-                "prompt-discard",
-                "Don't Save, Open",
-                |s: &mut Studio| s.finish_pending(),
-            ),
-            #[cfg(target_arch = "wasm32")]
-            Pending::Open => Studio::web_open_button(
-                theme,
-                "prompt-discard",
-                "Don't Save, Open…",
-                Studio::on_opened_confirmed,
-            ),
-            #[cfg(not(target_arch = "wasm32"))]
-            Pending::Open => open_file_button(
-                theme,
-                "prompt-discard",
-                "Don't Save, Open…",
-                FileRequest::new("Open a 3D Movie Maker movie")
-                    .filter("3DMM movies", &["3mm", "vmm"]),
-                |s: &mut Studio, r| s.on_opened_confirmed(r),
-            ),
-            #[cfg(target_arch = "wasm32")]
-            Pending::Restore => button(
-                theme,
-                "prompt-discard",
-                "Don't Save, Restore",
-                |s: &mut Studio| s.finish_pending(),
-            ),
-            _ => button(theme, "prompt-discard", "Don't Save", |s: &mut Studio| {
-                s.finish_pending()
-            }),
-        });
-        items.push(button(
-            theme,
-            "prompt-cancel",
-            "Cancel",
-            |s: &mut Studio| s.cancel_pending(),
-        ));
-        row()
-            .key("prompt")
-            .w_full()
-            .h(44.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .fill(theme.hover)
-            .children(items)
     }
 }
 
@@ -2614,6 +2318,12 @@ fn transition_name(t: Transition) -> &'static str {
         Transition::Black => "black",
         Transition::Other(_) => "other",
     }
+}
+
+/// The Open… dialog's request.
+#[cfg(not(target_arch = "wasm32"))]
+fn open_request() -> FileRequest {
+    FileRequest::new("Open a 3D Movie Maker movie").filter("3DMM movies", &["3mm", "vmm"])
 }
 
 /// Small builder conveniences.

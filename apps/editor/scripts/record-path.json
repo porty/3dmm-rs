@@ -2,7 +2,7 @@
   {"t": 0.3, "type": "tap", "key": "scene-add"},
   {"t": 1.2, "type": "tap", "key": "bg-0"},
   {"t": 2.1, "type": "tap", "key": "cam-0"},
-  {"t": 3.3, "type": "tap", "key": "tool-actor"},
+  {"t": 3.3, "type": "tap", "key": "lib-actors"},
   {"t": 3.6, "type": "tap", "key": "tmpl-2"},
   {"t": 4.5, "type": "tap", "x": 745, "y": 490},
   {"t": 4.9, "type": "tap", "key": "actions-row-2"},
@@ -15,6 +15,7 @@
   {"t": 10.7, "type": "key", "name": "Right"},
   {"t": 10.8, "type": "key", "name": "Right"},
   {"t": 10.9, "type": "key", "name": "Right"},
+  {"t": 11.0, "type": "tap", "key": "menu-file"},
   {"t": 11.2, "type": "tap", "key": "save-as"},
   {"t": 11.4, "type": "file-dialog", "path": "target/movie-editor-path.3mm"},
   {"t": 12.3, "type": "mark", "name": "end"}

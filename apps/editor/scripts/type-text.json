@@ -15,6 +15,7 @@
   {"t": 7.2, "type": "tap", "key": "color-1"},
   {"t": 7.5, "type": "tap", "key": "size-up"},
   {"t": 7.8, "type": "tap", "key": "size-up"},
+  {"t": 8.0, "type": "tap", "key": "menu-file"},
   {"t": 8.2, "type": "tap", "key": "save-as"},
   {"t": 8.4, "type": "file-dialog", "path": "target/movie-editor-text.3mm"},
   {"t": 9.3, "type": "mark", "name": "end"}

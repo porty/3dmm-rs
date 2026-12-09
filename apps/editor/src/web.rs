@@ -18,13 +18,13 @@
 //!   status line says so, so the page shows what it is doing; there are no threads.
 
 use mm_edit::SavePoint;
-use mm_gui::files::{FileRequest, OpenedFile, OpenedResult, open_file_button};
+use mm_gui::files::{FileRequest, OpenedFile, OpenedResult};
 use mm_gui::web::{self, FileHandleId, FileKind, SaveTarget};
-use mm_gui::widgets::{button, caption, heading, label, spacer};
+use mm_gui::widgets::{button, caption, label};
 use mm_gui::{El, Theme, col, row};
 
 use crate::autosave::{self, Live, Next, RecordInfo, Timing};
-use crate::{Panel, Pending, Studio, project};
+use crate::{Pending, Studio, project};
 
 /// Movies, for the save dialog.
 pub const MOVIE: FileKind<'static> = FileKind {
@@ -332,11 +332,15 @@ impl Studio {
         label: &str,
         on: fn(&mut Studio, OpenedResult),
     ) -> El {
+        mm_gui::widgets::button_tx(theme, key, label, move |tx| Studio::web_pick_open(tx, on))
+    }
+
+    /// What Open… does when chosen (a button, a menu item, Ctrl+O): the File System Access
+    /// dialog where there is one (the file can be saved in place), else the file input.
+    pub(crate) fn web_pick_open(tx: &mut mm_gui::rune::Tx, on: fn(&mut Studio, OpenedResult)) {
         if !web::can_open_in_place() {
-            return open_file_button(
-                theme,
-                key,
-                label,
+            mm_gui::files::pick_file(
+                tx,
                 FileRequest::new("Open a 3D Movie Maker movie")
                     .filter("3DMM movies", &["3mm", "vmm"]),
                 move |s: &mut Studio, r| {
@@ -344,23 +348,22 @@ impl Studio {
                     on(s, r)
                 },
             );
+            return;
         }
-        button(theme, key, label, move |_: &mut Studio| {
-            web::spawn::<Studio, _, _>(async move {
-                let r = web::open_with_handle(OPEN, project::MAX_MOVIE_BYTES).await;
-                move |s: &mut Studio| {
-                    let r = r.map(|o| {
-                        o.map(|(f, h)| {
-                            // Kept for the file until it opens (or is given up).
-                            s.web.drop_picked();
-                            s.web.picked = Some(h);
-                            f
-                        })
-                    });
-                    on(s, r)
-                }
-            });
-        })
+        web::spawn::<Studio, _, _>(async move {
+            let r = web::open_with_handle(OPEN, project::MAX_MOVIE_BYTES).await;
+            move |s: &mut Studio| {
+                let r = r.map(|o| {
+                    o.map(|(f, h)| {
+                        // Kept for the file until it opens (or is given up).
+                        s.web.drop_picked();
+                        s.web.picked = Some(h);
+                        f
+                    })
+                });
+                on(s, r)
+            }
+        });
     }
 
     /// Open a movie's bytes one frame after saying so. A file chosen in Open… is saved in
@@ -410,7 +413,7 @@ impl Studio {
         self.web.drop_picked();
         match r {
             Ok(bytes) => {
-                self.panel = Panel::Inspector;
+                self.dialog = None;
                 self.on_opened(Ok(Some(OpenedFile {
                     name,
                     path: None,
@@ -568,43 +571,11 @@ impl Studio {
         }
     }
 
-    /// The toolbar's file buttons in a browser: Open…, Save, Save As….
-    pub(crate) fn web_file_buttons(&self, theme: &Theme) -> [El; 3] {
-        let open = if self.modified() {
-            button(theme, "open", "Open…", |s: &mut Studio| {
-                s.guard(Pending::Open);
-            })
-        } else {
-            Studio::web_open_button(theme, "open", "Open…", Studio::on_opened)
-        };
-        let save_label = if self.web.handle.is_some() {
-            "Save"
-        } else {
-            "Save…"
-        };
-        [
-            open,
-            button(theme, "save", save_label, |s: &mut Studio| s.web_save()),
-            button(theme, "save-as", "Save As…", |s: &mut Studio| {
-                s.web_save_as()
-            }),
-        ]
-    }
-
     // ---- samples ----
 
     /// The site's sample movies (and those found in a picked zip or folder).
     pub(crate) fn samples_panel(&self, theme: &Theme) -> El {
-        let mut c = col().w_full().gap(6.0).child(
-            row()
-                .w_full()
-                .center_y()
-                .child(heading(theme, "Open a sample movie"))
-                .child(spacer())
-                .child(button(theme, "samples-close", "Close", |s: &mut Studio| {
-                    s.panel = Panel::Inspector
-                })),
-        );
+        let mut c = col().w_full().gap(6.0);
         let movies = &self.web.content.movies;
         if movies.is_empty() {
             return c.child(caption(theme, "No sample movies listed (yet).").wrap());
@@ -613,7 +584,8 @@ impl Studio {
             c = c.child(
                 caption(
                     theme,
-                    "Load the content (left) to see and edit the movie's scenes.",
+                    "Load the content (File ▸ Load 3D Movie Maker content…) to see and edit \
+                     the movie's scenes.",
                 )
                 .wrap(),
             );

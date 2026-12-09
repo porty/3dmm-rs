@@ -7,8 +7,6 @@ impl Studio {
     pub(crate) fn right_panel(&self, theme: &Theme, width: f32) -> El {
         let content = match self.panel {
             Panel::Materials => self.material_browser(theme),
-            #[cfg(target_arch = "wasm32")]
-            Panel::Samples => self.samples_panel(theme),
             Panel::Inspector => match (self.selected_text, self.selected) {
                 (Some(t), _) => self.text_panel(theme, t),
                 (None, Some(arid)) => self.actor_panel(theme, arid),
