@@ -400,6 +400,8 @@ struct Studio {
     selected: Option<i32>,
     tool: Tool,
     panel: Panel,
+    /// The sound a sound's context menu was opened on: its scene, frame and the sound.
+    sound_menu: Option<(usize, i32, mm_edit::SoundHere)>,
     /// The timeline lanes' zoom (1 fits the scene).
     zoom: f32,
     /// The frame and zoom the lanes were last scrolled to show the playhead at.
@@ -451,6 +453,8 @@ struct Studio {
     selected_text: Option<usize>,
     /// The box being typed in, its field, and the text last committed.
     editing: Option<usize>,
+    /// The scene of the box being typed in: typing never lands in another scene's box.
+    editing_scene: Option<usize>,
     text_edit: mm_gui::rune::TextEdit,
     text_committed: String,
     /// The field's text at the last tick, and when it last changed (for the pause commit).
@@ -524,6 +528,7 @@ impl Studio {
             selected: None,
             tool: Tool::Select,
             panel: Panel::Inspector,
+            sound_menu: None,
             zoom: 1.0,
             playhead_shown: (0, 1.0),
             collapsed: Vec::new(),
@@ -553,6 +558,7 @@ impl Studio {
             track: None,
             selected_text: None,
             editing: None,
+            editing_scene: None,
             text_edit: mm_gui::rune::TextEdit::default(),
             text_committed: String::new(),
             text_seen: String::new(),
@@ -665,14 +671,16 @@ impl Studio {
                 self.move_scene(d);
             }
             Cmd::SoundVolume(i, d) => {
-                if let Some(h) = self.sound_here(i) {
+                if let Some(h) = self.sound_menu_target(i) {
                     self.here_volume(&h, d);
                 }
+                self.sound_menu = None;
             }
             Cmd::SoundDelete(i) => {
-                if let Some(h) = self.sound_here(i) {
+                if let Some(h) = self.sound_menu_target(i) {
                     self.here_delete(&h);
                 }
+                self.sound_menu = None;
             }
             _ => return false,
         }
@@ -682,6 +690,26 @@ impl Studio {
     /// Sound `i` of the listener (the sounds at this frame).
     fn sound_here(&self, i: usize) -> Option<mm_edit::SoundHere> {
         self.sound.here.as_ref()?.1.get(i).cloned()
+    }
+
+    /// A sound's context menu opens on listener row `i`: playback stops, and the menu
+    /// is bound to this scene, frame and sound.
+    pub(crate) fn open_sound_menu(&mut self, i: usize, inspector: bool) {
+        self.playing = false;
+        let (Some(scene), Some(h)) = (self.cursor().scene, self.sound_here(i)) else {
+            return;
+        };
+        self.sound_menu = Some((scene, self.cursor().frame, h));
+        self.menu = Some(Menu::Sound(i, inspector));
+    }
+
+    /// The sound the open sound menu acts on: none once the cursor left its scene or
+    /// frame, or that row is another sound.
+    fn sound_menu_target(&self, i: usize) -> Option<mm_edit::SoundHere> {
+        let (scene, frame, h) = self.sound_menu.as_ref()?;
+        let c = self.cursor();
+        (c.scene == Some(*scene) && c.frame == *frame && self.sound_here(i).as_ref() == Some(h))
+            .then(|| h.clone())
     }
 
     /// Delete: the selected text box, else the selected actor.
@@ -1054,6 +1082,10 @@ impl Studio {
         {
             self.selected = None;
         }
+        if self.editing.is_some() && self.editing_scene != self.cursor().scene {
+            self.editing = None;
+            self.selected_text = None;
+        }
         if let Some(t) = self.selected_text {
             let n = self
                 .cursor()
@@ -1223,11 +1255,7 @@ impl Studio {
             DropKind::Movie | DropKind::Sound => project::MAX_MOVIE_BYTES,
             DropKind::Pack => mm_content::archive::NATIVE_LIMITS.archive_bytes,
         };
-        if std::fs::metadata(p).is_ok_and(|m| m.len() > max) {
-            self.status = format!("{name}: larger than {} MB", max >> 20);
-            return;
-        }
-        match std::fs::read(p) {
+        match read_bounded(p, max) {
             Ok(bytes) => self.dropped(name, Some(p.to_path_buf()), bytes),
             Err(e) => self.status = format!("{name}: {e}"),
         }
@@ -1525,6 +1553,13 @@ impl Studio {
 
     fn delete_scene(&mut self) {
         if let Some(scene) = self.cursor().scene {
+            // Typing in the scene is kept (committed) first, and nothing of the scene stays
+            // selected: the next scene takes its number, and its boxes and arids.
+            self.end_text_edit();
+            self.selected = None;
+            self.selected_text = None;
+            self.points = None;
+            self.placing = None;
             self.run(&mut SceneCommand::Remove { scene });
         }
     }
@@ -2184,7 +2219,7 @@ impl App for Studio {
         // A context menu whose scene or sound has gone closes.
         let stale = match self.menu {
             Some(Menu::Scene(i)) => i >= self.scene_count(),
-            Some(Menu::Sound(i, _)) => self.sound_here(i).is_none(),
+            Some(Menu::Sound(i, _)) => self.playing || self.sound_menu_target(i).is_none(),
             Some(Menu::Stage(..)) => self.cursor().scene.is_none() || self.playing,
             _ => false,
         };
@@ -2619,6 +2654,27 @@ impl App for Studio {
 /// on many layouts).
 fn is_typed_text(e: &KeyEvent) -> bool {
     !e.mods.cmd || e.mods.alt
+}
+
+/// Reads a regular file (a symbolic link is followed) of at most `max` bytes. The size
+/// is checked on what is read, so a file growing meanwhile, or a device that reports no
+/// length, stops at the limit.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_bounded(p: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(p).map_err(|e| e.to_string())?;
+    let meta = f.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut bytes = Vec::with_capacity(meta.len().min(max) as usize);
+    f.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > max {
+        return Err(format!("larger than {} MB", max >> 20));
+    }
+    Ok(bytes)
 }
 
 /// What a dropped file is, by its name.

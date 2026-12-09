@@ -170,3 +170,23 @@ fn focused_fields_keep_their_keys() {
     assert!(s.key(&key(Key::Escape)));
     assert!(s.selected.is_none());
 }
+
+/// Dropped files are read to a limit, from regular files only.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn dropped_reads_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("a.wav");
+    std::fs::write(&p, [7u8; 10]).unwrap();
+    assert_eq!(read_bounded(&p, 10).unwrap().len(), 10);
+    assert!(read_bounded(&p, 9).unwrap_err().contains("larger"));
+    assert!(read_bounded(dir.path(), 1 << 20).is_err(), "a directory");
+    #[cfg(unix)]
+    {
+        // A device reports no length and never ends: refused, through a link too.
+        assert!(read_bounded(std::path::Path::new("/dev/zero"), 16).is_err());
+        let l = dir.path().join("zero.wav");
+        std::os::unix::fs::symlink("/dev/zero", &l).unwrap();
+        assert!(read_bounded(&l, 16).unwrap_err().contains("regular"));
+    }
+}

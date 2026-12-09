@@ -1320,3 +1320,95 @@ fn dropped_files() {
     assert_eq!(s.prompt, Some(Pending::Open));
     assert!(s.waiting_open.is_some());
 }
+
+/// A sound's context menu acts only on the sound it was opened on: opening it pauses,
+/// and once the cursor moves (another frame, another scene) its commands do nothing.
+#[test]
+fn sound_menu_is_bound_to_its_sound() {
+    let Some((mut s, _ed, _lib, _, _)) = setup() else {
+        return;
+    };
+    s.extend_scene();
+    s.set_frame(1);
+    s.selected = None;
+    s.import_sound("boom.wav", wave());
+    s.add_sound();
+    assert!(s.refresh_sounds_here());
+    let n = s.sound.here.as_ref().unwrap().1.len();
+    assert!(n >= 1);
+    // Another scene with a sound of its own at the same row.
+    s.duplicate_scene();
+    s.goto_scene(0);
+    s.set_frame(1);
+    s.refresh_sounds_here();
+
+    s.playing = true;
+    s.open_sound_menu(0, false);
+    assert!(!s.playing, "opening the menu pauses");
+    assert!(s.menu.is_some());
+    // The cursor moves to the other scene: Delete does nothing there.
+    s.goto_scene(1);
+    s.set_frame(1);
+    s.refresh_sounds_here();
+    assert_eq!(s.sound.here.as_ref().unwrap().1.len(), n);
+    assert!(s.run_cmd(Cmd::SoundDelete(0)));
+    s.refresh_sounds_here();
+    assert_eq!(
+        s.sound.here.as_ref().unwrap().1.len(),
+        n,
+        "scene 2 keeps its sound"
+    );
+    // Opened here, it deletes this sound.
+    s.open_sound_menu(0, false);
+    assert!(s.run_cmd(Cmd::SoundDelete(0)));
+    s.refresh_sounds_here();
+    assert_eq!(s.sound.here.as_ref().unwrap().1.len(), n - 1);
+    s.goto_scene(0);
+    s.set_frame(1);
+    s.refresh_sounds_here();
+    assert_eq!(
+        s.sound.here.as_ref().unwrap().1.len(),
+        n,
+        "scene 1's are untouched"
+    );
+}
+
+/// Deleting the scene whose text box is being typed in never puts that typing into the
+/// next scene's box of the same number.
+#[test]
+fn deleting_a_scene_ends_its_typing() {
+    let Some((mut s, _ed, _lib, _, _)) = setup() else {
+        return;
+    };
+    let make_box = |s: &mut Studio, text: &str| {
+        s.set_tool(Tool::Text { story: true });
+        down(s, 40.0, 30.0, at(1.0));
+        drag(s, 120.0, 60.0, at(1.1));
+        drag(s, 240.0, 130.0, at(1.2));
+        up(s, at(1.3));
+        s.text_edit.insert(text);
+        s.end_text_edit();
+    };
+    make_box(&mut s, "Kept");
+    // Scene 2 (a copy) has box 0 too; scene 1's box 0 is typed in, then scene 1 goes.
+    s.duplicate_scene();
+    s.goto_scene(0);
+    s.present();
+    s.selected_text = Some(0);
+    s.begin_text_edit(0);
+    s.text_edit.insert(" and typed");
+    assert!(s.run_cmd(Cmd::DeleteScene(0)));
+    assert!(s.editing.is_none() && s.selected_text.is_none());
+    s.text_edit.insert("!");
+    s.commit_text();
+    assert_eq!(s.scene_count(), 1);
+    assert_eq!(s.stored_text(0).as_deref().map(str::trim_end), Some("Kept"));
+    // Undo brings the scene back; typing doesn't follow into a scene it wasn't in.
+    s.goto_scene(0);
+    s.begin_text_edit(0);
+    s.editing_scene = Some(5);
+    s.text_edit.insert("??");
+    s.commit_text();
+    assert!(s.editing.is_none());
+    assert_eq!(s.stored_text(0).as_deref().map(str::trim_end), Some("Kept"));
+}

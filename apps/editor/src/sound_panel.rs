@@ -421,9 +421,7 @@ impl Studio {
                     .padding(6.0)
                     .radius(6.0)
                     .fill(theme.track)
-                    .on_secondary_press(move |s: &mut Studio, _, _| {
-                        s.menu = Some(crate::Menu::Sound(i, inspector))
-                    })
+                    .on_secondary_press(move |s: &mut Studio, _, _| s.open_sound_menu(i, inspector))
                     .child(label(theme, what.join(" → ")).truncate())
                     .child(caption(
                         theme,

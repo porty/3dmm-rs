@@ -320,7 +320,7 @@ impl Studio {
     }
 
     /// The box's text as stored now (the document's, else the preview's).
-    fn stored_text(&self, tbox: usize) -> Option<String> {
+    pub(crate) fn stored_text(&self, tbox: usize) -> Option<String> {
         let scene = self.cursor().scene?;
         match self.project.doc().scene(scene) {
             Some(d) => d.tboxes.get(tbox).map(|b| b.text_box.text.text.clone()),
@@ -366,6 +366,7 @@ impl Studio {
         self.text_edit = edit;
         self.text_committed = text;
         self.editing = Some(tbox);
+        self.editing_scene = self.cursor().scene;
         self.selected_text = Some(tbox);
         self.focus_text = true;
         self.status = "Type the text; Esc or a click outside ends typing".into();
@@ -391,6 +392,11 @@ impl Studio {
         let (Some(tbox), Some(scene)) = (self.editing, self.cursor().scene) else {
             return true;
         };
+        if self.editing_scene != Some(scene) {
+            // Its scene went (deleted, moved, undone): the typing has nowhere to go.
+            self.editing = None;
+            return true;
+        }
         let dropped = self.storable_field();
         let Some(stored) = self.stored_text(tbox) else {
             // The box went away.
