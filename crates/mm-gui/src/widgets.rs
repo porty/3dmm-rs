@@ -518,6 +518,168 @@ pub fn sidebar_layout(theme: &Theme, sidebar_width: f32, sidebar: El, main: El) 
         )
 }
 
+/// A thin handle on the edge of a side panel that is `width` points wide: dragging it
+/// hands `on_width` the width the drag asks for (the app clamps and keeps it), and a
+/// double-click calls `on_reset`. `grows_right`: the panel is on the left, so dragging right
+/// widens it. `label` is its tooltip and accessible name. Tab reaches it; then Left and Right
+/// change the width by 16 points.
+pub fn resize_grip<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    width: f32,
+    grows_right: bool,
+    on_width: impl Fn(&mut S, f32) + 'static,
+    on_reset: impl Fn(&mut S) + 'static,
+) -> El {
+    let sign = if grows_right { 1.0 } else { -1.0 };
+    let on_width = Rc::new(on_width);
+    let (drag, step) = (on_width.clone(), on_width);
+    el().key(key)
+        .role("separator")
+        .label(label)
+        .help(label)
+        .w(6.0)
+        .h_full()
+        .hit()
+        .fill(rune::Color::TRANSPARENT)
+        .hover_fill(theme.accent.alpha(0.5))
+        .press_fill(theme.accent)
+        .focus_fill(theme.accent.alpha(0.5))
+        .cursor(rune::Cursor::ResizeEw)
+        .on_drag(move |s: &mut S, d: &mut Drag, tx| match d.phase {
+            Phase::Down => d.data = width,
+            Phase::Move => {
+                drag(s, d.data + sign * d.dx);
+                tx.instant();
+            }
+            Phase::Up => {}
+        })
+        .on_double_press(on_reset)
+        .focusable(true)
+        .keyboard_focus_only()
+        .on_step(move |s: &mut S, n, _tx| step(s, width + sign * 16.0 * n as f32))
+}
+
+/// A row of mutually exclusive choices drawn as one control (a segmented control): each
+/// item is `(key, icon, label, tooltip, keys)`; the one at `selected` is drawn in the accent
+/// colour. `on_pick` gets the index of the item pressed.
+pub fn segmented<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    items: &[(
+        String,
+        Option<&'static rune::Icon>,
+        String,
+        String,
+        Vec<String>,
+    )],
+    selected: Option<usize>,
+    on_pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    let on_pick = Rc::new(on_pick);
+    let mut r = row()
+        .key(key)
+        .role("radiogroup")
+        .h(32.0)
+        .padding(2.0)
+        .gap(2.0)
+        .radius(8.0)
+        .fill(theme.track)
+        .center_y();
+    for (i, (k, icon, label, tip, keys)) in items.iter().enumerate() {
+        let on = selected == Some(i);
+        let ink = if on { theme.on_accent } else { theme.text };
+        let pick = on_pick.clone();
+        let mut b = row()
+            .key(k.as_str())
+            .role("radio")
+            .label(label.as_str())
+            .help(tip.as_str())
+            .help_keys(keys.iter().map(String::as_str))
+            .checked(on)
+            .h(28.0)
+            .px(10.0)
+            .gap(6.0)
+            .radius(6.0)
+            .center_y()
+            .fill(if on {
+                theme.accent
+            } else {
+                rune::Color::TRANSPARENT
+            })
+            .hover_fill(if on { theme.accent } else { theme.hover })
+            .press_fill(theme.press)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut S| pick(s, i))
+            .focusable(true)
+            .keyboard_focus_only();
+        if let Some(icon) = icon {
+            b = b.child(rune::icon(icon, 16.0).color(ink));
+        }
+        if !label.is_empty() {
+            b = b.child(text(label.clone()).font(theme.label).color(ink));
+        }
+        r = r.child(b);
+    }
+    r
+}
+
+/// A row of tabs: `(key, label)` each, the one at `selected` underlined in the accent colour.
+/// `on_pick` gets the index of the tab pressed.
+pub fn tabs<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    items: &[(&str, &str)],
+    selected: usize,
+    on_pick: impl Fn(&mut S, usize) + 'static,
+) -> El {
+    let on_pick = Rc::new(on_pick);
+    let mut r = row()
+        .key(key)
+        .role("tablist")
+        .w_full()
+        .h(32.0)
+        .gap(2.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.panel_border);
+    for (i, (k, label)) in items.iter().enumerate() {
+        let on = selected == i;
+        let pick = on_pick.clone();
+        r = r.child(
+            col()
+                .key(*k)
+                .role("tab")
+                .label(*label)
+                .checked(on)
+                .h_full()
+                .px(8.0)
+                .grow(1.0)
+                .center()
+                .hover_fill(theme.hover)
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut S| pick(s, i))
+                .focusable(true)
+                .keyboard_focus_only()
+                .child(
+                    text(label.to_string())
+                        .font(theme.label)
+                        .color(if on { theme.text } else { theme.text_dim })
+                        .max_lines(1),
+                )
+                .child(
+                    el().pin(None, None, Some(0.0), Some(0.0))
+                        .h(2.0)
+                        .fill(if on {
+                            theme.accent
+                        } else {
+                            rune::Color::TRANSPARENT
+                        }),
+                ),
+        );
+    }
+    r
+}
+
 /// A horizontal bar of controls with standard spacing.
 pub fn toolbar(theme: &Theme, children: impl IntoIterator<Item = El>) -> El {
     let mut bar = row()

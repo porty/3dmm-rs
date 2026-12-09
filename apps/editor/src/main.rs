@@ -36,6 +36,7 @@ mod audio;
 mod autosave;
 mod browse;
 mod clipboard;
+mod prefs;
 mod project;
 mod sound_panel;
 mod stage;
@@ -59,12 +60,14 @@ use mm_gui::files::OpenedResult;
 #[cfg(not(target_arch = "wasm32"))]
 use mm_gui::files::{FileRequest, FileResult, open_file_button, save_button};
 use mm_gui::rune::ScrollSpec;
+use mm_gui::rune::{Align, Side};
 use mm_gui::widgets::{
-    button, caption, heading, label, list, slider, spacer, tile, toggle_button, toolbar,
+    button, caption, heading, icon_button, label, list, menu, menu_button, menu_item, resize_grip,
+    slider, spacer, tile, toggle_button, toolbar,
 };
 use mm_gui::{
     App, Cx, El, Filter, Framebuffer, FramebufferView, Image, Key, KeyEvent, Scaling, Theme,
-    Ticker, ViewOptions, col, el, row,
+    Ticker, ViewOptions, col, el, icons, row,
 };
 use mm_movie::play::actor::MoveScope;
 use mm_movie::{FrameState, PartMaterial, Transition};
@@ -75,8 +78,10 @@ use stage::Preview;
 const THUMB: (f32, f32) = (144.0, 81.0);
 /// Browser tiles.
 const TILE: (f32, f32) = (136.0, 77.0);
-/// The inspector column.
-const INSPECTOR_W: f32 = 312.0;
+/// The stage keeps at least this width (points) when the side panels are wide.
+const CENTRE_MIN_W: f32 = 420.0;
+/// Remembered preferences are written this long (seconds) after the last change.
+const PREFS_SAVE_S: f64 = 1.0;
 
 /// What the mouse does on the stage (`tools`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +133,12 @@ enum BgFor {
     Replace,
 }
 
+/// The menu that is open.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Menu {
+    View,
+}
+
 /// What waits for an answer about unsaved changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -147,6 +158,8 @@ struct Args {
     content: Vec<PathBuf>,
     seek: Option<(usize, i32)>,
     no_audio: bool,
+    /// Neither read nor write the remembered layout.
+    no_prefs: bool,
     errors: Vec<String>,
 }
 
@@ -167,6 +180,7 @@ fn parse_args(argv: &[String]) -> Args {
                 None => a.errors.push("--seek SCENE:FRAME".into()),
             },
             "--no-audio" => a.no_audio = true,
+            "--no-prefs" => a.no_prefs = true,
             s if !s.starts_with("--") && a.movie.is_none() => a.movie = Some(PathBuf::from(s)),
             s => a.errors.push(format!("unknown argument {s:?}")),
         }
@@ -350,6 +364,17 @@ struct Studio {
     /// A pasted actor waiting to be placed (`arid`, scene, frame): dragging it with
     /// Select there is retail's place tool.
     placing: Option<(i32, usize, i32)>,
+    /// The side panels: shown, and how wide (remembered).
+    layout: prefs::Layout,
+    /// The remembered preferences as last read or written, what changed since, and when.
+    prefs: prefs::Prefs,
+    prefs_dirty: prefs::Prefs,
+    prefs_changed: Option<f64>,
+    /// Remember anything at all (not with `--no-prefs`, nor in tests).
+    prefs_on: bool,
+    prefs_error_shown: bool,
+    /// The menu that is open.
+    menu: Option<Menu>,
     /// The browser side (`web`).
     #[cfg(target_arch = "wasm32")]
     web: web::Web,
@@ -421,8 +446,79 @@ impl Studio {
             text3d: Default::default(),
             clipboard: None,
             placing: None,
+            layout: prefs::Layout::default(),
+            prefs: prefs::Prefs::default(),
+            prefs_dirty: prefs::Prefs::default(),
+            prefs_changed: None,
+            prefs_on: false,
+            prefs_error_shown: false,
+            menu: None,
             #[cfg(target_arch = "wasm32")]
             web: web::Web::default(),
+        }
+    }
+
+    // ---- the layout ----
+
+    fn toggle_library(&mut self) {
+        self.layout.library = !self.layout.library;
+        self.remember();
+    }
+
+    fn toggle_inspector(&mut self) {
+        self.layout.inspector = !self.layout.inspector;
+        self.remember();
+    }
+
+    fn set_library_w(&mut self, w: f32) {
+        self.layout.library_w = prefs::Layout::clamp_w(w);
+        self.remember();
+    }
+
+    fn set_inspector_w(&mut self, w: f32) {
+        self.layout.inspector_w = prefs::Layout::clamp_w(w);
+        self.remember();
+    }
+
+    /// Both panels shown at their usual widths.
+    fn reset_layout(&mut self) {
+        self.layout = prefs::Layout::default();
+        self.remember();
+        self.status = "Layout reset".into();
+    }
+
+    /// The layout may have changed: what did is written (in a browser now, as storage is
+    /// quick and a page can go at any moment; on the desktop a moment later, so a drag of
+    /// a panel's edge is one write).
+    fn remember(&mut self) {
+        if !self.prefs_on {
+            return;
+        }
+        let now = self.layout.prefs();
+        if !self.prefs.note(&mut self.prefs_dirty, &now) {
+            return;
+        }
+        if cfg!(target_arch = "wasm32") {
+            self.save_prefs();
+        } else {
+            self.prefs_changed = Some(self.clock);
+        }
+    }
+
+    /// Writes what changed. A failure is reported once; what failed is tried again with
+    /// the next change.
+    fn save_prefs(&mut self) {
+        self.prefs_changed = None;
+        if self.prefs_dirty.is_empty() {
+            return;
+        }
+        match prefs::save(&self.prefs_dirty) {
+            Ok(()) => self.prefs_dirty = prefs::Prefs::default(),
+            Err(e) if !self.prefs_error_shown => {
+                self.prefs_error_shown = true;
+                self.status = format!("Layout not remembered: {e}");
+            }
+            Err(_) => {}
         }
     }
 
@@ -1585,6 +1681,13 @@ impl App for Studio {
             status = args.errors.join("; ");
         }
         let mut s = Studio::with_audio(lib, status, !args.no_audio);
+        s.prefs_on = !args.no_prefs;
+        if s.prefs_on {
+            s.prefs = prefs::load();
+            s.layout = prefs::Layout::with_prefs(&s.prefs);
+            // The baseline is what is shown: a first change writes only itself.
+            s.prefs = s.prefs.merged(&s.layout.prefs());
+        }
         #[cfg(not(target_arch = "wasm32"))]
         {
             s.picker = picker;
@@ -1614,6 +1717,14 @@ impl App for Studio {
             return false;
         }
         let now = t.clock();
+        self.clock = self.clock.max(now);
+        if let Some(at) = self.prefs_changed {
+            if now - at >= PREFS_SAVE_S {
+                self.save_prefs();
+            } else {
+                t.wake_at(at + PREFS_SAVE_S);
+            }
+        }
         #[cfg(target_arch = "wasm32")]
         {
             let mut wake = None;
@@ -1792,6 +1903,8 @@ impl App for Studio {
                         format!("Respect ground {}", if self.ground { "on" } else { "off" });
                 }
                 "+" | "=" => self.extend_scene(),
+                "[" => self.toggle_library(),
+                "]" => self.toggle_inspector(),
                 "?" | "h" => self.status = KEYS_HELP.into(),
                 _ => return false,
             },
@@ -1804,8 +1917,26 @@ impl App for Studio {
         self.guard(Pending::Quit)
     }
 
+    fn closing(&mut self) {
+        // Layout changes not written yet (however the window closes or the app quits).
+        self.save_prefs();
+    }
+
+    fn scenes() -> mm_gui::Scenes<Self> {
+        &[
+            ("no-panels", |s| {
+                s.layout.library = false;
+                s.layout.inspector = false;
+            }),
+            ("view-menu", |s| s.menu = Some(Menu::View)),
+        ]
+    }
+
     fn view(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
+        let root_w = cx.layout_size("root").map_or(Self::SIZE.0, |[w, _]| w);
+        let (library_w, inspector_w) = self.layout.fitted(root_w, CENTRE_MIN_W);
         let main = col()
+            .key("root")
             .w_full()
             .h_full()
             .fill(theme.bg)
@@ -1860,13 +1991,34 @@ impl App for Studio {
             .child(self.tool_bar(theme))
             .child(stage_box)
             .child(self.timeline(cx, theme));
-        let body = row()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(self.scene_strip(theme))
-            .child(centre)
-            .child(self.right_panel(theme));
+        let mut body = row().w_full().grow(1.0).min_h(0.0);
+        if self.layout.library {
+            body = body
+                .child(self.scene_strip(theme, library_w))
+                .child(resize_grip(
+                    theme,
+                    "library-grip",
+                    "Drag to resize the library (double-click: usual width)",
+                    library_w,
+                    true,
+                    |s: &mut Studio, w| s.set_library_w(w),
+                    |s: &mut Studio| s.set_library_w(prefs::LIBRARY_W),
+                ));
+        }
+        body = body.child(centre);
+        if self.layout.inspector {
+            body = body
+                .child(resize_grip(
+                    theme,
+                    "inspector-grip",
+                    "Drag to resize the inspector (double-click: usual width)",
+                    inspector_w,
+                    false,
+                    |s: &mut Studio, w| s.set_inspector_w(w),
+                    |s: &mut Studio| s.set_inspector_w(prefs::INSPECTOR_W),
+                ))
+                .child(self.right_panel(theme, inspector_w));
+        }
         let status = row()
             .w_full()
             .h(26.0)
@@ -1891,7 +2043,11 @@ impl App for Studio {
         #[cfg(not(target_arch = "wasm32"))]
         let sound = self.audio.notice.clone();
         let status = status.child(caption(theme, sound).truncate());
-        main.child(body).child(status)
+        let root = main.child(body).child(status);
+        match self.menu {
+            Some(m) => root.child(self.menu_el(theme, m)),
+            None => root,
+        }
     }
 }
 
@@ -1912,6 +2068,20 @@ impl Studio {
         };
         #[cfg_attr(not(target_arch = "wasm32"), allow(unused_mut))]
         let mut items = vec![
+            icon_button(
+                theme,
+                "library-toggle",
+                &icons::SIDEBAR,
+                if self.layout.library {
+                    "Hide the library"
+                } else {
+                    "Show the library"
+                },
+                &["["],
+                false,
+                |s: &mut Studio| s.toggle_library(),
+            )
+            .help_side(Side::Right),
             button(theme, "new", "New", |s: &mut Studio| {
                 if s.guard(Pending::New) {
                     s.new_movie();
@@ -1981,8 +2151,85 @@ impl Studio {
             ),
             spacer(),
             heading(theme, self.project.title()),
+            menu_button(
+                theme,
+                "menu-view",
+                "View",
+                "The panels and the layout",
+                self.menu == Some(Menu::View),
+                |s: &mut Studio| s.toggle_menu(Menu::View),
+            ),
+            icon_button(
+                theme,
+                "inspector-toggle",
+                &icons::SIDEBAR_RIGHT,
+                if self.layout.inspector {
+                    "Hide the inspector"
+                } else {
+                    "Show the inspector"
+                },
+                &["]"],
+                false,
+                |s: &mut Studio| s.toggle_inspector(),
+            )
+            .help_side(Side::Left),
         ]);
         toolbar(theme, items)
+    }
+
+    /// The open menu, as the last child of the window's root.
+    fn menu_el(&self, theme: &Theme, m: Menu) -> El {
+        let close = |s: &mut Studio| s.menu = None;
+        match m {
+            Menu::View => menu(
+                theme,
+                "menu",
+                "menu-view",
+                (Side::Bottom, Align::End),
+                240.0,
+                vec![
+                    menu_item(
+                        theme,
+                        "view-library",
+                        "Library",
+                        "[",
+                        Some(self.layout.library),
+                        |s: &mut Studio, _| {
+                            s.menu = None;
+                            s.toggle_library();
+                        },
+                    ),
+                    menu_item(
+                        theme,
+                        "view-inspector",
+                        "Inspector",
+                        "]",
+                        Some(self.layout.inspector),
+                        |s: &mut Studio, _| {
+                            s.menu = None;
+                            s.toggle_inspector();
+                        },
+                    ),
+                    menu_item(
+                        theme,
+                        "view-reset",
+                        "Reset layout",
+                        "",
+                        None,
+                        |s: &mut Studio, _| {
+                            s.menu = None;
+                            s.reset_layout();
+                        },
+                    ),
+                ],
+                close,
+            ),
+        }
+    }
+
+    /// Opens menu `m`, or closes it if it is open.
+    fn toggle_menu(&mut self, m: Menu) {
+        self.menu = (self.menu != Some(m)).then_some(m);
     }
 
     /// The Save As… dialog: a movie carrying v3DMM expansions saves as a `.vmm`.
@@ -2172,7 +2419,7 @@ impl Studio {
             .children(items)
     }
 
-    fn scene_strip(&self, theme: &Theme) -> El {
+    fn scene_strip(&self, theme: &Theme, width: f32) -> El {
         let cur = self.cursor().scene;
         let tools = row()
             .gap(4.0)
@@ -2226,7 +2473,7 @@ impl Studio {
         }
         let strip = col()
             .key("scenes")
-            .w(THUMB.0 + 50.0)
+            .w(width)
             .h_full()
             .padding(8.0)
             .gap(6.0)
@@ -2379,7 +2626,7 @@ impl Studio {
             )
     }
 
-    fn right_panel(&self, theme: &Theme) -> El {
+    fn right_panel(&self, theme: &Theme, width: f32) -> El {
         let content = match self.panel {
             Panel::Backgrounds(why) => self.background_browser(theme, why),
             Panel::Actors => self.actor_browser(theme),
@@ -2395,7 +2642,7 @@ impl Studio {
         };
         col()
             .key("inspector")
-            .w(INSPECTOR_W)
+            .w(width)
             .h_full()
             .padding(10.0)
             .gap(8.0)

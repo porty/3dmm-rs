@@ -125,6 +125,12 @@ pub trait App: Sized + 'static {
         self.key(key)
     }
 
+    /// [`Self::key_input`] with Rune's `Tx`, for keys that open a dialog (Ctrl+O, Ctrl+S on
+    /// a movie that has no file yet). Calls [`Self::key_input`] unless implemented.
+    fn key_tx(&mut self, key: &KeyEvent, info: KeyInfo, _tx: &mut Tx) -> bool {
+        self.key_input(key, info)
+    }
+
     /// Named initial-state tweaks for headless snapshots (`--snap out.png --scene NAME`).
     fn scenes() -> Scenes<Self> {
         &[]
@@ -204,7 +210,7 @@ fn key_tramp<A: App>(s: &mut A, key: &KeyEvent, tx: &mut Tx) -> bool {
         repeat: tx.key_repeat(),
         focused: tx.focused().is_some(),
     };
-    s.key_input(key, info)
+    s.key_tx(key, info, tx)
 }
 
 fn closing_tramp<A: App>(s: &mut A, _tx: &mut Tx) {

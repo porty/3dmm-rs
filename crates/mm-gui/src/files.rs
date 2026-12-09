@@ -218,27 +218,45 @@ pub fn open_folder_button<S: 'static>(
 ) -> El {
     let title = title.to_string();
     dialog_button(theme, key, label, move |tx| {
-        let on_result = on_result.clone();
-        #[cfg(target_arch = "wasm32")]
-        {
-            let _ = (&tx, &title);
-            crate::web::spawn::<S, _, _>(async move {
-                let limits = crate::web::FolderLimits::default();
-                let r = crate::web::pick_folder(want, limits, |_, _| {}).await;
-                move |s: &mut S| on_result(s, r)
-            });
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        tx.open_folder(
-            FileRequest::new(title.clone()).options(),
-            move |s: &mut S, r, _| {
-                let r = r
-                    .map_err(|e| e.to_string())
-                    .and_then(|p| p.map(|p| read_folder(&p, want)).transpose());
-                on_result(s, r)
-            },
-        );
+        pick_folder(tx, &title, want, on_result.clone());
     })
+}
+
+/// What [`open_folder_button`] does when pressed, for a control of another kind (a menu
+/// item): lets the user choose a folder and hands the files `want` accepts to `on_result`.
+pub fn pick_folder<S: 'static>(
+    tx: &mut Tx,
+    title: &str,
+    want: fn(&str) -> bool,
+    on_result: impl Fn(&mut S, FolderResult) + 'static,
+) {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = (&tx, title);
+        crate::web::spawn::<S, _, _>(async move {
+            let limits = crate::web::FolderLimits::default();
+            let r = crate::web::pick_folder(want, limits, |_, _| {}).await;
+            move |s: &mut S| on_result(s, r)
+        });
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    tx.open_folder(FileRequest::new(title).options(), move |s: &mut S, r, _| {
+        let r = r
+            .map_err(|e| e.to_string())
+            .and_then(|p| p.map(|p| read_folder(&p, want)).transpose());
+        on_result(s, r)
+    });
+}
+
+/// What [`save_button`] does when pressed, for a control of another kind (a menu item).
+pub fn pick_save_path<S: 'static>(
+    tx: &mut Tx,
+    request: FileRequest,
+    on_result: impl Fn(&mut S, FileResult) + 'static,
+) {
+    tx.save_file(request.options(), move |s: &mut S, r, _| {
+        on_result(s, r.map_err(|e| e.to_string()))
+    });
 }
 
 /// The files under `dir` that `want` accepts, as [`open_folder_button`] hands them over.

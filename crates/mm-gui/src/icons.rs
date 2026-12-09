@@ -99,3 +99,99 @@ icon!(
     "options",
     r#"<path d="M4 7H20M4 17H20" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><circle cx="9" cy="7" r="2.4" fill="currentColor"/><circle cx="15" cy="17" r="2.4" fill="currentColor"/>"#
 );
+icon!(
+    /// A window with a panel on its right: show or hide the inspector.
+    SIDEBAR_RIGHT,
+    "sidebar-right",
+    r#"<rect x="3.5" y="5" width="17" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M14.5 5V19" stroke="currentColor" stroke-width="1.6"/><path d="M16.5 8.5H18.5M16.5 11H18.5M16.5 13.5H18.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>"#
+);
+icon!(
+    /// An arrow curving back to the left: undo.
+    UNDO,
+    "undo",
+    r#"<path d="M9 7.5L4.5 12L9 16.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M5 12H14.5C17.3 12 19.5 14.2 19.5 17V18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+icon!(
+    /// An arrow curving on to the right: redo.
+    REDO,
+    "redo",
+    r#"<path d="M15 7.5L19.5 12L15 16.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M19 12H9.5C6.7 12 4.5 14.2 4.5 17V18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+icon!(
+    /// A floppy disk: save.
+    SAVE,
+    "save",
+    r#"<path d="M5 4.5H16L19.5 8V19.5H4.5V5Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8 4.5V9H15V4.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><rect x="7.5" y="13" width="9" height="6.5" rx="0.5" fill="currentColor"/>"#
+);
+icon!(
+    /// An open folder: open a file.
+    OPEN,
+    "open",
+    r#"<path d="M3.5 18.5V6.5C3.5 5.9 3.9 5.5 4.5 5.5H9.5L11.5 7.5H18.5C19.1 7.5 19.5 7.9 19.5 8.5V10" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M3.5 18.5L6.5 11H21L18 18.5Z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A question mark in a circle: help, the keyboard shortcuts.
+    HELP,
+    "help",
+    r#"<circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M9.5 9.5C9.5 8.1 10.6 7 12 7C13.4 7 14.5 8.1 14.5 9.4C14.5 11.4 12 11.5 12 13.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="16.8" r="1.2" fill="currentColor"/>"#
+);
+icon!(
+    /// A mouse pointer: the select tool.
+    POINTER,
+    "pointer",
+    r#"<path d="M6 3.5L18 13.5L12.6 14.2L15.6 20L13.2 21L10.3 15.2L6 19Z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A filled dot in a ring: record.
+    RECORD,
+    "record",
+    r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.6"/><circle cx="12" cy="12" r="4.5" fill="currentColor"/>"#
+);
+icon!(
+    /// Three dots joined by a path: clicked points of a walk.
+    POINTS,
+    "points",
+    r#"<path d="M5.5 17.5L11 8.5L18.5 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="2 2"/><circle cx="5.5" cy="17.5" r="2.4" fill="currentColor"/><circle cx="11" cy="8.5" r="2.4" fill="currentColor"/><circle cx="18.5" cy="14" r="2.4" fill="currentColor"/>"#
+);
+icon!(
+    /// A capital T: a text box.
+    TEXT,
+    "text",
+    r#"<path d="M5 6.5V4.5H19V6.5M12 4.5V19.5M9 19.5H15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Lines of text with an arrow going up: scrolling credits.
+    CREDITS,
+    "credits",
+    r#"<path d="M4 8H12M4 12H12M4 16H12M4 20H10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M18 20V5M14.5 8.5L18 5L21.5 8.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A plus sign: add.
+    PLUS,
+    "plus",
+    r#"<path d="M12 5V19M5 12H19" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+icon!(
+    /// A waste bin: delete.
+    TRASH,
+    "trash",
+    r#"<path d="M4.5 7H19.5M9.5 7V4.5H14.5V7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.5 7L7.5 19.5H16.5L17.5 7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M10 10.5V16.5M14 10.5V16.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#
+);
+icon!(
+    /// A magnifying glass: filter, search.
+    SEARCH,
+    "search",
+    r#"<circle cx="10.5" cy="10.5" r="5.5" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M14.7 14.7L19.5 19.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#
+);
+icon!(
+    /// A small right chevron (a closed section).
+    CHEVRON_RIGHT,
+    "chevron-right",
+    r#"<path d="M10 7L15 12L10 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Two arrows apart: fit to the width.
+    FIT,
+    "fit",
+    r#"<path d="M3.5 12H20.5M7 8.5L3.5 12L7 15.5M17 8.5L20.5 12L17 15.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
