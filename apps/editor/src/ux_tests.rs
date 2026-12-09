@@ -79,3 +79,18 @@ fn unsaved_marker_and_notices() {
     s.notify("Saved");
     assert_eq!(s.toast, Some(("Saved".to_string(), 10.0 + TOAST_S)));
 }
+
+#[test]
+fn inspector_sections_collapse() {
+    use inspector::Section;
+    let mut s = bare();
+    assert!(s.section_open(Section::Transform) && s.inspector_shows_sounds());
+    s.toggle_section(Section::Sounds);
+    assert!(!s.section_open(Section::Sounds) && !s.inspector_shows_sounds());
+    assert!(s.section_open(Section::Transform));
+    s.toggle_section(Section::Sounds);
+    assert!(s.section_open(Section::Sounds));
+    // A hidden inspector shows no sounds.
+    s.toggle_inspector();
+    assert!(!s.inspector_shows_sounds());
+}

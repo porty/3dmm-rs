@@ -377,13 +377,27 @@ impl Studio {
             },
             |s: &mut Studio| s.add_sound(),
         ));
+        c
+    }
+
+    /// The listener: the sounds at this frame (only actor `only`'s, if given), each with
+    /// its volume, Louder, Quieter and Delete (and a menu with them on a right-click).
+    pub(crate) fn sounds_here_view(&self, theme: &Theme, only: Option<i32>) -> El {
+        let mut c = col().w_full().gap(6.0);
         // The listener.
-        c = c.child(heading(theme, "Sounds at this frame"));
         let here = self.sound.here.as_ref().map_or(&[][..], |h| &h.1[..]);
-        if here.is_empty() {
-            c = c.child(caption(theme, "None."));
+        let mine = |h: &SoundHere| match (only, h.target) {
+            (None, _) => true,
+            (Some(a), SoundTarget::Actor { arid, .. }) => a == arid,
+            (Some(_), SoundTarget::Scene) => false,
+        };
+        if !here.iter().any(mine) {
+            c = c.child(caption(theme, "No sounds at this frame."));
         }
         for (i, h) in here.iter().enumerate() {
+            if !mine(h) {
+                continue;
+            }
             let who = match h.target {
                 SoundTarget::Scene => "Scene".to_string(),
                 SoundTarget::Actor { arid, .. } => self.actor_name(arid),

@@ -399,6 +399,8 @@ struct Studio {
     selected: Option<i32>,
     tool: Tool,
     panel: Panel,
+    /// The inspector's collapsed sections.
+    collapsed: Vec<inspector::Section>,
     /// The background chosen in the library (its cameras are shown).
     bg_choice: Option<Tag>,
     /// The library's tab, and its filters.
@@ -517,6 +519,7 @@ impl Studio {
             selected: None,
             tool: Tool::Select,
             panel: Panel::Inspector,
+            collapsed: Vec::new(),
             bg_choice: None,
             lib_tab: LibTab::Actors,
             actor_filter: Default::default(),
@@ -2067,7 +2070,7 @@ impl App for Studio {
             t.rune().focus("tbox-input", false);
             changed = true;
         }
-        if self.library_shows(LibTab::Sounds) {
+        if self.library_shows(LibTab::Sounds) || self.inspector_shows_sounds() {
             changed |= self.refresh_sounds_here();
         }
         // The camera views of the current scene's background, for the scene panel.

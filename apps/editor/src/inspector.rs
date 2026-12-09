@@ -3,7 +3,95 @@
 
 use super::*;
 
+/// A collapsible group of the inspector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    Transform,
+    Path,
+    Action,
+    Text3d,
+    Costume,
+    Material,
+    Sounds,
+    Camera,
+}
+
+impl Section {
+    fn key(self) -> &'static str {
+        match self {
+            Section::Transform => "sec-transform",
+            Section::Path => "sec-path",
+            Section::Action => "sec-action",
+            Section::Text3d => "sec-text3d",
+            Section::Costume => "sec-costume",
+            Section::Material => "sec-material",
+            Section::Sounds => "sec-sounds",
+            Section::Camera => "sec-camera",
+        }
+    }
+}
+
 impl Studio {
+    pub(crate) fn section_open(&self, id: Section) -> bool {
+        !self.collapsed.contains(&id)
+    }
+
+    pub(crate) fn toggle_section(&mut self, id: Section) {
+        if let Some(i) = self.collapsed.iter().position(|&c| c == id) {
+            self.collapsed.remove(i);
+        } else {
+            self.collapsed.push(id);
+        }
+    }
+
+    /// Whether the inspector shows the sounds at this frame (so they must be kept fresh).
+    pub(crate) fn inspector_shows_sounds(&self) -> bool {
+        self.layout.inspector
+            && self.panel == Panel::Inspector
+            && self.selected_text.is_none()
+            && self.section_open(Section::Sounds)
+    }
+
+    /// A section: a header that collapses it (a chevron and `title`), then `body` while open.
+    fn section(&self, theme: &Theme, id: Section, title: &str, body: impl FnOnce() -> El) -> El {
+        let open = self.section_open(id);
+        let header = row()
+            .key(id.key())
+            .role("button")
+            .label(title)
+            .help(if open { "Collapse" } else { "Expand" })
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .py(4.0)
+            .px(2.0)
+            .radius(4.0)
+            .hover_fill(theme.hover)
+            .cursor(mm_gui::rune::Cursor::Pointer)
+            .focusable(true)
+            .keyboard_focus_only()
+            .on_press(move |s: &mut Studio| s.toggle_section(id))
+            .child(
+                mm_gui::rune::icon(
+                    if open {
+                        &icons::CHEVRON_DOWN
+                    } else {
+                        &icons::CHEVRON_RIGHT
+                    },
+                    14.0,
+                )
+                .color(theme.text_dim),
+            )
+            .child(heading(theme, title));
+        let c = col()
+            .w_full()
+            .gap(6.0)
+            .py(4.0)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme.panel_border)
+            .child(header);
+        if open { c.child(body()) } else { c }
+    }
+
     pub(crate) fn right_panel(&self, theme: &Theme, width: f32) -> El {
         let content = match self.panel {
             Panel::Materials => self.material_browser(theme),
@@ -170,40 +258,52 @@ impl Studio {
             if let Some(b) = self.catalog.background(&tag) {
                 c = c.child(caption(theme, format!("Background: {}", b.name)));
             }
-            c = c
-                .child(heading(theme, "Camera view at this frame"))
-                .child(
+            c = c.child(
+                self.section(theme, Section::Camera, "Camera view at this frame", || {
                     self.camera_tiles(theme, "view", &tag, camera, width, |s, cam| {
                         s.set_camera(cam)
-                    }),
-                );
+                    })
+                }),
+            );
         }
-        c
+        c.child(self.sounds_section(theme, None))
     }
 
     fn actor_panel(&self, theme: &Theme, arid: i32) -> El {
-        let mut c = col().w_full().gap(8.0).child(
-            row()
-                .w_full()
-                .center_y()
-                .child(heading(theme, self.actor_name(arid)))
-                .child(spacer())
-                .child(button(theme, "actor-deselect", "Done", |s: &mut Studio| {
+        // The header: the actor's name, Delete and Done.
+        let header = row()
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(
+                    label(theme, self.actor_name(arid))
+                        .font(theme.title)
+                        .truncate(),
+                ),
+            )
+            .child(icon_button(
+                theme,
+                "actor-delete",
+                &icons::TRASH,
+                "Delete actor",
+                &["Delete"],
+                false,
+                |s: &mut Studio| s.delete_actor(),
+            ))
+            .child(tip(
+                button(theme, "actor-deselect", "Done", |s: &mut Studio| {
                     s.selected = None
-                })),
-        );
+                }),
+                "Deselect (show the scene)",
+                &["Esc"],
+            ));
+        let mut c = col().w_full().gap(8.0).child(header);
         let Some(a) = self.selected_frame() else {
-            return c
-                .child(caption(theme, "Not on stage at this frame.").wrap())
-                .child(button(
-                    theme,
-                    "actor-delete",
-                    "Delete actor",
-                    |s: &mut Studio| s.delete_actor(),
-                ));
+            return c.child(caption(theme, "Not on stage at this frame.").wrap());
         };
         let body = a.body.clone();
-        let template = &body.template;
+        let template = body.template.clone();
         let frozen = a.frozen;
         let action = a.action;
         c = c
@@ -218,96 +318,102 @@ impl Studio {
             .child(
                 row()
                     .gap(6.0)
-                    .child(button(theme, "actor-cut", "Cut", |s: &mut Studio| {
-                        s.copy(true, false)
-                    }))
-                    .child(button(theme, "actor-copy", "Copy", |s: &mut Studio| {
-                        s.copy(false, false)
-                    }))
-                    .child(button(
-                        theme,
-                        "actor-copy-path",
-                        "Copy path",
-                        |s: &mut Studio| s.copy_path(false),
-                    ))
-                    .child(button(theme, "actor-paste", "Paste", |s: &mut Studio| {
-                        s.paste()
-                    })),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(button(theme, "rot-left", "⟲ 45°", |s: &mut Studio| {
-                        s.rotate(0.0, 45.0)
-                    }))
-                    .child(button(theme, "rot-right", "⟳ 45°", |s: &mut Studio| {
-                        s.rotate(0.0, -45.0)
-                    }))
-                    .child(button(theme, "tilt", "Tilt", |s: &mut Studio| {
-                        s.rotate(-30.0, 0.0)
-                    })),
-            )
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(button(theme, "size-down", "Smaller", |s: &mut Studio| {
-                        s.resize(0.8)
-                    }))
-                    .child(button(theme, "size-up", "Bigger", |s: &mut Studio| {
-                        s.resize(1.25)
-                    }))
-                    .child(button(
-                        theme,
-                        "normalize",
-                        "Reset",
-                        move |s: &mut Studio| {
-                            s.selected_op(|arid| ActorOp::Normalize {
+                    .child(tip(
+                        toggle_button(theme, "freeze", "Freeze", frozen, move |s: &mut Studio| {
+                            s.selected_op(|arid| ActorOp::Freeze {
                                 arid,
-                                size: true,
-                                rotate: true,
+                                frozen: !frozen,
                             })
-                        },
+                        }),
+                        "Freeze: stop (or restart) the action from this frame",
+                        &[],
+                    ))
+                    .child(tip(
+                        button(theme, "actor-exit", "Exit stage", |s: &mut Studio| {
+                            s.selected_op(|arid| ActorOp::RemoveFromStage { arid })
+                        }),
+                        "Take the actor off stage from this frame",
+                        &[],
                     )),
             )
             .child(
                 row()
                     .gap(6.0)
-                    .child(toggle_button(
-                        theme,
-                        "freeze",
-                        "Freeze",
-                        frozen,
-                        move |s: &mut Studio| {
-                            s.selected_op(|arid| ActorOp::Freeze {
-                                arid,
-                                frozen: !frozen,
-                            })
-                        },
+                    .child(tip(
+                        button(theme, "actor-cut", "Cut", |s: &mut Studio| {
+                            s.copy(true, false)
+                        }),
+                        "Cut",
+                        &["Ctrl+X"],
                     ))
-                    .child(button(
-                        theme,
-                        "actor-exit",
-                        "Exit stage",
-                        |s: &mut Studio| s.selected_op(|arid| ActorOp::RemoveFromStage { arid }),
+                    .child(tip(
+                        button(theme, "actor-copy", "Copy", |s: &mut Studio| {
+                            s.copy(false, false)
+                        }),
+                        "Copy",
+                        &["Ctrl+C"],
                     ))
-                    .child(button(theme, "actor-delete", "Delete", |s: &mut Studio| {
-                        s.delete_actor()
-                    })),
+                    .child(tip(
+                        button(theme, "actor-paste", "Paste", |s: &mut Studio| s.paste()),
+                        "Paste",
+                        &["Ctrl+V"],
+                    )),
             );
         if body.is_text() {
-            c = c.child(self.text3d_edit_section(theme, arid));
+            c = c.child(self.section(theme, Section::Text3d, "3-D text", || {
+                self.text3d_edit_section(theme, arid)
+            }));
         }
-        // Squash and stretch (`toolSquashStretch`).
-        c = c.child(
-            row()
+        c = c.child(self.section(theme, Section::Transform, "Transform", || {
+            col()
+                .w_full()
                 .gap(6.0)
-                .child(button(theme, "squash", "Squash", |s: &mut Studio| {
-                    s.squash(1.25)
-                }))
-                .child(button(theme, "stretch", "Stretch", |s: &mut Studio| {
-                    s.squash(0.8)
-                })),
-        );
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(button(theme, "rot-left", "⟲ 45°", |s: &mut Studio| {
+                            s.rotate(0.0, 45.0)
+                        }))
+                        .child(button(theme, "rot-right", "⟳ 45°", |s: &mut Studio| {
+                            s.rotate(0.0, -45.0)
+                        }))
+                        .child(button(theme, "tilt", "Tilt", |s: &mut Studio| {
+                            s.rotate(-30.0, 0.0)
+                        })),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(button(theme, "size-down", "Smaller", |s: &mut Studio| {
+                            s.resize(0.8)
+                        }))
+                        .child(button(theme, "size-up", "Bigger", |s: &mut Studio| {
+                            s.resize(1.25)
+                        }))
+                        .child(tip(
+                            button(theme, "normalize", "Reset", move |s: &mut Studio| {
+                                s.selected_op(|arid| ActorOp::Normalize {
+                                    arid,
+                                    size: true,
+                                    rotate: true,
+                                })
+                            }),
+                            "Undo the size and rotation changes",
+                            &[],
+                        )),
+                )
+                // Squash and stretch (`toolSquashStretch`).
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(button(theme, "squash", "Squash", |s: &mut Studio| {
+                            s.squash(1.25)
+                        }))
+                        .child(button(theme, "stretch", "Stretch", |s: &mut Studio| {
+                            s.squash(0.8)
+                        })),
+                )
+        }));
         // The path: record from this frame (re-recording the rest), points, what a drag
         // moves.
         let scope = match self.move_scope {
@@ -315,38 +421,63 @@ impl Studio {
             MoveScope::Subroute => "this subroute",
             MoveScope::Scene => "whole scene",
         };
-        c = c
-            .child(heading(theme, "Path"))
-            .child(
-                row()
-                    .gap(6.0)
-                    .child(toggle_button(
-                        theme,
-                        "path-record",
-                        "● Record from here",
-                        self.tool == Tool::Record,
-                        |s: &mut Studio| s.set_tool(Tool::Record),
-                    ))
-                    .child(toggle_button(
-                        theme,
-                        "path-points",
-                        "Points",
-                        self.tool == Tool::Points,
-                        |s: &mut Studio| s.set_tool(Tool::Points),
-                    )),
-            )
-            .child(button(
-                theme,
-                "move-scope",
-                &format!("Drag moves: {scope}"),
-                |s: &mut Studio| {
-                    s.move_scope = match s.move_scope {
-                        MoveScope::FromHere => MoveScope::Subroute,
-                        MoveScope::Subroute => MoveScope::Scene,
-                        MoveScope::Scene => MoveScope::FromHere,
-                    }
-                },
-            ));
+        c = c.child(self.section(theme, Section::Path, "Path", || {
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(tip(
+                            toggle_button(
+                                theme,
+                                "path-record",
+                                "● Record from here",
+                                self.tool == Tool::Record,
+                                |s: &mut Studio| s.set_tool(Tool::Record),
+                            ),
+                            "Drag on the stage to record the path from this frame",
+                            &["R"],
+                        ))
+                        .child(tip(
+                            toggle_button(
+                                theme,
+                                "path-points",
+                                "Points",
+                                self.tool == Tool::Points,
+                                |s: &mut Studio| s.set_tool(Tool::Points),
+                            ),
+                            "Click on the stage to place the path point by point",
+                            &["P"],
+                        )),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(tip(
+                            button(
+                                theme,
+                                "move-scope",
+                                &format!("Drag moves: {scope}"),
+                                |s: &mut Studio| {
+                                    s.move_scope = match s.move_scope {
+                                        MoveScope::FromHere => MoveScope::Subroute,
+                                        MoveScope::Subroute => MoveScope::Scene,
+                                        MoveScope::Scene => MoveScope::FromHere,
+                                    }
+                                },
+                            ),
+                            "What dragging the actor on the stage moves",
+                            &[],
+                        ))
+                        .child(button(
+                            theme,
+                            "actor-copy-path",
+                            "Copy path",
+                            |s: &mut Studio| s.copy_path(false),
+                        )),
+                )
+        }));
         // Actions (the template's named ACTNs).
         let names: Vec<String> = template
             .actions
@@ -354,7 +485,7 @@ impl Studio {
             .map(|a| a.name.trim().to_string())
             .collect();
         let n = names.len();
-        c = c.child(heading(theme, "Action")).child(
+        c = c.child(self.section(theme, Section::Action, "Action", move || {
             col().w_full().h((n.min(8) as f32) * 26.0 + 4.0).child(list(
                 theme,
                 "actions",
@@ -362,58 +493,58 @@ impl Studio {
                 usize::try_from(action).ok().filter(|&i| i < n),
                 move |_: &Studio, i| names.get(i).cloned().unwrap_or_default(),
                 |s: &mut Studio, i| s.set_action(i as i32),
-            )),
-        );
+            ))
+        }));
         // Costumes: each body part set's custom materials (GGCM), as the costume tool
         // cycles them.
-        let mut costumes = col().w_full().gap(4.0);
-        let mut any = false;
-        for (set, cmids) in template.costumes.iter().enumerate() {
-            if cmids.len() < 2 {
-                continue;
-            }
-            any = true;
-            let cur = a.parts.iter().find_map(|p| match p.material {
-                PartMaterial::Custom { cmid, .. } if p.set == set => Some(cmid),
-                _ => None,
-            });
-            let k = cur
-                .and_then(|c| cmids.iter().position(|&m| m == c))
-                .unwrap_or(0);
-            let prev = cmids[(k + cmids.len() - 1) % cmids.len()] as i32;
-            let next = cmids[(k + 1) % cmids.len()] as i32;
-            costumes = costumes.child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(
-                        caption(
-                            theme,
-                            format!("Part {} ({}/{})", set + 1, k + 1, cmids.len()),
-                        )
-                        .w(110.0),
-                    )
-                    .child(button(
-                        theme,
-                        &format!("cost-{set}-prev"),
-                        "◀",
-                        move |s: &mut Studio| s.set_costume(prev),
-                    ))
-                    .child(button(
-                        theme,
-                        &format!("cost-{set}-next"),
-                        "▶",
-                        move |s: &mut Studio| s.set_costume(next),
-                    )),
-            );
-        }
-        if any {
-            c = c.child(heading(theme, "Costume")).child(costumes);
+        if template.costumes.iter().any(|c| c.len() >= 2) {
+            c = c.child(self.section(theme, Section::Costume, "Costume", || {
+                let mut costumes = col().w_full().gap(4.0);
+                for (set, cmids) in template.costumes.iter().enumerate() {
+                    if cmids.len() < 2 {
+                        continue;
+                    }
+                    let cur = a.parts.iter().find_map(|p| match p.material {
+                        PartMaterial::Custom { cmid, .. } if p.set == set => Some(cmid),
+                        _ => None,
+                    });
+                    let k = cur
+                        .and_then(|c| cmids.iter().position(|&m| m == c))
+                        .unwrap_or(0);
+                    let prev = cmids[(k + cmids.len() - 1) % cmids.len()] as i32;
+                    let next = cmids[(k + 1) % cmids.len()] as i32;
+                    costumes = costumes.child(
+                        row()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                caption(
+                                    theme,
+                                    format!("Part {} ({}/{})", set + 1, k + 1, cmids.len()),
+                                )
+                                .w(110.0),
+                            )
+                            .child(button(
+                                theme,
+                                &format!("cost-{set}-prev"),
+                                "◀",
+                                move |s: &mut Studio| s.set_costume(prev),
+                            ))
+                            .child(button(
+                                theme,
+                                &format!("cost-{set}-next"),
+                                "▶",
+                                move |s: &mut Studio| s.set_costume(next),
+                            )),
+                    );
+                }
+                costumes
+            }));
         }
         // Generic materials on a body part set (`Costume::Generic`).
         let sets = template.costumes.len().max(1);
         let set = self.costume_set_here().min(sets - 1);
-        c.child(heading(theme, "Material")).child(
+        c = c.child(self.section(theme, Section::Material, "Material", || {
             row()
                 .gap(6.0)
                 .center_y()
@@ -429,7 +560,27 @@ impl Studio {
                     "materials",
                     "Materials…",
                     |s: &mut Studio| s.panel = Panel::Materials,
-                )),
-        )
+                ))
+        }));
+        c.child(self.sounds_section(theme, Some(arid)))
+    }
+
+    /// The sounds at this frame (the actor's, if `only`), and a way to add one.
+    fn sounds_section(&self, theme: &Theme, only: Option<i32>) -> El {
+        self.section(theme, Section::Sounds, "Sounds", || {
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(self.sounds_here_view(theme, only))
+                .child(button(
+                    theme,
+                    "insp-add-sound",
+                    "Add a sound…",
+                    move |s: &mut Studio| {
+                        s.sound.on_actor = only.is_some();
+                        s.open_library(LibTab::Sounds);
+                    },
+                ))
+        })
     }
 }

@@ -102,7 +102,12 @@ impl Studio {
         let content = match self.lib_tab {
             LibTab::Actors => self.actors_tab(theme, inner),
             LibTab::Backgrounds => self.backgrounds_tab(theme, inner),
-            LibTab::Sounds => self.sound_panel(theme),
+            LibTab::Sounds => col()
+                .w_full()
+                .gap(8.0)
+                .child(self.sound_panel(theme))
+                .child(heading(theme, "Sounds at this frame"))
+                .child(self.sounds_here_view(theme, None)),
             LibTab::Text => self.text_tab(theme),
         };
         col()
