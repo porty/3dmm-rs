@@ -717,8 +717,9 @@ headers), no JSPI.
 
 *The deployed editor in headless Chromium (CPU canvas): a new movie with a story text box
 typed in place, Billy placed by a click and his walk recorded by dragging (scripted pointer
-events), the actor selected at frame 5. The restore offer after a reload:
-[web-editor-restore.png](img/web-editor-restore.png); Samples…:
+events), the actor selected at frame 5, the autosave's note over the stage. The restore
+offer after a reload: [web-editor-restore.png](img/web-editor-restore.png); File ▸ Sample
+movies…:
 [web-editor-samples.png](img/web-editor-samples.png).*
 
 | Part | In a browser |
