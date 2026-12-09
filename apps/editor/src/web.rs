@@ -558,6 +558,7 @@ impl Studio {
             self.web.handle = handle;
         }
         self.status = format!("{verb} {name}{note}");
+        self.notify(format!("{verb} {name}"));
         // A restored movie saved: the record it came from is not needed any more.
         self.restored_kept(self.web.serial);
         // The changes were saved: whatever waited for that (New, Open) goes ahead, unless
@@ -728,6 +729,7 @@ impl Studio {
                         a.failed = false;
                         a.notice = "autosaved in this browser".into();
                         s.restored_kept(version.0);
+                        s.notify("Autosaved in this browser");
                     }
                     Err(e) => {
                         a.failed = true;

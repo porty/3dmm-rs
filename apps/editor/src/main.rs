@@ -83,6 +83,8 @@ use stage::Preview;
 const TILE: (f32, f32) = (136.0, 77.0);
 /// The stage keeps at least this width (points) when the side panels are wide.
 const CENTRE_MIN_W: f32 = 420.0;
+/// How long a notice ("Saved") shows, in seconds.
+const TOAST_S: f64 = 2.5;
 /// Remembered preferences are written this long (seconds) after the last change.
 const PREFS_SAVE_S: f64 = 1.0;
 
@@ -452,6 +454,10 @@ struct Studio {
     /// Remember anything at all (not with `--no-prefs`, nor in tests).
     prefs_on: bool,
     prefs_error_shown: bool,
+    /// A notice over the bottom of the stage ("Saved") and the clock it goes at.
+    toast: Option<(String, f64)>,
+    /// The window's title as last set.
+    window_title: String,
     /// The menu that is open, and the dialog that shows.
     menu: Option<Menu>,
     dialog: Option<Dialog>,
@@ -535,11 +541,23 @@ impl Studio {
             prefs_changed: None,
             prefs_on: false,
             prefs_error_shown: false,
+            toast: None,
+            window_title: String::new(),
             menu: None,
             dialog: None,
             #[cfg(target_arch = "wasm32")]
             web: web::Web::default(),
         }
+    }
+
+    /// Shows `msg` over the bottom of the stage for a moment.
+    fn notify(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), self.clock + TOAST_S));
+    }
+
+    /// The window's title: the movie's name, a dot while there are unsaved changes.
+    fn window_title(&self) -> String {
+        format!("{} — {}", self.title_text(), <Studio as App>::TITLE)
     }
 
     // ---- commands ----
@@ -1121,6 +1139,7 @@ impl Studio {
         match self.project.save_to(&path, self.lib.as_deref()) {
             Ok(notes) => {
                 self.status = format!("Saved {}", path.display());
+                self.notify(format!("Saved {}", self.project.name));
                 if let Some(n) = notes.first() {
                     self.status += &format!(" (thumbnail kept: {n})");
                 }
@@ -2002,6 +2021,20 @@ impl App for Studio {
             // More may be stale: come back next frame.
             t.next_frame();
         }
+        if let Some((_, until)) = &self.toast {
+            if now >= *until {
+                self.toast = None;
+                changed = true;
+            } else {
+                t.wake_at(*until);
+            }
+        }
+        let title = self.window_title();
+        if title != self.window_title {
+            t.rune().set_title(title.clone());
+            self.window_title = title;
+            changed = true;
+        }
         let info = format!(
             "{}|{}|{}|{:?}|{:?}",
             self.info(),
@@ -2215,6 +2248,30 @@ impl App for Studio {
             .grow(1.0)
             .min_h(0.0)
             .child(stage);
+        if let Some((msg, _)) = &self.toast {
+            stage_box = stage_box.child(
+                row()
+                    .key("toast-row")
+                    .pin(Some(0.0), None, Some(0.0), Some(16.0))
+                    .center()
+                    .child(
+                        row()
+                            .key("toast")
+                            .role("status")
+                            .label(msg.as_str())
+                            .h(34.0)
+                            .px(14.0)
+                            .gap(8.0)
+                            .radius(17.0)
+                            .center_y()
+                            .fill(theme.panel)
+                            .border(1.0, theme.panel_border)
+                            .shadow(3.0, 12.0, mm_gui::Color::BLACK.alpha(0.4))
+                            .child(mm_gui::rune::icon(&icons::CHECK, 16.0).color(theme.accent))
+                            .child(label(theme, msg.clone())),
+                    ),
+            );
+        }
         if let Some(o) = self.text_overlay(cx, theme) {
             stage_box = stage_box.child(o);
         }

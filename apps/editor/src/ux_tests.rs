@@ -67,3 +67,15 @@ fn library_tabs_open_the_library() {
     assert!(library::filter_keeps(" bel ", "Bella"));
     assert!(!library::filter_keeps("zz", "Bella"));
 }
+
+#[test]
+fn unsaved_marker_and_notices() {
+    let mut s = bare();
+    assert_eq!(s.title_text(), "Untitled.3mm");
+    s.project.unsaved = true;
+    assert_eq!(s.title_text(), "Untitled.3mm •");
+    assert!(s.window_title().starts_with("Untitled.3mm • — "));
+    s.clock = 10.0;
+    s.notify("Saved");
+    assert_eq!(s.toast, Some(("Saved".to_string(), 10.0 + TOAST_S)));
+}
