@@ -1046,6 +1046,37 @@ impl Studio {
         }
     }
 
+    /// The scene's first frame.
+    fn goto_first_frame(&mut self) {
+        if let (Some(s), Some((a, _))) = (self.cursor().scene, self.frames()) {
+            self.playing = false;
+            self.goto(s, a);
+        }
+    }
+
+    /// The scene's last frame.
+    fn goto_last_frame(&mut self) {
+        if let (Some(s), Some((_, b))) = (self.cursor().scene, self.frames()) {
+            self.playing = false;
+            self.goto(s, b);
+        }
+    }
+
+    /// Where the cursor is, for the transport bar: "Scene 2/5 · Frame 37/120", the frame
+    /// counted from the scene's first.
+    fn position_text(&self) -> String {
+        match (self.cursor().scene, self.frames()) {
+            (Some(i), Some((a, b))) => format!(
+                "Scene {}/{} · Frame {}/{}",
+                i + 1,
+                self.scene_count(),
+                self.cursor().frame - a + 1,
+                b - a + 1
+            ),
+            _ => "No scenes yet".into(),
+        }
+    }
+
     fn set_frame(&mut self, f: i32) {
         self.playing = false;
         if let Some(s) = self.cursor().scene {
@@ -1843,18 +1874,8 @@ impl App for Studio {
             }
             Key::Left => self.step_frame(-1),
             Key::Right => self.step_frame(1),
-            Key::Home => {
-                if let (Some(s), Some((a, _))) = (self.cursor().scene, self.frames()) {
-                    self.playing = false;
-                    self.goto(s, a);
-                }
-            }
-            Key::End => {
-                if let (Some(s), Some((_, b))) = (self.cursor().scene, self.frames()) {
-                    self.playing = false;
-                    self.goto(s, b);
-                }
-            }
+            Key::Home => self.goto_first_frame(),
+            Key::End => self.goto_last_frame(),
             Key::PageUp => self.step_scene(-1),
             Key::PageDown => self.step_scene(1),
             Key::Delete | Key::Backspace => {
@@ -1990,6 +2011,7 @@ impl App for Studio {
             .h_full()
             .child(self.tool_bar(theme))
             .child(stage_box)
+            .child(self.transport(theme))
             .child(self.timeline(cx, theme));
         let mut body = row().w_full().grow(1.0).min_h(0.0);
         if self.layout.library {
@@ -2121,20 +2143,6 @@ impl Studio {
                 "Redo the step undone",
                 &["Ctrl", "Y"],
             ),
-            el().w(12.0),
-            toggle_button(
-                theme,
-                "play",
-                if self.playing {
-                    "❚❚ Pause"
-                } else {
-                    "▶ Play"
-                },
-                self.playing,
-                |s: &mut Studio| s.toggle_play(),
-            )
-            .help("Play from here, or pause")
-            .help_keys(["Space"]),
             el().w(12.0),
             toggle_button(
                 theme,
@@ -2396,6 +2404,115 @@ impl Studio {
         )
     }
 
+    /// The transport bar under the stage: where the cursor is, start, a frame back,
+    /// play/pause, a frame on, end, and + Frame.
+    fn transport(&self, theme: &Theme) -> El {
+        let has = self.frames().is_some();
+        let b = |key: &str,
+                 icon: &'static mm_gui::rune::Icon,
+                 help: &str,
+                 keys: &[&str],
+                 f: fn(&mut Studio)| {
+            icon_button(
+                theme,
+                key,
+                icon,
+                help,
+                keys,
+                false,
+                move |s: &mut Studio| {
+                    if s.frames().is_some() {
+                        f(s)
+                    }
+                },
+            )
+            .help_side(Side::Top)
+        };
+        let play = icon_button(
+            theme,
+            "play",
+            if self.playing {
+                &icons::PAUSE
+            } else {
+                &icons::PLAY
+            },
+            if self.playing {
+                "Pause"
+            } else {
+                "Play from here"
+            },
+            &["Space"],
+            self.playing,
+            |s: &mut Studio| s.toggle_play(),
+        )
+        .help_side(Side::Top);
+        let buttons = row()
+            .key("transport-buttons")
+            .gap(2.0)
+            .center_y()
+            .child(b(
+                "frame-first",
+                &icons::START,
+                "The scene's first frame",
+                &["Home"],
+                Studio::goto_first_frame,
+            ))
+            .child(b(
+                "frame-prev",
+                &icons::FRAME_BACK,
+                "One frame back",
+                &["←"],
+                |s| s.step_frame(-1),
+            ))
+            .child(play)
+            .child(b(
+                "frame-next",
+                &icons::FRAME_ON,
+                "One frame on",
+                &["→"],
+                |s| s.step_frame(1),
+            ))
+            .child(b(
+                "frame-last",
+                &icons::END,
+                "The scene's last frame",
+                &["End"],
+                Studio::goto_last_frame,
+            ));
+        let side = |e: El| row().w(0.0).grow(1.0).min_w(0.0).center_y().child(e);
+        let mut right = row().w(0.0).grow(1.0).min_w(0.0).center_y().child(spacer());
+        if has {
+            right = right.child(
+                tip(
+                    button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
+                        s.extend_scene()
+                    }),
+                    "Add a frame at the end of the scene",
+                    &["+"],
+                )
+                .help_side(Side::Top),
+            );
+        }
+        row()
+            .key("transport")
+            .w_full()
+            .h(44.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .fill(theme.panel)
+            .border_sides([1.0, 0.0, 0.0, 0.0], theme.panel_border)
+            .child(side(
+                label(theme, self.position_text())
+                    .key("position")
+                    .font(theme.mono)
+                    .max_lines(1)
+                    .truncate(),
+            ))
+            .child(buttons)
+            .child(right)
+    }
+
     fn prompt_bar(&self, theme: &Theme, p: Pending) -> El {
         let what = match p {
             Pending::New => "before starting a new movie",
@@ -2603,31 +2720,6 @@ impl Studio {
                 .child(caption(theme, "Add a scene to start the movie"));
         };
         let frame = self.cursor().frame;
-        let controls = row()
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(tip(
-                button(theme, "frame-prev", "◀", |s: &mut Studio| {
-                    s.step_frame(-1)
-                }),
-                "One frame back",
-                &["←"],
-            ))
-            .child(tip(
-                button(theme, "frame-next", "▶", |s: &mut Studio| s.step_frame(1)),
-                "One frame on",
-                &["→"],
-            ))
-            .child(tip(
-                button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
-                    s.extend_scene()
-                }),
-                "Add a frame at the end of the scene",
-                &["+"],
-            ))
-            .child(label(theme, format!("Frame {frame}  ({first}–{last})")))
-            .child(spacer());
         let slider_w = width;
         let scrub = slider(
             theme,
@@ -2702,7 +2794,6 @@ impl Studio {
             .padding(10.0)
             .gap(6.0)
             .fill(theme.panel)
-            .child(controls)
             .child(scrub)
             .child(
                 col()
