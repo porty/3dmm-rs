@@ -715,3 +715,108 @@ fn edit_text_arid_not_taken_in_the_scene() {
     let e = doc.actor_op(&env, 0, 1, &op).unwrap_err();
     assert!(e.to_string().contains("no free actor id"), "{e}");
 }
+
+/// Typing amended into one step: the same file as one `EditText` from the first text to
+/// the last, however many texts came between, with everything on the actor kept.
+#[test]
+fn amended_typing_equals_one_edit() {
+    let Some(lib) = library() else { return };
+    let env = ActorEnv::new(&lib).unwrap();
+    let fonts = fonts(&lib);
+    let material = lib.entries_of(EntryKind::Material).nth(3).unwrap().tag;
+    let mut one = new_movie(&lib);
+    let mut add = ActorCommand::new(
+        &env,
+        0,
+        1,
+        ActorOp::AddText {
+            text: TextTemplate {
+                text: "Hello".into(),
+                shape: 2,
+                font: fonts[0],
+            },
+            material: Some(material),
+            place: Place::default(),
+        },
+    );
+    one.run(&mut add).unwrap();
+    let arid = add.arid.unwrap();
+    for op in [
+        ActorOp::Action {
+            arid,
+            anid: 3,
+            cel: 0,
+            freeze: false,
+        },
+        ActorOp::Rename {
+            arid,
+            name: "Sign".into(),
+        },
+        ActorOp::Size {
+            arid,
+            factor: 0x18000,
+        },
+    ] {
+        one.run(&mut ActorCommand::new(&env, 0, 5, op)).unwrap();
+    }
+    // A saved movie reopened: the scene is stored until it is edited.
+    let mut one = Editor::new(MovieDoc::open(bytes(one.doc())).unwrap());
+    one.set_cursor(mm_edit::Cursor {
+        scene: Some(0),
+        frame: 5,
+    });
+    let start = bytes(one.doc());
+    let events = |ed: &Editor, arid: i32| {
+        let mut d = ed.doc().clone();
+        let s = d.open_scene(0).unwrap();
+        let a = &s.actors[s.actor_index(arid).unwrap()].actor;
+        (a.events.clone(), a.route.clone())
+    };
+    let kept = events(&one, arid);
+    let mut many = one.clone();
+    let edit = |t: &str| ActorOp::EditText {
+        arid,
+        text: Some(t.into()),
+        shape: None,
+        font: None,
+        material: None,
+    };
+    let mut new = None;
+    for t in ["Hell", "Hel", "\u{3b1}", "Help", "Help!", &"x".repeat(51)] {
+        let was = bytes(many.doc());
+        let mut cmd = ActorCommand::new(&env, 0, 5, edit(t));
+        match many.amend(&mut cmd) {
+            Ok(_) => {
+                assert_eq!(*new.get_or_insert(cmd.arid), cmd.arid, "one new arid");
+                assert_eq!(many.doc().roll_call().len(), 2);
+            }
+            // The last good text stays, and the step with it.
+            Err(_) => {
+                assert!(bytes(many.doc()) == was && many.step_is_open(), "{t}");
+            }
+        }
+    }
+    let new = new.flatten().unwrap();
+    one.run(&mut ActorCommand::new(&env, 0, 5, edit("Help!")))
+        .unwrap();
+    let end = bytes(one.doc());
+    assert!(bytes(many.doc()) == end, "not what one edit makes");
+    assert_eq!(many.undo_count(), 1);
+    assert_eq!(many.doc().arid_lim(), one.doc().arid_lim());
+    assert_eq!(events(&many, new), kept, "its events and path");
+    assert_eq!(many.doc().roll_call_entry(new).unwrap().name, "Help!");
+    plays_clean(&lib, &end);
+    assert!(many.undo());
+    assert!(bytes(many.doc()) == start);
+    assert!(!many.is_modified());
+    assert!(many.redo());
+    assert!(bytes(many.doc()) == end);
+    // Back to the first text: nothing happened.
+    many.undo();
+    for t in ["Hellos", "Hello"] {
+        many.amend(&mut ActorCommand::new(&env, 0, 5, edit(t)))
+            .unwrap();
+    }
+    assert!(bytes(many.doc()) == start);
+    assert!(!many.is_modified() && !many.can_undo() && many.can_redo());
+}
