@@ -431,3 +431,34 @@ fn an_env_reads_each_movies_own_pack() {
         }
     }
 }
+
+/// The v3dmm expansions are one product under whatever title, the movie's own or the
+/// installed one's: content of either goes in the same movie.
+#[test]
+fn v3dmm_is_one_product() {
+    let Some(files) = retail_files() else { return };
+    let under = |dir: &str, tsv: Option<&str>| {
+        let mut v: Vec<_> = (files.iter())
+            .map(|(n, b)| (format!("{dir}/{n}"), b.clone()))
+            .collect();
+        if let Some(t) = tsv {
+            v.push((format!("{dir}/products.tsv"), t.as_bytes().to_vec()));
+        }
+        Library::from_files(v).unwrap()
+    };
+    let portable = under("v3dmm", None);
+    let installed = under("V3DMM", Some("6\tv3dmm expansions/v3dmm\n"));
+    for (a, b) in [(&portable, &installed), (&installed, &portable)] {
+        assert_eq!((a.products()[0].sid, b.products()[0].sid), (6, 6));
+        let (env_a, env_b) = (ActorEnv::new(a).unwrap(), ActorEnv::new(b).unwrap());
+        let made = movie(&env_a, &kinds(a, 6));
+        for (what, mut cmd) in additions(&env_b, &kinds(b, 6)) {
+            let mut ed = made.clone();
+            ed.run(&mut *cmd).unwrap_or_else(|e| panic!("{what}: {e}"));
+        }
+        let mut ed = movie(&env_b, &kinds(b, 6));
+        let clip = made.doc().copy_scene(Some(&env_a), 0).unwrap();
+        ed.run(&mut PasteCommand::new(Some(&env_b), 0, 1, clip))
+            .unwrap();
+    }
+}
