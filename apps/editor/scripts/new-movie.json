@@ -14,6 +14,7 @@
   {"t": 4.4, "type": "mark", "name": "actors"},
   {"t": 4.5, "type": "tap", "x": 745, "y": 490},
   {"t": 4.9, "type": "tap", "key": "actions-row-1"},
+  {"t": 5.0, "type": "tap", "key": "action-apply"},
   {"t": 5.1, "type": "tap", "key": "menu-file"},
   {"t": 5.3, "type": "tap", "key": "save-as"},
   {"t": 5.5, "type": "file-dialog", "path": "target/movie-editor-demo.3mm"},

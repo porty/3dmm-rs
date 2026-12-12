@@ -8,6 +8,14 @@ may break things).
 
 ### Added
 
+- Movie editor: an action preview. Choosing an action in the inspector (which used to apply
+  it at once) now plays it in a box, on the selected actor or prop in its costume or on the
+  3-D text, and leaves the movie alone. Pause, step or scrub to choose the frame the action
+  starts at; then Apply (or a double-click, or Enter) puts it on at the current frame, or
+  *Record with it* records a walk with it, each as one undoable step. The list marks the
+  action the actor has now. The Action section is now the inspector's first (after 3-D
+  text's), with as many actions as fit. `mm_movie::action` makes the pictures.
+
 - v3DMM movies (`.vmm`): `mmmovie` (`info`, `render`, `video`, `audio`, `diff`, `dump`),
   the movie player (Open, drops on the window or web page, movie lists) and the movie
   editor open them. The expansions a `.vmm` carries (actors, props, rooms, textures and

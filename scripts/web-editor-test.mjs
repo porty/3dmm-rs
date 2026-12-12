@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan preview text3d]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan preview text3d action]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site); with no names every check runs (about six minutes; `rescan` waits three). Needs
@@ -822,4 +822,41 @@ if (want('text3d')) {
   check(await until(/(^|\| )Ok · /), 'typed on from there');
   await ctx.close();
 }
+// The action preview (docs/edit.md, "Action"): choosing previews and changes nothing;
+// Apply puts the action on from the frame stopped at; Undo takes it off.
+if (want('action')) {
+  console.log('== action');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE');
+  await loaded(p);
+  await p.setViewportSize({ width: 1400, height: 900 });
+  // Scene 1's 3-D text, its text section folded so that the list shows.
+  await click(p, 'Search through the Civilized Jungle');
+  await sleep(500);
+  await click(p, '3-D text');
+  await sleep(700);
+  const first = (await waitText(p, /Now: /, 5000)).match(/Now: ([^|]+?) \|/)?.[1];
+  const options = p.getByRole('option');
+  const names = (await options.evaluateAll(o => o.map(e => e.getAttribute('aria-label') || e.textContent))).filter(n => n);
+  const other = names.find(n => !/\(now\)/.test(n));
+  check(!!first && !!other, `the actor does ${first}; choosing ${other}`);
+  await p.getByRole('option', { name: other, exact: true }).first().click({ force: true });
+  await waitText(p, /Preview: .*Now: /, 5000);
+  const seen = new Set();
+  for (let i = 0; i < 20; i++) { seen.add((await text(p)).match(/Frame (\d+) of \d+\. Starts/)?.[1]); await sleep(100); }
+  check(seen.size > 2 || /One frame/.test(await text(p)), `it plays (${[...seen]})`);
+  check(!/unsaved/.test(await text(p)), 'the movie is unchanged');
+  await click(p, 'Stop, one frame on');
+  const at = (await waitText(p, /Frame (\d+) of \d+\. Starts at frame \1/, 5000)).match(/Starts at frame (\d+)/)[1];
+  await sleep(600);
+  check((await text(p)).includes(`Starts at frame ${at}`), `stopped at frame ${at}`);
+  await click(p, 'Apply');
+  const t = await waitText(p, /Now: /, 5000);
+  check(/unsaved/.test(t) && t.includes(`Frame ${at} of `) && !/Preview: /.test(t), 'applied from that frame');
+  await p.keyboard.press('Control+z');
+  await sleep(500);
+  check((await text(p)).includes(`Now: ${first}`) && !/unsaved/.test(await text(p)), 'undone');
+  await ctx.close();
+}
+
 await b.close();

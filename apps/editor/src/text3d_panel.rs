@@ -1157,7 +1157,7 @@ mod tests {
     fn nothing_on_the_actor_is_lost() {
         let Some((mut s, _)) = hello() else { return };
         s.set_material(s.catalog.materials[5].tag);
-        s.set_action(3);
+        s.set_action(3, 0);
         s.rotate(0.0, 45.0);
         let what = |s: &Studio| {
             let sc = s.project.doc().scene(0).unwrap();
@@ -1182,7 +1182,7 @@ mod tests {
     #[test]
     fn the_track_is_the_same() {
         let Some((mut s, _)) = hello() else { return };
-        s.set_action(3);
+        s.set_action(3, 0);
         s.present();
         s.type3d(" there");
         s.text3d_step_shape(4);

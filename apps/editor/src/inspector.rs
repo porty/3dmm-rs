@@ -97,7 +97,7 @@ impl Studio {
             Panel::Materials => self.material_browser(theme),
             Panel::Inspector => match (self.selected_text, self.selected) {
                 (Some(t), _) => self.text_panel(theme, t),
-                (None, Some(arid)) => self.actor_panel(theme, arid),
+                (None, Some(arid)) => self.actor_panel(theme, arid, width - 20.0),
                 (None, None) => self.scene_panel(theme, width - 20.0),
             },
         };
@@ -269,7 +269,7 @@ impl Studio {
         c.child(self.sounds_section(theme, None))
     }
 
-    fn actor_panel(&self, theme: &Theme, arid: i32) -> El {
+    fn actor_panel(&self, theme: &Theme, arid: i32, width: f32) -> El {
         // The header: the actor's name, Delete and Done.
         let header = row()
             .w_full()
@@ -305,7 +305,6 @@ impl Studio {
         let body = a.body.clone();
         let template = body.template.clone();
         let frozen = a.frozen;
-        let action = a.action;
         c = c
             .child(caption(
                 theme,
@@ -364,6 +363,11 @@ impl Studio {
                 self.text3d_edit_section(theme, arid)
             }));
         }
+        // Actions (the template's named ACTNs), previewed before they are applied: first, so that the
+        // box and the list are in reach without scrolling.
+        c = c.child(self.section(theme, Section::Action, "Action", || {
+            self.action_section(theme, a, width)
+        }));
         c = c.child(self.section(theme, Section::Transform, "Transform", || {
             col()
                 .w_full()
@@ -488,23 +492,6 @@ impl Studio {
                             |s: &mut Studio| s.copy_path(false),
                         )),
                 )
-        }));
-        // Actions (the template's named ACTNs).
-        let names: Vec<String> = template
-            .actions
-            .iter()
-            .map(|a| a.name.trim().to_string())
-            .collect();
-        let n = names.len();
-        c = c.child(self.section(theme, Section::Action, "Action", move || {
-            col().w_full().h((n.min(8) as f32) * 26.0 + 4.0).child(list(
-                theme,
-                "actions",
-                n,
-                usize::try_from(action).ok().filter(|&i| i < n),
-                move |_: &Studio, i| names.get(i).cloned().unwrap_or_default(),
-                |s: &mut Studio, i| s.set_action(i as i32),
-            ))
         }));
         // Costumes: each body part set's custom materials (GGCM), as the costume tool
         // cycles them.

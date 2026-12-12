@@ -14,7 +14,7 @@ use mm_movie::{Movie, Player, PlayerOptions};
 
 /// A new movie with one scene (background 0, camera 1) and one actor placed by a click
 /// on the floor, and the same through mm-edit.
-fn setup() -> Option<(Studio, Editor, &'static Library, Tag, i32)> {
+pub(crate) fn setup() -> Option<(Studio, Editor, &'static Library, Tag, i32)> {
     let lib = Library::from_env().ok()?;
     let mut s = Studio::new(Some(lib), String::new());
     let lib: &'static Library = Box::leak(Box::new(s.lib.clone().unwrap()));
@@ -48,12 +48,12 @@ fn setup() -> Option<(Studio, Editor, &'static Library, Tag, i32)> {
     Some((s, ed, lib, bg, arid))
 }
 
-fn env_of(s: &Studio) -> &ActorEnv<'static> {
+pub(crate) fn env_of(s: &Studio) -> &ActorEnv<'static> {
     s.env.as_ref().unwrap()
 }
 
 /// The studio's movie saves as the editor's, byte for byte, and plays cleanly.
-fn same_file(s: &Studio, ed: Editor, lib: &Library) -> Vec<u8> {
+pub(crate) fn same_file(s: &Studio, ed: Editor, lib: &Library) -> Vec<u8> {
     let (mine, _) = s.project.save_bytes(Some(lib)).unwrap();
     let mut q = Project::new_movie().unwrap();
     q.editor = ed;
@@ -68,14 +68,14 @@ fn same_file(s: &Studio, ed: Editor, lib: &Library) -> Vec<u8> {
     mine
 }
 
-fn at(time: f64) -> ViewInput {
+pub(crate) fn at(time: f64) -> ViewInput {
     ViewInput {
         time,
         mods: Modifiers::default(),
     }
 }
 
-fn down(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
+pub(crate) fn down(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
     s.on_stage(
         ViewEvent::DragStart {
             button: MouseButton::Left,
@@ -86,7 +86,7 @@ fn down(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
     );
 }
 
-fn drag(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
+pub(crate) fn drag(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
     s.on_stage(
         ViewEvent::DragMove {
             button: MouseButton::Left,
@@ -99,7 +99,7 @@ fn drag(s: &mut Studio, x: f32, y: f32, inp: ViewInput) {
     );
 }
 
-fn up(s: &mut Studio, inp: ViewInput) {
+pub(crate) fn up(s: &mut Studio, inp: ViewInput) {
     s.on_stage(
         ViewEvent::DragEnd {
             button: MouseButton::Left,
@@ -110,7 +110,7 @@ fn up(s: &mut Studio, inp: ViewInput) {
 }
 
 /// The selected actor's height and the camera of the shown picture.
-fn plane(s: &mut Studio) -> (mm_render::Camera, f32) {
+pub(crate) fn plane(s: &mut Studio) -> (mm_render::Camera, f32) {
     s.present();
     let y = s.selected_frame().unwrap().root.translation_part().y;
     (s.shown_camera().unwrap().0, y)

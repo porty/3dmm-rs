@@ -32,6 +32,7 @@
 // Release builds on Windows are GUI-subsystem programs: no console window opens with them.
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod action_preview;
 mod audio;
 mod autosave;
 mod browse;
@@ -70,7 +71,7 @@ use mm_gui::files::{FileRequest, FileResult, open_file_button, save_button};
 use mm_gui::rune::ScrollSpec;
 use mm_gui::rune::{Align, Side};
 use mm_gui::widgets::{
-    button, caption, heading, icon_button, label, list, menu, menu_button, menu_item, resize_grip,
+    button, caption, heading, icon_button, label, menu, menu_button, menu_item, resize_grip,
     slider, spacer, tile, toggle_button, toolbar,
 };
 use mm_gui::{
@@ -478,6 +479,8 @@ struct Studio {
     play_pos: (f64, f64),
     /// The body part set the costume tools change, and the actor it was chosen for.
     costume_set: (Option<i32>, usize),
+    /// The preview of the selected actor's actions.
+    action: action_preview::ActionPreview,
     /// The 3-D text easel.
     text3d: text3d_panel::Text3dUi,
     /// What Cut or Copy took (the app's own clipboard, on the web too).
@@ -577,6 +580,7 @@ impl Studio {
             audio: audio::EditorAudio::new(sound),
             play_pos: (0.0, 0.0),
             costume_set: (None, 0),
+            action: Default::default(),
             text3d: Default::default(),
             clipboard: None,
             placing: None,
@@ -870,6 +874,7 @@ impl Studio {
         self.env = ActorEnv::shared(lib.clone()).ok();
         self.catalog = Catalog::new(&lib);
         self.lib = Some(lib);
+        self.action.reset();
         self.preview = None;
         self.shown = None;
         self.presented = None;
@@ -1136,6 +1141,7 @@ impl Studio {
         }
         self.sound.here = None;
         self.sound.here_doc = None;
+        self.action.reset();
         self.preview = None;
         self.shown = None;
         self.presented = None;
@@ -1741,15 +1747,6 @@ impl Studio {
         }
     }
 
-    fn set_action(&mut self, anid: i32) {
-        self.selected_op(|arid| ActorOp::Action {
-            arid,
-            anid,
-            cel: 0,
-            freeze: false,
-        });
-    }
-
     fn set_costume(&mut self, cmid: i32) {
         self.selected_op(|arid| ActorOp::Costume {
             arid,
@@ -2251,10 +2248,21 @@ impl App for Studio {
             Ok(c) => changed |= c,
             Err(at) => t.wake_at(at),
         }
+        let (action, wake) = self.action_tick(now);
+        changed |= action;
+        if let Some(at) = wake {
+            t.wake_at(at);
+        }
+        if let Some(row) = self.action_reveal() {
+            t.rune().scroll_into_view_in("actions-scroll", row);
+        }
         // (Not while text is being changed: a thumbnail costs another picture.)
         let typing = self.editing.is_some() || self.text3d.run.is_some();
         if !self.playing && !self.gesture_live() && !typing && self.refresh_thumbs() {
             changed = true;
+            // The thumbnail took the stage's player: the inspector still shows this frame
+            // (rather than no actor for a moment, which would lose the keyboard focus).
+            self.refresh_shown();
             // More may be stale: come back next frame.
             t.next_frame();
         }
@@ -2501,6 +2509,8 @@ impl App for Studio {
     }
 
     fn view(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
+        let panel_h = cx.layout_size("inspector-scroll").map(|[_, h]| h);
+        self.action.note_view(cx.is_reduced_motion(), panel_h);
         let root_w = cx.layout_size("root").map_or(Self::SIZE.0, |[w, _]| w);
         let (library_w, inspector_w) = self.layout.fitted(root_w, CENTRE_MIN_W);
         let main = col()
