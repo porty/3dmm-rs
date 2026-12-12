@@ -3,7 +3,7 @@
 //! command, against the hashes in `baseline.txt`, made by this same test at commit
 //! 109b509 (`MM_BASELINE=write`, which prints them). Needs `MM_CONTENT_DIR` and
 //! `MM_MOVIES_DIR`; skipped when unset. Samples not in the list are left out, but one that
-//! is in it must be there and open: a movie that isn't tested fails the test.
+//! is in it must open, and be there unless it is marked `(setup)`.
 
 mod common;
 
@@ -347,10 +347,15 @@ fn retail_content_saves_as_before() {
         .filter(|(k, ..)| !same.contains(k))
         .map(|(.., name)| *name)
         .collect();
+    let (optional, needed): (Vec<_>, Vec<_>) =
+        untested.into_iter().partition(|n| n.ends_with(" (setup)"));
     assert!(
-        write || untested.is_empty(),
+        write || needed.is_empty(),
         "MM_MOVIES_DIR doesn't have these retail movies: {}",
-        untested.join(", ")
+        needed.join(", ")
     );
+    if !optional.is_empty() {
+        println!("not there, so not tested: {}", optional.join(", "));
+    }
     println!("{} movies the same after {steps} edits", same.len());
 }

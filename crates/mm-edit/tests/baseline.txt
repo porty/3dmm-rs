@@ -1,7 +1,9 @@
 # Retail movies after the script of baseline.rs, as commit 109b509 saved them: the hash of
 # the movie, the hash of what it became (FNV-1a), the movie's file name.
+# "(setup)": from the discs' setup folders, not cd3/SAMPLES, so it may be missing (CI
+# has the CD's samples only).
 cbf29ce484222325 65be831c94c17940 new movie
-828a9b0c1a5f40b7 7af9e5a1c8adf6c0 3DMOVIE.3MM
+828a9b0c1a5f40b7 7af9e5a1c8adf6c0 3DMOVIE.3MM (setup)
 7ebf31eba8d69e8a 9a1bf8472552fafb BONGO.3MM
 b2c96ae26685745c d4c541e6b50e82f4 BOOOOOO.3MM
 385d48b3b6acd425 a2a299c97b69acc6 CITYTOUR.3MM
@@ -18,9 +20,9 @@ ebae2fff9628b874 907e4785ecd42ebb SPACE.3MM
 eac3b8b483451bfb 5bd5483b8453b4af THETHIEF.3MM
 c462184a51d7594f f9d5887a6aaec406 VENUS31.3MM
 fbad20859f21e09a 3c7c6df213e33bc0 WHERE.3MM
-4a1dda7422596a1a 7d6c1e8646b19eb6 BONGO.3MM
-3f81821fbc5b7eba 8bac2a7b7125fa44 BRIDGE.3MM
-b31fa9f960bed01b e06cbb6c844ab0b5 DIALOGUE.3MM
-10681ccab7cd4791 ccbf91e56fff47be JOG.3MM
-7e3bf279c0944d0b 6ca0598cae6b5540 MUMMY.3MM
-d58d500b6e8182d3 a363495ed28dbcf5 SURPRISE.3MM
+4a1dda7422596a1a 7d6c1e8646b19eb6 BONGO.3MM (setup)
+3f81821fbc5b7eba 8bac2a7b7125fa44 BRIDGE.3MM (setup)
+b31fa9f960bed01b e06cbb6c844ab0b5 DIALOGUE.3MM (setup)
+10681ccab7cd4791 ccbf91e56fff47be JOG.3MM (setup)
+7e3bf279c0944d0b 6ca0598cae6b5540 MUMMY.3MM (setup)
+d58d500b6e8182d3 a363495ed28dbcf5 SURPRISE.3MM (setup)
