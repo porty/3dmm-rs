@@ -144,6 +144,7 @@ fn text_actors_add_edit_delete() {
         };
         let pt = env
             .placement(
+                ed.doc(),
                 &ed.doc().scene(0).unwrap().background().unwrap(),
                 0,
                 Place::default(),
@@ -539,6 +540,7 @@ fn sample_text_actors_rebuild() {
                 let Some(bkgd) = s.background() else { continue };
                 let camera = s.camera_at(a.first_frame);
                 let Ok(pl) = env.placement(
+                    &doc,
                     &bkgd,
                     camera,
                     Place::At {

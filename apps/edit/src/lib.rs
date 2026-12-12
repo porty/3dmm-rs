@@ -2741,7 +2741,7 @@ undo",
             name: "B".into(),
             cameras: 1,
             sound: None,
-            title: None,
+            products: Vec::new(),
         };
         scene.set_background(&bkgd, 1);
         // a frame range the reader repairs: the movie-level parts still read back
@@ -2800,7 +2800,7 @@ undo",
             name: "B".into(),
             cameras: 1,
             sound: None,
-            title: None,
+            products: Vec::new(),
         };
         scene.set_background(&bkgd, 1);
         s.editor()

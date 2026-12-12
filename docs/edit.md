@@ -950,6 +950,21 @@ M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
   (`FIsEmpty`); `add_scene` always adds.
 - The source list is the file's own. Retail writes the session's merged list
   (`TAGM::PgstSource`).
+- A movie can't use two packs with the same product number (`sources.rs`). Tags are not
+  renumbered yet: adding, choosing or pasting content (actors, props, sounds, backgrounds
+  and their default sounds, materials, 3-D fonts, whole scenes) whose number the movie's
+  source list gives to another pack is refused with both names, and nothing changes. That
+  is so even when the movie's own pack is not in the library. The way round it is to give
+  one pack another number in its `products.tsv`; movies find a pack by its name, so the
+  ones made with it still work. Two titles are the same pack when they share a long or
+  short name, or when one product of the library goes by both; 3D Movie Maker's own
+  number 2 is the same in every edition.
+- Content of a pack whose title a movie can't hold (Windows-1252, at most 255 characters)
+  is refused in the same way. A movie that came with a Unicode source list keeps it: the
+  list is written in Unicode again (`encode::sources`), which retail translates when it
+  reads a `GST`.
+- A sound an action brings with it (`_FAddAevDefMm`) from a product the movie can't list
+  is left out, as retail leaves out one it can't read.
 - Only little-endian (Windows) output, as everywhere in the editor.
 - Retail opens, plays and saves what `mmedit` writes (milestone M9,
   [retail-testing.md](retail-testing.md)); what it saves back differs only in the title

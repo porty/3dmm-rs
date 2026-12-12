@@ -355,9 +355,9 @@ impl Studio {
         if self.text3d_refuse_blank(&current, "font") {
             return;
         }
-        let fonts = self.fonts();
+        let (fonts, here) = (self.fonts(), self.library_tag(current.font));
         let n = fonts.len();
-        let mut at = (fonts.iter().position(|(f, _)| *f == current.font)).unwrap_or(if d < 0 {
+        let mut at = (fonts.iter().position(|(f, _)| *f == here)).unwrap_or(if d < 0 {
             0
         } else {
             n.saturating_sub(1)
@@ -535,10 +535,11 @@ impl Studio {
         let Some(current) = current else {
             return col();
         };
+        let font = self.library_tag(current.font);
         let font = self
             .fonts()
             .into_iter()
-            .find(|(f, _)| *f == current.font)
+            .find(|(f, _)| *f == font)
             .map_or("not in the content".into(), |(_, name)| name);
         let unsynced = TextEdit::new(current.text.clone());
         let edit = if synced {

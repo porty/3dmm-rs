@@ -24,7 +24,9 @@
 use mm_core::{Error, Result};
 use mm_movie::file::Xyz;
 use mm_movie::fixed::Brs;
-use mm_movie::play::actor::{ActorPlay, ActorSink, MoveScope, RECORD_HOLD_MS, RecordStep};
+use mm_movie::play::actor::{
+    ActorPlay, ActorSink, EditLookup, MoveScope, RECORD_HOLD_MS, RecordStep,
+};
 
 use crate::actor::{ActorEnv, EditSink, no_actor, play_at, store};
 use crate::doc::MovieDoc;
@@ -375,7 +377,7 @@ pub struct RecordPress {
 /// must not go back), and the recording is refused if the path leaves the world.
 pub fn record(
     ap: &mut ActorPlay,
-    env: &ActorEnv<'_>,
+    sounds: &dyn EditLookup,
     input: &PathInput,
     freeze: bool,
     ground: bool,
@@ -386,14 +388,14 @@ pub fn record(
         ground,
         ..RecordPress::default()
     };
-    record_with(ap, env, input, press, sink)
+    record_with(ap, sounds, input, press, sink)
 }
 
 /// [`record`] with all of the press's modifiers (`MVU::_MouseDown`, `_MouseDrag`,
 /// `_MouseUp` for `toolRecordSameAction`).
 pub fn record_with(
     ap: &mut ActorPlay,
-    env: &ActorEnv<'_>,
+    sounds: &dyn EditLookup,
     input: &PathInput,
     press: RecordPress,
     sink: &mut dyn ActorSink,
@@ -418,7 +420,7 @@ pub fn record_with(
     let start = ap.frame();
     // MouseDown: FSetAction with the current action and cel; the clock starts.
     let (anid, cel) = (ap.anid_cur, ap.celn_cur);
-    ap.set_action(anid, cel, freeze, env, sink)?;
+    ap.set_action(anid, cel, freeze, sounds, sink)?;
     ap.set_ts_insert(0);
     let mut ts_last = 0u32;
     let mut driver = match input {
@@ -465,7 +467,7 @@ pub fn record_with(
         if cycling {
             if drag.time.wrapping_sub(ts_last) >= CYCLE_MS {
                 ts_last = drag.time;
-                ap.cycle_cel(frozen, env, sink)?;
+                ap.cycle_cel(frozen, sounds, sink)?;
                 cycled += 1;
                 if cycled > MAX_RECORD_FRAMES as u32 {
                     return Err(Error::invalid("too many cels cycled"));
@@ -565,6 +567,7 @@ impl MovieDoc {
         let s = snapshot.scene(scene).expect("opened above");
         let i = s.actor_index(arid).ok_or_else(|| no_actor(scene, arid))?;
         let mut ap = play_at(env, snapshot, &s.actors[i], i, frame, &mut sink)?;
+        let sounds = env.sounds(snapshot);
         let end = match op {
             PathOp::Record {
                 input,
@@ -580,7 +583,7 @@ impl MovieDoc {
                     rejoin: *rejoin,
                     cycle: *cycle,
                 };
-                record_with(&mut ap, env, input, press, &mut sink)?
+                record_with(&mut ap, &sounds, input, press, &mut sink)?
             }
             PathOp::Move {
                 delta,
@@ -628,6 +631,7 @@ impl MovieDoc {
         s.extend_to(end)?;
         store(&mut ap, &mut s.actors[i], &mut sink);
         s.dirty = true;
+        self.ensure_sound_sources(env.library(), &sounds.used());
         Ok(end)
     }
 }

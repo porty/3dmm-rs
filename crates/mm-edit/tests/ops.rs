@@ -24,7 +24,7 @@ fn bkgd(cno: u32, name: &str, sound: bool) -> BackgroundInfo {
             looping: true,
             sty: SoundType::Music,
         }),
-        title: None,
+        products: Vec::new(),
     }
 }
 
@@ -1178,20 +1178,60 @@ fn follow_tells_where_the_scene_went() {
 }
 
 /// A pack's background puts the pack's title in the movie's source list (as retail's
-/// `FMergeGstSource` does): without it nothing tells which pack its number means.
+/// `FMergeGstSource` does), and the one its default sound is from: without them nothing
+/// tells which packs the numbers mean. When one can't be listed, nothing changes.
 #[test]
 fn a_packs_background_names_the_pack() {
-    let mut b = bkgd(1, "Cellar", false);
-    b.tag.sid = 5000;
-    b.title = Some("Robot Pack/Robots".into());
-    let mut d = MovieDoc::new("m").unwrap();
-    d.add_scene(0, &b).unwrap();
-    let named = (5000, "Robot Pack/Robots".to_string());
-    assert!(d.sources().contains(&named), "{:?}", d.sources());
-    let mut d = MovieDoc::new("m").unwrap();
-    d.add_scene(0, &bkgd(1, "Attic", false)).unwrap();
+    let pack = |sid, title: &str| mm_content::ProductNames {
+        sid,
+        name: title.split('/').next().unwrap().into(),
+        dir_name: title.split('/').next_back().unwrap().into(),
+        registration: Some(title.into()),
+    };
+    let mut b = bkgd(1, "Cellar", true);
+    b.tag.sid = 500;
+    b.sound.as_mut().unwrap().tag.sid = 501;
+    b.products = vec![pack(500, "Robot Pack/Robots"), pack(501, "Noises/NOISE")];
+    let attic = || {
+        let mut d = MovieDoc::new("m").unwrap();
+        d.add_scene(0, &bkgd(1, "Attic", false)).unwrap();
+        d
+    };
+    let named = [
+        (500, "Robot Pack/Robots".to_string()),
+        (501, "Noises/NOISE".to_string()),
+    ];
+    let mut d = attic();
+    d.add_scene(1, &b).unwrap();
+    assert_eq!(d.sources()[1..], named);
+    let mut d = attic();
     d.set_background(0, &b, 1).unwrap();
-    assert!(d.sources().contains(&named));
+    assert_eq!(d.sources()[1..], named);
+
+    for (i, title) in [
+        (0, "音楽/MUSIC".to_string()),
+        (1, "音楽/MUSIC".into()),
+        (1, format!("{}/LONG", "x".repeat(251))),
+    ] {
+        let mut b = b.clone();
+        b.products[i].registration = Some(title);
+        let mut d = attic();
+        let before = d.to_bytes(&SaveOptions::default()).unwrap();
+        for e in [d.add_scene(1, &b), d.set_background(0, &b, 1)] {
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains("products.tsv"), "{e}");
+        }
+        assert!(d.to_bytes(&SaveOptions::default()).unwrap() == before);
+    }
+    // The sound's number is another pack's in this movie.
+    let mut d = attic();
+    let mut other = bkgd(1, "Cellar", false);
+    other.tag.sid = 501;
+    other.products = vec![pack(501, "Squeaks/SQUEAK")];
+    d.add_scene(1, &other).unwrap();
+    let e = d.add_scene(1, &b).unwrap_err().to_string();
+    assert!(e.contains("Noises") && e.contains("Squeaks"), "{e}");
+    assert_eq!((d.scene_count(), d.sources().len()), (2, 2));
 }
 
 /// The limits hold for what can be undone at every moment, also after they were lowered

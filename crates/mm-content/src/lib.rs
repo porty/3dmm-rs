@@ -44,7 +44,9 @@ pub use memory::OnceSource;
 pub use source::{ContentSource, MemorySource};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use source::{DirSource, find_product_dirs};
-pub use sources::{BUILTIN_SOURCES, SID_3DMM, SID_UNREGISTERED_BASE, Source, SourceTable};
+pub use sources::{
+    BUILTIN_SOURCES, ProductNames, SID_3DMM, SID_UNREGISTERED_BASE, Source, SourceTable,
+};
 pub use thumbs::{Tfc, Thumbnail, parse_tfc};
 
 pub use mm_core::{SID_INVALID, SID_USE_CRF};
@@ -165,6 +167,16 @@ impl Product {
         &self.dir_name
     }
 
+    /// The names it goes by.
+    pub fn names(&self) -> ProductNames {
+        ProductNames {
+            sid: self.sid,
+            name: self.name.clone(),
+            dir_name: self.dir_name.clone(),
+            registration: self.registration.clone(),
+        }
+    }
+
     /// The source's description.
     pub fn describe(&self) -> String {
         self.source.describe()
@@ -245,15 +257,7 @@ impl SourceOverlay {
     /// two packs may share one, so the title decides. 3D Movie Maker's fixed sid 2 is
     /// never rebound.
     pub fn bind(&mut self, lib: &Library, sid: i32, title: &str) -> Option<usize> {
-        let src = Source::new(sid, title);
-        let is_title = |p: &Product| {
-            src.matches_dir(&p.dir_name)
-                || src.matches_dir(&p.name)
-                || p.registration.as_deref().is_some_and(|r| {
-                    let r = Source::new(sid, r);
-                    src.matches_dir(&r.long) || src.matches_dir(&r.short)
-                })
-        };
+        let is_title = |p: &Product| p.names().is_titled(title);
         let found = || lib.products.iter().position(is_title);
         if let Some(i) = lib.product_index(sid, Some(self)) {
             if sid == SID_3DMM || title.trim().is_empty() || is_title(&lib.products[i]) {
@@ -266,7 +270,7 @@ impl SourceOverlay {
         }
         let Some(i) = found() else {
             if !self.missing.iter().any(|(s, _)| *s == sid) {
-                self.missing.push((sid, src.title()));
+                self.missing.push((sid, Source::new(sid, title).title()));
             }
             return None;
         };

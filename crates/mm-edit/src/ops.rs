@@ -7,7 +7,6 @@
 //! that frame (`SCEN::_FAddSev` inserts at `_isevFrmLim`).
 
 use mm_chunky::{ChunkData, ChunkyDoc};
-use mm_content::SourceTable;
 use mm_core::{ChunkTag, Error, Result, Tag};
 use mm_movie::encode::{self, Format};
 use mm_movie::file::{
@@ -32,9 +31,9 @@ pub struct BackgroundInfo {
     /// The default sound (`BKGD::GetDefaultSound`), if the background has one that
     /// resolves: `(tag, volume, looping, sty)`.
     pub sound: Option<DefaultSound>,
-    /// The title the product it is from is registered under, for the movie's source list
-    /// (`None`: the built-in registration of its sid, if any).
-    pub title: Option<String>,
+    /// The products it and its default sound are from, for the movie's source list
+    /// (without one, the built-in registration of the sid, if any).
+    pub products: Vec<mm_content::ProductNames>,
 }
 
 /// A background's default sound.
@@ -67,15 +66,28 @@ impl BackgroundInfo {
                 sty: info.sty,
             })
         });
-        Ok(BackgroundInfo {
+        let mut b = BackgroundInfo {
             tag,
             name: bkgd.name,
             cameras: bkgd.cameras.len(),
             sound,
-            title: (lib.product(tag.sid))
-                .and_then(|p| p.registered_title())
-                .map(str::to_string),
-        })
+            products: Vec::new(),
+        };
+        b.products = (b.sids())
+            .filter_map(|sid| lib.product(sid).map(|p| p.names()))
+            .collect();
+        Ok(b)
+    }
+
+    /// The sids its tags use: its own, then its default sound's if another.
+    pub(crate) fn sids(&self) -> impl Iterator<Item = i32> + use<> {
+        let own = self.tag.sid;
+        let sound = self.sound.map(|s| s.tag.sid).filter(|s| *s != own);
+        std::iter::once(own).chain(sound)
+    }
+
+    pub(crate) fn product(&self, sid: i32) -> Option<&mm_content::ProductNames> {
+        self.products.iter().find(|p| p.sid == sid)
     }
 
     /// Find a background by name (case-insensitive) or chunk number (decimal or `0x`).
@@ -541,62 +553,6 @@ impl MovieDoc {
         }
     }
 
-    /// Make sure the source list names product `sid` (design §7): add its
-    /// `"Long/Short"` title from the built-in registrations if it is missing.
-    pub fn ensure_source(&mut self, sid: i32) {
-        self.ensure_source_in(None, sid);
-    }
-
-    /// [`ensure_source`](Self::ensure_source), preferring the title `lib`'s product with
-    /// that sid was registered under (a content pack's `products.tsv`), as
-    /// `TAGM::FMergeGstSource` records the installed product's registry title.
-    pub fn ensure_source_in(&mut self, lib: Option<&mm_content::Library>, sid: i32) {
-        if sid == mm_core::SID_USE_CRF || self.sources.iter().any(|(s, _)| *s == sid) {
-            return;
-        }
-        if let Some(title) = Self::source_title(lib, sid) {
-            self.sources.push((sid, title));
-            self.dirty = true;
-        }
-    }
-
-    /// [`ensure_source`](Self::ensure_source) for a background and its default sound.
-    fn ensure_background_source(&mut self, bkgd: &BackgroundInfo) {
-        match &bkgd.title {
-            Some(t) => self.ensure_source_titled(bkgd.tag.sid, t),
-            None => self.ensure_source(bkgd.tag.sid),
-        }
-        if let Some(snd) = &bkgd.sound {
-            self.ensure_source(snd.tag.sid);
-        }
-    }
-
-    fn source_title(lib: Option<&mm_content::Library>, sid: i32) -> Option<String> {
-        lib.and_then(|l| l.product(sid))
-            .and_then(|p| p.registered_title().map(str::to_string))
-            .or_else(|| SourceTable::builtin().get(sid).map(|s| s.title()))
-    }
-
-    /// Fail when content of product `sid` could not be found again by a saved movie: the
-    /// movie's source list doesn't name it and the product has no registered title (a
-    /// directory without a `products.tsv`, under a sid local to this library). Its tags
-    /// would be written with a sid nothing binds.
-    pub fn check_source(&self, lib: &mm_content::Library, sid: i32) -> Result<()> {
-        if sid == mm_core::SID_USE_CRF
-            || self.sources.iter().any(|(s, _)| *s == sid)
-            || Self::source_title(Some(lib), sid).is_some()
-        {
-            return Ok(());
-        }
-        let what = lib.product(sid).map_or_else(
-            || format!("sid {sid}"),
-            |p| format!("\"{}\" (sid {sid})", p.name),
-        );
-        Err(Error::invalid(format!(
-            "product {what} has no registration, so a saved movie could not find its content again: give its directory a products.tsv (`sid<TAB>Long name/Short name`; content packs have one)"
-        )))
-    }
-
     /// `MVIE::FInsScenCore`: insert a scene at position `at` (later scenes move down) and
     /// count its actors in the roll call (`FAddActrsToRollCall`).
     pub fn insert_scene(&mut self, at: usize, mut scene: SceneDoc) -> Result<()> {
@@ -613,6 +569,7 @@ impl MovieDoc {
     /// (its name and default sound, `SCEN::FSetBkgdCore`).
     pub fn add_scene(&mut self, at: usize, bkgd: &BackgroundInfo) -> Result<()> {
         self.check_insert(at)?;
+        self.check_background_source(bkgd)?;
         let mut s = SceneDoc::new();
         let first = s.first_frame;
         s.set_background(bkgd, first);
@@ -659,9 +616,9 @@ impl MovieDoc {
 
     /// `SCEN::FSetBkgdCore` on scene `i` at `frame`; see [`SceneDoc::set_background`].
     pub fn set_background(&mut self, i: usize, bkgd: &BackgroundInfo, frame: i32) -> Result<()> {
-        let s = self.open_scene(i)?;
-        s.check_frame(frame)?;
-        s.set_background(bkgd, frame);
+        self.open_scene(i)?.check_frame(frame)?;
+        self.check_background_source(bkgd)?;
+        self.open_scene(i)?.set_background(bkgd, frame);
         self.ensure_background_source(bkgd);
         Ok(())
     }

@@ -42,6 +42,7 @@ pub mod ops;
 pub mod path;
 mod save;
 pub mod sound;
+mod sources;
 pub mod text;
 pub mod text3d;
 #[cfg(feature = "render")]
@@ -61,5 +62,6 @@ pub use ops::{BackgroundInfo, DefaultSound};
 pub use path::{Drag, MouseSample, PathCommand, PathInput, PathOp, PathPoint, RecordPress};
 pub use save::{SaveOptions, blank_thumbnail};
 pub use sound::{SoundCommand, SoundHere, SoundOp, SoundTarget, convert_wave, find_sound};
+pub use sources::LibrarySounds;
 pub use text::{CharChange, TextCommand, TextOp, TypingCommand};
 pub use text3d::TextTemplate;

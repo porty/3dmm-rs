@@ -55,6 +55,45 @@ impl Source {
     pub fn matches_dir(&self, name: &str) -> bool {
         name.eq_ignore_ascii_case(&self.long) || name.eq_ignore_ascii_case(&self.short)
     }
+
+    /// Whether two titles are of one product, as far as the titles tell: they share a
+    /// directory name.
+    pub fn same_names(&self, other: &Source) -> bool {
+        self.matches_dir(&other.long) || self.matches_dir(&other.short)
+    }
+}
+
+/// The names a product goes by ([`Product::names`](crate::Product::names)): its sid in
+/// its library, and what a title in a movie's source list is matched against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProductNames {
+    /// Its own sid in the library.
+    pub sid: i32,
+    /// Product name (e.g. `3D Movie Maker`).
+    pub name: String,
+    /// The directory name.
+    pub dir_name: String,
+    /// The registration that gave the sid (`"Long/Short"`), if one did.
+    pub registration: Option<String>,
+}
+
+impl ProductNames {
+    /// Whether `title` (`"Long/Short"`) is this product's: one of its names is the
+    /// product's, its directory's, or one of its registration's.
+    pub fn is_titled(&self, title: &str) -> bool {
+        let src = Source::new(self.sid, title);
+        src.matches_dir(&self.dir_name)
+            || src.matches_dir(&self.name)
+            || self
+                .registration
+                .as_deref()
+                .is_some_and(|r| src.same_names(&Source::new(self.sid, r)))
+    }
+
+    /// What messages call it: its registered title, or its name.
+    pub fn title(&self) -> &str {
+        self.registration.as_deref().unwrap_or(&self.name)
+    }
 }
 
 /// The sid 3D Movie Maker registers for itself (`SETUP.STF`:

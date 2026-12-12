@@ -33,7 +33,7 @@ pub mod rtxt;
 
 use mm_chunky::group::{Group, write_gg_with_layout, write_gl, write_gst};
 use mm_content::Tag;
-use mm_core::stn::Osk;
+use mm_core::stn::{Osk, encode_st};
 use mm_core::{ByteOrder, ByteWriter, Error, Result};
 use mm_model::tmpl::TemplateHeader;
 
@@ -305,6 +305,10 @@ pub fn roll_call(entries: &[RollCallEntry], fmt: Format) -> Result<Vec<u8>> {
 
 /// The source list (`GST` chid 1 of `MVIE`, `kchidGstSource`): each product title
 /// (`"<long>/<short>"`) with its `sid` as a 4-byte extra.
+///
+/// A list read with a title outside Windows-1252 (the strings of a `GST` can be Unicode,
+/// and retail translates them as it reads) is written in Unicode again: the editor adds
+/// no such title, and a movie that came with one can be saved.
 pub fn sources(entries: &[(i32, String)], fmt: Format) -> Result<Vec<u8>> {
     let extras: Vec<[u8; 4]> = entries
         .iter()
@@ -319,7 +323,11 @@ pub fn sources(entries: &[(i32, String)], fmt: Format) -> Result<Vec<u8>> {
         .zip(&extras)
         .map(|((_, n), x)| (n.as_str(), x.as_slice()))
         .collect();
-    write_gst(fmt.order, fmt.string_osk()?, 4, &rows)
+    let mut osk = fmt.string_osk()?;
+    if entries.iter().any(|(_, n)| encode_st(n, osk).is_err()) {
+        osk = Osk::UniWin;
+    }
+    write_gst(fmt.order, osk, 4, &rows)
 }
 
 // ---------------------------------------------------------------------------

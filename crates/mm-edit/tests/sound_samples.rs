@@ -242,11 +242,13 @@ fn sample_sound_edits_undo_save_and_play() {
     };
     let env = ActorEnv::new(&lib).unwrap();
     use mm_movie::play::actor::EditLookup;
+    let sounds = env.sounds(&MovieDoc::new("").unwrap());
     let sfx = lib
         .entries_of(mm_content::EntryKind::Sound)
         .map(|e| e.tag)
         .find(|t| {
-            env.sound(t)
+            sounds
+                .sound(t)
                 .is_some_and(|f| f.sty == SoundType::Effect && !f.no_sound)
         })
         .unwrap();

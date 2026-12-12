@@ -27,9 +27,10 @@ fn placement_yaw_is_the_cameras() {
     let (mut hits, mut total, mut near) = (0, 0, 0);
     for (name, bytes) in &samples {
         let (_, m) = MovieFile::from_bytes(bytes.clone()).unwrap();
+        let doc = MovieDoc::open(bytes.clone()).unwrap();
         for s in &m.scenes {
             let Some(bkgd) = s.background() else { continue };
-            let Ok(cams) = env.cameras(&bkgd) else {
+            let Ok(cams) = env.cameras(&doc, &bkgd) else {
                 continue;
             };
             let yaws: Vec<u16> = cams

@@ -356,9 +356,10 @@ fn imported_sounds_are_saved_as_retail_writes_them() {
 }
 
 fn sound_of(lib: &Library, env: &ActorEnv<'_>, sty: SoundType) -> Tag {
+    let sounds = env.sounds(&MovieDoc::new("").unwrap());
     lib.entries_of(EntryKind::Sound)
         .map(|e| e.tag)
-        .find(|t| env.sound(t).is_some_and(|f| f.sty == sty && !f.no_sound))
+        .find(|t| sounds.sound(t).is_some_and(|f| f.sty == sty && !f.no_sound))
         .unwrap_or_else(|| panic!("a library {sty:?} sound"))
 }
 
@@ -416,7 +417,8 @@ fn sound_operations_undo_save_and_play() {
     let sfx = sound_of(&lib, &env, SoundType::Effect);
     let speech = sound_of(&lib, &env, SoundType::Speech);
     let music = sound_of(&lib, &env, SoundType::Music);
-    let sfx_facts = env.sound(&sfx).unwrap();
+    let sounds = env.sounds(ed.doc());
+    let sfx_facts = sounds.sound(&sfx).unwrap();
     let scene = SoundTarget::Scene;
     let add_snd = |target, sound, looping, queue| SoundOp::Add {
         target,
@@ -451,7 +453,7 @@ fn sound_operations_undo_save_and_play() {
             at5,
             [
                 (SoundType::Effect, 2, sfx_facts.volume),
-                (SoundType::Speech, 1, env.sound(&speech).unwrap().volume)
+                (SoundType::Speech, 1, sounds.sound(&speech).unwrap().volume)
             ]
         );
         let musics = s

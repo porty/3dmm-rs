@@ -16,8 +16,8 @@ use mm_movie::file::{ActorEventKind, ActorFile, DWR_NIL, Rtel, Xyz};
 use mm_movie::fixed::{self, length3};
 use mm_movie::load::Body;
 use mm_movie::play::actor::{
-    ActorPlay, ActorSink, ActorSoundRequest, MoveScope, NoSounds, Placement, RECORD_HOLD_MS,
-    RECORD_START_DISTANCE,
+    ActorPlay, ActorSink, ActorSoundRequest, EditLookup, MoveScope, NoSounds, Placement,
+    RECORD_HOLD_MS, RECORD_START_DISTANCE,
 };
 
 struct Quiet;
@@ -426,7 +426,7 @@ fn replay_op(
 /// choosing its action in the browser (`FSetAction` twice).
 #[allow(clippy::too_many_arguments)]
 fn rebuild(
-    env: &ActorEnv<'_>,
+    sounds: &dyn EditLookup,
     body: &Arc<Body>,
     a: &ActorFile,
     offset: Xyz,
@@ -504,7 +504,7 @@ fn rebuild(
             let (drags, frz) = drags_for(a, (0, 0), (last, None)).ok_or("no input")?;
             path::record(
                 &mut ap,
-                env,
+                sounds,
                 &PathInput::Drags(drags),
                 frz,
                 false,
@@ -531,7 +531,7 @@ fn rebuild(
         let (drags, frz) = drags_for(a, (p.node, p.dnfrm), to).ok_or("no input")?;
         path::record(
             &mut ap,
-            env,
+            sounds,
             &PathInput::Drags(drags),
             frz,
             false,
@@ -642,7 +642,16 @@ fn recorded_actors_rebuild_byte_for_byte() {
                     for (late, browser) in
                         [(false, false), (true, false), (false, true), (true, true)]
                     {
-                        let r = rebuild(&env, &body, src, offset, rotation, late, browser, chop_at);
+                        let r = rebuild(
+                            &env.sounds(&doc),
+                            &body,
+                            src,
+                            offset,
+                            rotation,
+                            late,
+                            browser,
+                            chop_at,
+                        );
                         let score = match &r {
                             Ok(r) if r.0 == want => 3,
                             Ok(r) if route(&r.1) == route(a) => 2,

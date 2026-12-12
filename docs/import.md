@@ -79,7 +79,8 @@ mmactor import <in.glb|in.gltf|in.fbx> --pack <DIR> [--name NAME] [--kind actor|
   in its `products.tsv`. An existing pack keeps its registration: giving it a different
   sid or long name is refused (its templates are numbered from its sid, and movies bind
   it by its title), so start a new pack directory instead. Without `--sid`, the sid is a hash of the short name in 100–899.
-  Retail's own sids are 0–2, and known add-ons use 3–12.
+  Retail's own sids are 0–2, and known add-ons use 3–12. The editor can't put content of
+  two packs with one sid in the same movie ([edit.md](edit.md)).
 - **Re-importing.** Importing a template with a name the pack already has replaces it
   and keeps its numbers, so movies that use it keep working. Any other name is added.
   `mmactor pack DIR --remove NAME` removes a template.

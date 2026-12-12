@@ -41,7 +41,7 @@ fn text_box_operations() {
             name: "Somewhere".into(),
             cameras: 1,
             sound: None,
-            title: None,
+            products: Vec::new(),
         },
         camera: 0,
     })
@@ -294,7 +294,7 @@ fn empty_box() -> Editor {
             name: "Somewhere".into(),
             cameras: 1,
             sound: None,
-            title: None,
+            products: Vec::new(),
         },
         camera: 0,
     })

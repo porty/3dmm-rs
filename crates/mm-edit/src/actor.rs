@@ -17,31 +17,37 @@ use std::sync::Arc;
 use mm_chunky::ChunkId;
 use mm_chunky::{ChunkyDoc, ChunkyFile};
 use mm_content::{Crf, Library, SourceOverlay};
-use mm_core::{ByteReader, ChildId, ChunkTag, Error, Result, SID_USE_CRF, Tag};
+use mm_core::{ByteReader, ChildId, ChunkNumber, ChunkTag, Error, Result, SID_USE_CRF, Tag};
 use mm_movie::encode::Layout;
 use mm_movie::file::{RollCallEntry, Xyz, tags};
 use mm_movie::fixed::Brs;
 use mm_movie::load::{Body, LoadedMaterial};
-use mm_movie::play::actor::{
-    ActorPlay, ActorSink, ActorSoundRequest, EditLookup, Normalize, Placement, SoundFacts,
-};
+use mm_movie::play::actor::{ActorPlay, ActorSink, ActorSoundRequest, Normalize, Placement};
 
 use crate::doc::{ActorDoc, MovieDoc, SceneDoc, SceneSlot, StartEvent, StartKind};
 use crate::history::{Command, Cursor, Edit, Effect};
+use crate::sources::LibrarySounds;
 
 /// `grfbrws` flags of a roll-call entry (`INC/MOVIE.H`).
 pub const BRWS_PROP: u32 = 1;
 /// The entry is 3-D text.
 pub const BRWS_TDT: u32 = 2;
 
-/// The content actor operations read: templates (cached), backgrounds' cameras and
-/// sounds' facts.
+/// The content actor operations read: templates and backgrounds' cameras (cached), and
+/// sounds' facts. Every tag is read as the movie it is of means it: its source list says
+/// which product a number is, so one env serves any movie.
 pub struct ActorEnv<'l> {
     lib: LibRef<'l>,
-    bodies: RefCell<HashMap<Tag, Arc<Body>>>,
-    cameras: RefCell<HashMap<Tag, Arc<Vec<mm_bkgd::CameraRecord>>>>,
+    bodies: Cache<Body>,
+    cameras: Cache<Vec<mm_bkgd::CameraRecord>>,
     empty: Arc<ChunkyFile>,
 }
+
+/// The product a tag's number is for a movie, by its own sid in the library (`None`: not
+/// there).
+type Product = Option<i32>;
+
+type Cache<T> = RefCell<HashMap<(Tag, Product), Arc<T>>>;
 
 /// The library an [`ActorEnv`] reads: borrowed, or shared and kept alive by the env.
 enum LibRef<'l> {
@@ -89,23 +95,31 @@ impl ActorEnv<'static> {
 }
 
 impl<'l> ActorEnv<'l> {
-    pub(crate) fn crf(&self, doc: &MovieDoc, tag: &Tag) -> Crf {
-        let sources = SourceOverlay::from_sources(
+    fn overlay(&self, doc: &MovieDoc) -> SourceOverlay {
+        SourceOverlay::from_sources(
             &self.lib,
             doc.sources().iter().map(|(sid, t)| (*sid, t.as_str())),
-        );
+        )
+    }
+
+    fn product(&self, doc: &MovieDoc, tag: &Tag) -> Product {
+        (self.lib.product_in(tag.sid, Some(&self.overlay(doc)))).map(|p| p.sid)
+    }
+
+    pub(crate) fn crf(&self, doc: &MovieDoc, tag: &Tag) -> Crf {
         let file = if tag.sid == SID_USE_CRF {
             Arc::new(doc.snapshot.clone())
         } else {
             self.empty.clone()
         };
-        Crf::new("movie", file).with_sources(Arc::new(sources))
+        Crf::new("movie", file).with_sources(Arc::new(self.overlay(doc)))
     }
 
     /// The template an actor uses (`TMPL::FReadTmpl`), loaded once.
     pub fn body(&self, doc: &MovieDoc, tag: &Tag) -> Result<Arc<Body>> {
+        let key = (*tag, self.product(doc, tag));
         if tag.sid != SID_USE_CRF
-            && let Some(b) = self.bodies.borrow().get(tag)
+            && let Some(b) = self.bodies.borrow().get(&key)
         {
             return Ok(b.clone());
         }
@@ -118,29 +132,37 @@ impl<'l> ActorEnv<'l> {
             tag,
         )?);
         if tag.sid != SID_USE_CRF {
-            self.bodies.borrow_mut().insert(*tag, b.clone());
+            self.bodies.borrow_mut().insert(key, b.clone());
         }
         Ok(b)
     }
 
-    /// The camera views of a background (`CAM` records).
-    pub fn cameras(&self, bkgd: &Tag) -> Result<Arc<Vec<mm_bkgd::CameraRecord>>> {
-        if let Some(c) = self.cameras.borrow().get(bkgd) {
+    /// The camera views of a background of `doc` (`CAM` records).
+    pub fn cameras(&self, doc: &MovieDoc, bkgd: &Tag) -> Result<Arc<Vec<mm_bkgd::CameraRecord>>> {
+        let key = (*bkgd, self.product(doc, bkgd));
+        if let Some(c) = self.cameras.borrow().get(&key) {
             return Ok(c.clone());
         }
         let r = self
             .lib
-            .resolve(bkgd)?
+            .resolve_in(bkgd, &self.crf(doc, bkgd))?
             .ok_or_else(|| Error::not_found(format!("background {bkgd:?}")))?;
         let b = mm_bkgd::Background::load(&r.file, r.id.number)?;
         let c = Arc::new(b.cameras.into_iter().map(|c| c.record).collect::<Vec<_>>());
-        self.cameras.borrow_mut().insert(*bkgd, c.clone());
+        self.cameras.borrow_mut().insert(key, c.clone());
         Ok(c)
     }
 
-    /// Where `place` puts a new actor in camera view `camera` of `bkgd`.
-    pub fn placement(&self, bkgd: &Tag, camera: i32, place: Place) -> Result<Placement> {
-        let cams = self.cameras(bkgd)?;
+    /// Where `place` puts a new actor in camera view `camera` of `doc`'s background
+    /// `bkgd`.
+    pub fn placement(
+        &self,
+        doc: &MovieDoc,
+        bkgd: &Tag,
+        camera: i32,
+        place: Place,
+    ) -> Result<Placement> {
+        let cams = self.cameras(doc, bkgd)?;
         let cam = usize::try_from(camera)
             .ok()
             .and_then(|c| cams.get(c))
@@ -170,17 +192,12 @@ impl<'l> ActorEnv<'l> {
             exact,
         })
     }
-}
 
-impl EditLookup for ActorEnv<'_> {
-    fn sound(&self, tag: &Tag) -> Option<SoundFacts> {
-        let r = self.lib.resolve(tag).ok()??;
-        let info = mm_movie::SoundInfo::from_chunk(&r.file, r.chunk()?).ok()?;
-        Some(SoundFacts {
-            volume: info.default_volume,
-            sty: info.sty,
-            no_sound: info.data.is_none(),
-        })
+    /// The library's sounds, as `doc`'s tags name them.
+    pub fn sounds(&self, doc: &MovieDoc) -> LibrarySounds<'_> {
+        // (Any product's tag: the movie's own chunks aren't read.)
+        let tag = Tag::new(mm_content::SID_3DMM, tags::MSND, ChunkNumber(0));
+        LibrarySounds::new(&self.lib, self.crf(doc, &tag), doc)
     }
 }
 
@@ -440,6 +457,7 @@ impl MovieDoc {
                 } else {
                     None
                 };
+                self.check_source(env.library(), template.sid)?;
                 self.add_actor(env, scene, frame, *template, chunk, arid, *place, &mut sink)?;
                 Ok(arid)
             }
@@ -449,9 +467,10 @@ impl MovieDoc {
                 place,
             } => {
                 let arid = self.new_arid(scene)?;
+                self.check_source(env.library(), text.font.sid)?;
                 self.check_text_template(env, text)?;
                 if let Some(m) = material {
-                    check_material(env, m)?;
+                    self.check_material(env, m)?;
                 }
                 let template = self.add_text_template(text)?;
                 let chunk = ChunkId::new(template.ctg, template.cno);
@@ -567,26 +586,36 @@ impl MovieDoc {
                 let arid = op.arid().expect("ops on an actor name it");
                 let bkgd = self.open_scene(scene)?.background();
                 let camera = self.open_scene(scene)?.camera_at(frame);
+                if let ActorOp::Costume {
+                    costume: Costume::Generic { material, .. },
+                    ..
+                } = op
+                {
+                    self.check_source(env.library(), material.sid)?;
+                }
+                let snapshot = &*self;
                 let placement = |place: &Place| -> Result<Placement> {
                     let b = bkgd.ok_or_else(|| Error::invalid("the scene has no background"))?;
-                    env.placement(&b, camera, *place)
+                    env.placement(snapshot, &b, camera, *place)
                 };
                 let place = match op {
                     ActorOp::AddOnStage { place, .. } => Some(placement(place)?),
                     _ => None,
                 };
-                let snapshot = &*self;
+                let sounds = env.sounds(snapshot);
                 let s = snapshot.scene(scene).expect("opened above");
                 let i = s.actor_index(arid).ok_or_else(|| no_actor(scene, arid))?;
                 let mut ap = play_at(env, snapshot, &s.actors[i], i, frame, &mut sink)?;
                 let mut alive = true;
                 match op {
-                    ActorOp::AddOnStage { .. } => {
-                        ap.add_on_stage(place.as_ref().expect("computed above"), env, &mut sink)?
-                    }
+                    ActorOp::AddOnStage { .. } => ap.add_on_stage(
+                        place.as_ref().expect("computed above"),
+                        &sounds,
+                        &mut sink,
+                    )?,
                     ActorOp::Action {
                         anid, cel, freeze, ..
-                    } => ap.set_action(*anid, *cel, *freeze, env, &mut sink)?,
+                    } => ap.set_action(*anid, *cel, *freeze, &sounds, &mut sink)?,
                     ActorOp::Costume { costume, .. } => match *costume {
                         Costume::Custom(cmid) => {
                             ap.set_costume(0, Tag::default(), cmid, true, &mut sink)?
@@ -623,6 +652,7 @@ impl MovieDoc {
                 {
                     self.ensure_source_in(Some(env.library()), material.sid);
                 }
+                self.ensure_sound_sources(env.library(), &sounds.used());
                 let s = self.open_scene(scene)?;
                 if alive && !ap.is_empty() {
                     store(&mut ap, &mut s.actors[i], &mut sink);
@@ -653,18 +683,20 @@ impl MovieDoc {
         place: Place,
         sink: &mut EditSink,
     ) -> Result<()> {
-        self.check_source(env.library(), template.sid)?;
+        self.check_listed(env.library(), template.sid)?;
         let body = env.body(self, &template)?;
+        let sounds = env.sounds(self);
         let s = self.open_scene(scene)?;
         let bkgd = s
             .background()
             .ok_or_else(|| Error::invalid("the scene has no background"))?;
         let camera = s.camera_at(frame);
-        let placement = env.placement(&bkgd, camera, place)?;
+        let placement = env.placement(self, &bkgd, camera, place)?;
+        let s = self.open_scene(scene)?;
         let index = s.actors.len();
         let mut ap = ActorPlay::new_actor(body.clone(), index, arid);
         ap.goto_frame(frame, sink);
-        ap.add_on_stage(&placement, env, sink)?;
+        ap.add_on_stage(&placement, &sounds, sink)?;
         let mut doc = ActorDoc {
             actor: mm_movie::file::ActorFile {
                 chid: 0,
@@ -717,6 +749,7 @@ impl MovieDoc {
             }
         }
         self.ensure_source_in(Some(env.library()), template.sid);
+        self.ensure_sound_sources(env.library(), &sounds.used());
         self.dirty = true;
         Ok(())
     }
@@ -777,11 +810,15 @@ impl MovieDoc {
             // FChangeActrTdt: "delete the actor" (FRemActr)
             return self.actor_op(env, scene, frame, &ActorOp::Delete { arid });
         }
+        if let Some(f) = &font {
+            // (The font is the library's; `old`'s is the movie's.)
+            self.check_source(env.library(), f.sid)?;
+        }
         if new != old {
             self.check_text_template(env, &new)?;
         }
         if let Some(m) = &material {
-            check_material(env, m)?;
+            self.check_material(env, m)?;
         }
         let mut arid_now = arid;
         if new != old {
@@ -851,6 +888,18 @@ impl MovieDoc {
         Ok(arid_now)
     }
 
+    /// A generic material of the library (`MTRL`), as the easel's colour browser offers,
+    /// that may go in this movie.
+    fn check_material(&self, env: &ActorEnv<'_>, m: &Tag) -> Result<()> {
+        if m.ctg != tags::MTRL || env.library().resolve(m)?.is_none() {
+            return Err(Error::not_found(format!(
+                "material {} is not in the library",
+                mm_movie::load::show_tag(m)
+            )));
+        }
+        self.check_source(env.library(), m.sid)
+    }
+
     /// The `TMPL` embedded in an `ACTR` of 3-D text actor `arid` (an open scene's, else
     /// one of the loaded file), if it is still in the movie.
     fn text_template(&self, arid: i32) -> Option<ChunkId> {
@@ -877,17 +926,6 @@ impl MovieDoc {
             self.chunks.contains(t.id).then_some(t.id)
         })
     }
-}
-
-/// A generic material of the library (`MTRL`), as the easel's colour browser offers.
-fn check_material(env: &ActorEnv<'_>, m: &Tag) -> Result<()> {
-    if m.ctg != tags::MTRL || env.library().resolve(m)?.is_none() {
-        return Err(Error::not_found(format!(
-            "material {} is not in the library",
-            mm_movie::load::show_tag(m)
-        )));
-    }
-    Ok(())
 }
 
 pub(crate) fn no_actor(scene: usize, arid: i32) -> Error {

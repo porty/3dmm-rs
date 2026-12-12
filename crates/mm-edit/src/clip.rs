@@ -55,6 +55,8 @@ pub struct Carry {
     movie: u64,
     /// `(sid, title)` of the products its content comes from.
     pub sources: Vec<(i32, String)>,
+    /// Products its content comes from that the movie's source list doesn't name.
+    unnamed: Vec<i32>,
     pub sounds: Vec<CarriedSound>,
     /// 3-D text templates, by their `TMPL` number in that movie.
     pub text: Vec<(ChunkNumber, crate::TextTemplate)>,
@@ -141,10 +143,14 @@ impl Carry {
     /// template. Other content stored in a movie is refused (retail writes none).
     fn tag(&mut self, doc: &MovieDoc, env: Option<&ActorEnv<'_>>, tag: &Tag) -> Result<()> {
         if tag.sid != SID_USE_CRF {
-            if !self.sources.iter().any(|(s, _)| *s == tag.sid)
-                && let Some((sid, title)) = doc.sources.iter().find(|(s, _)| *s == tag.sid)
-            {
-                self.sources.push((*sid, title.clone()));
+            match doc.listed_source(tag.sid) {
+                Some(title) => {
+                    if !self.sources.iter().any(|(s, _)| *s == tag.sid) {
+                        self.sources.push((tag.sid, title.to_string()));
+                    }
+                }
+                None if self.unnamed.contains(&tag.sid) => {}
+                None => self.unnamed.push(tag.sid),
             }
             return Ok(());
         }
@@ -247,16 +253,6 @@ impl MovieDoc {
         Ok(d.open_scene(i)?.clone())
     }
 
-    /// Add a product to the source list with the title another movie gave it, unless
-    /// it is there.
-    pub(crate) fn ensure_source_titled(&mut self, sid: i32, title: &str) {
-        if sid == SID_USE_CRF || self.sources.iter().any(|(s, _)| *s == sid) {
-            return;
-        }
-        self.sources.push((sid, title.to_string()));
-        self.dirty = true;
-    }
-
     /// The data chunk's tag and data of user sound `cno` (`None`: a deleted sound).
     pub fn user_sound_data(&self, cno: ChunkNumber) -> Result<Option<(ChunkTag, Arc<[u8]>)>> {
         if let Some(i) = self.imported_sound(cno) {
@@ -321,8 +317,15 @@ impl MovieDoc {
 
     /// Bring what a clip carries into this movie: the source titles, and (unless the
     /// clip came from this movie and they are still in it, unchanged) its sounds and
-    /// 3-D text templates as new ones (deleted sounds too, without data).
+    /// 3-D text templates as new ones (deleted sounds too, without data). Fails, changing
+    /// nothing, when the movie uses a product's number for another one.
     fn bring(&mut self, env: Option<&ActorEnv<'_>>, carry: &Carry) -> Result<Remap> {
+        let unnamed = if carry.movie == self.identity {
+            &[]
+        } else {
+            &carry.unnamed[..]
+        };
+        self.check_pasted_sources(env.map(|e| e.library()), &carry.sources, unnamed)?;
         let mut remap = Remap::default();
         for (sid, title) in &carry.sources {
             self.ensure_source_titled(*sid, title);
@@ -503,16 +506,18 @@ impl MovieDoc {
             .background()
             .ok_or_else(|| Error::invalid("the scene has no background"))?;
         let camera = s.camera_at(frame);
-        let placement = env.placement(&bkgd, camera, place)?;
+        let placement = env.placement(self, &bkgd, camera, place)?;
         let mut af = clip.actor.clone();
         // A deleted sound (an `MSND` without data) comes along as it is: `ACTR::FPaste`
         // drops a sound event only when its `MSND` chunk is gone, which a copy can't
         // leave (`ercSocNoSndOnPaste`); the retail check (docs/retail-testing.md) saw a
         // pasted actor keep it, in the same movie and in another.
+        if clip.carry.unnamed.contains(&af.template.sid) {
+            self.check_listed(env.library(), af.template.sid)?;
+        }
         let remap = self.bring(Some(env), &clip.carry)?;
         remap.actor(&mut af);
         let template = af.template;
-        self.check_source(env.library(), template.sid)?;
         let body = env.body(self, &template)?;
         let mut sink = EditSink::default();
         let index = self.open_scene(scene)?.actors.len();

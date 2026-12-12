@@ -21,6 +21,7 @@ use mm_movie::sound::{SoundInfo, SoundKind, midi_stream_duration, wave_info};
 use crate::actor::{ActorEnv, EditSink, no_actor, play_at, store};
 use crate::doc::{MovieDoc, SceneDoc, UserSound};
 use crate::history::{Command, Cursor, Edit, Effect};
+use crate::sources::LibrarySounds;
 
 /// `kvlmFull`: full volume.
 pub const VOLUME_FULL: i32 = 0x10000;
@@ -255,12 +256,12 @@ pub fn find_sound(lib: &mm_content::Library, name_or_cno: &str) -> Result<Tag> {
 
 /// What the sound tools read about a sound: library sounds from the content, user
 /// sounds from the movie.
-pub(crate) struct Sounds<'a, 'l> {
-    pub(crate) env: Option<&'a ActorEnv<'l>>,
-    pub(crate) user: &'a [UserSound],
+struct Sounds<'a> {
+    library: Option<LibrarySounds<'a>>,
+    user: &'a [UserSound],
 }
 
-impl EditLookup for Sounds<'_, '_> {
+impl EditLookup for Sounds<'_> {
     fn sound(&self, tag: &Tag) -> Option<SoundFacts> {
         if tag.sid == SID_USE_CRF {
             let s = self.user.iter().find(|s| s.id.number == tag.cno)?;
@@ -270,7 +271,7 @@ impl EditLookup for Sounds<'_, '_> {
                 no_sound: s.info.data.is_none(),
             });
         }
-        self.env?.sound(tag)
+        self.library.as_ref()?.sound(tag)
     }
 }
 
@@ -403,9 +404,9 @@ impl MovieDoc {
         self.imports.iter().find(|s| s.msnd.number == msnd)
     }
 
-    fn lookup<'a, 'l>(&'a self, env: Option<&'a ActorEnv<'l>>) -> Sounds<'a, 'l> {
+    fn lookup<'a>(&'a self, env: Option<&'a ActorEnv<'_>>) -> Sounds<'a> {
         Sounds {
-            env,
+            library: env.map(|e| e.sounds(self)),
             user: &self.sounds,
         }
     }
@@ -466,6 +467,9 @@ impl MovieDoc {
                 volume,
                 sty,
             } => {
+                if let Some(env) = env {
+                    self.check_source(env.library(), sound.sid)?;
+                }
                 let facts = self.sound_facts(env, sound)?;
                 if let Some(v) = volume {
                     check_volume(*v)?;
@@ -499,7 +503,7 @@ impl MovieDoc {
                             env.ok_or_else(|| Error::invalid("actor sounds need the content"))?;
                         let user = self.sounds.clone();
                         let lookup = Sounds {
-                            env: Some(env),
+                            library: Some(env.sounds(self)),
                             user: &user,
                         };
                         self.edit_actor(env, scene, frame, arid, |ap, sink| {

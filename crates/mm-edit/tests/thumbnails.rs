@@ -127,7 +127,7 @@ fn unresolved_content_keeps_the_thumbnail() {
         name: "Gone".into(),
         cameras: 1,
         sound: None,
-        title: None,
+        products: Vec::new(),
     };
     let mut doc = MovieDoc::new("Missing").unwrap();
     doc.add_scene(0, &gone).unwrap();

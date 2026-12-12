@@ -108,6 +108,16 @@ may break things).
 
 ### Fixed
 
+- Movie editor and `mmedit`: content of a pack whose number the movie already uses for
+  another pack is refused, naming both (add it, paste it, or choose it as a costume, font
+  or background). Before, it went in under the other pack's number and the movie played
+  the wrong pack. The same for a pack whose title a movie can't hold (not Windows-1252, or
+  longer than 255 characters): the movie could no longer be saved. A movie that already
+  has a Unicode title in its source list can be saved now.
+- A background whose default sound is from another pack puts both packs in the movie's
+  source list.
+- Movie editor: a movie opened after another that used the same number for another pack no
+  longer gets that pack's actors.
 - Movie editor in a browser: while a save is being written nothing counts as saved. Undoing
   to the state saved before during the write made the movie look saved, so leaving or New
   didn't ask and the recovery record was deleted, and the write then put the other state in

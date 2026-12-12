@@ -1710,7 +1710,6 @@ impl Studio {
         });
     }
 
-    /// The background of the current scene (from the preview's movie).
     /// The background of the current scene, as the library names it.
     fn scene_background(&self) -> Option<Tag> {
         let s = self.cursor().scene?;
