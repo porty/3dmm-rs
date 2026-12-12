@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace preview text3d action]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace empty preview text3d action]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site); with no names every check runs (about six minutes; `rescan` waits three). Needs
@@ -124,6 +124,29 @@ async function dropRecord(page, key) {
       tx.onerror = () => rej(tx.error);
     };
   }), key);
+}
+
+// The picture in `clip`, once it stays as it is. Only these prove what is drawn: the
+// labels are the document's.
+async function still(page, clip) {
+  let last = await page.screenshot({ clip });
+  for (let i = 0; i < 40; i++) {
+    await sleep(250);
+    const now = await page.screenshot({ clip });
+    if (now.equals(last)) return now;
+    last = now;
+  }
+  throw new Error('the picture never settles');
+}
+// Text typed, another and the first again: the first picture must come back, and the
+// other one not be it, so what is drawn is the letters'.
+async function drawsLetters(page, clip, type, [first, other]) {
+  await type(first);
+  const a = await still(page, clip);
+  await type(other);
+  const o = await still(page, clip);
+  await type(first);
+  return { changes: !o.equals(a), same: (await still(page, clip)).equals(a) };
 }
 
 // Item 8: the 30 s cap counts from the first change, before any store.
@@ -749,6 +772,20 @@ if (want('rescan')) {
 // Sounds played from the Sounds tab: heard (what reaches WebAudio is looked at: the
 // browser itself is mute), once, one at a time, over by themselves; music fetches the
 // SoundFont; the movie is neither changed nor played meanwhile.
+// Nothing open yet: the buttons of the first card are inside it (440 wide, padding 24).
+if (want('empty')) {
+  console.log('== empty');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE');
+  await loaded(p);
+  await click(p, 'New');
+  await waitText(p, /Open a sample movie…/, 10000);
+  const boxes = [];
+  for (const n of ['Choose a background', 'Open a movie…', 'Open a sample movie…']) boxes.push(await roles(p, n).last().boundingBox());
+  const left = Math.min(...boxes.map(r => r.x));
+  check(boxes.every(r => r.width > 60 && r.x + r.width <= left + 392.5), `the card holds its buttons (${boxes.map(r => Math.round(r.x - left) + '+' + Math.round(r.width))})`);
+  await ctx.close();
+}
 if (want('preview')) {
   console.log('== preview');
   const ctx = await b.newContext();
@@ -872,6 +909,12 @@ if (want('text3d')) {
   check(live, 'every key typed shows on the stage, with nothing pressed and the field focused');
   const typed = await picture();
   check(!typed.equals(before), 'the picture changed');
+  const stage = await drawsLetters(p, { x: 310, y: 90, width: 650, height: 340 }, async t => {
+    await p.keyboard.press('Control+a');
+    await p.keyboard.type(t, { delay: 30 });
+    await until(new RegExp(`(^|\\| )${t} · `));
+  }, ['Hi there', 'So long']);
+  check(stage.changes && stage.same, `the stage draws the letters typed (${JSON.stringify(stage)})`);
   // Typing that stops for a second is two steps, so a run held up by a busy machine is
   // typed again.
   await p.evaluate(() => {
@@ -949,6 +992,20 @@ if (want('action')) {
   const after = new Set();
   for (let i = 0; i < 20; i++) { after.add((await text(p)).match(/Frame (\d+) of \d+\. Starts/)?.[1]); await sleep(100); }
   check((await text(p)).includes(`Preview: ${other}`) && after.size > 2, `it plays on with new letters (${[...after]})`);
+  // Stopped, so that only the letters can change the box's picture.
+  await click(p, 'Stop, one frame on');
+  const stopped = await waitText(p, /Frame (\d+) of \d+\. Starts at frame \1/, 5000);
+  const r = await p.getByRole('img', { name: /, frame \d+$/ }).first().boundingBox();
+  const box = { x: r.x + 4, y: r.y + 4, width: r.width - 8, height: r.height - 8 };
+  const drawn = await drawsLetters(p, box, async t => {
+    await p.getByRole('textbox', { name: '3-D text' }).last().click({ force: true });
+    await p.keyboard.press('Control+a');
+    await p.keyboard.type(t, { delay: 60 });
+    await waitText(p, new RegExp(`(^|\\| )${t} · `), 10000);
+  }, ['Retyped', 'WOW']);
+  check(drawn.changes && drawn.same, `the box draws the new letters (${JSON.stringify(drawn)})`);
+  const frame = /Frame \d+ of \d+\. Starts at frame \d+/;
+  check((await text(p)).match(frame)?.[0] === stopped.match(frame)[0], 'at the frame stopped at');
   await click(p, 'Apply');
   await waitText(p, /Now: /, 5000);
   await p.keyboard.press('Control+z');

@@ -812,7 +812,10 @@ impl Studio {
                     .view::<Studio>(theme, |s| &mut s.web.content),
             )
         } else if self.scene_count() == 0 {
+            // (They wrap: with the samples' button they are wider than the card.)
             let mut buttons = row()
+                .w_full()
+                .flex_wrap()
                 .gap(8.0)
                 .child(tip(
                     toggle_button(
