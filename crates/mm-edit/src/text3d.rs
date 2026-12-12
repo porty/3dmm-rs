@@ -161,6 +161,13 @@ impl MovieDoc {
 
     /// The text, shape and font of a 3-D text template the movie has (`TDT::GetInfo`).
     pub fn text_template_info(&self, env: &ActorEnv<'_>, tag: &Tag) -> Result<TextTemplate> {
+        if let Some(t) = self.new_text_template(tag) {
+            return Ok(TextTemplate {
+                text: t.text.clone(),
+                shape: t.info.shape,
+                font: t.info.font,
+            });
+        }
         let body = env.body(self, tag)?;
         let t = body
             .text

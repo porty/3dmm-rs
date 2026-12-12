@@ -209,11 +209,25 @@ pub struct Movie {
     pub sources: Arc<SourceOverlay>,
     sounds: BTreeMap<SoundKey, Arc<ResolvedSound>>,
     materials: HashMap<Tag, Arc<LoadedMaterial>>,
+    /// The built 3-D text templates, for [`Movie::load_after`].
+    texts: TextTemplates,
 }
 
 impl Movie {
     /// Decode `file` and resolve its content in `lib`.
     pub fn load(lib: &Library, file: Arc<ChunkyFile>) -> Result<Movie> {
+        Movie::load_with(lib, file, None)
+    }
+
+    /// [`Movie::load_bytes`] for another state of movie `before`, which was loaded with
+    /// this same library: what both use of the library's content is shared instead of
+    /// read again (an editor loads the movie after every change). The movie is the same
+    /// as [`Movie::load_bytes`] makes.
+    pub fn load_after(lib: &Library, bytes: impl Into<Vec<u8>>, before: &Movie) -> Result<Movie> {
+        Movie::load_with(lib, Arc::new(ChunkyFile::from_bytes(bytes)?), Some(before))
+    }
+
+    fn load_with(lib: &Library, file: Arc<ChunkyFile>, before: Option<&Movie>) -> Result<Movie> {
         let data = MovieFile::parse(&file)?;
         let mut m = Movie {
             file,
@@ -223,8 +237,9 @@ impl Movie {
             sources: Arc::default(),
             sounds: BTreeMap::new(),
             materials: HashMap::new(),
+            texts: TextTemplates::default(),
         };
-        m.resolve(lib);
+        m.resolve(lib, before);
         Ok(m)
     }
 
@@ -305,7 +320,7 @@ impl Movie {
         self.materials.get(tag)
     }
 
-    fn resolve(&mut self, lib: &Library) {
+    fn resolve(&mut self, lib: &Library, before: Option<&Movie>) {
         // Add-on products have install-specific sids: map the movie's to the library's.
         // The bindings are the movie's own: a shared library is left untouched.
         self.sources = Arc::new(SourceOverlay::from_sources(
@@ -321,8 +336,13 @@ impl Movie {
             self.file.clone(),
         )
         .with_sources(self.sources.clone());
+        // Only with the same sids bound to the same products is a tag the same content.
+        let mut known = before
+            .filter(|b| b.sources == self.sources)
+            .map(Known::of)
+            .unwrap_or_default();
         let mut bodies: HashMap<Tag, Option<Arc<Body>>> = HashMap::new();
-        let mut texts = TextTemplates::default();
+        let mut texts = std::mem::take(&mut self.texts);
         let mut bkgds: HashMap<Tag, Option<Arc<LoadedBackground>>> = HashMap::new();
         let mut scenes = Vec::with_capacity(self.data.scenes.len());
         let mut warnings = Vec::new();
@@ -331,7 +351,7 @@ impl Movie {
             if let Some(t) = scene.background() {
                 let b = bkgds
                     .entry(t)
-                    .or_insert_with(|| match load_background(lib, &crf, &t) {
+                    .or_insert_with(|| match known.background(lib, &crf, &t) {
                         Ok(b) => {
                             let missing = b.background.retail_missing();
                             if !missing.is_empty() {
@@ -343,7 +363,7 @@ impl Movie {
                                     missing.join(", ")
                                 ));
                             }
-                            Some(Arc::new(b))
+                            Some(b)
                         }
                         Err(e) => {
                             warnings.push(format!("scene {si}: background {}: {e}", show_tag(&t)));
@@ -361,8 +381,8 @@ impl Movie {
                 let body = bodies
                     .entry(key)
                     .or_insert_with(
-                        || match load_body_in(lib, &crf, &actor.template, &mut texts) {
-                            Ok(b) => Some(Arc::new(b)),
+                        || match known.body(lib, &crf, &actor.template, &mut texts) {
+                            Ok(b) => Some(b),
                             Err(e) => {
                                 warnings.push(format!(
                                     "scene {si}: actor {} template {}: {e}",
@@ -384,14 +404,15 @@ impl Movie {
                             &self.data,
                             &mut self.sounds,
                             (si, s.chid, &s.tag),
+                            &mut known,
                             &mut warnings,
                         ),
                         ActorEventKind::Costume {
                             custom: false, tag, ..
                         } if !self.materials.contains_key(tag) => {
-                            match load_material(lib, &crf, tag) {
+                            match known.material(lib, &crf, tag) {
                                 Ok(m) => {
-                                    self.materials.insert(*tag, Arc::new(m));
+                                    self.materials.insert(*tag, m);
                                 }
                                 Err(e) => warnings
                                     .push(format!("scene {si}: material {}: {e}", show_tag(tag))),
@@ -410,6 +431,7 @@ impl Movie {
                             &self.data,
                             &mut self.sounds,
                             (si, *chid, tag),
+                            &mut known,
                             &mut warnings,
                         );
                     }
@@ -418,8 +440,70 @@ impl Movie {
             scenes.push(ls);
         }
         self.scenes = scenes;
+        self.texts = texts;
         warnings.dedup();
         self.warnings = warnings;
+    }
+}
+
+/// Library content already loaded: by the movie's state before ([`Movie::load_after`]),
+/// and the sounds of the scenes before. Content in the movie's own file (sid 0) is never
+/// in here: a tag can name something else in each state of it.
+#[derive(Default)]
+struct Known<'a> {
+    bodies: HashMap<Tag, &'a Arc<Body>>,
+    backgrounds: HashMap<Tag, &'a Arc<LoadedBackground>>,
+    sounds: HashMap<Tag, Arc<ResolvedSound>>,
+    materials: Option<&'a HashMap<Tag, Arc<LoadedMaterial>>>,
+    texts: Option<&'a TextTemplates>,
+}
+
+impl<'a> Known<'a> {
+    fn of(m: &'a Movie) -> Known<'a> {
+        let library = |t: &Tag| t.sid != SID_USE_CRF;
+        Known {
+            bodies: (m.scenes.iter().flat_map(|s| &s.bodies).flatten())
+                .filter(|b| library(&b.tag))
+                .map(|b| (b.tag, b))
+                .collect(),
+            backgrounds: (m.scenes.iter().filter_map(|s| s.background.as_ref()))
+                .filter(|b| library(&b.tag))
+                .map(|b| (b.tag, b))
+                .collect(),
+            sounds: (m.sounds.values())
+                .filter(|s| library(&s.tag))
+                .map(|s| (s.tag, s.clone()))
+                .collect(),
+            materials: Some(&m.materials),
+            texts: Some(&m.texts),
+        }
+    }
+
+    fn background(&self, lib: &Library, crf: &Crf, tag: &Tag) -> Result<Arc<LoadedBackground>> {
+        match self.backgrounds.get(tag) {
+            Some(b) => Ok(Arc::clone(b)),
+            None => load_background(lib, crf, tag).map(Arc::new),
+        }
+    }
+
+    fn body(
+        &self,
+        lib: &Library,
+        crf: &Crf,
+        tag: &Tag,
+        texts: &mut TextTemplates,
+    ) -> Result<Arc<Body>> {
+        match self.bodies.get(tag) {
+            Some(b) => Ok(Arc::clone(b)),
+            None => load_body_in(lib, crf, tag, texts, self.texts).map(Arc::new),
+        }
+    }
+
+    fn material(&self, lib: &Library, crf: &Crf, tag: &Tag) -> Result<Arc<LoadedMaterial>> {
+        match self.materials.and_then(|m| m.get(tag)) {
+            Some(m) if tag.sid != SID_USE_CRF => Ok(m.clone()),
+            _ => load_material(lib, crf, tag).map(Arc::new),
+        }
     }
 }
 
@@ -429,6 +513,7 @@ fn resolve_sound(
     data: &MovieFile,
     sounds: &mut BTreeMap<SoundKey, Arc<ResolvedSound>>,
     (scene, chid, tag): (usize, u32, &Tag),
+    known: &mut Known<'_>,
     warnings: &mut Vec<String>,
 ) {
     let key = SoundKey {
@@ -455,6 +540,10 @@ fn resolve_sound(
     } else {
         *tag
     };
+    if let Some(s) = known.sounds.get(&tag) {
+        sounds.insert(key, s.clone());
+        return;
+    }
     let r = lib.resolve_in(&tag, crf).and_then(|r| {
         let r = r.ok_or_else(|| not_found(lib, crf, &tag))?;
         let c = r
@@ -470,7 +559,11 @@ fn resolve_sound(
     });
     match r {
         Ok(s) => {
-            sounds.insert(key, Arc::new(s));
+            let s = Arc::new(s);
+            if tag.sid != SID_USE_CRF {
+                known.sounds.insert(tag, s.clone());
+            }
+            sounds.insert(key, s);
         }
         Err(e) => warnings.push(format!("scene {scene}: sound {}: {e}", show_tag(&tag))),
     }
@@ -549,6 +642,7 @@ pub fn text_body(
         name,
         info,
         &mut TextTemplates::default(),
+        None,
     )
 }
 
@@ -556,12 +650,15 @@ pub fn text_body(
 /// (font, shape, text and `TMPLF`). A movie can hold thousands of 3-D text actors, most
 /// of them copies, and each template's actions hold a matrix per character and cel, so
 /// building every copy on its own can take gigabytes.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct TextTemplates(HashMap<TextKey, (Arc<ActorTemplate>, Vec<u8>)>);
 
 /// Font, shape, text and `TMPLF` bytes.
 type TextKey = (Tag, i32, String, Vec<u8>);
 
+/// [`text_body`] with the templates built so far (`cache`) and those of the movie's
+/// state before (`before`), whose library fonts are the same.
+#[allow(clippy::too_many_arguments)]
 fn text_body_in(
     lib: &Library,
     crf: &Crf,
@@ -570,6 +667,7 @@ fn text_body_in(
     name: &str,
     info: TdtInfo,
     cache: &mut TextTemplates,
+    before: Option<&TextTemplates>,
 ) -> Result<Body> {
     let fr = lib
         .resolve_in(&info.font, crf)?
@@ -578,9 +676,24 @@ fn text_body_in(
     let (template, missing) = match cache.0.get(&key) {
         Some((t, missing)) => (t.clone(), missing.clone()),
         None => {
-            let (t, missing) =
-                tdt::build_template(tag.cno, tmpl_data, name, info.shape, &fr.file, fr.id.number)?;
-            let t = Arc::new(t);
+            let built = before
+                .filter(|_| info.font.sid != SID_USE_CRF)
+                .and_then(|b| b.0.get(&key));
+            let (t, missing) = match built {
+                Some((t, missing)) => (t.clone(), missing.clone()),
+                None => {
+                    let (number, shape) = (tag.cno, info.shape);
+                    let (t, missing) = tdt::build_template(
+                        number,
+                        tmpl_data,
+                        name,
+                        shape,
+                        &fr.file,
+                        fr.id.number,
+                    )?;
+                    (Arc::new(t), missing)
+                }
+            };
             cache.0.insert(key, (t.clone(), missing.clone()));
             (t, missing)
         }
@@ -602,10 +715,16 @@ fn text_body_in(
 /// Load the template an actor refers to: a template of the library, or one in the
 /// movie (3-D text, built from its `TDT` and 3-D font; unusually, a whole template).
 pub fn load_body(lib: &Library, crf: &Crf, tag: &Tag) -> Result<Body> {
-    load_body_in(lib, crf, tag, &mut TextTemplates::default())
+    load_body_in(lib, crf, tag, &mut TextTemplates::default(), None)
 }
 
-fn load_body_in(lib: &Library, crf: &Crf, tag: &Tag, texts: &mut TextTemplates) -> Result<Body> {
+fn load_body_in(
+    lib: &Library,
+    crf: &Crf,
+    tag: &Tag,
+    texts: &mut TextTemplates,
+    before: Option<&TextTemplates>,
+) -> Result<Body> {
     let r = resolve_in(lib, crf, tag)?;
     let source = source_of(&r);
     if let Ok(info) = TdtInfo::load(&r.file, r.id) {
@@ -621,6 +740,7 @@ fn load_body_in(lib: &Library, crf: &Crf, tag: &Tag, texts: &mut TextTemplates) 
             &name,
             info,
             texts,
+            before,
         );
     }
     let template = ActorTemplate::load(&r.file, r.id.number)?;
@@ -680,7 +800,14 @@ mod tests {
         let crf = Crf::new("m", file);
         let mut cache = TextTemplates::default();
         let body = |cno: u32, cache: &mut TextTemplates| {
-            load_body_in(&lib, &crf, &Tag::new(SID_USE_CRF, tags::TMPL, cno), cache).unwrap()
+            load_body_in(
+                &lib,
+                &crf,
+                &Tag::new(SID_USE_CRF, tags::TMPL, cno),
+                cache,
+                None,
+            )
+            .unwrap()
         };
         let (a, b, c) = (
             body(1, &mut cache),

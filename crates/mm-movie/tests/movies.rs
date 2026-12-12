@@ -417,3 +417,85 @@ fn seek_returns_posed_frames() {
         }
     }
 }
+
+/// A movie loaded after another (with what both use shared) is the movie loaded on its
+/// own: here even after a different movie.
+#[test]
+fn loading_after_another_movie_changes_nothing() {
+    let Some((lib, list)) = setup() else { return };
+    let play = |m: &Arc<Movie>| {
+        let options = PlayerOptions {
+            pose: true,
+            ..Default::default()
+        };
+        let mut p = Player::new(m.clone(), options);
+        // Some pictures of each are enough: what is played is what was loaded.
+        let mut out = Vec::new();
+        for s in p.by_ref().take(60) {
+            let (cues, scene) = (s.sounds_started.len(), (s.scene, s.frame, s.camera));
+            out.push(format!("{scene:?} {} {} {cues}", s.time_ms, s.hold_ms));
+            // (Not the bodies: their maps print in any order.)
+            for a in &s.actors {
+                out.push(format!("{} {} {} {:?}", a.arid, a.action, a.cel, a.root));
+                for f in &a.parts {
+                    let points = a.body.model(f.model).map(|m| m.vertices.len());
+                    out.push(format!("{:?} {points:?} {:?}", f.model, f.world));
+                }
+            }
+        }
+        (out, p.warnings().to_vec())
+    };
+    let mut before: Option<Arc<Movie>> = None;
+    let mut shared = 0;
+    for path in &list {
+        let bytes = std::fs::read(path).unwrap();
+        if bytes.len() > 2_000_000 {
+            continue;
+        }
+        let name = path.file_name().unwrap().to_string_lossy();
+        let alone = Arc::new(Movie::load_bytes(&lib, bytes.clone()).unwrap());
+        let first = before.as_ref().unwrap_or(&alone);
+        // After another movie, and after itself.
+        for b in [first, &alone] {
+            let after = Arc::new(Movie::load_after(&lib, bytes.clone(), b).unwrap());
+            assert_eq!(after.warnings, alone.warnings, "{name}");
+            assert_eq!(after.sources, alone.sources, "{name}");
+            assert_eq!(after.scenes.len(), alone.scenes.len(), "{name}");
+            for (a, o) in after.scenes.iter().zip(&alone.scenes) {
+                let bkgd = |s: &mm_movie::load::LoadedScene| {
+                    (s.background.as_ref()).map(|b| (b.tag, format!("{:?}", b.background.name)))
+                };
+                assert_eq!(bkgd(a), bkgd(o), "{name}");
+                let bodies = |s: &mm_movie::load::LoadedScene| {
+                    (s.bodies.iter())
+                        .map(|b| {
+                            b.as_ref().map(|b| {
+                                (
+                                    b.tag,
+                                    b.name().to_string(),
+                                    b.template.actions.len(),
+                                    b.template.models.len(),
+                                    format!("{:?}", b.text),
+                                )
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(bodies(a), bodies(o), "{name}");
+                shared += (a.bodies.iter().flatten())
+                    .zip(o.bodies.iter().flatten())
+                    .filter(|(a, o)| Arc::ptr_eq(a, o))
+                    .count();
+            }
+            let sounds = |m: &Movie| {
+                m.sounds()
+                    .map(|(k, s)| (*k, s.tag, format!("{:?}", s.info), s.data()))
+                    .collect::<Vec<_>>()
+            };
+            assert!(sounds(&after) == sounds(&alone), "{name}: sounds");
+            assert!(play(&after) == play(&alone), "{name}: playback");
+        }
+        before = Some(alone);
+    }
+    assert!(shared > 0 || before.is_none());
+}

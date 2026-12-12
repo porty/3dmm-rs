@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan preview]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan preview text3d]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site); with no names every check runs (about six minutes; `rescan` waits three). Needs
@@ -777,6 +777,49 @@ if (want('preview')) {
   await sleep(700);
   check(f1 && await frame() === f1, 'a preview pauses the movie');
   check(!(await text(p)).includes('unsaved') && !(await leaveWarning(p)), 'the movie is unchanged');
+  await ctx.close();
+}
+
+// A 3-D text actor changes on the stage as it is edited, the field keeping the keyboard,
+// and a run of typing is one undo step. (The panel's `NAME · frozen` line is of the
+// picture on the stage, not of the document.)
+if (want('text3d')) {
+  console.log('== text3d');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE');
+  await loaded(p);
+  const until = (re, ms = 10000) => waitText(p, re, ms).then(() => true, () => false);
+  const picture = () => p.screenshot({ clip: { x: 310, y: 90, width: 650, height: 340 } });
+  await p.getByRole('tab', { name: 'Text', exact: true }).or(p.getByRole('button', { name: 'Text', exact: true })).first().click({ force: true });
+  await sleep(300);
+  await click(p, 'Add 3-D text');
+  await p.mouse.click(640, 380);
+  check(await until(/3D Movie Maker · /), 'a 3-D text actor placed and selected');
+  await p.getByRole('textbox', { name: '3-D text' }).last().click({ force: true });
+  const before = await picture();
+  await p.keyboard.press('Control+a');
+  let live = true;
+  for (const [i, c] of [...'Hi there'].entries()) {
+    await p.keyboard.type(c);
+    const shown = 'Hi there'.slice(0, i + 1).trim();
+    live &&= await until(new RegExp(`(^|\\| )${shown} · `), 5000);
+  }
+  check(live, 'every key typed shows on the stage, with nothing pressed and the field focused');
+  const typed = await picture();
+  check(!typed.equals(before), 'the picture changed');
+  const t0 = Date.now();
+  await p.keyboard.type('ere and everywhere', { delay: 30 });
+  check(await until(/Hi thereere and everywhere · /), `fast typing loses nothing (${Date.now() - t0} ms for 18 keys)`);
+  await p.keyboard.press('Control+z');
+  check(await until(/3D Movie Maker · /), 'one undo takes the typing back');
+  await p.keyboard.press('Control+y');
+  check(await until(/Hi thereere and everywhere · /), 'redo brings it back');
+  await p.keyboard.press('Control+a');
+  await p.keyboard.press('Backspace');
+  check(await until(/Not on the stage yet/), 'no text: the reason under the field');
+  check(/Hi thereere and everywhere · /.test(await text(p)), 'and the last good text stays on the stage');
+  await p.keyboard.type('Ok');
+  check(await until(/(^|\| )Ok · /), 'typed on from there');
   await ctx.close();
 }
 await b.close();

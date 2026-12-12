@@ -732,7 +732,7 @@ impl Studio {
         } else {
             frame
         };
-        self.scratch = Preview::build(lib, &doc, u64::MAX)
+        self.scratch = Preview::build(lib, &doc, u64::MAX, self.preview.as_ref())
             .ok()
             .and_then(|mut preview| {
                 let state = preview.frame(scene, shown_at)?;

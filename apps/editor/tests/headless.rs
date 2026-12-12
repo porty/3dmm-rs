@@ -6,7 +6,8 @@
 //! * `record-path.json`: an actor's walk recorded by dragging on the stage;
 //! * `add-sound.json`: a looping scene effect and a speech sound on the actor from the
 //!   sound panel;
-//! * `type-text.json`: a text box dragged on the stage, typed in place, styled.
+//! * `type-text.json`: a text box dragged on the stage, typed in place, styled;
+//! * `text3d.json`: a 3-D text actor's text, font and shape changed in the inspector.
 //!
 //! Each saved file must read back with no invariant problems and play without warnings.
 //! Needs `MM_CONTENT_DIR` and a GPU adapter for Rune's headless renderer (Vulkan, Metal or
@@ -187,5 +188,30 @@ fn scripted_text_box() {
         rt.paragraphs[0].props.justify,
         mm_movie::text::Justify::Center
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn scripted_3d_text() {
+    let Some((dir, path)) = run(
+        "text3d",
+        include_str!("../scripts/text3d.json"),
+        "target/movie-editor-text3d.3mm",
+    ) else {
+        return;
+    };
+    let (mut doc, _) = check(&path);
+    let actor = doc.open_scene(0).unwrap().actors[0].actor.clone();
+    assert!(
+        (actor.events.iter()).any(|e| matches!(e.kind, ActorEventKind::Action { anid: 2, .. })),
+        "{:?}",
+        actor.events
+    );
+    // Typed, undone, redone and typed on, all in the field; then the font and the shape.
+    let lib = mm_content::Library::from_env().unwrap();
+    let env = mm_edit::ActorEnv::new(&lib).unwrap();
+    let t = doc.text_template_info(&env, &actor.template).unwrap();
+    assert_eq!((t.text.as_str(), t.shape), ("Hi there!", 3));
+    assert_eq!(doc.roll_call().len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -65,6 +65,14 @@ may break things).
 
 ### Changed
 
+- Movie editor (desktop and web): a selected 3-D text actor's text, font and shape show on
+  the stage as you change them; the *Change text* and *Revert* buttons are gone. A run of
+  typing, or of steps through the fonts or shapes, is one undo step, which Ctrl+Z in the
+  text field takes back too. Text that can't be 3-D text (blank, too long, or with
+  characters the font lacks) says why under the field, and the stage keeps the last good
+  text. The editor keeps the content it has read between edits, so every edit of a movie shows
+  sooner, most of all in large ones.
+
 - Movie editor: the selected actor, prop or 3-D text has a 3-D box round it instead of a
   flat rectangle. The box turns and tilts with the actor and fits its pose at every
   frame, so it grows and shrinks as the actor moves its arms or is squashed. Its near

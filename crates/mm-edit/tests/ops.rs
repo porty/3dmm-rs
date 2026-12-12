@@ -6,8 +6,8 @@ mod common;
 use mm_chunky::ChunkyFile;
 use mm_core::Tag;
 use mm_edit::{
-    BackgroundInfo, DefaultSound, Editor, MovieDoc, SaveOptions, SceneCommand, SceneDoc, SceneSlot,
-    StartKind, Thumb,
+    BackgroundInfo, Cursor, DefaultSound, Editor, MovieDoc, SaveOptions, SceneCommand, SceneDoc,
+    SceneSlot, StartKind, Thumb,
 };
 use mm_movie::MovieFile;
 use mm_movie::file::{NFRM_INVALID, SceneEvent, SceneEventKind, SoundType, Transition, Wait, tags};
@@ -654,8 +654,199 @@ fn command(doc: &MovieDoc, k: u8, a: u8, b: u8, f: i8) -> SceneCommand {
     }
 }
 
+/// Titles amended one after the other, with what closes the step between them.
+#[test]
+fn amended_steps_open_and_close() {
+    let title = |ed: &mut Editor, t: &str| {
+        ed.amend(&mut SceneCommand::Title(t.into())).unwrap();
+    };
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    let orig = bytes(ed.doc());
+    title(&mut ed, "A");
+    title(&mut ed, "AB");
+    assert!(ed.step_is_open());
+    assert_eq!((ed.undo_count(), ed.doc().title()), (1, "AB"));
+    // Ended: the next is another step.
+    ed.end_step();
+    title(&mut ed, "ABC");
+    assert_eq!(ed.undo_count(), 2);
+    // A save closes it: the saved state stays in the history.
+    ed.mark_saved();
+    assert!(!ed.step_is_open() && !ed.is_modified());
+    title(&mut ed, "ABCD");
+    assert!(ed.is_modified());
+    assert_eq!(ed.undo_count(), 3);
+    // Back at the saved text: no step, nothing unsaved.
+    title(&mut ed, "ABC");
+    assert!(!ed.is_modified() && !ed.step_is_open());
+    assert_eq!(ed.undo_count(), 2);
+    title(&mut ed, "ABCD");
+    // Undo closes it, and what it undid can be redone until something changes.
+    assert!(ed.undo());
+    assert!(!ed.step_is_open() && !ed.is_modified() && ed.can_redo());
+    assert!(ed.undo());
+    assert!(ed.is_modified());
+    assert_eq!((ed.doc().title(), ed.undo_count()), ("AB", 1));
+    title(&mut ed, "X");
+    assert!(!ed.can_redo());
+    title(&mut ed, "AB");
+    assert!(ed.can_redo(), "nothing was changed after all");
+    assert!(
+        ed.redo() && !ed.is_modified(),
+        "the saved state is there too"
+    );
+    ed.undo();
+    title(&mut ed, "X");
+    assert!(!ed.can_redo());
+    // Going to another frame, and any other command.
+    let c = ed.cursor();
+    ed.set_cursor(c);
+    assert!(ed.step_is_open());
+    ed.set_cursor(Cursor {
+        frame: c.frame + 1,
+        ..c
+    });
+    assert!(!ed.step_is_open());
+    title(&mut ed, "Y");
+    ed.run(&mut SceneCommand::Title("Z".into())).unwrap();
+    assert!(!ed.step_is_open());
+    assert_eq!(ed.undo_count(), 4);
+    ed.redo();
+    while ed.undo() {}
+    assert!(bytes(ed.doc()) == orig);
+}
+
+/// A save that finishes during a run of changes marks the state it wrote, or none if that
+/// one was amended away.
+#[test]
+fn amending_while_a_save_is_written() {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    let title = |ed: &mut Editor, t: &str| {
+        ed.amend(&mut SceneCommand::Title(t.into())).unwrap();
+    };
+    let base = ed.save_point();
+    title(&mut ed, "A");
+    let a = ed.save_point();
+    title(&mut ed, "AB");
+    ed.mark_saved_at(a); // "A" is in the file, and nowhere in the history
+    assert!(ed.is_modified());
+    ed.undo();
+    assert!(ed.is_modified());
+    title(&mut ed, "C");
+    ed.mark_saved_at(base);
+    title(&mut ed, "CD");
+    assert!(ed.is_modified());
+    ed.undo();
+    assert!(!ed.is_modified());
+    title(&mut ed, "E");
+    ed.mark_saved_at(ed.save_point());
+    assert!(
+        !ed.is_modified() && !ed.step_is_open(),
+        "what was saved stays"
+    );
+    title(&mut ed, "EF");
+    assert!(ed.is_modified());
+    ed.undo();
+    assert!(!ed.is_modified());
+}
+
+/// With the history full, a run of changes drops one old step, as one command does.
+#[test]
+fn amending_keeps_the_history_limit() {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    ed.set_limits(3, usize::MAX);
+    for t in ["a", "b", "c"] {
+        ed.run(&mut SceneCommand::Title(t.into())).unwrap();
+    }
+    ed.mark_saved();
+    for t in ["cd", "cde", "cdef"] {
+        ed.amend(&mut SceneCommand::Title(t.into())).unwrap();
+        assert_eq!(ed.undo_count(), 3);
+        assert!(ed.is_modified());
+    }
+    ed.undo();
+    assert!(!ed.is_modified());
+    ed.undo();
+    ed.undo();
+    assert!(!ed.can_undo());
+    assert_eq!(ed.doc().title(), "a");
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
+
+    /// A run of changes amended into one step is what the last good one alone makes, byte
+    /// for byte: the file, the history, undo, redo, what can be redone and the saved mark.
+    #[test]
+    fn amending_equals_the_last_command(
+        before in prop::collection::vec((any::<u8>(), any::<u8>(), any::<u8>(), -6i8..30), 0..5),
+        undone in 0usize..3,
+        saved in prop::option::of(0usize..4),
+        burst in prop::collection::vec((any::<u8>(), any::<u8>(), any::<u8>(), -6i8..30), 1..7),
+    ) {
+        let mut one = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+        for (i, (k, a, b, f)) in before.into_iter().enumerate() {
+            if one.doc().scene_count() > 0 || k % 11 == 0 {
+                let mut c = command(one.doc(), k, a, b, f);
+                let _ = one.run(&mut c);
+            }
+            if saved == Some(i) {
+                one.mark_saved();
+            }
+        }
+        for _ in 0..undone {
+            one.undo();
+        }
+        let mut many = one.clone();
+        let start = (bytes(one.doc()), one.cursor(), one.undo_count(), one.is_modified());
+        let base = one.doc().clone();
+        // Commands are made for the document before the run, as an open step asks.
+        let cmds: Vec<SceneCommand> = burst
+            .into_iter()
+            .filter(|(k, ..)| base.scene_count() > 0 || k % 11 == 0)
+            .map(|(k, a, b, f)| command(&base, k, a, b, f))
+            .collect();
+        let mut last = None;
+        for c in &cmds {
+            let (was, at) = (bytes(many.doc()), many.cursor());
+            let open = many.step_is_open();
+            if many.amend(&mut c.clone()).is_ok() {
+                last = Some(c.clone());
+                if !many.step_is_open() {
+                    // It changed nothing (but went to its frame, as `run` does).
+                    many.set_cursor(start.1);
+                }
+            } else {
+                prop_assert!(bytes(many.doc()) == was, "a failed amend changed the document");
+                prop_assert_eq!(many.cursor(), at);
+                prop_assert_eq!(many.step_is_open(), open);
+            }
+            prop_assert!(many.doc().validate().is_empty());
+        }
+        if let Some(mut c) = last {
+            one.run(&mut c).unwrap();
+        }
+        let end = bytes(one.doc());
+        prop_assert!(bytes(many.doc()) == end, "not what one command makes");
+        prop_assert_eq!(many.undo_count(), one.undo_count());
+        prop_assert_eq!(many.is_modified(), one.is_modified());
+        prop_assert_eq!(many.redo_label(), one.redo_label());
+        prop_assert_eq!(many.undo_label(), one.undo_label());
+        if many.undo_count() > start.2 {
+            prop_assert!(many.undo());
+            prop_assert!(bytes(many.doc()) == start.0, "undo");
+            prop_assert_eq!(many.cursor(), start.1);
+            prop_assert!(many.redo());
+            prop_assert!(bytes(many.doc()) == end, "redo");
+        } else {
+            prop_assert!(bytes(many.doc()) == start.0);
+            prop_assert_eq!(many.is_modified(), start.3);
+            // What was undone is redone as if nothing had happened.
+            let (a, b) = (one.redo(), many.redo());
+            prop_assert_eq!(a, b);
+            prop_assert!(bytes(many.doc()) == bytes(one.doc()));
+        }
+    }
 
     /// Random command sequences with undo and redo: the invariants hold after every step,
     /// failures change nothing, and undoing everything gives back the file as loaded.

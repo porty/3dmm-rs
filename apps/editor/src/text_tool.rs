@@ -444,6 +444,7 @@ impl Studio {
 
     /// Stop typing (committing it; what can't be stored is dropped, with a message).
     pub(crate) fn end_text_edit(&mut self) {
+        self.end_text3d_run();
         if !self.commit_text() {
             let keep = self.text_committed.clone();
             self.text_edit.replace_text(keep);

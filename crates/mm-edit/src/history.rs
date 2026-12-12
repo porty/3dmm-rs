@@ -12,6 +12,11 @@
 //! Retail keeps one level (`SetCundbMax(1)`, `MOVIE.CPP`) and clears it on Save. The
 //! [`Editor`] keeps [`Editor::DEFAULT_LIMIT`] levels within a byte budget, and saving
 //! (which doesn't change the document) keeps them.
+//!
+//! A control that changes the document as the user goes (a text field, a picker) makes one
+//! step of a run of changes with [`Editor::amend`]: each change takes the open step back
+//! and runs again from where it started, so the step is what one command with the last
+//! values would have made.
 
 use mm_core::{Error, Result};
 use mm_movie::file::{RollCallEntry, Transition, Wait};
@@ -333,6 +338,16 @@ pub struct Editor {
     saved_at: Option<usize>,
     /// The document's state id ([`SavePoint`]).
     state: u64,
+    /// The last undo step is open ([`Editor::amend`]).
+    open: Option<OpenStep>,
+}
+
+/// What starting the open step threw away, put back if it comes to change nothing.
+#[derive(Debug, Clone)]
+struct OpenStep {
+    redo: Vec<Entry>,
+    /// [`Editor::saved_at`], when the saved state was in `redo`.
+    saved_at: Option<usize>,
 }
 
 impl Editor {
@@ -355,6 +370,7 @@ impl Editor {
             byte_limit: Self::DEFAULT_BYTE_LIMIT,
             saved_at: Some(0),
             state: next_state(),
+            open: None,
         }
     }
 
@@ -375,6 +391,7 @@ impl Editor {
         self.redo.clear();
         self.saved_at = None;
         self.state = next_state();
+        self.open = None;
         &mut self.doc
     }
 
@@ -386,13 +403,90 @@ impl Editor {
         self.cursor
     }
 
-    /// Go to a scene and frame (not an edit).
+    /// Go to a scene and frame (not an edit, but going elsewhere closes an open step).
     pub fn set_cursor(&mut self, c: Cursor) {
+        if c != self.cursor {
+            self.open = None;
+        }
         self.cursor = c;
     }
 
     /// Run a command; on failure the document is left as it was.
     pub fn run(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
+        self.open = None;
+        let (effect, entry) = self.apply(cmd)?;
+        if let Some(e) = entry {
+            self.forget_redo();
+            self.record(e);
+        }
+        Ok(effect)
+    }
+
+    /// Run a command as the next of a run of changes that are one step: the open step, if
+    /// there is one, is taken back first, so `cmd` is made for the document as it was
+    /// before that step ([`ActorOp::EditText`](crate::ActorOp::EditText) names the arid
+    /// the actor had then) and the step becomes exactly what running only `cmd` would
+    /// have made. Without an open step this is [`Editor::run`], leaving the step open.
+    ///
+    /// A command that changes nothing (the values are the first ones again) leaves no
+    /// step, and what could be redone, and the saved state, as they were before the run
+    /// of changes. On failure the step stays as it was, and open.
+    ///
+    /// The step closes with [`Editor::end_step`], any other command, undo, redo, a save,
+    /// or going to another scene or frame.
+    pub fn amend(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
+        let cursor = self.cursor;
+        let mut last = None;
+        if self.open.is_some()
+            && let Some(mut e) = self.undo.pop()
+        {
+            e.flip(&mut self.doc);
+            self.cursor = e.before;
+            self.state = e.state_before;
+            last = Some(e);
+        }
+        match self.apply(cmd) {
+            Ok((effect, Some(e))) => {
+                if self.open.is_none() {
+                    let saved_at = self.saved_at.filter(|&d| d > self.undo.len());
+                    let redo = self.forget_redo();
+                    self.open = Some(OpenStep { redo, saved_at });
+                }
+                self.record(e);
+                Ok(effect)
+            }
+            Ok((effect, None)) => {
+                if let Some(o) = self.open.take() {
+                    self.redo = o.redo;
+                    self.saved_at = self.saved_at.or(o.saved_at);
+                }
+                Ok(effect)
+            }
+            Err(err) => {
+                if let Some(mut e) = last {
+                    e.flip(&mut self.doc);
+                    self.state = e.state_after;
+                    self.undo.push(e);
+                }
+                self.cursor = cursor;
+                Err(err)
+            }
+        }
+    }
+
+    /// Close the open step ([`Editor::amend`]): the next change is a step of its own.
+    pub fn end_step(&mut self) {
+        self.open = None;
+    }
+
+    /// Whether the last step is open: the next [`Editor::amend`] replaces it.
+    pub fn step_is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
+    /// Run a command without recording it: what it did, and the step that reverts it
+    /// (none if it changed nothing). On failure the document is left as it was.
+    fn apply(&mut self, cmd: &mut dyn Command) -> Result<(Effect, Option<Entry>)> {
         let before = self.cursor;
         let mut ed = Edit {
             doc: &mut self.doc,
@@ -418,17 +512,10 @@ impl Editor {
                     // Nothing changed (a scene was at most opened or marked dirty): put
                     // the slots back as they were and record nothing.
                     entry.flip(&mut self.doc);
-                } else {
-                    if self.saved_at.is_some_and(|d| d > self.undo.len()) {
-                        self.saved_at = None; // the saved state was in the redo list
-                    }
-                    self.redo.clear();
-                    entry.state_after = next_state();
-                    self.state = entry.state_after;
-                    self.undo.push(entry);
-                    self.trim();
+                    return Ok((effect, None));
                 }
-                Ok(effect)
+                entry.state_after = next_state();
+                Ok((effect, Some(entry)))
             }
             Err(e) => {
                 entry.flip(&mut self.doc);
@@ -436,6 +523,21 @@ impl Editor {
                 Err(e)
             }
         }
+    }
+
+    /// A step was made: what was undone can't be redone any more. Returns it.
+    fn forget_redo(&mut self) -> Vec<Entry> {
+        if self.saved_at.is_some_and(|d| d > self.undo.len()) {
+            self.saved_at = None; // the saved state was in the redo list
+        }
+        std::mem::take(&mut self.redo)
+    }
+
+    /// `entry` was just run.
+    fn record(&mut self, entry: Entry) {
+        self.state = entry.state_after;
+        self.undo.push(entry);
+        self.trim();
     }
 
     fn trim(&mut self) {
@@ -483,6 +585,7 @@ impl Editor {
         self.cursor = e.before;
         self.state = e.state_before;
         self.redo.push(e);
+        self.open = None;
         true
     }
 
@@ -495,6 +598,7 @@ impl Editor {
         self.cursor = e.after;
         self.state = e.state_after;
         self.undo.push(e);
+        self.open = None;
         true
     }
 
@@ -507,6 +611,7 @@ impl Editor {
     /// The document was saved in its current state (the history is kept).
     pub fn mark_saved(&mut self) {
         self.saved_at = Some(self.undo.len());
+        self.open = None;
     }
 
     /// The document's current state, for [`Editor::mark_saved_at`].
@@ -520,6 +625,11 @@ impl Editor {
     pub fn mark_saved_at(&mut self, point: SavePoint) {
         let id = point.0;
         let n = self.undo.len();
+        if id == self.state {
+            self.open = None; // it must stay what was saved
+        } else if let Some(o) = &mut self.open {
+            o.saved_at = None; // the file holds another state now
+        }
         self.saved_at = if id == self.state {
             Some(n)
         } else if let Some(i) = self.undo.iter().position(|e| e.state_before == id) {

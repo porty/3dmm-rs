@@ -304,6 +304,30 @@ these changes. This comes from floating-point differences between the targets (f
 example `f32` functions from the platform's libm). Hashes are compared native to native
 and wasm to wasm.
 
+## Editing 3-D text live
+
+Every change of a selected 3-D text actor in the editor makes the movie, its library
+content and the frame again, at most once per tick. `Movie::load_after` shares the content
+the movie used before the change. Median milliseconds per key typed (release build, the
+machine busy with other work), *preview* being the saving and loading of the movie, with
+the time before `load_after` in brackets:
+
+| Movie | Command | Preview | Frame | Track and drawing |
+|---|---:|---:|---:|---:|
+| `JUNGLE` (124 KB) | 1.8 | 1.8 (14) | 0.4 | 10 |
+| `VENUS31` (318 KB) | 1.9 | 2.9 (21) | 1.2 | 15 |
+| `HOSPITAL` (456 KB) | 1.5 | 2.2 (60) | 1.0 | 21 |
+| a community movie, 10 MB, 50 scenes | 2.3 | 29 (392) | 41 | 30 |
+| 17 MB, 211 scenes | 2.7 | 88 (450) | 35 | 12 |
+| 40 MB, 175 scenes | 3.8 | 166 (1133) | 343 | 19 |
+| 49 MB, 724 scenes | 3.8 | 187 (1024) | 111 | 22 |
+
+Where a picture takes over 100 ms, it waits until the typing stops for 0.25 s (at most
+1.5 s), so the field never lags by more than one picture. In headless Chromium (wasm,
+drawn on the CPU) typing in `JUNGLE` and `VENUS31` gives no task over 50 ms and no frame
+over 35 ms. Measured with the ignored test `live_timing` of `movie-editor`
+(`MM_LIVE_MOVIES`, a colon-separated list of movies).
+
 ## How to reproduce
 
 Content: the open content files and the CD's sample movies (any 3DMM content directory
