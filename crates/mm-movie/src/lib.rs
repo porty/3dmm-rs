@@ -14,6 +14,8 @@
 //!   yields one [`FrameState`] per picture with exact durations, posed actors, text boxes
 //!   and sound cues. No GUI or audio dependency; the same states drive the player app and
 //!   video export.
+//! * `action` (feature `render`) — an actor in any cel of any of its actions, drawn on its
+//!   own (the editor's action preview).
 //! * [`smooth`] — smooth motion: in-between pictures blended from consecutive
 //!   [`FrameState`]s, and the mapping of the played pictures onto a constant output frame
 //!   rate ([`smooth::Sampler`]).
@@ -35,6 +37,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "render")]
+pub mod action;
 pub mod encode;
 pub mod file;
 pub mod fixed;
