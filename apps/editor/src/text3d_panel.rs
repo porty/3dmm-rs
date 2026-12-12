@@ -248,7 +248,6 @@ impl Studio {
             picture: None,
             behind,
         });
-        self.follow_actor(arid, now);
         // Until the new picture is made, the actor in the old one is this one; its path
         // is the same whatever its text, so the track stays.
         for a in self.shown.iter_mut().flat_map(|s| &mut s.state.actors) {
@@ -266,7 +265,7 @@ impl Studio {
     }
 
     /// Actor `from` became `to` (`FChangeActrTdt`, or its undo): what names it follows.
-    fn follow_actor(&mut self, from: i32, to: i32) {
+    pub(crate) fn follow_actor(&mut self, from: i32, to: i32) {
         let follow = |a: &mut i32| {
             if *a == from {
                 *a = to;
@@ -281,20 +280,6 @@ impl Studio {
         }
         self.costume_set.0.as_mut().map(follow);
         self.action.actor_mut().map(follow);
-    }
-
-    /// After undo or redo, from the scene's actors before it: the selection follows an
-    /// actor whose only change is its arid (a 3-D text change undone or redone), which
-    /// keeps its place among them.
-    pub(crate) fn follow_history(&mut self, (scene, before): (Option<usize>, Vec<i32>)) {
-        let now = self.scene_arids();
-        if self.cursor().scene != scene || now.len() != before.len() {
-            return;
-        }
-        let mut other = before.iter().zip(&now).filter(|(a, b)| a != b);
-        if let (Some((&a, &b)), None) = (other.next(), other.next()) {
-            self.follow_actor(a, b);
-        }
     }
 
     /// The text field changed.

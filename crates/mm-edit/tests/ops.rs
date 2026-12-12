@@ -1080,3 +1080,96 @@ fn stored_slots_stay_cheap() {
             .all(|s| matches!(s, SceneSlot::Stored(_)))
     );
 }
+
+/// [`Editor::follow`] tells where the scene at the cursor went, against a list of ids the
+/// same operations are done on: run, undone, redone and amended.
+#[test]
+fn follow_tells_where_the_scene_went() {
+    let mut start = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    while start.doc().scene_count() < 4 {
+        start
+            .run(&mut SceneCommand::Duplicate { scene: 0, at: 0 })
+            .unwrap();
+    }
+    type Op = (SceneCommand, fn(&mut Vec<u32>, usize, usize));
+    let mut ops: Vec<(Op, usize, usize)> = Vec::new();
+    for a in 0..4 {
+        ops.push((
+            (SceneCommand::Remove { scene: a }, |v, a, _| {
+                v.remove(a);
+            }),
+            a,
+            0,
+        ));
+        ops.push(((SceneCommand::Title("t".into()), |_, _, _| {}), a, 0));
+        for b in 0..4 {
+            ops.push((
+                (SceneCommand::Move { from: a, to: b }, |v, a, b| {
+                    let s = v.remove(a);
+                    v.insert(b, s);
+                }),
+                a,
+                b,
+            ));
+            ops.push((
+                (SceneCommand::Duplicate { scene: a, at: b }, |v, _, b| {
+                    v.insert(b, 99)
+                }),
+                a,
+                b,
+            ));
+        }
+    }
+    let ids = vec![0u32, 1, 2, 3];
+    let check = |ed: &Editor, at: usize, before: &[u32], after: &[u32], what: &str| {
+        let f = ed.follow();
+        assert_eq!(f.from, Some(at), "{what}");
+        assert_eq!(
+            f.to,
+            after.iter().position(|i| *i == before[at]),
+            "{what} at {at}"
+        );
+        assert_eq!(f.arid, None);
+    };
+    let go = |ed: &mut Editor, at: usize| {
+        ed.set_cursor(Cursor {
+            scene: Some(at),
+            frame: 1,
+        })
+    };
+    for ((cmd, model), a, b) in &ops {
+        let mut after = ids.clone();
+        model(&mut after, *a, *b);
+        for at in 0..4 {
+            let mut ed = start.clone();
+            go(&mut ed, at);
+            let n = ed.undo_count();
+            ed.run(&mut cmd.clone()).unwrap();
+            let what = format!("{cmd:?}");
+            check(&ed, at, &ids, &after, &what);
+            if ed.undo_count() == n {
+                continue; // it changed nothing
+            }
+            let at2 = at.min(after.len() - 1);
+            go(&mut ed, at2);
+            ed.undo();
+            check(&ed, at2, &after, &ids, &format!("undo {what}"));
+            go(&mut ed, at);
+            ed.redo();
+            check(&ed, at, &ids, &after, &format!("redo {what}"));
+            // Amended by another: from the scenes as the step left them.
+            for ((cmd2, model2), a2, b2) in &ops {
+                let mut ed = start.clone();
+                ed.amend(&mut cmd.clone()).unwrap();
+                let mut after2 = ids.clone();
+                model2(&mut after2, *a2, *b2);
+                let at = ed.cursor().scene.unwrap();
+                if after[at] == 99 {
+                    continue;
+                }
+                ed.amend(&mut cmd2.clone()).unwrap();
+                check(&ed, at, &after, &after2, &format!("{what}, {cmd2:?}"));
+            }
+        }
+    }
+}

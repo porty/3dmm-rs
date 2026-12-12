@@ -675,3 +675,119 @@ fn selection_box_follows_the_actor() {
     let (with, without) = (yellow(&mut s, Some(arid)), yellow(&mut s, None));
     assert!(with > without + 100, "{with} {without}");
 }
+
+/// The scenes of a movie can have the same number one after the other: what is selected,
+/// armed or being placed goes with its scene, and an arid is followed only where a 3-D text
+/// changed, not whenever one actor differs.
+#[test]
+fn selections_stay_with_their_scene() {
+    let Some(mut s) = studio() else { return };
+    let bg = s.catalog.backgrounds[0].tag;
+    let actors: Vec<Tag> = (s.catalog.templates.iter())
+        .filter(|t| !t.prop)
+        .map(|t| t.tag)
+        .take(2)
+        .collect();
+    let place = |s: &mut Studio, t: Tag| {
+        s.present();
+        s.choose_template(t);
+        s.click_stage(272.0, 250.0);
+        s.selected.expect("placed")
+    };
+    s.add_scene(bg, 0);
+    let a = place(&mut s, actors[0]);
+    s.add_scene(bg, 0);
+    let b = place(&mut s, actors[1]);
+    assert_ne!(a, b);
+    let nothing = |s: &Studio, what: &str| {
+        assert_eq!((s.selected, s.selected_text), (None, None), "{what}");
+        assert!(s.points.is_none() && s.placing.is_none(), "{what}");
+    };
+    let arm = |s: &mut Studio, arid: i32| {
+        s.present();
+        s.selected = Some(arid);
+        s.refresh_shown();
+        s.sync_action();
+        s.choose_action(1);
+        s.record_with_action();
+        assert!(s.armed_action().is_some());
+    };
+    // Scene A deleted: B has its number. Undone: A is back there.
+    s.goto_scene(0);
+    s.delete_scene();
+    assert_eq!((s.cursor().scene, s.scene_arids()), (Some(0), vec![b]));
+    arm(&mut s, b);
+    s.undo();
+    assert_eq!(s.scene_arids(), [a]);
+    nothing(&s, "undo of Delete Scene");
+    s.present();
+    s.sync_action();
+    assert!(s.chosen_action().is_none() && s.armed_action().is_none());
+    // Redone: B's number again.
+    arm(&mut s, a);
+    s.redo();
+    assert_eq!(s.scene_arids(), [b]);
+    nothing(&s, "redo of Delete Scene");
+    s.undo();
+    // The other ways a scene takes another's number or the cursor goes to another one.
+    let scenes = |s: &mut Studio, n: usize| {
+        while s.scene_count() > n {
+            s.undo();
+        }
+    };
+    s.goto_scene(1);
+    s.selected = Some(b);
+    s.add_scene(bg, 0);
+    nothing(&s, "a new scene");
+    scenes(&mut s, 2);
+    s.goto_scene(0);
+    s.selected = Some(a);
+    s.placing = Some((a, 0, 1));
+    s.duplicate_scene();
+    assert_eq!((s.cursor().scene, s.scene_arids()), (Some(1), vec![a]));
+    nothing(&s, "the copy of a scene, which has the same actors");
+    s.undo();
+    assert_eq!(s.scene_arids(), [a]);
+    s.copy(false, false);
+    s.selected = Some(a);
+    s.paste();
+    nothing(&s, "a pasted scene");
+    s.undo();
+    // Moving a scene takes the selection with it; its undo too.
+    s.goto_scene(0);
+    s.selected = Some(a);
+    s.move_scene(1);
+    assert_eq!((s.cursor().scene, s.scene_arids()), (Some(1), vec![a]));
+    assert_eq!(s.selected, Some(a));
+    s.undo();
+    assert_eq!((s.cursor().scene, s.scene_arids()), (Some(0), vec![a]));
+    assert_eq!(s.selected, Some(a));
+    s.redo();
+    // At the scene that took the number, it is another one.
+    s.goto_scene(0);
+    s.selected = Some(b);
+    s.undo();
+    assert_eq!((s.cursor().scene, s.scene_arids()), (Some(0), vec![a]));
+    nothing(&s, "undo of Move Scene from the other scene");
+
+    // In one scene: an undone Add and another actor are not the same actor, though one
+    // arid differs.
+    s.selected = Some(a);
+    s.present();
+    let c = place(&mut s, actors[1]);
+    s.delete_selection();
+    s.selected = Some(a);
+    s.undo();
+    assert_eq!((s.selected, s.scene_arids().contains(&c)), (Some(a), true));
+
+    // Text boxes have no number of their own either.
+    s.goto_scene(0);
+    let arids = s.scene_arids();
+    s.selected = None;
+    s.selected_text = Some(0);
+    s.delete_scene();
+    assert_ne!(s.scene_arids(), arids);
+    s.selected_text = Some(0);
+    s.undo();
+    nothing(&s, "a text box in a scene brought back");
+}

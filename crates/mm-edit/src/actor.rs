@@ -939,4 +939,13 @@ impl Command for ActorCommand<'_, '_> {
             },
         })
     }
+
+    fn renamed(&self) -> Option<(usize, i32, i32)> {
+        match self.op {
+            ActorOp::EditText { arid, .. } => (self.arid)
+                .filter(|&now| now != arid)
+                .map(|now| (self.scene, arid, now)),
+            _ => None,
+        }
+    }
 }

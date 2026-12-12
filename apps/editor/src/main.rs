@@ -976,6 +976,7 @@ impl Studio {
     /// The document changed: views refresh.
     fn changed(&mut self, effect: Effect) {
         self.project.touched();
+        self.follow_change();
         self.text3d.editing = None;
         let n = self.scene_count();
         self.thumbs.resize_with(n, || (None, true));
@@ -1050,10 +1051,8 @@ impl Studio {
         self.cancel_gesture();
         self.playing = false;
         let label = self.project.editor.undo_label().map(str::to_string);
-        let before = (self.cursor().scene, self.scene_count());
-        let actors = (before.0, self.scene_arids());
+        let before = self.scene_count();
         if self.project.editor.undo() {
-            self.follow_history(actors);
             self.history_step(label.as_deref(), before);
             self.status = format!("Undid {}", label.unwrap_or_default());
         }
@@ -1064,33 +1063,62 @@ impl Studio {
         self.cancel_gesture();
         self.playing = false;
         let label = self.project.editor.redo_label().map(str::to_string);
-        let before = (self.cursor().scene, self.scene_count());
-        let actors = (before.0, self.scene_arids());
+        let before = self.scene_count();
         if self.project.editor.redo() {
-            self.follow_history(actors);
             self.history_step(label.as_deref(), before);
             self.status = format!("Redid {}", label.unwrap_or_default());
         }
     }
 
-    /// An undo or redo of step `label` happened, from `(scene, scene count)`: views refresh.
-    /// Only the scene the step changed needs its thumbnail again, unless the step changed
-    /// the scene list; a selection does not carry over into another scene (whose actors
-    /// may have the same arids).
-    fn history_step(&mut self, label: Option<&str>, before: (Option<usize>, usize)) {
+    /// An undo or redo of step `label` happened, from a movie of `before` scenes: views
+    /// refresh. Only the scene the step changed needs its thumbnail again, unless the step
+    /// changed the scene list.
+    fn history_step(&mut self, label: Option<&str>, before: usize) {
         let list = matches!(
             label,
             Some("New Scene" | "Delete Scene" | "Duplicate Scene" | "Move Scene")
-        ) || self.scene_count() != before.1;
-        if self.cursor().scene != before.0 {
-            self.selected = None;
-            self.selected_text = None;
-            self.points = None;
-        }
+        ) || self.scene_count() != before;
         self.changed(match self.cursor().scene {
             Some(s) if !list => Effect::Scene(s),
             _ => Effect::SceneList,
         });
+    }
+
+    /// After a command, undo or redo: what names something in the scene goes with it, and is
+    /// dropped if another scene is at the cursor now (which may have the same number, and
+    /// actors with the same arids); an actor whose arid changed (a 3-D text) is followed.
+    fn follow_change(&mut self) {
+        let f = self.project.editor.follow().clone();
+        let now = self.cursor().scene;
+        if f.to != f.from {
+            self.placing = None;
+            self.sound_menu = None;
+        }
+        if f.to.is_none() || f.to != now {
+            self.drop_scene_local();
+            return;
+        }
+        if self.editing.is_some() && self.editing_scene == f.from {
+            self.editing_scene = now;
+        }
+        if let Some((scene, from, to)) = f.arid
+            && Some(scene) == now
+        {
+            self.follow_actor(from, to);
+        }
+    }
+
+    /// Forget everything that names something in the scene at the cursor: it is another
+    /// scene now.
+    fn drop_scene_local(&mut self) {
+        self.selected = None;
+        self.selected_text = None;
+        self.editing = None;
+        self.points = None;
+        self.placing = None;
+        self.sound_menu = None;
+        self.costume_set = (None, 0);
+        self.cancel_gesture();
     }
 
     /// Drop a selection that no longer names an actor of the current scene.
@@ -1599,13 +1627,8 @@ impl Studio {
 
     fn delete_scene(&mut self) {
         if let Some(scene) = self.cursor().scene {
-            // Typing in the scene is kept (committed) first, and nothing of the scene stays
-            // selected: the next scene takes its number, and its boxes and arids.
+            // Typing in the scene is kept (committed) first.
             self.end_text_edit();
-            self.selected = None;
-            self.selected_text = None;
-            self.points = None;
-            self.placing = None;
             self.run(&mut SceneCommand::Remove { scene });
         }
     }

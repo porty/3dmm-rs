@@ -126,6 +126,29 @@ impl Change {
         }
     }
 
+    /// Where applying this takes scene `i` (`None`: away), or where having applied its
+    /// inverse did (`inverse`).
+    fn scene_after(&self, i: usize, inverse: bool) -> Option<usize> {
+        let (insert, at) = match *self {
+            Change::Insert(at, _) => (!inverse, at),
+            Change::Remove(at) => (inverse, at),
+            Change::Move(from, to) => {
+                let (from, to) = if inverse { (to, from) } else { (from, to) };
+                if i == from {
+                    return Some(to);
+                }
+                let i = i - usize::from(from < i);
+                return Some(i + usize::from(to <= i));
+            }
+            Change::Slot(..) | Change::Movie(_) => return Some(i),
+        };
+        if insert {
+            Some(i + usize::from(at <= i))
+        } else {
+            (at != i).then(|| i - usize::from(at < i))
+        }
+    }
+
     /// Whether undoing this would leave the document's contents as they are: a scene
     /// snapshot equal to the scene now (opening a stored scene or marking it dirty is
     /// not a change), or movie-level parts equal to the current ones.
@@ -285,6 +308,23 @@ pub trait Command {
     fn label(&self) -> String;
     /// Change the document through `ed`, which records what is touched.
     fn apply(&mut self, ed: &mut Edit<'_>) -> Result<Effect>;
+    /// `(scene, from, to)` if it gave an actor another arid, once applied (a 3-D text
+    /// change: `MVIE::FChangeActrTdt`).
+    fn renamed(&self) -> Option<(usize, i32, i32)> {
+        None
+    }
+}
+
+/// What the last change of an [`Editor`]'s document did to what views hold on to: the
+/// scene the cursor was at, and an actor's arid. Told by the step itself, since another
+/// scene can come to have the same number, and an actor the only other arid.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Follow {
+    /// The scene the cursor was at, and its number now (`None`: it is gone).
+    pub from: Option<usize>,
+    pub to: Option<usize>,
+    /// `(scene, from, to)`: an actor of scene `scene` (as numbered now) has arid `to`.
+    pub arid: Option<(usize, i32, i32)>,
 }
 
 /// One undoable step.
@@ -293,6 +333,8 @@ struct Entry {
     label: String,
     /// Changes that, applied in order, revert (or redo) the step.
     changes: Vec<Change>,
+    /// [`Command::renamed`], as it was run.
+    renamed: Option<(usize, i32, i32)>,
     /// Where the edit happened (undo goes back there) and where it left the user.
     before: Cursor,
     after: Cursor,
@@ -315,6 +357,16 @@ fn next_state() -> u64 {
 }
 
 impl Entry {
+    /// What applying the changes will do to scene `from`.
+    fn scene_after(&self, from: Option<usize>) -> Option<usize> {
+        (self.changes.iter()).try_fold(from?, |i, c| c.scene_after(i, false))
+    }
+
+    /// What the command did to scene `from`: the changes are those that take it back.
+    fn scene_made(&self, from: Option<usize>) -> Option<usize> {
+        (self.changes.iter().rev()).try_fold(from?, |i, c| c.scene_after(i, true))
+    }
+
     /// Apply the changes; the entry then holds their inverses (in the order that reverts
     /// them).
     fn flip(&mut self, doc: &mut MovieDoc) {
@@ -341,6 +393,7 @@ pub struct Editor {
     saved: u64,
     /// The last undo step is open ([`Editor::amend`]).
     open: Option<OpenStep>,
+    follow: Follow,
 }
 
 /// What starting the open step threw away, put back if it comes to change nothing.
@@ -373,6 +426,7 @@ impl Editor {
             state,
             saved: state,
             open: None,
+            follow: Follow::default(),
         }
     }
 
@@ -415,7 +469,13 @@ impl Editor {
     /// Run a command; on failure the document is left as it was.
     pub fn run(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
         self.open = None;
+        let from = self.cursor.scene;
         let (effect, entry) = self.apply(cmd)?;
+        self.follow = Follow {
+            from,
+            to: entry.as_ref().map_or(from, |e| e.scene_made(from)),
+            arid: entry.as_ref().and_then(|e| e.renamed),
+        };
         if let Some(e) = entry {
             self.redo.clear();
             self.record(e);
@@ -437,17 +497,35 @@ impl Editor {
     /// or going to another scene or frame.
     pub fn amend(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
         let cursor = self.cursor;
+        let (mut at, mut named) = (cursor.scene, None);
         let mut last = None;
         if let Some(o) = &mut self.open
             && let Some(mut e) = self.undo.pop()
         {
             self.undo.splice(0..0, o.trimmed.drain(..));
+            at = e.scene_after(at);
+            named = e.renamed;
             e.flip(&mut self.doc);
             self.cursor = e.before;
             self.state = e.state_before;
             last = Some(e);
         }
-        match self.apply(cmd) {
+        let applied = self.apply(cmd);
+        if let Ok((_, e)) = &applied {
+            // From the actor as the step left it before to the one it is now.
+            let now = e.as_ref().and_then(|e| e.renamed);
+            let arid = match (named, now) {
+                (Some((s, a, b)), None) => Some((s, b, a)),
+                (Some((s, a, b)), Some((t, c, d))) if (s, a) == (t, c) => Some((s, b, d)),
+                (_, now) => now,
+            };
+            self.follow = Follow {
+                from: cursor.scene,
+                to: e.as_ref().map_or(at, |e| e.scene_made(at)),
+                arid: arid.filter(|(_, a, b)| a != b),
+            };
+        }
+        match applied {
             Ok((effect, Some(e))) => {
                 if self.open.is_none() {
                     self.open = Some(OpenStep {
@@ -503,6 +581,7 @@ impl Editor {
             label: cmd.label(),
             bytes: undo.iter().map(Change::bytes).sum(),
             changes: undo.into_iter().rev().collect(),
+            renamed: cmd.renamed(),
             before,
             after: self.cursor,
             state_before: self.state,
@@ -550,6 +629,12 @@ impl Editor {
         }
     }
 
+    /// What the last command, undo or redo did to the scene the cursor was at, and to an
+    /// actor's arid.
+    pub fn follow(&self) -> &Follow {
+        &self.follow
+    }
+
     /// The number of steps [`Editor::undo`] can revert.
     pub fn undo_count(&self) -> usize {
         self.undo.len()
@@ -579,6 +664,11 @@ impl Editor {
         let Some(mut e) = self.undo.pop() else {
             return false;
         };
+        self.follow = Follow {
+            from: self.cursor.scene,
+            to: e.scene_after(self.cursor.scene),
+            arid: e.renamed.map(|(s, a, b)| (s, b, a)),
+        };
         e.flip(&mut self.doc);
         self.cursor = e.before;
         self.state = e.state_before;
@@ -591,6 +681,11 @@ impl Editor {
     pub fn redo(&mut self) -> bool {
         let Some(mut e) = self.redo.pop() else {
             return false;
+        };
+        self.follow = Follow {
+            from: self.cursor.scene,
+            to: e.scene_after(self.cursor.scene),
+            arid: e.renamed,
         };
         e.flip(&mut self.doc);
         self.cursor = e.after;
