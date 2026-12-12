@@ -573,7 +573,7 @@ impl MovieDoc {
         let mut s = SceneDoc::new();
         let first = s.first_frame;
         s.set_background(bkgd, first);
-        self.ensure_background_source(bkgd);
+        self.ensure_background_source(bkgd)?;
         self.insert_scene(at, s)
     }
 
@@ -619,7 +619,7 @@ impl MovieDoc {
         self.open_scene(i)?.check_frame(frame)?;
         self.check_background_source(bkgd)?;
         self.open_scene(i)?.set_background(bkgd, frame);
-        self.ensure_background_source(bkgd);
+        self.ensure_background_source(bkgd)?;
         Ok(())
     }
 
@@ -654,6 +654,7 @@ impl MovieDoc {
     pub fn set_scene_name(&mut self, i: usize, name: &str) -> Result<()> {
         let s = self.open_scene(i)?;
         if s.name != name {
+            mm_core::stn::encode_stn(name)?;
             s.name = name.to_string();
             s.dirty = true;
         }

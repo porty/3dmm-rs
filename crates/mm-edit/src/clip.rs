@@ -30,7 +30,7 @@ use mm_movie::play::actor::ActorPlay;
 use mm_movie::sound::SoundInfo;
 
 use crate::actor::{ActorEnv, BRWS_PROP, BRWS_TDT, EditSink, Place, no_actor, play_at, store};
-use crate::doc::{ActorDoc, MovieDoc, SceneDoc, StartEvent, StartKind, TboxDoc, Thumb};
+use crate::doc::{ActorDoc, MovieDoc, SceneDoc, SceneSlot, StartEvent, StartKind, TboxDoc, Thumb};
 use crate::history::{Command, Cursor, Edit, Effect};
 use crate::text::{BORDER, DEFAULT_RECT, STAGE};
 
@@ -193,18 +193,20 @@ impl Carry {
 
     /// Carry every tag an actor's events and template use.
     fn actor(&mut self, doc: &MovieDoc, env: Option<&ActorEnv<'_>>, a: &ActorFile) -> Result<()> {
-        self.tag(doc, env, &a.template)?;
-        for e in &a.events {
-            match &e.kind {
-                ActorEventKind::Costume {
-                    custom: false, tag, ..
-                } => self.tag(doc, env, tag)?,
-                ActorEventKind::Sound(s) => self.tag(doc, env, &s.tag)?,
-                _ => {}
-            }
-        }
-        Ok(())
+        actor_tags(a).try_for_each(|t| self.tag(doc, env, t))
     }
+}
+
+/// The tags an actor's template and events use.
+fn actor_tags(a: &ActorFile) -> impl Iterator<Item = &Tag> {
+    let events = a.events.iter().filter_map(|e| match &e.kind {
+        ActorEventKind::Costume {
+            custom: false, tag, ..
+        } => Some(tag),
+        ActorEventKind::Sound(s) => Some(&s.tag),
+        _ => None,
+    });
+    std::iter::once(&a.template).chain(events)
 }
 
 /// Where a pasted clip's sounds and templates are in the movie it was pasted into.
@@ -244,6 +246,46 @@ impl Remap {
 }
 
 impl MovieDoc {
+    /// Whether the movie has content of product `sid`, in its roll call or its scenes,
+    /// without naming the product in its source list.
+    pub(crate) fn uses_unlisted(&self, sid: i32) -> Result<bool> {
+        if self.listed_source(sid).is_some() {
+            return Ok(false);
+        }
+        // (A 3-D text's font is in its template, which the roll call names.)
+        let in_cast = self.roll_call.iter().any(|e| {
+            let t = &e.template;
+            t.sid == sid || self.text_font(t).is_some_and(|f| f.sid == sid)
+        });
+        if in_cast {
+            return Ok(true);
+        }
+        let used = |s: &SceneDoc| {
+            let backgrounds = s.start.iter().filter_map(|e| match &e.kind {
+                StartKind::Background(t) => Some(t),
+                _ => None,
+            });
+            let sounds = (s.frame.iter()).filter_map(|e| match &e.kind {
+                SceneEventKind::Sound(s) => Some(s.sounds.iter().map(|(_, t)| t)),
+                _ => None,
+            });
+            let font = |t: &Tag| self.text_font(t).is_some_and(|f| f.sid == sid);
+            (backgrounds.chain(sounds.flatten()))
+                .chain(s.actors.iter().flat_map(|a| actor_tags(&a.actor)))
+                .any(|t| t.sid == sid || font(t))
+        };
+        for (i, s) in self.scenes.iter().enumerate() {
+            let found = match s {
+                SceneSlot::Open(d) => used(d),
+                SceneSlot::Stored(id) => used(&SceneDoc::decode(&self.snapshot, i as u32, *id)?),
+            };
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The scene `i` decoded, without opening it in this document.
     fn scene_copy(&self, i: usize) -> Result<SceneDoc> {
         if let Some(s) = self.scene(i) {
@@ -320,15 +362,11 @@ impl MovieDoc {
     /// 3-D text templates as new ones (deleted sounds too, without data). Fails, changing
     /// nothing, when the movie uses a product's number for another one.
     fn bring(&mut self, env: Option<&ActorEnv<'_>>, carry: &Carry) -> Result<Remap> {
-        let unnamed = if carry.movie == self.identity {
-            &[]
-        } else {
-            &carry.unnamed[..]
-        };
-        self.check_pasted_sources(env.map(|e| e.library()), &carry.sources, unnamed)?;
+        let lib = env.map(|e| e.library());
+        self.check_pasted_sources(lib, &carry.sources, &carry.unnamed)?;
         let mut remap = Remap::default();
         for (sid, title) in &carry.sources {
-            self.ensure_source_titled(*sid, title);
+            self.ensure_source_titled(*sid, title)?;
         }
         for s in &carry.sounds {
             if self.has_carried_sound(carry, s) {
@@ -592,7 +630,7 @@ impl MovieDoc {
             template,
         });
         self.arid_lim = self.arid_lim.max(arid.saturating_add(1));
-        self.ensure_source_in(Some(env.library()), template.sid);
+        self.ensure_source_in(Some(env.library()), template.sid)?;
         self.dirty = true;
         Ok(Pasted::Actor(arid))
     }

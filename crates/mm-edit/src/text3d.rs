@@ -159,6 +159,18 @@ impl MovieDoc {
         self.chunks.contains(id) || self.text_templates.iter().any(|t| t.tmpl == id)
     }
 
+    /// The font of the 3-D text template `tag`, if the movie has it.
+    pub(crate) fn text_font(&self, tag: &Tag) -> Option<Tag> {
+        if tag.sid != SID_USE_CRF || tag.ctg != tags::TMPL {
+            return None;
+        }
+        if let Some(t) = self.new_text_template(tag) {
+            return Some(t.info.font);
+        }
+        let info = TdtInfo::load(&self.snapshot, ChunkId::new(tag.ctg, tag.cno)).ok()?;
+        Some(info.font)
+    }
+
     /// The text, shape and font of a 3-D text template the movie has (`TDT::GetInfo`).
     pub fn text_template_info(&self, env: &ActorEnv<'_>, tag: &Tag) -> Result<TextTemplate> {
         if let Some(t) = self.new_text_template(tag) {

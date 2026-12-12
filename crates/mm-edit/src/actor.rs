@@ -139,8 +139,11 @@ impl<'l> ActorEnv<'l> {
 
     /// The camera views of a background of `doc` (`CAM` records).
     pub fn cameras(&self, doc: &MovieDoc, bkgd: &Tag) -> Result<Arc<Vec<mm_bkgd::CameraRecord>>> {
+        // (Another movie's own chunks have the same tags.)
         let key = (*bkgd, self.product(doc, bkgd));
-        if let Some(c) = self.cameras.borrow().get(&key) {
+        if bkgd.sid != SID_USE_CRF
+            && let Some(c) = self.cameras.borrow().get(&key)
+        {
             return Ok(c.clone());
         }
         let r = self
@@ -149,7 +152,9 @@ impl<'l> ActorEnv<'l> {
             .ok_or_else(|| Error::not_found(format!("background {bkgd:?}")))?;
         let b = mm_bkgd::Background::load(&r.file, r.id.number)?;
         let c = Arc::new(b.cameras.into_iter().map(|c| c.record).collect::<Vec<_>>());
-        self.cameras.borrow_mut().insert(key, c.clone());
+        if bkgd.sid != SID_USE_CRF {
+            self.cameras.borrow_mut().insert(key, c.clone());
+        }
         Ok(c)
     }
 
@@ -488,7 +493,7 @@ impl MovieDoc {
                     self.text_templates.pop();
                     return Err(e);
                 }
-                self.ensure_source_in(Some(env.library()), text.font.sid);
+                self.ensure_source_in(Some(env.library()), text.font.sid)?;
                 if let Some(m) = material {
                     self.text_material(env, scene, frame, arid, *m)?;
                 }
@@ -577,6 +582,7 @@ impl MovieDoc {
                     .find(|e| e.arid == *arid)
                     .ok_or_else(|| Error::not_found(format!("no actor {arid} in the roll call")))?;
                 if e.name != *name {
+                    mm_core::stn::encode_stn(name)?;
                     e.name = name.clone();
                     self.dirty = true;
                 }
@@ -650,9 +656,9 @@ impl MovieDoc {
                     ..
                 } = op
                 {
-                    self.ensure_source_in(Some(env.library()), material.sid);
+                    self.ensure_source_in(Some(env.library()), material.sid)?;
                 }
-                self.ensure_sound_sources(env.library(), &sounds.used());
+                self.ensure_sound_sources(env.library(), &sounds.used())?;
                 let s = self.open_scene(scene)?;
                 if alive && !ap.is_empty() {
                     store(&mut ap, &mut s.actors[i], &mut sink);
@@ -748,8 +754,8 @@ impl MovieDoc {
                 self.arid_lim = self.arid_lim.max(arid.saturating_add(1));
             }
         }
-        self.ensure_source_in(Some(env.library()), template.sid);
-        self.ensure_sound_sources(env.library(), &sounds.used());
+        self.ensure_source_in(Some(env.library()), template.sid)?;
+        self.ensure_sound_sources(env.library(), &sounds.used())?;
         self.dirty = true;
         Ok(())
     }
@@ -810,9 +816,11 @@ impl MovieDoc {
             // FChangeActrTdt: "delete the actor" (FRemActr)
             return self.actor_op(env, scene, frame, &ActorOp::Delete { arid });
         }
-        if let Some(f) = &font {
+        match &font {
             // (The font is the library's; `old`'s is the movie's.)
-            self.check_source(env.library(), f.sid)?;
+            Some(f) => self.check_source(env.library(), f.sid)?,
+            None if new != old => self.check_listed(env.library(), new.font.sid)?,
+            None => {}
         }
         if new != old {
             self.check_text_template(env, &new)?;
@@ -878,7 +886,7 @@ impl MovieDoc {
             self.arid_lim = self.arid_lim.max(new_arid.saturating_add(1));
             // RemFromRollCall(pactrDup): the old entry stays, with one reference less.
             self.count_refs(&[arid], -1);
-            self.ensure_source_in(Some(env.library()), new.font.sid);
+            self.ensure_source_in(Some(env.library()), new.font.sid)?;
             self.dirty = true;
             arid_now = new_arid;
         }

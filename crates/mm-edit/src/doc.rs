@@ -13,6 +13,8 @@ use mm_movie::file::{
 use mm_movie::sound::SoundInfo;
 use mm_movie::text::{AGPA, GLMP, TEXT};
 
+use crate::sources::SourceList;
+
 /// A movie being edited. See the [crate docs](crate).
 ///
 /// ```no_run
@@ -34,7 +36,7 @@ pub struct MovieDoc {
     pub(crate) header: MovieHeader,
     pub(crate) title: String,
     pub(crate) roll_call: Vec<RollCallEntry>,
-    pub(crate) sources: Vec<(i32, String)>,
+    pub(crate) sources: SourceList,
     pub(crate) arid_lim: i32,
     pub(crate) scenes: Vec<SceneSlot>,
     /// The `SCEN` chunks of the loaded file, by chid: saving relinks them when scenes
@@ -303,7 +305,7 @@ impl MovieDoc {
             header,
             title,
             roll_call,
-            sources,
+            sources: SourceList::loaded(sources),
             arid_lim,
             scenes,
             loaded_scenes,

@@ -895,8 +895,8 @@ M10 adds these 3-D text tests (`MM_CONTENT_DIR`; the sample ones also `MM_MOVIES
 | `apps/edit/tests/text3d_cli.rs` | A script adding, changing and moving 3-D text plays without warnings, has the roll call `FChangeActrTdt` leaves, and equals the same one-shot `mmedit actor text3d` commands; bad edits leave the file alone; blank text deletes. |
 | `apps/editor` `text3d_panel` | A session through the panel's handlers (place, material, change text and shape) saves the same bytes as the `mm-edit` commands. Every key typed is on the stage, and the run is one step with the bytes of one `EditText`; pauses, other controls, selection, frame, scene, playing, saving, undo and deleting end it; back at the first text there is no step and nothing unsaved; blank, too long and unsupported text; the caret; undo of a save made in the middle; events, sounds and the material kept; a slow movie's picture waits for the typing to stop. `live_timing` (ignored; `MM_LIVE_MOVIES`) measures a change. |
 | `crates/mm-edit/tests/ops.rs` | `amend`: any run of commands amended equals its last command, by bytes and by history; when a step closes; saves while one is open; the history's limit. |
-| `crates/mm-edit/tests/packs.rs` | Packs made of copies of the retail content under one product number: every way to bring the wrong one in is refused with both names and no byte changed, the movie's own pack under another number, retail content and same-movie copies are taken; titles a movie can't hold; a movie with a Unicode source list; one `ActorEnv` for two movies that bind a number differently. |
-| `crates/mm-edit/tests/baseline.rs` | Every sample movie and a new one, edited by a fixed script of 60 steps (about 1,000 edits in all) with retail content, saves to the bytes commit 109b509 saved (hashes in `baseline.txt`, made by the same test there). |
+| `crates/mm-edit/tests/packs.rs` | Packs made of copies of the retail content under one product number: every way to bring the wrong one in is refused with both names and no byte changed, the movie's own pack under another number, retail content and same-movie copies are taken; titles a movie can't hold; a movie with a Unicode source list; numbers the source list doesn't give; names that differ in the case of accented letters; one `ActorEnv` for two movies that bind a number differently or have backgrounds of their own; and, for random edits with all of these, that after every accepted edit the movie can be written. |
+| `crates/mm-edit/tests/baseline.rs` | Every sample movie and a new one, edited by a fixed script of 60 steps (about 1,000 edits in all) with retail content, saves to the bytes commit 109b509 saved (hashes in `baseline.txt`, made by the same test there). With `MM_MOVIES_DIR` set, a movie of the list that is missing or doesn't open fails it. |
 | `crates/mm-movie/tests/movies.rs` | `Movie::load_after` gives the movie `load_bytes` gives, after the same movie and after any other, and (`MM_TEST_ISOS`, both discs) after the same movie with the other edition's sounds and fonts. `tests/synthetic.rs` checks that nothing is shared between two libraries, or across a `layer_product`, with made-up content. |
 
 M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
@@ -963,10 +963,16 @@ M10 adds these path and clipboard tests (`MM_CONTENT_DIR`; the sample ones also
   is so even when the movie's own pack is not in the library. The way round it is to give
   one pack another number in its `products.tsv`; movies find a pack by its name, so the
   ones made with it still work. Two titles are the same pack when they share a long or
-  short name, or when one product of the library goes by both; 3D Movie Maker's own
-  number 2 is the same in every edition.
+  short name, or when one product of the library goes by both, names compared without
+  regard to case as Windows compares them (`mm_content::same_name`: `ÉTÉ` is `été`);
+  3D Movie Maker's own number 2 is the same in every edition. A movie can also use a
+  number its source list doesn't give, which means the library's pack of that number: a
+  pasted scene or actor that names another pack under it is refused too, as its name would
+  change what the movie's own content is.
 - Content of a pack whose title a movie can't hold (Windows-1252, at most 255 characters)
-  is refused in the same way. A movie that came with a Unicode source list keeps it: the
+  is refused in the same way, also when only the text or shape of a 3-D text in its font is
+  changed. `SourceList::register` is the one way into the list, and checks. A movie title,
+  scene name or actor name of more than 255 characters is refused as well. A movie that came with a Unicode source list keeps it: the
   list is written in Unicode again (`encode::sources`), which retail translates when it
   reads a `GST`.
 - A sound an action brings with it (`_FAddAevDefMm`) from a product the movie can't list

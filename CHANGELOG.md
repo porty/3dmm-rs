@@ -113,7 +113,11 @@ may break things).
   or background). Before, it went in under the other pack's number and the movie played
   the wrong pack. The same for a pack whose title a movie can't hold (not Windows-1252, or
   longer than 255 characters): the movie could no longer be saved. A movie that already
-  has a Unicode title in its source list can be saved now.
+  has a Unicode title in its source list, or a Unicode actor name, can be saved now.
+- Movie editor and `mmedit`: a movie, scene or actor name of more than 255 characters is
+  refused when it is given, not when the movie is saved.
+- The names of content packs are compared as Windows compares them, so one called `ÉTÉ`
+  is found under `été`.
 - Movie editor in a browser: a movie replaced (New, Open) while Save As's dialog was open no
   longer leads to the new one being written to the chosen file and counted as saved.
 - Movie editor in a browser: two tabs (or another program) saving the same file no longer

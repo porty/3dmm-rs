@@ -18,11 +18,13 @@
 //! and runs again from where it started, so the step is what one command with the last
 //! values would have made.
 
+use mm_core::stn::encode_stn;
 use mm_core::{Error, Result};
 use mm_movie::file::{RollCallEntry, Transition, Wait};
 
 use crate::doc::{MovieDoc, SceneDoc, SceneSlot};
 use crate::ops::BackgroundInfo;
+use crate::sources::SourceList;
 
 /// Where the user is: the scene and frame an edit happened at (`MUNB::_iscen`,
 /// `_nfrm`). Undo goes back there.
@@ -53,7 +55,7 @@ pub enum Effect {
 struct MovieState {
     title: String,
     roll_call: Vec<RollCallEntry>,
-    sources: Vec<(i32, String)>,
+    sources: SourceList,
     arid_lim: i32,
     sounds: Vec<crate::doc::UserSound>,
     imports: Vec<crate::sound::ImportedSound>,
@@ -905,6 +907,7 @@ impl Command for SceneCommand {
             SceneCommand::Title(t) => {
                 let doc = ed.touch_movie();
                 if doc.title() != t {
+                    encode_stn(t)?;
                     doc.set_title(t.clone());
                 }
                 Ok(Effect::Movie)

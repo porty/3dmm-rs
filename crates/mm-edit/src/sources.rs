@@ -59,10 +59,10 @@ fn own_names(lib: Option<&Library>, sid: i32) -> Option<ProductNames> {
     lib.and_then(|l| l.product(sid)).map(|p| p.names())
 }
 
-/// Fail when a movie can't list product `sid`.
-fn check_listable(own: Option<&ProductNames>, sid: i32) -> Result<()> {
+/// The title a movie lists product `sid` under; fails when it can't.
+fn check_listable(own: Option<&ProductNames>, sid: i32) -> Result<String> {
     if let Some(title) = listed_title(own, sid) {
-        return check_title(&title);
+        return check_title(&title).map(|()| title);
     }
     let what = own.map_or_else(
         || format!("sid {sid}"),
@@ -116,12 +116,58 @@ impl EditLookup for LibrarySounds<'_> {
     }
 }
 
-impl MovieDoc {
-    /// List the products an edit's sounds came from.
-    pub(crate) fn ensure_sound_sources(&mut self, lib: &Library, used: &[i32]) {
-        for sid in used {
-            self.ensure_source_in(Some(lib), *sid);
+/// The movie's source list, `(sid, "Long/Short")`. Read as a slice; only
+/// [`register`](Self::register) adds to it, so every title in it can be written.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SourceList(Vec<(i32, String)>);
+
+impl SourceList {
+    /// As a movie file has it.
+    pub(crate) fn loaded(sources: Vec<(i32, String)>) -> SourceList {
+        SourceList(sources)
+    }
+
+    /// Name product `sid`, unless it is named already (or is the movie itself).
+    /// Fails when it has no title or one that a movie can't hold. Whether it was added.
+    fn register(&mut self, sid: i32, title: Title<'_>) -> Result<bool> {
+        if sid == SID_USE_CRF || self.iter().any(|(s, _)| *s == sid) {
+            return Ok(false);
         }
+        let title = match title {
+            Title::As(title) => title.to_string(),
+            Title::Of(own) => check_listable(own, sid)?,
+        };
+        check_title(&title)?;
+        self.0.push((sid, title));
+        Ok(true)
+    }
+}
+
+/// The title [`SourceList::register`] names a product by.
+enum Title<'a> {
+    /// This one (another movie's).
+    As(&'a str),
+    /// The product's own ([`listed_title`]).
+    Of(Option<&'a ProductNames>),
+}
+
+impl std::ops::Deref for SourceList {
+    type Target = [(i32, String)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl MovieDoc {
+    fn register(&mut self, sid: i32, title: Title<'_>) -> Result<()> {
+        self.dirty |= self.sources.register(sid, title)?;
+        Ok(())
+    }
+
+    /// List the products an edit's sounds came from.
+    pub(crate) fn ensure_sound_sources(&mut self, lib: &Library, used: &[i32]) -> Result<()> {
+        (used.iter()).try_for_each(|sid| self.ensure_source_in(Some(lib), *sid))
     }
 
     /// The title the movie's source list gives product `sid`.
@@ -132,38 +178,28 @@ impl MovieDoc {
     }
 
     /// Make sure the source list names product `sid` (design §7): add its
-    /// `"Long/Short"` title from the built-in registrations if it is missing.
-    pub fn ensure_source(&mut self, sid: i32) {
-        self.ensure_source_names(None, sid);
+    /// `"Long/Short"` title from the built-in registrations if it is missing. Fails when
+    /// there is none.
+    pub fn ensure_source(&mut self, sid: i32) -> Result<()> {
+        self.register(sid, Title::Of(None))
     }
 
     /// [`ensure_source`](Self::ensure_source), preferring the title `lib`'s product with
     /// that sid was registered under (a content pack's `products.tsv`), as
-    /// `TAGM::FMergeGstSource` records the installed product's registry title.
-    pub fn ensure_source_in(&mut self, lib: Option<&Library>, sid: i32) {
-        self.ensure_source_names(own_names(lib, sid).as_ref(), sid);
-    }
-
-    fn ensure_source_names(&mut self, own: Option<&ProductNames>, sid: i32) {
-        if let Some(title) = listed_title(own, sid) {
-            self.ensure_source_titled(sid, &title);
-        }
+    /// `TAGM::FMergeGstSource` records the installed product's registry title. Fails when
+    /// a movie can't hold it ([`check_source`](Self::check_source) tells beforehand).
+    pub fn ensure_source_in(&mut self, lib: Option<&Library>, sid: i32) -> Result<()> {
+        self.register(sid, Title::Of(own_names(lib, sid).as_ref()))
     }
 
     /// Add a product to the source list under `title`, unless its number is there.
-    pub(crate) fn ensure_source_titled(&mut self, sid: i32, title: &str) {
-        if sid == SID_USE_CRF || self.listed_source(sid).is_some() {
-            return;
-        }
-        self.sources.push((sid, title.to_string()));
-        self.dirty = true;
+    pub(crate) fn ensure_source_titled(&mut self, sid: i32, title: &str) -> Result<()> {
+        self.register(sid, Title::As(title))
     }
 
     /// [`ensure_source`](Self::ensure_source) for a background and its default sound.
-    pub(crate) fn ensure_background_source(&mut self, bkgd: &BackgroundInfo) {
-        for sid in bkgd.sids() {
-            self.ensure_source_names(bkgd.product(sid), sid);
-        }
+    pub(crate) fn ensure_background_source(&mut self, bkgd: &BackgroundInfo) -> Result<()> {
+        (bkgd.sids()).try_for_each(|sid| self.register(sid, Title::Of(bkgd.product(sid))))
     }
 
     /// Fail when content of `lib`'s product `sid` can't go in this movie:
@@ -203,12 +239,13 @@ impl MovieDoc {
         if sid == SID_USE_CRF || self.listed_source(sid).is_some() {
             return Ok(());
         }
-        check_listable(own, sid)
+        check_listable(own, sid).map(|_| ())
     }
 
     /// Fail when the products of a clip can't go in this movie: `titled` as the movie it
     /// came from names them, `unnamed` the numbers that one doesn't name (there they are
-    /// `lib`'s own).
+    /// `lib`'s own). A title can't change what a number means that the movie uses without
+    /// naming it: `lib`'s product with it.
     pub(crate) fn check_pasted_sources(
         &self,
         lib: Option<&Library>,
@@ -223,7 +260,21 @@ impl MovieDoc {
                         return Err(clash(*sid, title, t));
                     }
                 }
-                None => check_title(title)?,
+                None => {
+                    check_title(title)?;
+                    if *sid == SID_3DMM || title.trim().is_empty() {
+                        continue;
+                    }
+                    let own = own_names(lib, *sid);
+                    let same = own.as_ref().is_some_and(|p| p.is_titled(title));
+                    if !same && self.uses_unlisted(*sid)? {
+                        let ours = match own {
+                            Some(p) => p.title().to_string(),
+                            None => format!("product {sid} of the library"),
+                        };
+                        return Err(clash(*sid, title, &ours));
+                    }
+                }
             }
         }
         for sid in unnamed {

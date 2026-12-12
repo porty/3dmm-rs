@@ -631,7 +631,7 @@ impl MovieDoc {
         s.extend_to(end)?;
         store(&mut ap, &mut s.actors[i], &mut sink);
         s.dirty = true;
-        self.ensure_sound_sources(env.library(), &sounds.used());
+        self.ensure_sound_sources(env.library(), &sounds.used())?;
         Ok(end)
     }
 }

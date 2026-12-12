@@ -300,15 +300,22 @@ pub fn roll_call(entries: &[RollCallEntry], fmt: Format) -> Result<Vec<u8>> {
         .zip(&extras)
         .map(|(e, x)| (e.name.as_str(), x.as_slice()))
         .collect();
-    write_gst(fmt.order, fmt.string_osk()?, MACTR_SIZE, &rows)
+    write_names(fmt, MACTR_SIZE, &rows)
+}
+
+/// The `GST` of a movie's names. One with a name outside Windows-1252 is written in
+/// Unicode (the strings of a `GST` can be, and retail translates them as it reads), so
+/// that a movie that came with one, or has an actor of a pack that does, can be saved.
+fn write_names(fmt: Format, extra: usize, rows: &[(&str, &[u8])]) -> Result<Vec<u8>> {
+    let mut osk = fmt.string_osk()?;
+    if rows.iter().any(|(n, _)| encode_st(n, osk).is_err()) {
+        osk = Osk::UniWin;
+    }
+    write_gst(fmt.order, osk, extra, rows)
 }
 
 /// The source list (`GST` chid 1 of `MVIE`, `kchidGstSource`): each product title
 /// (`"<long>/<short>"`) with its `sid` as a 4-byte extra.
-///
-/// A list read with a title outside Windows-1252 (the strings of a `GST` can be Unicode,
-/// and retail translates them as it reads) is written in Unicode again: the editor adds
-/// no such title, and a movie that came with one can be saved.
 pub fn sources(entries: &[(i32, String)], fmt: Format) -> Result<Vec<u8>> {
     let extras: Vec<[u8; 4]> = entries
         .iter()
@@ -323,11 +330,7 @@ pub fn sources(entries: &[(i32, String)], fmt: Format) -> Result<Vec<u8>> {
         .zip(&extras)
         .map(|((_, n), x)| (n.as_str(), x.as_slice()))
         .collect();
-    let mut osk = fmt.string_osk()?;
-    if entries.iter().any(|(_, n)| encode_st(n, osk).is_err()) {
-        osk = Osk::UniWin;
-    }
-    write_gst(fmt.order, osk, 4, &rows)
+    write_names(fmt, 4, &rows)
 }
 
 // ---------------------------------------------------------------------------
