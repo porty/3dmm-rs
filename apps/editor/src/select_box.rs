@@ -5,8 +5,10 @@
 //! `ActorFrame::root` is `ACTR::_MatrixRotUpdate`'s matrix and the position: the
 //! template's rest orientation (a quarter turn about y for most templates), then squash
 //! and size, then the turns and the direction of the path. The box's axes are the root's
-//! without the rest orientation: squash and size come first there, so the axes stay at
-//! right angles whatever the template's rest angles are.
+//! without the rest orientation: squash and size come first there, so whatever the
+//! template's rest angles, only the turns decide the angles between the axes. Those are
+//! right angles as far as the turns' matrices are rotations (the movie's rounded numbers
+//! are off by a little; a damaged movie's can be anything, and then the box is slanted).
 
 use mm_image::RgbaImage;
 use mm_math::{Mat34, Vec3};
@@ -25,8 +27,9 @@ const FAR: [[u8; 3]; 2] = [[232, 188, 10], SHADE];
 /// A box in a frame of its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SelectBox {
-    /// Box space to the world: axes of length 1 (so `min..max` is in world units) at the
-    /// actor's position.
+    /// Box space to the world: axes of length 1, so `min..max` are distances in the world
+    /// along them, from the actor's position; or the world's own axes and origin, where
+    /// the actor's are no use ([`SelectBox::fit`]).
     frame: Mat34,
     from_world: Mat34,
     min: Vec3,
@@ -80,15 +83,19 @@ impl SelectBox {
     }
 
     /// The edges in front of the camera on the stage, in stage pixels, and whether each
-    /// is on a side of the box that faces the camera.
+    /// is drawn solid: on a side of the box that faces the camera, or all of them where
+    /// the camera is inside the box.
     fn edges(&self, cam: &Camera) -> Vec<(Pixel, Pixel, bool)> {
-        // A side faces the camera if the eye is beyond it; inside the box no side does.
+        // A side faces the camera if the eye is beyond it.
         let eye = self.from_world.transform_point(cam.position()).to_array();
         let (min, max) = (self.min.to_array(), self.max.to_array());
         let faces = |axis: usize, far: bool| match far {
             true => eye[axis] > max[axis],
             false => eye[axis] < min[axis],
         };
+        let inside = (0..3).all(|axis| !faces(axis, false) && !faces(axis, true));
+        // `max` also replaces a hither that is not a number.
+        let hither = cam.hither.max(MIN_HITHER);
         let to_view = self.frame.then(&cam.world_to_view());
         let view: [Vec3; 8] = std::array::from_fn(|i| to_view.transform_point(self.corner(i)));
         let (w, h) = STAGE;
@@ -96,10 +103,10 @@ impl SelectBox {
         for axis in 0..3 {
             let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
             for i in (0..8).filter(|i| i >> axis & 1 == 0) {
-                let Some((a, b)) = clip_near(view[i], view[i | 1 << axis], cam.hither) else {
+                let Some((a, b)) = clip_near(view[i], view[i | 1 << axis], hither) else {
                     continue;
                 };
-                let near = faces(u, i >> u & 1 == 1) || faces(v, i >> v & 1 == 1);
+                let near = inside || faces(u, i >> u & 1 == 1) || faces(v, i >> v & 1 == 1);
                 out.push((cam.project_view(a, w, h), cam.project_view(b, w, h), near));
             }
         }
@@ -107,7 +114,7 @@ impl SelectBox {
     }
 
     /// Draw the box over a stage picture: the edges of the sides facing the camera solid,
-    /// the hidden ones thin and dashed.
+    /// the hidden ones thin and dashed (none are from inside the box).
     pub fn draw(&self, img: &mut RgbaImage, cam: &Camera) {
         let edges = self.edges(cam);
         let near = || edges.iter().filter(|e| e.2);
@@ -124,6 +131,9 @@ impl SelectBox {
         }
     }
 }
+
+/// The nearest the box is cut to the eye, where the hither plane is no use.
+const MIN_HITHER: f32 = 1e-3;
 
 type Pixel = (f32, f32);
 
@@ -179,31 +189,9 @@ fn clip_near(a: Vec3, b: Vec3, hither: f32) -> Option<(Vec3, Vec3)> {
     }
 }
 
-/// The part of a segment inside `0..=w` × `0..=h` (Liang and Barsky).
-fn clip_rect(a: Pixel, b: Pixel, w: f32, h: f32) -> Option<(Pixel, Pixel)> {
-    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-    if !(dx.is_finite() && dy.is_finite()) {
-        return None;
-    }
-    let (mut t0, mut t1) = (0.0f32, 1.0f32);
-    for (d, room) in [(-dx, a.0), (dx, w - a.0), (-dy, a.1), (dy, h - a.1)] {
-        if d == 0.0 {
-            if room < 0.0 {
-                return None;
-            }
-        } else if d < 0.0 {
-            t0 = t0.max(room / d);
-        } else {
-            t1 = t1.min(room / d);
-        }
-    }
-    let at = |t: f32| (a.0 + dx * t, a.1 + dy * t);
-    (t0 <= t1).then(|| (at(t0), at(t1)))
-}
-
-/// Draw a line a pixel at a time along its longer direction, with the pixels `across`
-/// it there, coloured by the position along it and what is there. Only what is on the picture is walked,
-/// so a long line costs no more than one across the stage.
+/// Draw a line a pixel at a time along its longer direction, with the pixels `across` it
+/// there, coloured by the position along it and what is there. Only what is on the
+/// picture is walked, so a long line costs no more than one across the stage.
 fn line(
     img: &mut RgbaImage,
     a: Pixel,
@@ -211,31 +199,41 @@ fn line(
     across: std::ops::Range<i32>,
     colour: impl Fn(i32, [u8; 3]) -> [u8; 3],
 ) {
-    // A little more than the picture, for the width of a line along its border.
-    const EDGE: f32 = 2.0;
-    let (w, h) = (img.width as f32, img.height as f32);
-    let (a, b) = ((a.0 + EDGE, a.1 + EDGE), (b.0 + EDGE, b.1 + EDGE));
-    let Some((a, b)) = clip_rect(a, b, w + 2.0 * EDGE, h + 2.0 * EDGE) else {
+    if ![a.0, a.1, b.0, b.1].iter().all(|v| v.is_finite()) {
         return;
-    };
-    let (a, b) = ((a.0 - EDGE, a.1 - EDGE), (b.0 - EDGE, b.1 - EDGE));
+    }
+    // Near the camera's plane the ends can be anywhere an `f32` reaches. In `f64` their
+    // differences don't overflow and their products are exact.
+    let (a, b) = ((a.0 as f64, a.1 as f64), (b.0 as f64, b.1 as f64));
     let flat = (b.0 - a.0).abs() >= (b.1 - a.1).abs();
-    let along = |p: Pixel| if flat { p } else { (p.1, p.0) };
-    let (mut p, mut q) = (along(a), along(b));
+    // `(along, across)` the line, in the order it is walked.
+    let turn = |p: (f64, f64)| if flat { p } else { (p.1, p.0) };
+    let (mut p, mut q) = (turn(a), turn(b));
     if p.0 > q.0 {
         (p, q) = (q, p);
     }
-    let slope = if q.0 > p.0 {
-        (q.1 - p.1) / (q.0 - p.0)
-    } else {
-        0.0
-    };
-    for i in p.0.floor() as i32..=q.0.floor() as i32 {
-        let at = (i as f32 + 0.5).clamp(p.0, q.0);
-        let c = p.1 + (at - p.0) * slope;
-        // An even width is centred on the line, an odd one on the pixel it is in.
+    let (long, wide) = turn((img.width as f64, img.height as f64));
+    let (from, to) = (p.0.max(0.0), q.0.min(long));
+    if from > to {
+        return;
+    }
+    // The line is `across · run = along · rise + at_zero`. Worked out from its crossing of
+    // `along = 0` rather than from an end, a far end costs no precision on the picture.
+    let (run, rise) = (q.0 - p.0, q.1 - p.1);
+    let at_zero = p.1 * q.0 - p.0 * q.1;
+    for i in from as i32..=to as i32 {
+        let along = (i as f64 + 0.5).clamp(from, to);
+        let c = if run > 0.0 {
+            (along * rise + at_zero) / run
+        } else {
+            p.1
+        };
+        // An even width is centred on the line, an odd one on the pixel it is in. Where
+        // the line is off the picture, so is its width.
+        let width = across.len() as f64;
+        let c = c.clamp(-width - 1.0, wide + width + 1.0);
         let c = if across.len().is_multiple_of(2) {
-            c.round()
+            (c + 0.5).floor()
         } else {
             c.floor()
         } as i32;
@@ -261,23 +259,6 @@ impl SelectBox {
     /// The corners in the world.
     pub fn corners(&self) -> [Vec3; 8] {
         std::array::from_fn(|i| self.frame.transform_point(self.corner(i)))
-    }
-
-    /// How far the points of an actor's drawn triangles stop short of each side of the
-    /// box (negative: they stick out).
-    pub fn gaps(&self, a: &ActorFrame) -> [f32; 6] {
-        let mut gaps = [f32::MAX; 6];
-        for (world, pts) in points(a) {
-            for p in pts {
-                let p = self.from_world.transform_point(world.transform_point(p));
-                let (lo, hi) = ((p - self.min).to_array(), (self.max - p).to_array());
-                for k in 0..3 {
-                    gaps[k] = gaps[k].min(lo[k]);
-                    gaps[k + 3] = gaps[k + 3].min(hi[k]);
-                }
-            }
-        }
-        gaps
     }
 }
 
@@ -377,23 +358,63 @@ mod tests {
         assert!(SelectBox::fit(&Mat34::IDENTITY, none.into_iter()).is_none());
     }
 
+    /// Corner `i` of a box on the stage.
+    fn on_stage(b: &SelectBox, cam: &Camera) -> [Pixel; 8] {
+        b.corners().map(|c| {
+            let (x, y, _) = cam.project(c, 544, 306).unwrap();
+            (x, y)
+        })
+    }
+
+    fn close(a: Pixel, b: Pixel) -> bool {
+        (a.0 - b.0).abs() < 0.05 && (a.1 - b.1).abs() < 0.05
+    }
+
+    /// The hidden edges are those that meet the `n` corners farthest from the eye.
+    fn check_hidden(b: &SelectBox, cam: &Camera, n: usize) {
+        let dist = |i: &usize| (b.corners()[*i] - cam.position()).length();
+        let mut order: Vec<usize> = (0..8).collect();
+        order.sort_by(|i, j| dist(j).total_cmp(&dist(i)));
+        let at = on_stage(b, cam);
+        let far = |p: Pixel| order[..n].iter().any(|&i| close(p, at[i]));
+        let edges = b.edges(cam);
+        assert_eq!(edges.len(), 12);
+        for (p, q, solid) in edges {
+            assert!(at.iter().any(|c| close(p, *c)) && at.iter().any(|c| close(q, *c)));
+            assert_eq!(solid, !(far(p) || far(q)), "{n} far: {p:?} to {q:?}");
+        }
+    }
+
     #[test]
     fn near_and_hidden_edges() {
-        let count = |b: &SelectBox, cam: &Camera| {
-            let e = b.edges(cam);
-            (e.len(), e.iter().filter(|e| e.2).count())
-        };
         let cam = camera();
-        // Facing the camera: one side shows, its 4 edges; turned: two sides, 7 edges;
-        // and tilted towards it: three sides, 9 edges.
         let at = |m: Mat34| figure(&m, 0.0).unwrap();
-        assert_eq!(count(&at(Mat34::IDENTITY), &cam), (12, 4));
-        assert_eq!(count(&at(Mat34::rotate_y(0.6)), &cam), (12, 7));
+        // Facing the camera only the front shows: the back's 4 corners are hidden. Turned,
+        // two sides: the 2 corners of the far upright. From above too: the far corner.
+        check_hidden(&at(Mat34::IDENTITY), &cam, 4);
+        check_hidden(&at(Mat34::rotate_y(0.6)), &cam, 2);
         let above = Camera::orbit(Vec3::ZERO, 0.6, 0.8, 15.0, 0.8, 544.0 / 306.0);
-        assert_eq!(count(&at(Mat34::IDENTITY), &above), (12, 9));
+        check_hidden(&at(Mat34::IDENTITY), &above, 1);
         // Mirrored actors too.
         let mirror = Mat34::scale(Vec3::new(-1.0, 1.0, 1.0));
-        assert_eq!(count(&at(mirror), &above), (12, 9));
+        check_hidden(&at(mirror), &above, 1);
+    }
+
+    /// A box between two points, along the world's axes.
+    fn between(lo: Vec3, hi: Vec3) -> SelectBox {
+        let part = (Mat34::IDENTITY, [lo, hi].into_iter());
+        SelectBox::fit(&Mat34::IDENTITY, [part].into_iter()).unwrap()
+    }
+
+    #[test]
+    fn solid_from_inside() {
+        // The camera at the middle of a room-sized box: the far side's 4 edges and the 4
+        // running past the camera, none of them hidden by a side.
+        let b = between(Vec3::new(-5.0, -5.0, -5.0), Vec3::new(5.0, 5.0, 5.0));
+        let cam = Camera::orbit(Vec3::new(0.0, 0.0, -1.0), 0.0, 0.0, 1.0, 1.6, 544.0 / 306.0);
+        let edges = b.edges(&cam);
+        assert_eq!(edges.len(), 8);
+        assert!(edges.iter().all(|e| e.2), "{edges:?}");
     }
 
     #[test]
@@ -405,23 +426,106 @@ mod tests {
         assert!(near(p, Vec3::new(2.0, 1.0, -1.0)) && near(q, a), "{p:?}");
         assert!(clip_near(b, b, 1.0).is_none());
 
-        // A long box reaching past the camera keeps the edges that run by it, up to the
-        // hither plane; only the 4 edges of the end behind it go.
-        let ends = [Vec3::new(-2.0, -1.0, -20.0), Vec3::new(2.0, 1.0, 30.0)];
-        let b = SelectBox::fit(
-            &Mat34::IDENTITY,
-            [(Mat34::IDENTITY, ends.into_iter())].into_iter(),
-        )
-        .unwrap();
-        let cam = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 10.0, 0.8, 544.0 / 306.0);
-        let edges = b.edges(&cam);
-        assert_eq!(edges.len(), 8);
-        for (p, q, _) in &edges {
-            assert!(p.0.is_finite() && p.1.is_finite() && q.0.is_finite() && q.1.is_finite());
+        // A long box reaching past the camera (at z = 10) keeps the edges that run by it,
+        // up to the hither plane; only the 4 edges of the end behind it go.
+        let b = between(Vec3::new(-2.0, -1.0, -20.0), Vec3::new(2.0, 1.0, 30.0));
+        let mut cam = Camera::orbit(Vec3::ZERO, 0.0, 0.0, 10.0, 0.8, 544.0 / 306.0);
+        // Where x = 2 sx, y = sy is on the stage at distance d.
+        let at = |sx: f32, sy: f32, d: f32| {
+            let pixels = 153.0 / 0.4f32.tan() / d;
+            (272.0 + 2.0 * sx * pixels, 153.0 - sy * pixels)
+        };
+        let check = |cam: &Camera, hither: f32| {
+            let mut edges: Vec<(Pixel, Pixel)> = b.edges(cam).iter().map(|e| (e.0, e.1)).collect();
+            assert_eq!(edges.len(), 8, "hither {hither}");
+            // Positions at a small hither are large: compare them relatively.
+            let same = |p: Pixel, q: Pixel| {
+                let d = (p.0 - q.0).abs().max((p.1 - q.1).abs());
+                d <= 0.05 + q.0.abs() * 1e-4
+            };
+            let mut take = |p: Pixel, q: Pixel| {
+                let i = edges
+                    .iter()
+                    .position(|e| same(e.0, p) && same(e.1, q) || same(e.0, q) && same(e.1, p));
+                edges.remove(i.unwrap_or_else(|| panic!("no {p:?} to {q:?}: {edges:?}")));
+            };
+            for (sx, sy) in [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)] {
+                take(at(sx, sy, 30.0), at(sx, sy, hither));
+            }
+            for s in [-1.0, 1.0] {
+                take(at(-1.0, s, 30.0), at(1.0, s, 30.0));
+                take(at(s, -1.0, 30.0), at(s, 1.0, 30.0));
+            }
+        };
+        for hither in [0.2, 1.0] {
+            cam.hither = hither;
+            check(&cam, hither);
+        }
+        // A damaged hither plane, at or behind the eye: still only what is in front of it.
+        for hither in [0.0, -5.0, f32::NEG_INFINITY, f32::NAN] {
+            cam.hither = hither;
+            check(&cam, MIN_HITHER);
         }
         // All behind it: nothing.
         let behind = Camera::orbit(Vec3::new(0.0, 0.0, -60.0), 0.0, 0.0, 10.0, 0.8, 1.0);
         assert!(b.edges(&behind).is_empty());
+    }
+
+    /// Draw a line and check its pixels: `expected` gives, for each column (or row, if
+    /// `upright`), the first of the two yellow ones.
+    fn check_line(a: Pixel, b: Pixel, upright: bool, expected: impl Fn(i32) -> i32) {
+        for (a, b) in [(a, b), (b, a)] {
+            let mut img = black();
+            line(&mut img, a, b, -1..1, |_, _| NEAR);
+            for y in 0..306i32 {
+                for x in 0..544i32 {
+                    let (along, across) = if upright { (y, x) } else { (x, y) };
+                    let first = expected(along);
+                    let want = across == first || across == first + 1;
+                    let got = img.rgba[((y * 544 + x) * 4) as usize] == NEAR[0];
+                    assert_eq!(got, want, "{a:?} to {b:?}: pixel {x}, {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn huge_lines() {
+        for m in [1.0e4, 3.0e6, 1.0e9, 1.0e20, f32::MAX] {
+            check_line((-m, 100.0), (m, 100.0), false, |_| 99);
+            check_line((-m, 100.0), (m * 0.3, 100.0), false, |_| 99);
+            check_line((200.0, -m), (200.0, m), true, |_| 199);
+            // At 45 degrees through (0, 0), and the other way.
+            check_line((-m, -m), (m, m), false, |x| x);
+            check_line((-m, -m), (m * 0.5, m * 0.5), false, |x| x);
+            check_line((-m, m), (m, -m), false, |x| -x - 1);
+            // From a point on the picture.
+            check_line((100.0, 50.0), (100.0, m), true, |y| match y {
+                50.. => 99,
+                _ => -9,
+            });
+            // A steep one and a shallow one.
+            check_line((-m, -m / 4.0), (m, m / 4.0), false, |x| {
+                ((x as f32 + 0.5) / 4.0).round() as i32 - 1
+            });
+            check_line((-m / 4.0, -m), (m / 4.0, m), true, |y| {
+                ((y as f32 + 0.5) / 4.0).round() as i32 - 1
+            });
+            // Beside the picture.
+            check_line((-m, -m), (-9.0, -9.0), false, |_| -9);
+            check_line((-m, 400.0), (m, 400.0), false, |_| -9);
+        }
+        check_line(
+            (-1.0e4, 1.0e4 + 306.0),
+            (1.0e4, 306.0 - 1.0e4),
+            false,
+            |x| 305 - x,
+        );
+        // A short one, and one point.
+        check_line((10.0, 20.0), (20.0, 20.0), false, |x| match x {
+            10..=20 => 19,
+            _ => -9,
+        });
     }
 
     #[test]

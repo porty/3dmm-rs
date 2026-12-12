@@ -578,12 +578,46 @@ fn selection_box_follows_the_actor() {
     }
     let fitted = |s: &mut Studio| {
         s.present();
+        let (cam, _) = s.shown_camera().unwrap();
         let state = &s.shown.as_ref().unwrap().state;
         let b = SelectBox::of(state, arid).expect("a box");
         let a = state.actors.iter().find(|a| a.arid == arid).unwrap();
-        for g in b.gaps(a) {
-            assert!(g.abs() < 1e-3, "frame {}: {:?}", state.frame, b.gaps(a));
+        // Along each of the root's axes (its template's rest orientation is a quarter
+        // turn, so they are the box's), the box and the drawn vertices reach as far.
+        let mut drawn = Vec::new();
+        for p in &a.parts {
+            let m = a.body.model(p.model).unwrap();
+            for i in m.faces.iter().flat_map(|f| f.vertices) {
+                let [x, y, z] = m.vertices[i as usize].position_f32();
+                let v = mm_math::Vec3::new(x, y, z);
+                drawn.push(p.world.transform_point(v));
+            }
         }
+        let from_world = a.root.inverse().unwrap();
+        for k in 0..3 {
+            let scale = a.root.row(k).length();
+            let reach = |pts: &[mm_math::Vec3]| {
+                pts.iter()
+                    .map(|p| from_world.transform_point(*p).to_array()[k] * scale)
+                    .fold((f32::MAX, f32::MIN), |r, d| (r.0.min(d), r.1.max(d)))
+            };
+            let (of, to) = (reach(&drawn), reach(&b.corners()));
+            let off = (of.0 - to.0).abs().max((of.1 - to.1).abs());
+            assert!(off < 1e-3, "frame {} axis {k}: {of:?} {to:?}", state.frame);
+        }
+        // On the stage, the actor's picture is inside the box's.
+        let r = stage::bounds(state, arid, &cam).unwrap();
+        let c = b.corners().map(|c| stage::to_stage(&cam, c).unwrap());
+        let reach = |of: fn(&(f32, f32)) -> f32| {
+            let v = c.iter().map(of);
+            v.fold((f32::MAX, f32::MIN), |r, v| (r.0.min(v), r.1.max(v)))
+        };
+        let (x, y) = (reach(|p| p.0), reach(|p| p.1));
+        assert!(
+            x.0 <= r[0] + 0.1 && y.0 <= r[1] + 0.1 && x.1 >= r[2] - 0.1 && y.1 >= r[3] - 0.1,
+            "frame {}: {r:?} in {x:?} {y:?}",
+            state.frame
+        );
         b
     };
     let mut sizes = Vec::new();
@@ -614,15 +648,16 @@ fn selection_box_follows_the_actor() {
     let mut moved = before.corners().into_iter().zip(after.corners());
     assert!(moved.any(|(a, b)| (a - b).length() > 0.1));
 
-    // Drawn over the picture while selected only. `fb` is the picture before the one
-    // presented (the view keeps that).
-    let yellow_before = |s: &mut Studio, selected| {
+    // Drawn over the picture while selected only. After a picture is presented, `fb` is
+    // the one before it, so another is presented to get it back.
+    let yellow = |s: &mut Studio, selected: Option<i32>| {
         s.selected = selected;
+        s.present();
+        s.selected = if selected.is_some() { None } else { Some(arid) };
         s.present();
         let px = s.fb.rgba_mut().chunks(4);
         px.filter(|p| p[..3] == [255, 214, 10]).count()
     };
-    let with = yellow_before(&mut s, None);
-    let without = yellow_before(&mut s, Some(arid));
+    let (with, without) = (yellow(&mut s, Some(arid)), yellow(&mut s, None));
     assert!(with > without + 100, "{with} {without}");
 }
