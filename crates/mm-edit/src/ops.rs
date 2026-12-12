@@ -496,6 +496,21 @@ impl MovieDoc {
         }
     }
 
+    /// The template of an actor of scene `i`, if it is there, decoding a stored scene if
+    /// needed (without opening it).
+    pub fn actor_template(&self, i: usize, arid: i32) -> Result<Option<Tag>> {
+        let slot = (self.scenes.get(i)).ok_or_else(|| Error::not_found(format!("scene {i}")))?;
+        Ok(match slot {
+            SceneSlot::Open(d) => d.actor_index(arid).map(|k| d.actors[k].actor.template),
+            SceneSlot::Stored(id) => {
+                let (s, _) = SceneFile::parse(&self.snapshot, i as u32, id.number)?;
+                (s.actors.iter())
+                    .find(|a| a.arid == arid)
+                    .map(|a| a.template)
+            }
+        })
+    }
+
     /// Scene `i`'s background, decoding a stored scene if needed (without opening it).
     pub fn scene_background(&self, i: usize) -> Result<Option<Tag>> {
         match self

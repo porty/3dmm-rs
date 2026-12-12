@@ -229,18 +229,50 @@ fn scripted_3d_text() {
     ) else {
         return;
     };
-    let (mut doc, _) = check(&path);
-    let actor = doc.open_scene(0).unwrap().actors[0].actor.clone();
-    assert!(
-        (actor.events.iter()).any(|e| matches!(e.kind, ActorEventKind::Action { anid: 2, .. })),
-        "{:?}",
-        actor.events
-    );
-    // Typed, undone, redone and typed on, all in the field; then the font and the shape.
     let lib = mm_content::Library::from_env().unwrap();
     let env = mm_edit::ActorEnv::new(&lib).unwrap();
-    let t = doc.text_template_info(&env, &actor.template).unwrap();
-    assert_eq!((t.text.as_str(), t.shape), ("Hi there!", 3));
-    assert_eq!(doc.roll_call().len(), 1);
+    // The saved actor's text, shape and font, and whether it has the action.
+    let saved = |path: &Path| {
+        let (mut doc, _) = check(path);
+        assert_eq!(doc.roll_call().len(), 1);
+        let actor = doc.open_scene(0).unwrap().actors[0].actor.clone();
+        let t = doc.text_template_info(&env, &actor.template).unwrap();
+        let font = lib
+            .entries_of(mm_content::EntryKind::Font)
+            .find(|e| e.tag == t.font)
+            .map(|e| e.name.clone())
+            .unwrap();
+        let action =
+            (actor.events.iter()).any(|e| matches!(e.kind, ActorEventKind::Action { anid: 2, .. }));
+        (t.text, t.shape, font, action)
+    };
+    // Typed, undone, redone and typed on, all in the field; then the font and the shape.
+    let want = |text: &str, shape, font: &str, action| (text.into(), shape, font.into(), action);
+    assert_eq!(saved(&path), want("Hi there!", 3, "Gill Sans", true));
     let _ = std::fs::remove_dir_all(&dir);
+
+    // Undone from there before saving: the action, the shape's two clicks and the font
+    // are a step each; then the "!", and the typing before it.
+    let menu = r#"  {"t": 9.4, "type": "tap", "key": "menu-file"},"#;
+    let script = include_str!("../scripts/text3d.json");
+    assert!(script.contains(menu));
+    for (undos, want) in [
+        (2, want("Hi there!", 1, "Gill Sans", false)),
+        (4, want("Hi there", 1, "Comic", false)),
+        (5, want("3D Movie Maker", 1, "Comic", false)),
+    ] {
+        let undo: String = (0..undos)
+            .map(|i| {
+                let t = 9.32 + 0.015 * f64::from(i);
+                format!("  {{\"t\": {t}, \"type\": \"key\", \"name\": \"z\", \"cmd\": true}},\n")
+            })
+            .collect();
+        let script = script.replace(menu, &format!("{undo}{menu}"));
+        let saves = "target/movie-editor-text3d.3mm";
+        let Some((dir, path)) = run("text3d-undo", &script, saves) else {
+            return;
+        };
+        assert_eq!(saved(&path), want, "{undos} undos");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

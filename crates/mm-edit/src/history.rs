@@ -334,10 +334,11 @@ pub struct Editor {
     redo: Vec<Entry>,
     limit: usize,
     byte_limit: usize,
-    /// The history depth at the last save, if that state is still reachable.
-    saved_at: Option<usize>,
-    /// The document's state id ([`SavePoint`]).
+    /// The document's state id ([`SavePoint`]), and that of the last save. A state undo,
+    /// redo or [`Editor::amend`] can't go back to any more has an id that never comes
+    /// again, so nothing need be done when one is dropped.
     state: u64,
+    saved: u64,
     /// The last undo step is open ([`Editor::amend`]).
     open: Option<OpenStep>,
 }
@@ -346,8 +347,8 @@ pub struct Editor {
 #[derive(Debug, Clone)]
 struct OpenStep {
     redo: Vec<Entry>,
-    /// [`Editor::saved_at`], when the saved state was in `redo`.
-    saved_at: Option<usize>,
+    /// The oldest steps, which went over the limits with this one.
+    trimmed: Vec<Entry>,
 }
 
 impl Editor {
@@ -361,6 +362,7 @@ impl Editor {
             scene: (doc.scene_count() > 0).then_some(0),
             frame: doc.scene_info(0).map(|i| i.first_frame).unwrap_or(1),
         };
+        let state = next_state();
         Editor {
             doc,
             cursor,
@@ -368,8 +370,8 @@ impl Editor {
             redo: Vec::new(),
             limit: Self::DEFAULT_LIMIT,
             byte_limit: Self::DEFAULT_BYTE_LIMIT,
-            saved_at: Some(0),
-            state: next_state(),
+            state,
+            saved: state,
             open: None,
         }
     }
@@ -389,7 +391,6 @@ impl Editor {
     pub fn doc_mut(&mut self) -> &mut MovieDoc {
         self.undo.clear();
         self.redo.clear();
-        self.saved_at = None;
         self.state = next_state();
         self.open = None;
         &mut self.doc
@@ -416,7 +417,7 @@ impl Editor {
         self.open = None;
         let (effect, entry) = self.apply(cmd)?;
         if let Some(e) = entry {
-            self.forget_redo();
+            self.redo.clear();
             self.record(e);
         }
         Ok(effect)
@@ -429,17 +430,18 @@ impl Editor {
     /// have made. Without an open step this is [`Editor::run`], leaving the step open.
     ///
     /// A command that changes nothing (the values are the first ones again) leaves no
-    /// step, and what could be redone, and the saved state, as they were before the run
-    /// of changes. On failure the step stays as it was, and open.
+    /// step, and what could be undone and redone, and the saved state, as they were before
+    /// the run of changes. On failure the step stays as it was, and open.
     ///
     /// The step closes with [`Editor::end_step`], any other command, undo, redo, a save,
     /// or going to another scene or frame.
     pub fn amend(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
         let cursor = self.cursor;
         let mut last = None;
-        if self.open.is_some()
+        if let Some(o) = &mut self.open
             && let Some(mut e) = self.undo.pop()
         {
+            self.undo.splice(0..0, o.trimmed.drain(..));
             e.flip(&mut self.doc);
             self.cursor = e.before;
             self.state = e.state_before;
@@ -448,9 +450,10 @@ impl Editor {
         match self.apply(cmd) {
             Ok((effect, Some(e))) => {
                 if self.open.is_none() {
-                    let saved_at = self.saved_at.filter(|&d| d > self.undo.len());
-                    let redo = self.forget_redo();
-                    self.open = Some(OpenStep { redo, saved_at });
+                    self.open = Some(OpenStep {
+                        redo: std::mem::take(&mut self.redo),
+                        trimmed: Vec::new(),
+                    });
                 }
                 self.record(e);
                 Ok(effect)
@@ -458,15 +461,14 @@ impl Editor {
             Ok((effect, None)) => {
                 if let Some(o) = self.open.take() {
                     self.redo = o.redo;
-                    self.saved_at = self.saved_at.or(o.saved_at);
+                    self.trim(); // (only if the limits were changed meanwhile)
                 }
                 Ok(effect)
             }
             Err(err) => {
                 if let Some(mut e) = last {
                     e.flip(&mut self.doc);
-                    self.state = e.state_after;
-                    self.undo.push(e);
+                    self.record(e);
                 }
                 self.cursor = cursor;
                 Err(err)
@@ -525,30 +527,26 @@ impl Editor {
         }
     }
 
-    /// A step was made: what was undone can't be redone any more. Returns it.
-    fn forget_redo(&mut self) -> Vec<Entry> {
-        if self.saved_at.is_some_and(|d| d > self.undo.len()) {
-            self.saved_at = None; // the saved state was in the redo list
-        }
-        std::mem::take(&mut self.redo)
-    }
-
-    /// `entry` was just run.
+    /// `entry` is the last step: the document is as it left it.
     fn record(&mut self, entry: Entry) {
         self.state = entry.state_after;
         self.undo.push(entry);
         self.trim();
     }
 
+    /// Drop the oldest steps over the limits (an open step keeps them until it closes).
     fn trim(&mut self) {
         let mut bytes: usize = self.undo.iter().map(|e| e.bytes).sum();
-        while self.undo.len() > self.limit || (self.undo.len() > 1 && bytes > self.byte_limit) {
-            let e = self.undo.remove(0);
-            bytes -= e.bytes;
-            self.saved_at = match self.saved_at {
-                Some(0) | None => None,
-                Some(d) => Some(d - 1),
-            };
+        let mut n = 0;
+        while self.undo.len() - n > self.limit
+            || (self.undo.len() - n > 1 && bytes > self.byte_limit)
+        {
+            bytes -= self.undo[n].bytes;
+            n += 1;
+        }
+        let dropped = self.undo.drain(..n);
+        if let Some(o) = &mut self.open {
+            o.trimmed.extend(dropped);
         }
     }
 
@@ -605,12 +603,12 @@ impl Editor {
     /// Whether the document changed since it was opened or last [marked
     /// saved](Editor::mark_saved).
     pub fn is_modified(&self) -> bool {
-        self.saved_at != Some(self.undo.len())
+        self.saved != self.state
     }
 
     /// The document was saved in its current state (the history is kept).
     pub fn mark_saved(&mut self) {
-        self.saved_at = Some(self.undo.len());
+        self.saved = self.state;
         self.open = None;
     }
 
@@ -623,24 +621,10 @@ impl Editor {
     /// that state, wherever it is in the history, is the saved one. If it is no longer
     /// in the history, no state is (the document is modified until the next save).
     pub fn mark_saved_at(&mut self, point: SavePoint) {
-        let id = point.0;
-        let n = self.undo.len();
-        if id == self.state {
+        self.saved = point.0;
+        if self.saved == self.state {
             self.open = None; // it must stay what was saved
-        } else if let Some(o) = &mut self.open {
-            o.saved_at = None; // the file holds another state now
         }
-        self.saved_at = if id == self.state {
-            Some(n)
-        } else if let Some(i) = self.undo.iter().position(|e| e.state_before == id) {
-            Some(i)
-        } else {
-            self.redo
-                .iter()
-                .rev()
-                .position(|e| e.state_after == id)
-                .map(|k| n + 1 + k)
-        };
     }
 }
 
