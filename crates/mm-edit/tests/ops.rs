@@ -795,6 +795,8 @@ fn amending_back_over_the_byte_budget() {
     for budget in (0..4000).step_by(50) {
         let mut ed = saved_in_redo(budget);
         let before = ed.undo_count();
+        let mut without = ed.clone();
+        while without.redo() {}
         ed.amend(&mut SceneCommand::Title("x".repeat(200))).unwrap();
         trimmed += usize::from(ed.undo_count() < before + 1);
         ed.amend(&mut SceneCommand::Title("b".into())).unwrap();
@@ -808,7 +810,7 @@ fn amending_back_over_the_byte_budget() {
         assert_eq!(redone, want, "budget {budget}");
         assert_eq!(
             ed.undo_count(),
-            before + 2,
+            without.undo_count(),
             "{budget}: undo steps were lost"
         );
     }
@@ -1172,4 +1174,40 @@ fn follow_tells_where_the_scene_went() {
             }
         }
     }
+}
+
+/// The limits hold for what can be undone at every moment, also after they were lowered
+/// with steps waiting to be redone: those all stay, and redoing them drops the oldest.
+#[test]
+fn redo_keeps_to_lowered_limits() {
+    let ten = || {
+        let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+        for i in 0..10 {
+            ed.run(&mut SceneCommand::Title(format!("{i}"))).unwrap();
+        }
+        for _ in 0..8 {
+            ed.undo();
+        }
+        ed
+    };
+    let mut ed = ten();
+    ed.set_limits(3, usize::MAX);
+    assert_eq!(ed.undo_count(), 2);
+    let mut redone = 0;
+    while ed.redo() {
+        redone += 1;
+        assert!(ed.undo_count() <= 3, "{} after {redone}", ed.undo_count());
+    }
+    assert_eq!((redone, ed.doc().title()), (8, "9"));
+    while ed.undo() {}
+    assert_eq!(ed.doc().title(), "6");
+
+    // By size: the last step always stays.
+    let mut ed = ten();
+    ed.set_limits(100, 1);
+    while ed.redo() {
+        assert_eq!(ed.undo_count(), 1);
+    }
+    assert!(ed.undo() && !ed.undo());
+    assert_eq!(ed.doc().title(), "8");
 }

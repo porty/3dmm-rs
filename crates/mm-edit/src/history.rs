@@ -430,7 +430,11 @@ impl Editor {
         }
     }
 
-    /// Set the history limits (entries, bytes); at least one entry is kept.
+    /// Set the history limits (entries, bytes) for what can be undone; at least one entry
+    /// is kept. They hold after every command, undo and redo: the oldest steps go. Steps
+    /// waiting to be redone are never dropped for them (the next change clears them), so
+    /// with lowered limits redoing them drops old steps too. (Without a change of limits
+    /// the two together never exceed them.)
     pub fn set_limits(&mut self, entries: usize, bytes: usize) {
         self.limit = entries.max(1);
         self.byte_limit = bytes;
@@ -677,7 +681,7 @@ impl Editor {
         true
     }
 
-    /// Repeat the last undone step.
+    /// Repeat the last undone step ([`Editor::set_limits`] hold for it as for a new one).
     pub fn redo(&mut self) -> bool {
         let Some(mut e) = self.redo.pop() else {
             return false;
@@ -689,9 +693,8 @@ impl Editor {
         };
         e.flip(&mut self.doc);
         self.cursor = e.after;
-        self.state = e.state_after;
-        self.undo.push(e);
         self.open = None;
+        self.record(e);
         true
     }
 

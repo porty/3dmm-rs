@@ -202,7 +202,9 @@ changes nothing (the same title, the camera already in effect, removing a pause 
 isn't there): its snapshots equal the document (opening a scene or marking it dirty is not
 a change), so they are put back, no step is recorded, and the movie isn't modified. The
 history keeps 100
-steps and at most 64 MB of snapshots (`set_limits`). Saving doesn't change the document
+steps and at most 64 MB of snapshots (`set_limits`); the limits hold for what can be
+undone, after a redo too, while steps waiting to be redone are only dropped by the next
+change. Saving doesn't change the document
 (`to_bytes`), so the history survives it; `mark_saved` and `is_modified` track the saved
 state. Retail keeps one level and clears it on Save.
 
