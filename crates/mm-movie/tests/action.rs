@@ -157,6 +157,10 @@ fn damaged_templates() {
         }
         let bad = mm_math::Mat34::translation(mm_math::Vec3::new(f32::NAN, f32::MAX, 0.0));
         t.actions[3].matrices.fill(bad);
+        // An action far longer than any.
+        let mut long = t.actions[0].clone();
+        long.cels = long.cels.iter().cycle().take(300_000).cloned().collect();
+        t.actions.push(long);
         body.template = Arc::new(t);
     }
     movie.scenes[0].bodies[index] = Some(body);
@@ -173,15 +177,65 @@ fn damaged_templates() {
     assert!(seen(r.render(&mut p, 0, 0, (90, 60), 1).unwrap()) > 50);
     assert!(p.bounds(1).is_none() && p.camera(1, 1.0).is_none());
     assert!(r.render(&mut p, 1, 0, (90, 60), 1).is_err());
-    for anid in [2, 3, 4, usize::MAX] {
+    assert!(p.bounds(3).is_none(), "no point is a number");
+    assert_eq!(seen(r.render(&mut p, 3, 0, (90, 60), 1).unwrap()), 0);
+    // Bounded by a part of its cels, so within a moment.
+    let (lo, hi) = p.bounds(0).unwrap();
+    let (a, b) = p.bounds(4).unwrap();
+    assert!(a.x >= lo.x && a.y >= lo.y && a.z >= lo.z);
+    assert!(b.x <= hi.x && b.y <= hi.y && b.z <= hi.z && b.y > a.y);
+    assert!(seen(r.render(&mut p, 4, 299_999, (90, 60), 1).unwrap()) > 50);
+    for anid in [2, 3, 5, usize::MAX] {
         for cel in [0, 1, usize::MAX] {
             let _ = p.bounds(anid);
             let _ = r.render(&mut p, anid, cel, (90, 60), 2);
         }
     }
-    assert!(r.render(&mut p, 4, 0, (90, 60), 1).is_err());
+    assert!(r.render(&mut p, 5, 0, (90, 60), 1).is_err());
     assert!(ActionPoser::new(&movie, 0, usize::MAX, 1).is_none());
     assert!(ActionPoser::new(&movie, 99, 0, 1).is_none());
     // And the sound one still draws after them.
     assert!(seen(r.render(&mut p, 0, 0, (90, 60), 1).unwrap()) > 50);
+}
+
+/// Moved to another frame a poser keeps its bounds, and says whether pictures are the
+/// same: exactly when they are, over the frames of the sample movies.
+#[test]
+fn moved_posers_say_whether_they_look_the_same() {
+    let Some((lib, list)) = setup() else { return };
+    let mut r = ActionRenderer::default();
+    let (mut same, mut other) = (0, 0);
+    for bytes in list.into_iter().take(4) {
+        let movie = Movie::load_bytes(&lib, bytes).unwrap();
+        for (si, scene) in movie.scenes.iter().enumerate().take(3) {
+            for index in 0..scene.bodies.len().min(6) {
+                let at = |f| ActionPoser::new(&movie, si, index, f);
+                let frames: Vec<i32> = (1..200).step_by(7).filter(|&f| at(f).is_some()).collect();
+                let Some(mut p) = frames.first().and_then(|&f| at(f)) else {
+                    continue;
+                };
+                let picture = |r: &mut ActionRenderer, p: &mut ActionPoser| {
+                    r.render(p, 0, 0, (60, 40), 1).ok().map(|i| i.rgba)
+                };
+                let mut was = picture(&mut r, &mut p);
+                for &f in &frames[1..] {
+                    let says = p.update(at(f).unwrap(), 0);
+                    let now = picture(&mut r, &mut p);
+                    // The moved one draws as one made there does.
+                    let mut fresh = at(f).unwrap();
+                    assert_eq!(p.bounds(0), fresh.bounds(0));
+                    assert!(now == picture(&mut r, &mut fresh));
+                    if says {
+                        assert!(now == was, "actor {index} at {f}");
+                        same += 1;
+                    } else {
+                        other += 1;
+                    }
+                    was = now;
+                }
+            }
+        }
+    }
+    eprintln!("{same} the same, {other} not");
+    assert!(same > 20);
 }

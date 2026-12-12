@@ -42,6 +42,9 @@ const FOV: f32 = 35.0;
 const MARGIN: f32 = 1.06;
 /// More vertices than this, over all cels, are bounded by their models' boxes.
 const MAX_BOUND_VERTICES: usize = 2_000_000;
+/// An action of more cels than this (a damaged one: the longest of the Studio's have a few
+/// dozen) is bounded by that many of them, evenly spread.
+const MAX_BOUND_CELS: usize = 1000;
 
 /// Rows of the studio's shade tables.
 const SHADE_ROWS: usize = 16;
@@ -93,6 +96,57 @@ impl ActionPoser {
         &self.body
     }
 
+    /// Take the place of `self`, made for another frame or after an edit, keeping the
+    /// [bounds](Self::bounds) that are the same. Returns whether pictures of action `anid`
+    /// are the same as before.
+    pub fn update(&mut self, now: ActionPoser, anid: usize) -> bool {
+        let t = now.body.template.clone();
+        if !Arc::ptr_eq(&t, &self.body.template) || !Arc::ptr_eq(&now.body.file, &self.body.file) {
+            *self = now;
+            return false;
+        }
+        // Parts with another model matter to the actions with a cel that leaves them one.
+        let other: Vec<usize> = (0..now.state.part_count())
+            .filter(|&i| now.state.part_model(i) != self.state.part_model(i))
+            .collect();
+        let same_models = |anid: usize| {
+            other.is_empty()
+                || t.actions.get(anid).is_some_and(|a| {
+                    a.cels.iter().all(|c| {
+                        other.iter().all(|&i| {
+                            c.parts
+                                .get(i)
+                                .is_some_and(|p| p.model != mm_model::tmpl::CHID_MODEL_NIL)
+                        })
+                    })
+                })
+        };
+        let same_costume = (0..now.state.set_count()).all(|i| {
+            use mm_model::PartSetMaterial as P;
+            match (
+                self.state.part_set_material(i),
+                now.state.part_set_material(i),
+            ) {
+                (Some(P::None), Some(P::None)) => true,
+                (Some(P::Cmtl(a)), Some(P::Cmtl(b))) => a == b,
+                (Some(P::Mtrl(a)), Some(P::Mtrl(b))) => match (a, b) {
+                    (SetMaterial::Generic(a), SetMaterial::Generic(b)) => Arc::ptr_eq(a, b),
+                    (
+                        SetMaterial::Solid { base, range },
+                        SetMaterial::Solid { base: b, range: r },
+                    ) => (base, range) == (b, r),
+                    _ => false,
+                },
+                _ => false,
+            }
+        });
+        let same = same_costume && same_models(anid);
+        self.bounds.retain(|&a, _| same_models(a));
+        self.body = now.body;
+        self.state = now.state;
+        same
+    }
+
     /// The body in cel `cel` (wrapped) of action `anid`. Fails for an action without cels
     /// or a damaged one.
     pub fn pose(&self, anid: usize, cel: usize) -> Result<BodyState> {
@@ -128,7 +182,7 @@ impl ActionPoser {
         // The box of each model, for the actions with too many vertices to go through.
         let mut boxes: HashMap<mm_chunky::ChunkId, Option<(Vec3, Vec3)>> = HashMap::new();
         let mut left = MAX_BOUND_VERTICES;
-        for cel in 0..cels {
+        for cel in (0..cels).step_by(cels.div_ceil(MAX_BOUND_CELS).max(1)) {
             // A damaged cel shows nothing: the others are framed.
             let Ok(mut b) = self.pose(anid, cel) else {
                 continue;
@@ -321,6 +375,15 @@ impl ActionRenderer {
             return Err(Error::invalid(format!("a picture of {w} x {h} pixels")));
         };
         self.renderer.render(&scene, target)?;
+        // Materials of other actors go, and of the movie as it was before an edit.
+        self.generic.retain(|(f, cno, _)| {
+            parts.iter().any(|p| match p.material {
+                mm_model::PartMaterial::Generic(SetMaterial::Generic(g)) => {
+                    g.material.cno.0 == *cno && Arc::ptr_eq(&g.file, f)
+                }
+                _ => false,
+            })
+        });
         Ok(target.resolve(samples, self.renderer.palette()))
     }
 }
