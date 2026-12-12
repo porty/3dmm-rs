@@ -499,3 +499,56 @@ fn loading_after_another_movie_changes_nothing() {
     }
     assert!(shared > 0 || before.is_none());
 }
+
+/// With the real discs (`MM_TEST_ISOS`, a path list with the US and the UK one): a movie
+/// loaded after the same one was loaded with the other disc's voices and fonts has this
+/// one's, all of them.
+#[test]
+fn loading_after_the_other_edition_changes_nothing() {
+    use mm_content::{Edition, EditionChoice, Library};
+    let Some((_, list)) = setup() else { return };
+    let Some(isos) = std::env::var_os("MM_TEST_ISOS") else {
+        eprintln!("MM_TEST_ISOS not set; skipping");
+        return;
+    };
+    let mut both = Library::new();
+    for iso in std::env::split_paths(&isos) {
+        both.merge(Library::open_path(iso).unwrap());
+    }
+    if both.editions().len() < 2 {
+        return;
+    }
+    let [us, uk] = Edition::ALL.map(|e| both.with_edition(EditionChoice::all(e)).0);
+    // Every sound's data and every 3-D text's shapes.
+    let content = |m: &Movie| {
+        let sounds: Vec<_> = m.sounds().map(|(k, s)| (*k, s.data())).collect();
+        let texts: Vec<_> = (m.scenes.iter().flat_map(|s| &s.bodies).flatten())
+            .filter(|b| b.is_text())
+            .map(|b| {
+                let mut v: Vec<_> = (b.template.models.iter())
+                    .map(|(k, (_, m))| (*k, format!("{:?}", m.vertices)))
+                    .collect();
+                v.sort();
+                v
+            })
+            .collect();
+        (sounds, texts)
+    };
+    let mut differ = (0, 0);
+    for path in &list {
+        let bytes = std::fs::read(path).unwrap();
+        if bytes.len() > 2_000_000 {
+            continue;
+        }
+        let load = |lib| Movie::load_bytes(lib, bytes.clone()).unwrap();
+        let (a, b) = (load(&us), load(&uk));
+        let after = |lib, m| content(&Movie::load_after(lib, bytes.clone(), m).unwrap());
+        let (ca, cb) = (content(&a), content(&b));
+        assert!(after(&uk, &a) == cb, "{}: UK after US", path.display());
+        assert!(after(&us, &b) == ca, "{}: US after UK", path.display());
+        differ.0 += usize::from(ca.0 != cb.0);
+        differ.1 += usize::from(ca.1 != cb.1);
+    }
+    println!("movies with other sounds, other letters: {differ:?}");
+    assert!(differ.0 + differ.1 > 0, "no movie tells the discs apart");
+}
