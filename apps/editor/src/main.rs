@@ -211,7 +211,8 @@ struct Args {
     content: Vec<PathBuf>,
     seek: Option<(usize, i32)>,
     no_audio: bool,
-    /// Sound is mixed and timed but goes nowhere (tries the app without a device).
+    /// Sounds play on the clock but nothing is mixed or heard (the renderer is dropped):
+    /// tries the app without a device.
     null_audio: bool,
     /// Neither read nor write the remembered layout.
     no_prefs: bool,
@@ -364,6 +365,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         "Panels",
         &[
             ("A · N", "The library's actors · sounds"),
+            ("↑ ↓ · Enter", "In the sounds: play the next · play or stop"),
             ("[ · ]", "Show or hide the library · the inspector"),
             ("? · H", "These shortcuts"),
         ],
@@ -2221,7 +2223,7 @@ impl App for Studio {
         if self.audio.pending() {
             t.wake_after(std::time::Duration::from_millis(50));
         }
-        if let Some(at) = self.audio.preview_wake(now) {
+        if let Some(at) = self.preview_wake(now) {
             t.wake_at(at);
         }
         // The camera views of the current scene's background, for the scene panel.

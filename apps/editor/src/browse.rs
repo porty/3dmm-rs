@@ -55,6 +55,19 @@ pub struct TemplateItem {
     pub image: Option<Image>,
 }
 
+/// What is known of a sound's length.
+#[derive(Clone, Copy)]
+enum Length {
+    /// Read: milliseconds, or that its data doesn't say.
+    Read(Option<f64>),
+    /// It couldn't be read (a disc or drive gone for a moment, perhaps): not tried again
+    /// before this clock time.
+    Failed { until: f64 },
+}
+
+/// How long (seconds) after a sound couldn't be read it is tried again, at the earliest.
+const RETRY_S: f64 = 5.0;
+
 /// The browsable content of a library.
 #[derive(Default)]
 pub struct Catalog {
@@ -63,10 +76,10 @@ pub struct Catalog {
     pub materials: Vec<MaterialItem>,
     /// Library sounds by name, within each class.
     pub sounds: Vec<SoundItem>,
-    /// The library sounds' lengths (ms; `None`: unknown), read when first shown. Kept here
+    /// The library sounds' lengths, read when first shown. Kept here
     /// because the catalog is made again whenever the content changes (another library, an
     /// edition, a pack, a movie's expansions), so a length never outlives its sound.
-    lengths: RefCell<HashMap<Tag, Option<f64>>>,
+    lengths: RefCell<HashMap<Tag, Length>>,
     /// Camera thumbnails by background, made when first asked for.
     cameras: HashMap<Tag, Vec<CameraItem>>,
 }
@@ -81,18 +94,23 @@ pub fn thumbnail_image(lib: &Library, th: &Thumbnail) -> Option<Image> {
     Image::from_rgba(rgba.width, rgba.height, rgba.rgba)
 }
 
-/// A sound of the library: where it is, and what its `MSND` says.
-pub fn library_sound(
+/// Read a sound of the library, once: `f` gets what its `MSND` says and its data (`None`:
+/// a sound without any). An error if it, or its data, can't be read.
+pub fn library_sound<T>(
     lib: &Library,
     tag: &Tag,
-) -> Result<(mm_content::ChunkRef, mm_movie::SoundInfo), String> {
+    f: impl FnOnce(&mm_movie::SoundInfo, Option<&[u8]>) -> T,
+) -> Result<T, String> {
     let r = lib
         .resolve(tag)
         .map_err(|e| e.to_string())?
         .ok_or("it is not in the content")?;
     let c = r.chunk().ok_or("it is not in the content")?;
-    let info = mm_movie::SoundInfo::from_chunk(&r.file, c).map_err(|e| e.to_string())?;
-    Ok((r, info))
+    let (info, data) = mm_movie::SoundInfo::read(&r.file, c).map_err(|e| e.to_string())?;
+    if info.data.is_some() && data.is_none() {
+        return Err("its data can't be read".into());
+    }
+    Ok(f(&info, data.as_deref()))
 }
 
 fn entry_name(lib: &Library, tag: &Tag) -> Option<String> {
@@ -219,15 +237,34 @@ impl Catalog {
     }
 
     /// The length of a library sound of `lib` (the library this catalog is of) in
-    /// milliseconds, from its headers; kept, so drawing a list doesn't read it again.
-    pub fn sound_ms(&self, lib: &Library, tag: &Tag) -> Option<f64> {
-        if let Some(ms) = self.lengths.borrow().get(tag) {
-            return *ms;
+    /// milliseconds, from its headers; kept, so drawing a list doesn't read it again. One
+    /// that can't be read is tried again, but not at every drawing (`now`: the clock, in
+    /// seconds).
+    pub fn sound_ms(&self, lib: &Library, tag: &Tag, now: f64) -> Option<f64> {
+        self.length(tag, now, || library_sound(lib, tag, |i, _| i.duration_ms))
+    }
+
+    fn length(
+        &self,
+        tag: &Tag,
+        now: f64,
+        read: impl FnOnce() -> Result<Option<f64>, String>,
+    ) -> Option<f64> {
+        match self.lengths.borrow().get(tag) {
+            Some(Length::Read(ms)) => return *ms,
+            Some(Length::Failed { until }) if now < *until => return None,
+            _ => {}
         }
-        let ms = library_sound(lib, tag)
-            .ok()
-            .and_then(|(_, i)| i.duration_ms);
-        self.lengths.borrow_mut().insert(*tag, ms);
+        let (length, ms) = match read() {
+            Ok(ms) => (Length::Read(ms), ms),
+            Err(_) => (
+                Length::Failed {
+                    until: now + RETRY_S,
+                },
+                None,
+            ),
+        };
+        self.lengths.borrow_mut().insert(*tag, length);
         ms
     }
 
@@ -277,6 +314,36 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A length read is kept, also "unknown"; a failed read is tried again, later.
+    #[test]
+    fn lengths_are_kept_and_failures_tried_again() {
+        let c = Catalog::default();
+        let tag = |n| Tag {
+            sid: 2,
+            ctg: ChunkTag::new(b"MSND"),
+            cno: mm_core::ChunkNumber(n),
+        };
+        let reads = std::cell::Cell::new(0);
+        let get = |n, now, r: Result<Option<f64>, &str>| {
+            c.length(&tag(n), now, || {
+                reads.set(reads.get() + 1);
+                r.map_err(str::to_string)
+            })
+        };
+        assert_eq!(get(1, 0.0, Err("gone")), None);
+        for i in 0..100 {
+            assert_eq!(get(1, f64::from(i) * 0.04, Ok(Some(5.0))), None);
+        }
+        assert_eq!(reads.get(), 1, "not at every drawing");
+        assert_eq!(get(1, 6.0, Err("still")), None);
+        assert_eq!(get(1, 12.0, Ok(Some(5.0))), Some(5.0));
+        assert_eq!(get(1, 99.0, Err("kept")), Some(5.0));
+        assert_eq!(reads.get(), 3);
+        assert_eq!(get(2, 0.0, Ok(None)), None);
+        assert_eq!(get(2, 99.0, Ok(Some(1.0))), None);
+        assert_eq!(reads.get(), 4);
+    }
 
     #[test]
     fn names() {

@@ -104,6 +104,39 @@ fn styled_button(
         .child(text(label.to_string()).font(theme.label).color(ink))
 }
 
+/// A [`button`] as wide as its parent whose label is cut short ("…") rather than run out of
+/// it: for a label with a name in it. The whole label is its accessible name and tooltip.
+pub fn wide_button<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    label: &str,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .w_full()
+        .h(28.0)
+        .px(12.0)
+        .radius(6.0)
+        .center()
+        .fill(theme.track)
+        .hover_fill(theme.hover)
+        .press_fill(theme.press)
+        .cursor(rune::Cursor::Pointer)
+        .child(
+            text(label.to_string())
+                .font(theme.label)
+                .color(theme.text)
+                .truncate(),
+        )
+        .on_press(on_press)
+        .focusable(true)
+        .keyboard_focus_only()
+}
+
 /// A horizontal slider over `min..=max`, `width` points wide. `on_change` gets the new value
 /// on press and while dragging.
 pub fn slider<S: 'static>(
@@ -226,7 +259,9 @@ pub fn icon_button<S: 'static>(
 }
 
 /// A small [`icon_button`] for use inside a list row or beside a line of text, its icon in
-/// `ink`. A press of it is not also a press of the row it is in.
+/// `ink`. A press of it is not also a press of the row it is in. Tab stops at it: in a list
+/// of many rows take it out (`tab_index(-1)`) and give the list a key for it
+/// ([`RowAct::Enter`]).
 pub fn small_icon_button<S: 'static>(
     key: &str,
     icon: &'static rune::Icon,
@@ -249,6 +284,8 @@ pub fn small_icon_button<S: 'static>(
         .on_press(on_press)
         .focusable(true)
         .keyboard_focus_only()
+        // Enter as well as Space, which a Rune button leaves to the window.
+        .press_on_return()
         .child(rune::icon(icon, 14.0).color(ink))
 }
 
@@ -449,8 +486,25 @@ pub fn list_with<S: 'static>(
             label: row_label(s, i),
             ..ListRow::default()
         },
-        on_select,
+        move |s: &mut S, i, act| {
+            if matches!(act, RowAct::Enter { .. }) {
+                return false;
+            }
+            on_select(s, i);
+            true
+        },
     )
+}
+
+/// What was done to a row of [`list_rows`]. `repeat`: by a key held down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowAct {
+    /// Clicked (it may be the selected one already).
+    Press,
+    /// Reached with Up, Down, Home or End from another row.
+    Step { repeat: bool },
+    /// Enter on the selected row.
+    Enter { repeat: bool },
 }
 
 /// A row of [`list_rows`]: its text, with an element before it (a button) and one after it
@@ -466,7 +520,8 @@ pub struct ListRow {
 
 /// [`list_with`] whose rows have more than a text: `row` makes row `i` ([`ListRow`]), told
 /// whether it is the selected one (drawn in the accent colour). Only rows in view are made.
-/// `on_select` is also called for a click on the row already selected.
+/// `on_row` is told what was done to a row ([`RowAct`]) and whether it took it (an Enter it
+/// didn't is the app's).
 #[allow(clippy::too_many_arguments)]
 pub fn list_rows<S: 'static>(
     theme: &Theme,
@@ -475,11 +530,11 @@ pub fn list_rows<S: 'static>(
     selected: Option<usize>,
     click_lets_go: bool,
     make_row: impl Fn(&S, usize, bool) -> ListRow + 'static,
-    on_select: impl Fn(&mut S, usize) + 'static,
+    on_row: impl Fn(&mut S, usize, RowAct) -> bool + 'static,
 ) -> El {
     let theme = *theme;
-    let on_select = Rc::new(on_select);
-    let select_row = on_select.clone();
+    let on_row = Rc::new(on_row);
+    let press_row = on_row.clone();
     let rows = col()
         .key(key)
         .w_full()
@@ -490,7 +545,7 @@ pub fn list_rows<S: 'static>(
             move |_: &S, i| Cow::Owned(row_key(key, i)),
             move |s: &S, i| {
                 let picked = selected == Some(i);
-                let on_select = select_row.clone();
+                let on_row = press_row.clone();
                 let ListRow {
                     label,
                     name,
@@ -526,7 +581,7 @@ pub fn list_rows<S: 'static>(
                     })
                     .hover_fill(if picked { theme.accent } else { theme.hover })
                     .on_press_tx(move |s: &mut S, tx| {
-                        on_select(s, i);
+                        on_row(s, i, RowAct::Press);
                         if click_lets_go {
                             tx.blur();
                         }
@@ -541,8 +596,9 @@ pub fn list_rows<S: 'static>(
                 }
             },
         );
+    let box_key = format!("{key}-scroll");
     let rows_box = col()
-        .key(format!("{key}-scroll").as_str())
+        .key(box_key.as_str())
         .role("listbox")
         .scroll(ScrollSpec::default())
         .grow(1.0)
@@ -555,6 +611,12 @@ pub fn list_rows<S: 'static>(
     };
     rows_box
         .on_key(move |s: &mut S, e, tx| {
+            let repeat = tx.key_repeat();
+            if let (Key::Enter, Some(i)) = (&e.key, selected) {
+                // A focused control inside a row has its own Enter.
+                return tx.focused() == Some(box_key.as_str())
+                    && on_row(s, i, RowAct::Enter { repeat });
+            }
             let next = match (&e.key, selected) {
                 (Key::Down, Some(i)) if i + 1 < count => i + 1,
                 (Key::Down, None) if count > 0 => 0,
@@ -563,7 +625,10 @@ pub fn list_rows<S: 'static>(
                 (Key::End, _) if count > 0 => count - 1,
                 _ => return false,
             };
-            on_select(s, next);
+            // Home on the first row (End on the last) goes nowhere.
+            if selected != Some(next) {
+                on_row(s, next, RowAct::Step { repeat });
+            }
             tx.scroll_into_view(row_key(key, next));
             true
         })
@@ -753,7 +818,7 @@ pub fn tabs<S: 'static>(
                 .label(*label)
                 .checked(on)
                 .h_full()
-                .px(8.0)
+                .px(3.0) // the least; `grow` shares out the rest
                 .grow(1.0)
                 .center()
                 .hover_fill(theme.hover)

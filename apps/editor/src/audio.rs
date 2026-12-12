@@ -8,8 +8,8 @@
 //! `sound_preview`): the same output, with a mixer of that sound instead of the movie's.
 //!
 //! The output is opened on the first Play or preview (on a worker thread where there are
-//! threads), so an editor that never plays, or runs headless, never touches the sound
-//! device. `--null-audio` plays into nothing, for trying the app without one.
+//! threads), so an editor that never plays never touches the sound device. `--null-audio`
+//! opens none: only the clock runs, nothing is mixed (the renderer is dropped).
 
 use std::sync::Arc;
 
@@ -21,7 +21,9 @@ use mm_audio::{Controller, Mixer, Timeline, TimelineBuilder};
 use mm_core::Tag;
 use mm_movie::{Movie, Player, PlayerOptions};
 
-use crate::sound_preview::{Gate, SoundPreview, Step};
+#[cfg(target_arch = "wasm32")]
+use crate::sound_preview::context_gate;
+use crate::sound_preview::{Gate, SoundPreview, Step, held_up};
 
 /// Without the `sound` feature (no `cpal`, e.g. 32-bit Linux without 32-bit ALSA) there
 /// is no output; everything else is the same.
@@ -64,7 +66,8 @@ impl Output {
         })
     }
 
-    /// An output that goes nowhere: everything happens on the clock, nothing is heard.
+    /// No output at all: previews and the movie run on the clock, and what the controller
+    /// is given goes nowhere (its renderer is dropped here).
     fn null() -> Output {
         Output {
             device: None,
@@ -385,6 +388,9 @@ impl EditorAudio {
     /// preview ends. `None` without one.
     pub fn preview_wake(&self, now: f64) -> Option<f64> {
         let p = self.preview.as_ref()?;
+        if p.starting() {
+            return Some(now);
+        }
         Some(p.ends_at().unwrap_or(f64::INFINITY).min(now + 0.05))
     }
 
@@ -397,19 +403,16 @@ impl EditorAudio {
             Out::Failed(e) => return Gate::Fail(format!("no sound ({e})")),
             Out::Open(o) => o,
         };
-        if midi && self.font.is_none() {
-            return match &self.font_error {
-                Some(e) => Gate::Fail(format!("MIDI music needs a SoundFont: {e}")),
-                None => Gate::Wait,
-            };
-        }
-        // A browser's audio runs only after a click or key press: until then the status
-        // line asks for one.
         #[cfg(target_arch = "wasm32")]
-        match mm_gui::web::audio_state().as_str() {
-            "running" => {}
-            "closed" | "none" => return Gate::Fail("the sound output is gone".into()),
-            _ => return Gate::Wait,
+        let context = context_gate(&mm_gui::web::audio_state());
+        #[cfg(not(target_arch = "wasm32"))]
+        let context = None;
+        let font = (midi && self.font.is_none()).then(|| match &self.font_error {
+            Some(e) => Gate::Fail(format!("MIDI music needs a SoundFont: {e}")),
+            None => Gate::Wait,
+        });
+        if let Some(g) = held_up([context, font]) {
+            return g;
         }
         let since = *self.opened_at.get_or_insert(now);
         if o.live && o.ctl.callbacks() == 0 && now - since < FIRST_CALLBACK_S {
@@ -426,9 +429,9 @@ impl EditorAudio {
         let midi = self.preview.as_ref()?.has_midi();
         let gate = self.gate(now, midi);
         let step = self.preview.as_mut()?.poll(now, gate);
-        let (pos, event) = match step {
+        let pos = match step {
             Step::Wait => return None,
-            Step::At(ms) => (ms, None),
+            Step::At(ms) => ms,
             Step::Start(tl) => {
                 let Out::Open(o) = &mut self.out else {
                     return None;
@@ -445,7 +448,9 @@ impl EditorAudio {
                 o.ctl.seek();
                 #[cfg(test)]
                 self.heard.push(tl);
-                (0.0, Some(PreviewEvent::Started))
+                // Its clock starts at the next tick: this one's time is from before the
+                // mixer was made, which can take long.
+                return Some(PreviewEvent::Started);
             }
             Step::Ended => {
                 self.stop_preview();
@@ -459,7 +464,7 @@ impl EditorAudio {
         if let Out::Open(o) = &mut self.out {
             o.ctl.update(pos, true, 1.0);
         }
-        event
+        None
     }
 
     /// Whether the movie or sound being played has MIDI music and there is no SoundFont yet

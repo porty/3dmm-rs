@@ -16,7 +16,8 @@ use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
 use mm_gui::rune::text;
 use mm_gui::rune::{TextEdit, text_input};
 use mm_gui::widgets::{
-    ListRow, button, caption, heading, label, list_rows, small_icon_button, toggle_button,
+    ListRow, RowAct, button, caption, heading, label, list_rows, small_icon_button, toggle_button,
+    wide_button,
 };
 use mm_gui::{Color, El, Theme, col, el, icons, row};
 use mm_movie::file::SoundType;
@@ -47,15 +48,23 @@ pub fn class_name(t: SoundType) -> &'static str {
     }
 }
 
-/// Where a preview was started: it stops when its row there goes (another tab, filtered
-/// away, deleted, undone, another frame), so what plays always has its stop button in view.
+/// Where a preview was started: only the button there is its stop button, and it stops when
+/// its row there goes (another tab, filtered away, deleted, undone, another frame). The row
+/// may still be scrolled out of view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreviewFrom {
     /// The library's list of sounds.
     List,
-    /// The sounds at this frame, in the library or (true) the inspector.
-    Here(bool),
+    /// The sounds of `target` at this frame, in the library or the inspector.
+    Here {
+        inspector: bool,
+        target: SoundTarget,
+    },
 }
+
+/// How long (seconds) the selection must rest after a held arrow key moved it before its
+/// sound plays (more than the pause between two repeats).
+const SETTLE_S: f64 = 0.2;
 
 /// The data of a sound of the movie's own.
 type OwnData = Arc<[u8]>;
@@ -64,6 +73,8 @@ type OwnData = Arc<[u8]>;
 pub struct Previewing {
     from: PreviewFrom,
     tags: Vec<Tag>,
+    /// By its button, not by selecting its row: then it is always said why it isn't heard.
+    asked: bool,
     /// The movie's own sounds among them, as they were: an undo and another import can
     /// put a different sound at the same number.
     own: Vec<(Tag, OwnData)>,
@@ -114,6 +125,11 @@ pub struct SoundUi {
     pub preview: Option<Previewing>,
     /// Why the last preview wasn't heard, as put in the status line.
     preview_note: Option<String>,
+    /// Why sounds weren't heard, as far as it was said: once each while only selecting.
+    told: Vec<String>,
+    /// The sound a held arrow key is at, and when it plays if it stays there (`None`:
+    /// from the next tick on).
+    settle: Option<(Tag, Option<f64>)>,
 }
 
 impl Default for SoundUi {
@@ -130,6 +146,8 @@ impl Default for SoundUi {
             here_doc: None,
             preview: None,
             preview_note: None,
+            told: Vec::new(),
+            settle: None,
         }
     }
 }
@@ -196,7 +214,7 @@ impl Studio {
             let s = self.project.doc().user_sound(tag.cno)?;
             return s.info.duration_ms.filter(|_| !s.info.invalid);
         }
-        self.catalog.sound_ms(self.lib.as_deref()?, tag)
+        self.catalog.sound_ms(self.lib.as_deref()?, tag, self.clock)
     }
 
     /// How the length of sounds played one after another reads, if it is known.
@@ -220,41 +238,62 @@ impl Studio {
             return Ok((Clip::decode(kind, &data)?, Some(data)));
         }
         let lib = self.lib.as_deref().ok_or("the content is not loaded")?;
-        let (r, info) = crate::browse::library_sound(lib, tag)?;
-        let id = info.data.ok_or(NO_DATA)?;
-        let data = r
-            .file
-            .data_of(id.tag, id.number)
-            .map_err(|e| e.to_string())?;
-        Ok((Clip::decode(info.kind, &data)?, None))
+        let clip = crate::browse::library_sound(lib, tag, |info, data| {
+            Clip::decode(info.kind, data.ok_or(NO_DATA)?)
+        })??;
+        Ok((clip, None))
     }
 
     /// A row of the list was chosen (clicked, or reached with the arrow keys): it plays
     /// from its start, also when it was the chosen one.
     pub(crate) fn choose_sound(&mut self, tag: Tag) {
         self.sound.pick = Some(tag);
-        self.play_sounds(vec![tag], PreviewFrom::List);
+        self.play_sounds(vec![tag], PreviewFrom::List, false);
+    }
+
+    /// A held arrow key passes a row: it is chosen, and plays once the key lets it be
+    /// ([`preview_tick`](Self::preview_tick)), so the sounds passed aren't even decoded.
+    fn pass_sound(&mut self, tag: Tag) {
+        self.stop_sound_preview();
+        self.sound.pick = Some(tag);
+        self.sound.settle = Some((tag, None));
+    }
+
+    /// What was done to the row of `tag` in the list; whether it was taken.
+    fn sound_row(&mut self, tag: Tag, act: RowAct) -> bool {
+        match act {
+            RowAct::Press | RowAct::Step { repeat: false } => self.choose_sound(tag),
+            RowAct::Step { repeat: true } => self.pass_sound(tag),
+            RowAct::Enter { repeat: false } => self.press_play(vec![tag], PreviewFrom::List),
+            RowAct::Enter { repeat: true } => {}
+        }
+        true
+    }
+
+    /// Whether these sounds play (or wait to), started there.
+    pub(crate) fn plays_here(&self, tags: &[Tag], from: PreviewFrom) -> bool {
+        self.audio.is_preview(tags) && self.sound.preview.as_ref().is_some_and(|p| p.from == from)
     }
 
     /// A sound's play button: stop it if it plays (or waits to), else play it. In the list
     /// it is then the chosen sound too, so Add adds what was heard.
     pub(crate) fn press_play(&mut self, tags: Vec<Tag>, from: PreviewFrom) {
-        if self.audio.is_preview(&tags) {
+        if self.plays_here(&tags, from) {
             self.stop_sound_preview();
             return;
         }
         if let (PreviewFrom::List, [tag]) = (from, &tags[..]) {
             self.sound.pick = Some(*tag);
         }
-        self.play_sounds(tags, from);
+        self.play_sounds(tags, from, true);
     }
 
     /// Play sounds once, one after another, at full volume, on their own: the movie
     /// pauses, and what played before stops.
-    fn play_sounds(&mut self, tags: Vec<Tag>, from: PreviewFrom) {
+    fn play_sounds(&mut self, tags: Vec<Tag>, from: PreviewFrom, asked: bool) {
         self.stop_sound_preview();
         if let Some(why) = self.audio.unavailable() {
-            return self.not_played(&tags, &why);
+            return self.not_played(&tags, &why, asked);
         }
         let (mut clips, mut own) = (Vec::new(), Vec::new());
         for tag in &tags {
@@ -263,7 +302,7 @@ impl Studio {
                     clips.push(clip);
                     own.extend(data.map(|d| (*tag, d)));
                 }
-                Err(e) => return self.not_played(&tags, &e),
+                Err(e) => return self.not_played(&tags, &e, asked),
             }
         }
         self.playing = false;
@@ -276,13 +315,23 @@ impl Studio {
         self.sound.preview = Some(Previewing {
             from,
             tags: tags.clone(),
+            asked,
             own,
             generation: self.project.generation,
         });
         self.audio.preview(tags, clips);
     }
 
-    fn not_played(&mut self, tags: &[Tag], why: &str) {
+    /// Say why sounds aren't heard; a reason said before only if they were `asked` for by
+    /// their button, as going through the list would else repeat it at every row.
+    fn not_played(&mut self, tags: &[Tag], why: &str, asked: bool) {
+        let told = self.sound.told.iter().any(|t| t == why);
+        if told && !asked {
+            return;
+        }
+        if !told {
+            self.sound.told.push(why.to_string());
+        }
         let names: Vec<String> = tags.iter().map(|t| self.sound_name(t)).collect();
         self.status = format!("“{}” is not played: {why}", names.join(" → "));
         self.sound.preview_note = Some(self.status.clone());
@@ -290,7 +339,37 @@ impl Studio {
 
     pub(crate) fn stop_sound_preview(&mut self) {
         self.sound.preview = None;
+        self.sound.settle = None;
         self.audio.stop_preview();
+    }
+
+    /// When to come back for the preview, or for one that waits for a held key.
+    pub(crate) fn preview_wake(&self, now: f64) -> Option<f64> {
+        let settles = self.sound.settle.map(|(_, at)| at.unwrap_or(now));
+        settles.or_else(|| self.audio.preview_wake(now))
+    }
+
+    /// Play the sound a held arrow key was let go at; returns whether it did.
+    fn settle_tick(&mut self, now: f64) -> bool {
+        let Some((tag, at)) = self.sound.settle else {
+            return false;
+        };
+        if self.sound.pick != Some(tag)
+            || !self.library_shows(LibTab::Sounds)
+            || !self.lists_sound(&tag)
+        {
+            self.sound.settle = None;
+            return false;
+        }
+        match at {
+            None => self.sound.settle = Some((tag, Some(now + SETTLE_S))),
+            Some(at) if now >= at => {
+                self.play_sounds(vec![tag], PreviewFrom::List, false);
+                return true;
+            }
+            Some(_) => {}
+        }
+        false
     }
 
     /// Whether the preview's sounds are still what and where they were.
@@ -311,14 +390,15 @@ impl Studio {
             PreviewFrom::List => {
                 self.library_shows(LibTab::Sounds) && p.tags.iter().all(|t| self.lists_sound(t))
             }
-            PreviewFrom::Here(inspector) => {
+            PreviewFrom::Here { inspector, target } => {
                 let only = if inspector { self.selected } else { None };
                 (if inspector {
                     self.inspector_shows_sounds()
                 } else {
                     self.library_shows(LibTab::Sounds)
                 }) && self.sound.here.as_ref().is_some_and(|(_, here)| {
-                    here.iter().any(|h| is_of(h, only) && h.sounds == p.tags)
+                    here.iter()
+                        .any(|h| is_of(h, only) && h.target == target && h.sounds == p.tags)
                 })
             }
         };
@@ -331,6 +411,11 @@ impl Studio {
     /// Keep the preview going at clock `now`, or stop it when its row went. Returns whether
     /// what is shown changed.
     pub(crate) fn preview_tick(&mut self, now: f64) -> bool {
+        let settled = self.settle_tick(now);
+        self.playing_tick(now) || settled
+    }
+
+    fn playing_tick(&mut self, now: f64) -> bool {
         if !self.audio.previewing() {
             return self.sound.preview.take().is_some();
         }
@@ -346,7 +431,7 @@ impl Studio {
             }
             Some(PreviewEvent::Failed(why)) => {
                 if let Some(p) = self.sound.preview.take() {
-                    self.not_played(&p.tags, &why);
+                    self.not_played(&p.tags, &why, p.asked);
                 }
                 true
             }
@@ -362,7 +447,7 @@ impl Studio {
         from: PreviewFrom,
         ink: Color,
     ) -> El {
-        let (icon, what) = if self.audio.is_preview(tags) {
+        let (icon, what) = if self.plays_here(tags, from) {
             (&icons::STOP, "Stop")
         } else {
             (&icons::PLAY, "Play")
@@ -511,7 +596,7 @@ impl Studio {
             (SoundTab::Class(SoundType::Speech), "Speech"),
             (SoundTab::Movie, "Movie"),
         ];
-        let mut t = row().gap(4.0);
+        let mut t = row().w_full().flex_wrap().gap(4.0);
         for (i, (tab, name)) in tabs.into_iter().enumerate() {
             t = t.child(toggle_button(
                 theme,
@@ -567,13 +652,16 @@ impl Studio {
                     (th.text_dim, th.text_dim)
                 };
                 let length = s.length_of(&[*tag]);
-                let play = s.play_button(
-                    &format!("snd-play-{i}"),
-                    &[*tag],
-                    name,
-                    PreviewFrom::List,
-                    ink,
-                );
+                let play = s
+                    .play_button(
+                        &format!("snd-play-{i}"),
+                        &[*tag],
+                        name,
+                        PreviewFrom::List,
+                        ink,
+                    )
+                    // Enter on the row does it: no Tab stop at every row.
+                    .tab_index(-1);
                 ListRow {
                     label: name.clone(),
                     name: Some(match &length {
@@ -584,11 +672,7 @@ impl Studio {
                     trailing: Some(length_el(&th, length, dim)),
                 }
             },
-            move |s: &mut Studio, i| {
-                if let Some(t) = tags.get(i) {
-                    s.choose_sound(*t);
-                }
-            },
+            move |s: &mut Studio, i, act| tags.get(i).is_some_and(|t| s.sound_row(*t, act)),
         )));
         if n == 0 {
             c = c.child(
@@ -655,7 +739,7 @@ impl Studio {
                 |s: &mut Studio| s.sound.looping = !s.sound.looping,
             ))
         };
-        c = c.child(to).child(opts).child(button(
+        c = c.child(to).child(opts).child(wide_button(
             theme,
             "snd-add",
             &match self.sound.pick {
@@ -714,7 +798,10 @@ impl Studio {
                                 &format!("{pre}-{i}-play"),
                                 &h.sounds,
                                 &what.join(" → "),
-                                PreviewFrom::Here(inspector),
+                                PreviewFrom::Here {
+                                    inspector,
+                                    target: h.target,
+                                },
                                 theme.text_dim,
                             ))
                             .child(

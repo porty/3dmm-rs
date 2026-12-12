@@ -13,6 +13,8 @@
 //! `(delta time in milliseconds as a MIDI variable-length number, event)` with running
 //! status; tempo was already applied when it was compiled from a standard MIDI file.
 
+use std::borrow::Cow;
+
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ByteOrder, ByteReader, ChildId, Error, Result};
 
@@ -54,6 +56,12 @@ pub struct SoundInfo {
 impl SoundInfo {
     /// Decode the MSND chunk `c` of `file` (and measure its data).
     pub fn from_chunk(file: &ChunkyFile, c: &Chunk) -> Result<SoundInfo> {
+        Ok(Self::read(file, c)?.0)
+    }
+
+    /// [`from_chunk`](Self::from_chunk) and the data itself, for one that goes on to play
+    /// it: `None` if there is none (`data` is `None`) or it can't be read.
+    pub fn read<'a>(file: &'a ChunkyFile, c: &Chunk) -> Result<(SoundInfo, Option<Cow<'a, [u8]>>)> {
         let data = file.data(c)?;
         if data.len() > 16 || data.len() < 12 {
             return Err(Error::invalid(format!("MSNDF is {} bytes", data.len())));
@@ -72,8 +80,9 @@ impl SoundInfo {
             duration_ms: None,
         };
         if invalid {
-            return Ok(info);
+            return Ok((info, None));
         }
+        let mut sound = None;
         // MSND::_FInit: the child with chid kchidSnd (0), whatever its tag.
         if let Some(k) = c.kids.iter().find(|k| k.chid == ChildId(0)) {
             info.data = Some(k.id);
@@ -91,9 +100,10 @@ impl SoundInfo {
                 } else {
                     info.kind = Some(SoundKind::Other);
                 }
+                sound = Some(d);
             }
         }
-        Ok(info)
+        Ok((info, sound))
     }
 
     /// Whether playing it makes no sound.

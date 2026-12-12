@@ -60,8 +60,8 @@ may break things).
 - Movie editor: sounds can be heard before they are added. Choosing one in the Sounds tab
   (effects, music, speech or the movie's own) plays it, and every sound there and under
   *Sounds at this frame* has a play button, which stops it while it plays, and shows how
-  long it is. Playing a sound pauses the movie and changes nothing in it. `--null-audio`
-  runs the editor's sound without a device.
+  long it is. Up and Down go through the list, Enter plays and stops. Playing a sound pauses the movie and changes nothing in it. `--null-audio`
+  runs the editor's sound on the clock only, without a device.
 
 ### Changed
 

@@ -733,6 +733,18 @@ if (want('preview')) {
   await heard();
   await sleep(700);
   check(await heard() === 0, 'the button stops it');
+  // The keyboard, once a row was clicked: Enter plays and stops, held Down plays the last.
+  await press('balloon blast 1');
+  await waitText(p, /Stop “balloon blast 1”/, 5000);
+  await key(p, 'Enter');
+  await waitText(p, /Play “balloon blast 1”/, 1000);
+  await key(p, 'Enter');
+  await waitText(p, /Stop “balloon blast 1”/, 1000);
+  for (let i = 0; i < 5; i++) await p.keyboard.down('ArrowDown');
+  await p.keyboard.up('ArrowDown');
+  t = await waitText(p, /Stop “balloon flyby”/, 2000);
+  check((t.match(/Stop “/g) || []).length === 1, 'Enter plays and stops the row, a held arrow key plays where it stops');
+  await click(p, 'Stop “balloon flyby”');
 
   await click(p, 'Music');
   await waitText(p, /Play “almost ready”/, 10000);

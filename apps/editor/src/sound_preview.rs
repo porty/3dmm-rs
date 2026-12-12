@@ -26,12 +26,36 @@ pub enum Gate {
     Fail(String),
 }
 
+/// What holds a preview up, if anything: something that can't be had before something that
+/// is only awaited (a closed audio context before a SoundFont that then never comes).
+pub fn held_up(gates: impl IntoIterator<Item = Option<Gate>>) -> Option<Gate> {
+    let mut wait = None;
+    for g in gates.into_iter().flatten() {
+        match g {
+            Gate::Fail(_) => return Some(g),
+            _ => wait = Some(g),
+        }
+    }
+    wait
+}
+
+/// What a browser's audio context in `state` ([`mm_gui::web::audio_state`]) holds up. It
+/// runs only after a click or key press: until then the status line asks for one.
+#[cfg(any(target_arch = "wasm32", test))]
+pub fn context_gate(state: &str) -> Option<Gate> {
+    match state {
+        "running" => None,
+        "closed" | "none" => Some(Gate::Fail("the sound output is gone".into())),
+        _ => Some(Gate::Wait),
+    }
+}
+
 /// What to do now.
 #[derive(Debug, Clone)]
 pub enum Step {
     /// Nothing yet.
     Wait,
-    /// It starts: give the output a mixer of this timeline, at 0.
+    /// Ready: give the output a mixer of this timeline. It starts at the next poll.
     Start(Arc<Timeline>),
     /// It plays: the output should be at this position (ms).
     At(f64),
@@ -47,8 +71,11 @@ pub struct SoundPreview {
     /// The sounds, played one after another.
     tags: Vec<Tag>,
     clips: Vec<Clip>,
-    /// When it started (clock, seconds), and how long its timeline is.
-    playing: Option<(f64, f64)>,
+    /// The length (seconds) of its timeline, once the output was given it.
+    loaded: Option<f64>,
+    /// The clock (seconds) when it started: set when first polled after the load, so a
+    /// slow load (a synthesizer with a large SoundFont) cuts nothing off its start.
+    started: Option<f64>,
 }
 
 impl SoundPreview {
@@ -56,7 +83,8 @@ impl SoundPreview {
         SoundPreview {
             tags,
             clips,
-            playing: None,
+            loaded: None,
+            started: None,
         }
     }
 
@@ -71,13 +99,18 @@ impl SoundPreview {
 
     /// When it ends (clock, seconds), once it plays.
     pub fn ends_at(&self) -> Option<f64> {
-        self.playing.map(|(at, len)| at + len)
+        Some(self.started? + self.loaded?)
+    }
+
+    /// Whether it is loaded and starts when next polled.
+    pub fn starting(&self) -> bool {
+        self.loaded.is_some() && self.started.is_none()
     }
 
     /// What to do at clock `now` (seconds), given the output's state.
     pub fn poll(&mut self, now: f64, gate: Gate) -> Step {
-        if let Some((at, len)) = self.playing {
-            let t = (now - at).max(0.0);
+        if let Some(len) = self.loaded {
+            let t = (now - *self.started.get_or_insert(now)).max(0.0);
             return if t >= len {
                 Step::Ended
             } else {
@@ -92,7 +125,7 @@ impl SoundPreview {
                 if tl.cues.is_empty() {
                     return Step::Failed("it is silent".into());
                 }
-                self.playing = Some((now, tl.end_ms / 1000.0));
+                self.loaded = Some(tl.end_ms / 1000.0);
                 Step::Start(Arc::new(tl))
             }
         }
@@ -123,6 +156,23 @@ pub fn length_text(ms: f64) -> Option<String> {
 mod tests {
     use super::*;
     use mm_audio::wave::Pcm;
+
+    /// What can't be had is said though something else is still awaited.
+    #[test]
+    fn a_closed_context_comes_before_the_soundfont() {
+        let closed = || context_gate("closed");
+        assert!(matches!(closed(), Some(Gate::Fail(_))));
+        assert_eq!(held_up([closed(), Some(Gate::Wait)]), closed());
+        assert_eq!(held_up([context_gate("none"), Some(Gate::Wait)]), closed());
+        let no_font = || Some(Gate::Fail("no font".into()));
+        assert_eq!(held_up([context_gate("suspended"), no_font()]), no_font());
+        assert_eq!(held_up([context_gate("suspended"), None]), Some(Gate::Wait));
+        assert_eq!(
+            held_up([context_gate("running"), Some(Gate::Wait)]),
+            Some(Gate::Wait)
+        );
+        assert_eq!(held_up([context_gate("running"), None]), None);
+    }
 
     #[test]
     fn lengths() {
@@ -180,11 +230,15 @@ mod tests {
         assert_eq!((tl.cues[0].start_ms, tl.end_ms), (100.0, 600.0));
         assert_eq!(tl.cues[0].volume, 1.0);
         assert!(!tl.cues[0].looping);
-        assert!(matches!(p.poll(8.1, ready.clone()), Step::At(t) if (t - 100.0).abs() < 1e-6));
-        assert_eq!(p.ends_at(), Some(8.6));
+        // Its clock starts once the load is over, however long that took.
+        assert!(p.starting() && p.ends_at().is_none());
+        assert!(matches!(p.poll(10.0, ready.clone()), Step::At(0.0)));
+        assert!(!p.starting());
+        assert!(matches!(p.poll(10.1, ready.clone()), Step::At(t) if (t - 100.0).abs() < 1e-6));
+        assert_eq!(p.ends_at(), Some(10.6));
         // What happens to the output meanwhile doesn't keep it from ending.
         assert!(matches!(
-            p.poll(8.7, Gate::Fail("gone".into())),
+            p.poll(10.7, Gate::Fail("gone".into())),
             Step::Ended
         ));
     }

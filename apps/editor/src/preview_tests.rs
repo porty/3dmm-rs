@@ -8,10 +8,21 @@ use crate::tool_tests::wave;
 use mm_audio::output::CaptureOut;
 use mm_audio::timeline::Timeline;
 use mm_core::{ChunkNumber, ChunkTag};
+use mm_edit::SoundTarget;
 use mm_movie::file::SoundType;
 
 const SONG: &[u8] =
     b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk\0\0\0\x0d\0\x90\x3c\x64\x81\x40\x80\x3c\0\0\xff\x2f\0";
+
+/// The scene's sounds at this frame, in the library and in the inspector.
+const HERE: PreviewFrom = PreviewFrom::Here {
+    inspector: false,
+    target: SoundTarget::Scene,
+};
+const INSPECTOR: PreviewFrom = PreviewFrom::Here {
+    inspector: true,
+    target: SoundTarget::Scene,
+};
 
 /// A studio without content: a scene (its background missing) and the Sounds tab open,
 /// with sound whose device opens when the test says so.
@@ -383,14 +394,14 @@ fn sounds_at_this_frame() {
     assert_eq!(here.len(), 1);
     assert_eq!(here[0].sounds, [a, b], "queued: one entry");
     // Played one after another; nothing is chosen in the list.
-    s.press_play(here[0].sounds.clone(), PreviewFrom::Here(false));
+    s.press_play(here[0].sounds.clone(), HERE);
     assert!(s.audio.is_preview(&[a, b]) && !s.audio.is_preview(&[a]));
     assert_eq!(s.sound.pick, None);
     let n = loud(&run(&mut s, &mut cap, 0.2, 2.5));
     assert!((58_000..62_000).contains(&n), "a and b, 1.25 s: {n}");
     assert!(!s.audio.previewing());
     // Another frame, without it.
-    s.press_play(here[0].sounds.clone(), PreviewFrom::Here(true));
+    s.press_play(here[0].sounds.clone(), INSPECTOR);
     run(&mut s, &mut cap, 2.5, 2.7);
     assert!(s.audio.previewing());
     s.set_frame(2);
@@ -406,6 +417,7 @@ fn a_null_output_runs_on_the_clock() {
     s.choose_sound(a);
     s.sound_tick(1.0);
     assert!(s.audio.is_preview(&[a]) && s.audio.heard.len() == 1);
+    s.sound_tick(1.02);
     s.sound_tick(1.9);
     assert!(s.audio.previewing());
     assert!(s.sound_tick(2.2) && !s.audio.previewing());
@@ -421,6 +433,8 @@ fn window(s: Studio) -> Rt {
     }
     let env = mm_gui::rune::Env::new(true, 1.0);
     let mut rt = mm_gui::rune::Runtime::new(s, view, (1400.0, 860.0), env);
+    // The window's own keys, as in the app.
+    rt.on_key = mm_gui::spec::<Studio>().on_key;
     rt.frame(0.0);
     rt.frame(0.02);
     rt
@@ -489,6 +503,29 @@ fn long_names_keep_the_button_and_the_length() {
         s.set_inspector_w(w);
         let rt = window(s);
         let list = rect(&rt, "sounds-scroll");
+        let keys = [
+            "snd-tab-0",
+            "snd-tab-1",
+            "snd-tab-2",
+            "snd-tab-3",
+            "snd-add",
+        ];
+        for key in keys {
+            let b = rect(&rt, key);
+            assert!(
+                b[2] > 30.0 && b[0] >= list[0] && b[0] + b[2] <= list[0] + list[2] + 0.5,
+                "{key} at {w}: {b:?} in {list:?}"
+            );
+        }
+        let all = rt.elements();
+        let add = all
+            .iter()
+            .find(|e| e.text.as_deref().is_some_and(|t| t.starts_with("Add “")) && e.rect[2] > 0.0);
+        let (add, of) = (add.unwrap().rect, rect(&rt, "snd-add"));
+        assert!(
+            add[0] >= of[0] && add[0] + add[2] <= of[0] + of[2],
+            "{add:?} in {of:?}"
+        );
         for (play, row, of) in [
             ("snd-play-3", "sounds-row-3", list),
             ("here-0-play", "here-0", rect(&rt, "here-0")),
@@ -514,6 +551,240 @@ fn long_names_keep_the_button_and_the_length() {
             );
         }
     }
+}
+
+fn press(rt: &mut Rt, key: Key) {
+    rt.key(KeyEvent {
+        key,
+        mods: Default::default(),
+    });
+    rt.frame(0.02);
+    rt.frame(0.02);
+}
+
+fn focused(rt: &Rt) -> String {
+    let e = rt.elements();
+    let e = e.iter().find(|e| e.focused).and_then(|e| e.key.clone());
+    e.unwrap_or_default()
+}
+
+fn tab_to(rt: &mut Rt, key: &str) {
+    for _ in 0..80 {
+        if focused(rt) == key {
+            return;
+        }
+        press(rt, Key::Tab);
+    }
+    panic!("Tab never reaches {key}");
+}
+
+/// How often sounds were asked for since the last call: each stops what played, so a
+/// `heard` timeline is made per start once ticked.
+fn starts(rt: &mut Rt, cap: &mut CaptureOut, now: &mut f64) -> usize {
+    let before = rt.state.audio.heard.len();
+    for _ in 0..3 {
+        *now += 0.02;
+        cap.pump(*now);
+        rt.state.sound_tick(*now);
+    }
+    rt.frame(0.02);
+    rt.state.audio.heard.len() - before
+}
+
+/// The keyboard in the list: one Tab stop (no button of a row), Enter plays and stops the
+/// chosen sound, Space stays the movie's, Home and End move only.
+#[test]
+fn keys_in_the_list() {
+    let (s, _feed, mut cap, [a, b, song]) = ready();
+    let mut rt = window(s);
+    let mut now = 0.1;
+    // Tab goes round the window without stopping at a row's button.
+    let mut seen = Vec::new();
+    for _ in 0..80 {
+        press(&mut rt, Key::Tab);
+        seen.push(focused(&rt));
+    }
+    assert!(seen.iter().any(|k| k == "sounds-scroll"), "{seen:?}");
+    assert!(seen.iter().any(|k| k == "snd-add"), "{seen:?}");
+    assert!(!seen.iter().any(|k| k.starts_with("snd-play-")), "{seen:?}");
+
+    tab_to(&mut rt, "sounds-scroll");
+    press(&mut rt, Key::Home);
+    assert!(rt.state.audio.is_preview(&[a]));
+    assert_eq!(starts(&mut rt, &mut cap, &mut now), 1);
+    // Already there: not again.
+    press(&mut rt, Key::Home);
+    assert_eq!(starts(&mut rt, &mut cap, &mut now), 0);
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.audio.previewing() && rt.state.sound.pick == Some(a));
+    press(&mut rt, Key::Enter);
+    assert!(rt.state.audio.is_preview(&[a]));
+    // Held: nothing more.
+    rt.repeat_key(KeyEvent {
+        key: Key::Enter,
+        mods: Default::default(),
+    });
+    rt.frame(0.02);
+    assert_eq!(starts(&mut rt, &mut cap, &mut now), 1);
+    // Space is not the list's: the sound goes on (this movie can't play: no content).
+    press(&mut rt, Key::Text(" ".into()));
+    assert_eq!(starts(&mut rt, &mut cap, &mut now), 0);
+    assert_eq!(rt.state.sound.pick, Some(a));
+    press(&mut rt, Key::End);
+    assert_eq!(rt.state.sound.pick, Some(song));
+    press(&mut rt, Key::Up);
+    assert!(rt.state.audio.is_preview(&[b]));
+}
+
+/// Space and Enter on a focused button of "Sounds at this frame" press it once, and are not
+/// also the window's (Space plays the movie) or the list's.
+#[test]
+fn keys_on_a_focused_button() {
+    let (mut s, _feed, mut cap, [a, ..]) = ready();
+    s.sound.pick = Some(a);
+    s.add_sound();
+    s.sound_tick(0.12);
+    let mut rt = window(s);
+    let mut now = 0.2;
+    for key in [Key::Text(" ".into()), Key::Enter] {
+        tab_to(&mut rt, "here-0-play");
+        press(&mut rt, key.clone());
+        assert!(rt.state.plays_here(&[a], HERE), "{key:?}");
+        assert_eq!(starts(&mut rt, &mut cap, &mut now), 1, "{key:?}");
+        rt.repeat_key(KeyEvent {
+            key: key.clone(),
+            mods: Default::default(),
+        });
+        rt.frame(0.02);
+        assert!(rt.state.audio.previewing(), "{key:?} held");
+        press(&mut rt, key.clone());
+        assert!(!rt.state.audio.previewing(), "{key:?} stops");
+        assert_eq!(starts(&mut rt, &mut cap, &mut now), 0);
+        assert!(!rt.state.playing);
+    }
+}
+
+/// Only the button that started it is its stop button.
+#[test]
+fn the_stop_button_is_where_it_was_started() {
+    let (mut s, _feed, _cap, [a, ..]) = ready();
+    s.sound.pick = Some(a);
+    s.add_sound();
+    s.sound_tick(0.12);
+    let mut rt = window(s);
+    let names = |rt: &Rt| {
+        ["snd-play-0", "here-0-play", "insp-here-0-play"]
+            .map(|k| name_of(rt, k).starts_with("Stop"))
+    };
+    let r = rect(&rt, "snd-play-0");
+    tap(&mut rt, r);
+    assert_eq!(names(&rt), [true, false, false]);
+    // Another one takes over rather than stops.
+    let r = rect(&rt, "insp-here-0-play");
+    tap(&mut rt, r);
+    assert_eq!(names(&rt), [false, false, true]);
+    tap(&mut rt, r);
+    assert_eq!(names(&rt), [false; 3]);
+}
+
+/// A held arrow key goes past sounds without playing (or decoding) them; the one it stops
+/// at plays. A single press plays at once.
+#[test]
+fn a_held_arrow_key_plays_where_it_stops() {
+    let (mut s, _feed, mut cap, _) = ready();
+    for i in 0..20 {
+        s.import_sound(&format!("x{i}.wav"), wave_of(0.25)).unwrap();
+    }
+    let tags: Vec<Tag> = s.sound_list().iter().map(|t| t.0).collect();
+    let mut rt = window(s);
+    let r = rect(&rt, "sounds-row-0");
+    tap(&mut rt, r);
+    let mut now = 0.1;
+    assert_eq!(starts(&mut rt, &mut cap, &mut now), 1);
+    let down = || KeyEvent {
+        key: Key::Down,
+        mods: Default::default(),
+    };
+    press(&mut rt, Key::Down);
+    assert!(rt.state.audio.is_preview(&tags[1..2]), "at once");
+    assert_eq!(starts(&mut rt, &mut cap, &mut now), 1);
+    for tag in &tags[2..12] {
+        rt.repeat_key(down());
+        rt.frame(0.02);
+        assert_eq!(rt.state.sound.pick, Some(*tag));
+        assert_eq!(starts(&mut rt, &mut cap, &mut now), 0);
+        assert!(!rt.state.audio.previewing() && rt.state.preview_wake(now).is_some());
+    }
+    for _ in 0..6 {
+        assert!(rt.state.audio.heard.len() <= 3);
+        starts(&mut rt, &mut cap, &mut now);
+    }
+    assert!(rt.state.audio.is_preview(&tags[11..12]));
+    assert_eq!(rt.state.audio.heard.len(), 3);
+
+    // Let go and gone elsewhere at once: nothing.
+    rt.repeat_key(down());
+    rt.frame(0.02);
+    rt.state.open_library(LibTab::Text);
+    for _ in 0..10 {
+        starts(&mut rt, &mut cap, &mut now);
+    }
+    assert_eq!(rt.state.audio.heard.len(), 3);
+    assert_eq!(rt.state.preview_wake(now), None);
+}
+
+/// The mixer of a song can take long to make (its synthesizer, a large SoundFont): the
+/// clock starts after, and the song is heard from its start.
+#[test]
+fn a_slow_load_cuts_nothing_off() {
+    let heard = |slow: f64| {
+        let (mut s, feed, mut cap, [.., song]) = ready();
+        feed.font.send(Ok(font())).unwrap();
+        s.choose_sound(song);
+        cap.pump(0.2);
+        s.sound_tick(0.2);
+        assert_eq!(s.audio.heard.len(), 1, "loaded");
+        assert_eq!(s.audio.preview_wake(0.2), Some(0.2), "on at once");
+        // That tick took `slow` seconds.
+        let t = 0.2 + slow;
+        cap.pump(t);
+        s.sound_tick(t);
+        let v = run(&mut s, &mut cap, t, t + 3.0);
+        assert!(!s.audio.previewing());
+        let at = v.iter().position(|x| x.abs() > 1e-4).unwrap();
+        (at as f64 / 48_000.0, loud(&v))
+    };
+    let (fast, slow) = (heard(0.02), heard(1.5));
+    assert!((fast.0 - slow.0).abs() < 0.03, "{fast:?} {slow:?}");
+    assert!(fast.1.abs_diff(slow.1) < fast.1 / 50, "{fast:?} {slow:?}");
+}
+
+/// Why nothing is heard is said once while selecting, and each time a button is pressed.
+#[test]
+fn the_reason_is_not_repeated_at_every_row() {
+    let (mut s, _feed, _cap, [a, b, _]) = ready();
+    s.audio = EditorAudio::new(false);
+    s.choose_sound(a);
+    assert_eq!(s.status, "“a” is not played: sound is off");
+    s.status = "Saved".into();
+    s.choose_sound(b);
+    assert_eq!((s.sound.pick, s.status.as_str()), (Some(b), "Saved"));
+    s.press_play(vec![b], PreviewFrom::List);
+    assert_eq!(s.status, "“b” is not played: sound is off");
+
+    // Also a reason that comes later: no SoundFont.
+    let (mut s, feed, mut cap, [.., song]) = ready();
+    feed.font.send(Err("none found".into())).unwrap();
+    s.choose_sound(song);
+    run(&mut s, &mut cap, 0.1, 0.2);
+    assert!(s.status.contains("SoundFont"), "{}", s.status);
+    s.status = "Saved".into();
+    s.choose_sound(song);
+    run(&mut s, &mut cap, 0.2, 0.3);
+    assert!(!s.audio.previewing() && s.status == "Saved", "{}", s.status);
+    s.press_play(vec![song], PreviewFrom::List);
+    run(&mut s, &mut cap, 0.3, 0.4);
+    assert!(s.status.contains("SoundFont"), "{}", s.status);
 }
 
 // ---- with the content ----
