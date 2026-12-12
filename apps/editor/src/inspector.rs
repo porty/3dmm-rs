@@ -31,6 +31,11 @@ impl Section {
     }
 }
 
+/// A row of buttons that goes on in the next line where the panel is too narrow for it.
+pub(crate) fn buttons() -> El {
+    row().w_full().flex_wrap().gap(6.0)
+}
+
 impl Studio {
     pub(crate) fn section_open(&self, id: Section) -> bool {
         !self.collapsed.contains(&id)
@@ -200,8 +205,7 @@ impl Studio {
             ))
             .child(label(theme, name.trim().to_string()))
             .child(
-                row()
-                    .gap(6.0)
+                buttons()
                     .child(tip(
                         button(theme, "scene-dup", "Duplicate", |s: &mut Studio| {
                             s.duplicate_scene()
@@ -228,8 +232,7 @@ impl Studio {
                     )),
             )
             .child(
-                row()
-                    .gap(6.0)
+                buttons()
                     .child(button(
                         theme,
                         "scene-bkgd",
@@ -270,17 +273,31 @@ impl Studio {
     }
 
     fn actor_panel(&self, theme: &Theme, arid: i32, width: f32) -> El {
-        // The header: the actor's name, Delete and Done.
+        // The header: the actor's name, Delete and Done. What it is on the stage (its
+        // template, which an actor can be named differently from) is its tooltip.
+        let name = self.actor_name(arid);
+        let what = self.selected_frame().map_or_else(
+            || name.clone(),
+            |a| {
+                let state = if a.frozen { "frozen" } else { "moving" };
+                match a.body.template.name.trim() {
+                    t if t == name => format!("{name} · {state}"),
+                    t => format!("{name} ({t}) · {state}"),
+                }
+            },
+        );
         let header = row()
             .w_full()
             .gap(4.0)
             .center_y()
             .child(
-                el().grow(1.0).min_w(0.0).child(
-                    label(theme, self.actor_name(arid))
-                        .font(theme.title)
-                        .truncate(),
-                ),
+                el().key("actor-name")
+                    .role("status")
+                    .label(what.as_str())
+                    .help(what.as_str())
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(label(theme, name).font(theme.title).truncate()),
             )
             .child(icon_button(
                 theme,
@@ -306,17 +323,8 @@ impl Studio {
         let template = body.template.clone();
         let frozen = a.frozen;
         c = c
-            .child(caption(
-                theme,
-                format!(
-                    "{} · {}",
-                    template.name.trim(),
-                    if frozen { "frozen" } else { "moving" }
-                ),
-            ))
             .child(
-                row()
-                    .gap(6.0)
+                buttons()
                     .child(tip(
                         toggle_button(theme, "freeze", "Freeze", frozen, move |s: &mut Studio| {
                             s.selected_op(|arid| ActorOp::Freeze {
@@ -336,8 +344,7 @@ impl Studio {
                     )),
             )
             .child(
-                row()
-                    .gap(6.0)
+                buttons()
                     .child(tip(
                         button(theme, "actor-cut", "Cut", |s: &mut Studio| {
                             s.copy(true, false)
@@ -373,8 +380,7 @@ impl Studio {
                 .w_full()
                 .gap(6.0)
                 .child(
-                    row()
-                        .gap(6.0)
+                    buttons()
                         // Words, not ⟲ ⟳: the web build's fonts lack those.
                         .child(tip(
                             button(theme, "rot-left", "Turn left", |s: &mut Studio| {
@@ -397,8 +403,7 @@ impl Studio {
                         )),
                 )
                 .child(
-                    row()
-                        .gap(6.0)
+                    buttons()
                         .child(button(theme, "size-down", "Smaller", |s: &mut Studio| {
                             s.resize(0.8)
                         }))
@@ -419,8 +424,7 @@ impl Studio {
                 )
                 // Squash and stretch (`toolSquashStretch`).
                 .child(
-                    row()
-                        .gap(6.0)
+                    buttons()
                         .child(button(theme, "squash", "Squash", |s: &mut Studio| {
                             s.squash(1.25)
                         }))
@@ -441,8 +445,7 @@ impl Studio {
                 .w_full()
                 .gap(6.0)
                 .child(
-                    row()
-                        .gap(6.0)
+                    buttons()
                         .child(tip(
                             toggle_button(
                                 theme,
@@ -467,8 +470,7 @@ impl Studio {
                         )),
                 )
                 .child(
-                    row()
-                        .gap(6.0)
+                    buttons()
                         .child(tip(
                             button(
                                 theme,
