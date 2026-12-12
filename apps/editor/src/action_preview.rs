@@ -118,6 +118,22 @@ impl ActionPreview {
         self.actor.as_mut().map(|a| &mut a.arid)
     }
 
+    /// The scene `from` has the number `to` now (it was moved, or that was undone): the
+    /// actor previewed there is still it.
+    pub fn follow_scene(&mut self, from: usize, to: usize) {
+        if let Some(a) = self.actor.as_mut().filter(|a| a.scene == from) {
+            a.scene = to;
+        }
+    }
+
+    /// Another scene is shown: its actor isn't the one previewed, even if its numbers are
+    /// the same. The next look lets the choice go.
+    pub fn forget_actor(&mut self) {
+        if let Some(a) = self.actor.as_mut() {
+            a.scene = usize::MAX;
+        }
+    }
+
     /// The record tool no longer starts with the choice.
     pub fn disarm(&mut self) {
         self.armed = false;

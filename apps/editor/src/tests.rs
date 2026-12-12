@@ -753,15 +753,40 @@ fn selections_stay_with_their_scene() {
     s.paste();
     nothing(&s, "a pasted scene");
     s.undo();
-    // Moving a scene takes the selection with it; its undo too.
+    // Moving a scene takes the selection with it, and the action chosen for the actor or
+    // armed for a recording; its undo and redo too.
     s.goto_scene(0);
     s.selected = Some(a);
-    s.move_scene(1);
-    assert_eq!((s.cursor().scene, s.scene_arids()), (Some(1), vec![a]));
-    assert_eq!(s.selected, Some(a));
-    s.undo();
-    assert_eq!((s.cursor().scene, s.scene_arids()), (Some(0), vec![a]));
-    assert_eq!(s.selected, Some(a));
+    s.present();
+    s.sync_action();
+    s.choose_action(1);
+    let chosen = s.chosen_action();
+    assert!(chosen.is_some());
+    let stays = |s: &mut Studio, at: usize, armed: bool, what: &str| {
+        s.present();
+        s.sync_action();
+        assert_eq!(s.cursor().scene, Some(at), "{what}");
+        assert_eq!((s.selected, s.scene_arids()), (Some(a), vec![a]), "{what}");
+        assert_eq!(s.chosen_action(), chosen, "{what}, armed: {armed}");
+        assert_eq!(s.armed_action(), chosen.filter(|_| armed), "{what}");
+    };
+    for armed in [false, true] {
+        if armed {
+            s.record_with_action();
+        }
+        s.points = Some(tools::Points {
+            arid: a,
+            ..tools::Points::default()
+        });
+        s.move_scene(1);
+        stays(&mut s, 1, armed, "move");
+        assert_eq!(s.points.as_ref().map(|p| (p.arid, p.scene)), Some((a, 1)));
+        s.undo();
+        stays(&mut s, 0, armed, "undo");
+        s.redo();
+        stays(&mut s, 1, armed, "redo");
+        s.undo();
+    }
     s.redo();
     // At the scene that took the number, it is another one.
     s.goto_scene(0);

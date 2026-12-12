@@ -1133,6 +1133,16 @@ impl Studio {
         if self.editing.is_some() && self.editing_scene == f.from {
             self.editing_scene = now;
         }
+        if let (Some(from), Some(to)) = (f.from, f.to)
+            && from != to
+        {
+            // The scene has another number: the action chosen for its actor, and clicked
+            // points waiting for Finish, are in it all the same.
+            self.action.follow_scene(from, to);
+            if let Some(p) = self.points.as_mut().filter(|p| p.scene == from) {
+                p.scene = to;
+            }
+        }
         if let Some((scene, from, to)) = f.arid
             && Some(scene) == now
         {
@@ -1150,6 +1160,7 @@ impl Studio {
         self.placing = None;
         self.sound_menu = None;
         self.costume_set = (None, 0);
+        self.action.forget_actor();
         self.cancel_gesture();
     }
 

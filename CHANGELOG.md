@@ -114,6 +114,8 @@ may break things).
   the wrong pack. The same for a pack whose title a movie can't hold (not Windows-1252, or
   longer than 255 characters): the movie could no longer be saved. A movie that already
   has a Unicode title in its source list can be saved now.
+- Movie editor: moving the current scene (and undoing or redoing that) keeps the action
+  chosen for the selected actor or armed for a recording, and the points clicked for a walk.
 - A background whose default sound is from another pack puts both packs in the movie's
   source list.
 - Movie editor: a movie opened after another that used the same number for another pack no
