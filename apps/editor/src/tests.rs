@@ -282,6 +282,16 @@ fn prompts_paths_and_history() {
     assert!(s.save());
     s.finish_pending();
     assert_eq!(s.frames().unwrap().1, last);
+    // The same when the changes are dropped, however the file came to be written.
+    s.extend_scene();
+    s.on_opened(Ok(Some(mm_gui::files::OpenedFile {
+        name: "a.3mm".into(),
+        path: Some(path.clone()),
+        bytes: saved.clone(),
+    })));
+    assert_eq!(s.prompt, Some(Pending::Open));
+    s.finish_pending();
+    assert_eq!(s.frames().unwrap().1, last);
 
     // Save As… with a bare name: `.3mm` is added, but an existing file is not replaced.
     assert_eq!(

@@ -1452,6 +1452,12 @@ impl Studio {
 
     /// The unsaved changes were saved or dropped: do what waited.
     fn finish_pending(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.prompt == Some(Pending::Open) && self.waiting_open.is_some() && self.web_writing() {
+            // Maybe to the very file: it opens once that is done.
+            self.status = "Busy saving: try again in a moment".into();
+            return;
+        }
         match self.prompt.take() {
             Some(Pending::New) => self.new_movie(),
             Some(Pending::Quit) => self.quit = true,
@@ -1459,24 +1465,22 @@ impl Studio {
             // dialog from the prompt's own button.
             Some(Pending::Open) => {
                 if let Some(f) = self.waiting_open.take() {
-                    // Saved since it was read: the movie's own file is another now.
-                    let saved = !self.modified();
+                    // The file may have been written since it was read, by this very movie's
+                    // save, say: what it holds now opens.
                     #[cfg(not(target_arch = "wasm32"))]
                     let f = match &f.path {
-                        Some(p) if saved && self.project.path.as_ref() == Some(p) => {
-                            match project::read_movie(p) {
-                                Ok(bytes) => mm_gui::files::OpenedFile { bytes, ..f },
-                                Err(e) => {
-                                    self.status = e;
-                                    return;
-                                }
+                        Some(p) => match project::read_movie(p) {
+                            Ok(bytes) => mm_gui::files::OpenedFile { bytes, ..f },
+                            Err(e) => {
+                                self.status = e;
+                                return;
                             }
-                        }
-                        _ => f,
+                        },
+                        None => f,
                     };
                     #[cfg(target_arch = "wasm32")]
                     {
-                        self.web.stale_open = saved && self.project.name == f.name;
+                        self.web.waited = true;
                     }
                     self.open_bytes(f.name, f.path, f.bytes);
                 }
@@ -2598,8 +2602,12 @@ impl App for Studio {
             .h_full()
             .fill(theme.bg)
             .child(self.toolbar(theme));
-        let main = match self.prompt {
-            Some(p) => main.child(self.prompt_bar(theme, p)),
+        #[cfg(target_arch = "wasm32")]
+        let asked = self.overwrite_bar(theme);
+        #[cfg(not(target_arch = "wasm32"))]
+        let asked = None;
+        let main = match asked.or_else(|| self.prompt.map(|p| self.prompt_bar(theme, p))) {
+            Some(bar) => main.child(bar),
             None => main,
         };
         #[cfg(target_arch = "wasm32")]

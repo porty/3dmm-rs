@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace empty preview text3d action]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen conflict empty preview text3d action]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site; `preview` needs its `--soundfont`); with no names every check runs (about six minutes; `rescan` waits three). Needs
@@ -291,15 +291,19 @@ const fsa = () => {
     getFile: async () => new File([bytes], name),
     queryPermission: async () => 'granted',
     requestPermission: async () => 'granted',
-    createWritable: async () => ({
-      write: async () => {},
-      close: async () => {
-        if (window.__slow) await new Promise(r => { window.__release = r; });
-        if (window.__fail) throw new DOMException('the disk is full', 'QuotaExceededError');
-        window.__writes.push(name);
-      },
-      abort: async () => {},
-    }),
+    createWritable: async () => {
+      let data;
+      return {
+        write: async d => { data = d; },
+        close: async () => {
+          if (window.__slow) await new Promise(r => { window.__release = r; });
+          if (window.__fail) throw new DOMException('the disk is full', 'QuotaExceededError');
+          bytes = data;
+          window.__writes.push(name);
+        },
+        abort: async () => {},
+      };
+    },
   });
   window.__next = null;
   window.showOpenFilePicker = async () => {
@@ -462,6 +466,254 @@ if (want('saverace')) {
   await slow(false);
   check(await waitText(p, /New movie: add a scene/, 10000).then(() => true, () => false), 'New goes ahead once the write is done');
   // A movie replaced during its save: the new one is not what was saved.
+  await click(p, 'Samples…');
+  await click(p, 'JUNGLE');
+  await waitText(p, /Opened JUNGLE/, 20000);
+  await p.evaluate(() => { window.__writes = []; });
+  await slow(true);
+  await click(p, 'Save As…');
+  await pending();
+  await click(p, 'New');
+  await waitText(p, /before starting a new movie/, 5000);
+  await click(p, "Don't Save");
+  await waitText(p, /New movie: add a scene/, 5000);
+  await p.mouse.click(700, 707);
+  await slow(false);
+  await waitText(p, /Saved JUNGLE.3mm/, 5000);
+  await sleep(500);
+  const t = await text(p);
+  check((await p.evaluate(() => window.__writes)).join() === 'JUNGLE.3mm', 'replaced during its save: the old movie is written');
+  check(!/JUNGLE.3mm \(/.test(t) && await has(p, 'Save…'), 'and its file is not the new movie\'s');
+  await ctx.close();
+}
+
+// Real files: the pickers hand over handles of the origin's private file system, which the
+// tabs of a context share. `__pick` is the name they choose; with `__ask` the save dialog
+// stays open until `__answer()`, with `__gate` a write until `__release()`.
+const files = () => {
+  window.__pick = 'movie.3mm';
+  const handle = async () => (await navigator.storage.getDirectory()).getFileHandle(window.__pick, { create: true });
+  window.showOpenFilePicker = async () => [await handle()];
+  window.showSaveFilePicker = async () => {
+    const h = await handle();
+    if (window.__ask) await new Promise(r => { window.__answer = r; });
+    return h;
+  };
+  const close = FileSystemWritableFileStream.prototype.close;
+  FileSystemWritableFileStream.prototype.close = async function () {
+    if (window.__gate) await new Promise(r => { window.__release = r; });
+    return close.call(this);
+  };
+  window.__read = async name => {
+    try {
+      const f = await (await (await navigator.storage.getDirectory()).getFileHandle(name)).getFile();
+      const b = new Uint8Array(await f.arrayBuffer());
+      return { size: b.length, sum: b.reduce((a, x) => (a * 31 + x) >>> 0, 7) };
+    } catch { return null; }
+  };
+  window.__put = async (name, bytes) => {
+    const w = await (await (await navigator.storage.getDirectory()).getFileHandle(name, { create: true })).createWritable();
+    await w.write(bytes);
+    await w.close();
+  };
+  window.__copy = async (from, to) => window.__put(to, await (await (await (await navigator.storage.getDirectory()).getFileHandle(from)).getFile()).arrayBuffer());
+};
+const frames = async p => Number(((await text(p)).match(/\(1–(\d+)\)/) || [])[1]);
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// Save As for a movie that is replaced before its file is made: the chosen file is not
+// given the movie open now.
+if (want('replaced')) {
+  console.log('== replaced');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE', files);
+  await loaded(p);
+  const isNew = async what => {
+    await sleep(1500);
+    const t = await text(p);
+    check(/not saved: another movie was opened/.test(t), `${what}: says so`);
+    check(await has(p, 'Save…'), `${what}: the new movie has no file`);
+    check(((await p.evaluate(() => window.__read('movie.3mm'))) || { size: 0 }).size === 0, `${what}: nothing is written`);
+  };
+  // New while the dialog is open.
+  await p.evaluate(() => { window.__ask = true; });
+  await click(p, 'Save As…');
+  await p.waitForFunction(() => !!window.__answer, null, { timeout: 5000 });
+  await click(p, 'New');
+  await waitText(p, /New movie: add a scene/, 5000);
+  await p.evaluate(() => window.__answer());
+  await isNew('New during the dialog');
+  // New as the dialog is answered, before the file is made (that waits for "Saving…" to
+  // be drawn).
+  await click(p, 'Samples…');
+  await click(p, 'JUNGLE');
+  await waitText(p, /Opened JUNGLE/, 20000);
+  await p.evaluate(() => { window.__answer = null; });
+  await click(p, 'Save As…');
+  await p.waitForFunction(() => !!window.__answer, null, { timeout: 5000 });
+  await p.getByRole('button', { name: FILE_MENU, exact: true }).first().click({ force: true });
+  await p.waitForTimeout(300);
+  const at = await roles(p, FILE_ITEMS.New).first().boundingBox();
+  await p.evaluate(async ([x, y]) => {
+    const c = document.querySelector('canvas[data-rune-canvas]');
+    // No frame until both the dialog's answer and the press have arrived.
+    const raf = window.requestAnimationFrame;
+    window.__frames = [];
+    window.requestAnimationFrame = f => { window.__frames.push(f); return 0; };
+    await new Promise(r => raf(r));
+    const o = { bubbles: true, cancelable: true, clientX: x, clientY: y, pointerId: 1, pointerType: 'mouse', isPrimary: true, button: 0 };
+    for (const [t, buttons] of [['pointermove', 0], ['pointerdown', 1], ['pointerup', 0]]) c.dispatchEvent(new PointerEvent(t, { ...o, buttons }));
+    window.__answer();
+    for (let i = 0; i < 50; i++) await Promise.resolve();
+    window.requestAnimationFrame = raf;
+    for (const f of window.__frames) raf(f);
+  }, [at.x + at.width / 2, at.y + at.height / 2]);
+  await waitText(p, /New movie|not saved|Saved/, 10000);
+  await isNew('New as the dialog closes');
+  await ctx.close();
+}
+
+// The movie's own file opened while its changes are saved or dropped: what opens is what
+// the file holds then, and a save after that is of it.
+if (want('reopen')) {
+  console.log('== reopen');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE', files);
+  await loaded(p);
+  await click(p, 'Save As…');
+  await waitText(p, /Saved movie.3mm/, 10000);
+  const read = name => p.evaluate(n => window.__read(n), name);
+  // Open…, the changes made while its dialog was up saved from the question.
+  const openLate = async () => {
+    await p.evaluate(() => {
+      const pick = window.showOpenFilePicker;
+      window.showOpenFilePicker = async () => {
+        const h = await pick();
+        const f = await h[0].getFile();
+        const bytes = await f.arrayBuffer();
+        // (The file as it was when chosen.)
+        h[0].getFile = async () => { delete h[0].getFile; return new File([bytes], f.name, { lastModified: f.lastModified }); };
+        await new Promise(r => { window.__opened = r; });
+        return h;
+      };
+      window.__restore = () => { window.showOpenFilePicker = pick; };
+    });
+    await click(p, /^Open/);
+    await p.waitForFunction(() => !!window.__opened, null, { timeout: 5000 });
+    await p.mouse.click(700, 707);
+    await edit(p);
+    await sleep(300);
+    await p.evaluate(() => { window.__opened(); window.__opened = null; window.__restore(); });
+    await waitText(p, /before opening another movie/, 10000);
+  };
+  await openLate();
+  const before = await read('movie.3mm');
+  await click(p, 'Save…');
+  await waitText(p, /Opened movie.3mm/, 10000);
+  await sleep(1500);
+  check(!same(await read('movie.3mm'), before), 'the change was saved');
+  check(await frames(p) === 2, `the movie opened has it (${await frames(p)} frames)`);
+  check(!(await text(p)).includes('unsaved'), 'and is as saved');
+  const held = await read('movie.3mm');
+  // Dropping the changes while a save of them is being written: the file opens after that.
+  await openLate();
+  await p.evaluate(() => { window.__gate = true; window.__release = null; });
+  await click(p, 'Save…');
+  await p.waitForFunction(() => !!window.__release, null, { timeout: 5000 });
+  await click(p, "Don't Save, Open");
+  await sleep(1000);
+  check(!/Opened movie.3mm/.test(await text(p)), 'nothing opens while the write is pending');
+  await p.evaluate(() => { window.__gate = false; window.__release(); });
+  await waitText(p, /Opened movie.3mm/, 10000);
+  await sleep(500);
+  check(await frames(p) === 3 && !same(await read('movie.3mm'), held), `the file written opens (${await frames(p)} frames)`);
+  // Written by something else meanwhile, the changes here dropped.
+  await openLate();
+  await p.evaluate(async () => window.__put('movie.3mm', await (await fetch('../data/samples/JUNGLE.3MM')).arrayBuffer()));
+  await click(p, "Don't Save, Open");
+  await waitText(p, /Opened movie.3mm/, 10000);
+  await sleep(500);
+  check(await frames(p) === 1, `the file as it is now opens (${await frames(p)} frames)`);
+  await p.mouse.click(700, 707);
+  await edit(p);
+  await key(p, 'Control+s');
+  await waitText(p, /Saved movie.3mm/, 10000);
+  check(true, 'and is saved in place');
+  // Another file of the same name is another movie: opened, it has no changes.
+  await p.evaluate(async () => {
+    const d = await (await navigator.storage.getDirectory()).getDirectoryHandle('other', { create: true });
+    const h = await d.getFileHandle('movie.3mm', { create: true });
+    const w = await h.createWritable();
+    await w.write(await (await fetch('../data/samples/JUNGLE.3MM')).arrayBuffer());
+    await w.close();
+    window.showOpenFilePicker = async () => { await new Promise(r => { window.__opened = r; }); return [h]; };
+  });
+  await click(p, /^Open/);
+  await p.waitForFunction(() => !!window.__opened, null, { timeout: 5000 });
+  await p.mouse.click(700, 707);
+  await edit(p);
+  await sleep(300);
+  await p.evaluate(() => window.__opened());
+  await waitText(p, /before opening another movie/, 10000);
+  await click(p, 'Save…');
+  await waitText(p, /Opened movie.3mm/, 10000);
+  await sleep(1000);
+  check(await frames(p) === 1 && !(await text(p)).includes('unsaved'), 'an unrelated file of the same name opens unchanged');
+  await ctx.close();
+}
+
+// Two tabs with the same file: the second to save is asked before it replaces the other's.
+if (want('conflict')) {
+  console.log('== conflict');
+  const ctx = await b.newContext();
+  const a = await open(ctx, '?movie=JUNGLE', files);
+  await loaded(a);
+  await click(a, 'Save As…');
+  await waitText(a, /Saved movie.3mm/, 10000);
+  const c = await open(ctx, '?movie=JUNGLE', files);
+  await loaded(c);
+  await click(c, /^Open/);
+  await waitText(c, /Opened movie.3mm/, 10000);
+  const read = () => a.evaluate(() => window.__read('movie.3mm'));
+  const save = async p => { await p.bringToFront(); await p.mouse.click(700, 707); await edit(p); await sleep(200); await key(p, 'Control+s'); };
+  const saved = async (p, what) => {
+    await sleep(1500);
+    const t = await text(p);
+    check(!/Replace it/.test(t) && !t.includes('unsaved'), what);
+  };
+  await save(a);
+  await saved(a, 'one tab saves');
+  await save(a);
+  await saved(a, 'and again, without a question about its own saves');
+  const ofA = await read();
+  await save(c);
+  check(await waitText(c, /movie.3mm was changed by another tab/, 8000).then(() => true, () => false), 'the other tab is asked');
+  check(same(await read(), ofA), 'nothing is replaced yet');
+  check((await text(c)).includes('unsaved'), 'its changes stay unsaved');
+  await sleep(3000);
+  check(mine(await records(c)).length === 1, 'and in the recovery record');
+  if (await has(c, 'Cancel')) await click(c, 'Cancel');
+  await sleep(300);
+  check(!/Replace it/.test(await text(c)) && same(await read(), ofA), 'Cancel leaves the file');
+  await key(c, 'Control+s');
+  await waitText(c, /Replace it/, 8000).catch(() => {});
+  if (await has(c, 'Replace it')) await click(c, 'Replace it');
+  await saved(c, 'Replace it saves');
+  check(!same(await read(), ofA), 'over the file');
+  check(mine(await records(c)).length === 0, 'the record goes');
+  await save(c);
+  await saved(c, 'the next save asks nothing');
+  // Saved with the same contents (copied back, synchronised): only the time differs.
+  await c.evaluate(() => window.__copy('movie.3mm', 'movie.3mm'));
+  await save(c);
+  await saved(c, 'a file written again with the same contents is no change');
+  // A save the question of New waits for: New waits for the answer too.
+  await save(a);
+  await waitText(a, /Replace it/, 8000).catch(() => {});
+  await click(a, 'New');
+  await sleep(300);
+  if (await has(a, 'Replace it')) await click(a, 'Replace it');
+  check(await waitText(a, /New movie: add a scene/, 10000).then(() => true, () => false), 'New waiting for the save goes ahead once replaced');
   await ctx.close();
 }
 

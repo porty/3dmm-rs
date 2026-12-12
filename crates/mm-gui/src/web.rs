@@ -63,11 +63,13 @@ extern "C" {
     #[wasm_bindgen(js_name = pickSaveFile)]
     fn js_pick_save_file(name: &str, description: &str, ext: &str, mime: &str) -> Promise;
     #[wasm_bindgen(js_name = saveTo)]
-    fn js_save_to(id: u32, bytes: &[u8]) -> Promise;
+    fn js_save_to(id: u32, bytes: &[u8], replace: bool) -> Promise;
     #[wasm_bindgen(js_name = dropHandle)]
     fn js_drop_handle(id: u32);
     #[wasm_bindgen(js_name = openWithHandle)]
-    fn js_open_with_handle(description: &str, ext: &str, mime: &str) -> Promise;
+    fn js_open_with_handle(description: &str, ext: &str, mime: &str, max: f64) -> Promise;
+    #[wasm_bindgen(js_name = readAgain)]
+    fn js_read_again(id: u32, max: f64) -> Promise;
     #[wasm_bindgen(js_name = storePut)]
     fn js_store_put(key: &str, bytes: &[u8], name: &str) -> Promise;
     #[wasm_bindgen(js_name = storeGet)]
@@ -548,15 +550,31 @@ pub async fn pick_save_file(name: &str, kind: FileKind<'_>) -> Result<Option<Sav
     }))
 }
 
+/// What [`save_to`] did; with the file's name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Saved {
+    Written(String),
+    /// Nothing: the file is not as the page last read or wrote it (another tab or program
+    /// saved it since).
+    Changed(String),
+}
+
 /// Write `bytes` over the file of `handle` (asking the user for permission first when the
-/// browser wants it, as for a file opened for reading). The write replaces the file whole
-/// when it is done; a failed one leaves it as it was. Returns the file's name.
-pub async fn save_to(handle: FileHandleId, bytes: &[u8]) -> Result<String, String> {
+/// browser wants it, as for a file opened for reading), unless it was changed since the
+/// page read or wrote it and `replace` is false. The write replaces the file whole when it
+/// is done; a failed one leaves it as it was.
+pub async fn save_to(handle: FileHandleId, bytes: &[u8], replace: bool) -> Result<Saved, String> {
     // `saveTo` copies the bytes before it awaits anything.
-    let r = JsFuture::from(js_save_to(handle.0, bytes))
+    let r = JsFuture::from(js_save_to(handle.0, bytes, replace))
         .await
         .map_err(js_error)?;
-    Ok(r.as_string().unwrap_or_default())
+    let get = |k: &str| Reflect::get(&r, &k.into()).ok();
+    let name = get("name").and_then(|v| v.as_string()).unwrap_or_default();
+    Ok(if get("changed").is_some_and(|v| v.is_truthy()) {
+        Saved::Changed(name)
+    } else {
+        Saved::Written(name)
+    })
 }
 
 /// Open a file with the File System Access API's open dialog (see [`can_open_in_place`]),
@@ -566,32 +584,57 @@ pub async fn open_with_handle(
     kind: FileKind<'_>,
     max: u64,
 ) -> Result<Option<(crate::files::OpenedFile, FileHandleId)>, String> {
-    let r = JsFuture::from(js_open_with_handle(kind.description, kind.ext, kind.mime))
-        .await
-        .map_err(js_error)?;
+    let r = JsFuture::from(js_open_with_handle(
+        kind.description,
+        kind.ext,
+        kind.mime,
+        max as f64,
+    ))
+    .await
+    .map_err(js_error)?;
     if r.is_null() || r.is_undefined() {
         return Ok(None);
     }
+    opened(&r, max).await.map(Some)
+}
+
+/// The file of `handle` as it is now ([`open_with_handle`] read it a while ago). On an
+/// error the handle is forgotten.
+pub async fn read_again(
+    handle: FileHandleId,
+    max: u64,
+) -> Result<crate::files::OpenedFile, String> {
+    match JsFuture::from(js_read_again(handle.0, max as f64)).await {
+        Ok(r) => opened(&r, max).await.map(|(f, _)| f),
+        Err(e) => {
+            handle.drop_handle();
+            Err(js_error(e))
+        }
+    }
+}
+
+/// Read what `openWithHandle` resolved to.
+async fn opened(r: &JsValue, max: u64) -> Result<(crate::files::OpenedFile, FileHandleId), String> {
     let id = FileHandleId(
-        Reflect::get(&r, &"id".into())
+        Reflect::get(r, &"id".into())
             .ok()
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0) as u32,
     );
-    let name = Reflect::get(&r, &"name".into())
+    let name = Reflect::get(r, &"name".into())
         .ok()
         .and_then(|v| v.as_string())
         .unwrap_or_default();
-    let file = Reflect::get(&r, &"file".into()).map_err(js_error)?;
+    let file = Reflect::get(r, &"file".into()).map_err(js_error)?;
     match read_js_file(&file, max).await {
-        Ok(bytes) => Ok(Some((
+        Ok(bytes) => Ok((
             crate::files::OpenedFile {
                 name,
                 path: None,
                 bytes,
             },
             id,
-        ))),
+        )),
         Err(e) => {
             id.drop_handle();
             Err(format!("{name}: {e}"))

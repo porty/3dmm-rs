@@ -294,13 +294,52 @@ export function nextTask() {
 // file in place. Elsewhere the bytes are offered as a download. Byte arguments are views
 // of wasm memory: they are copied before anything awaits.
 
-const handles = new Map();
+//
+// `known` is what the file held when the page last read or wrote it (its size and SHA-256;
+// null: never), so that a save doesn't replace what another tab or program has written
+// since. The contents are compared, not the time: that also changes when a file is only
+// copied back or synchronised, and can be too coarse to tell two saves apart.
+
+const handles = new Map(); // id -> { handle, known }
 let nextHandle = 1;
 
-function keepHandle(handle) {
+function keepHandle(handle, known = null) {
     const id = nextHandle++;
-    handles.set(id, handle);
+    handles.set(id, { handle, known });
     return id;
+}
+
+function kept(id) {
+    const h = handles.get(id);
+    if (!h) throw new Error("the file is no longer available: use Save As…");
+    return h;
+}
+
+// `bytes`: an ArrayBuffer or a view.
+async function contentsOf(bytes) {
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+    return { size: bytes.byteLength, hash: hash.join() };
+}
+
+// Whether the file of `handle` holds something else than `known`. A file that is gone has
+// nothing to lose.
+async function changedSince(handle, known) {
+    if (!known) return false;
+    let file;
+    try {
+        file = await handle.getFile();
+    } catch (err) {
+        if (err?.name === "NotFoundError") return false;
+        throw err;
+    }
+    if (file.size !== known.size) return true;
+    return (await contentsOf(await file.arrayBuffer())).hash !== known.hash;
+}
+
+// Run `f` while no other tab of the site is in here.
+async function alone(f) {
+    if (!navigator.locks) return f();
+    return navigator.locks.request("3dmm-rs-save-file", f);
 }
 
 export function canSaveInPlace() {
@@ -363,18 +402,24 @@ export async function pickSaveFile(name, description, ext, mime) {
 }
 
 // Write `bytes` to the file of handle `id`, asking for permission first when the browser
-// wants it (a file opened for reading). Resolves to the file's name.
-export async function saveTo(id, bytes) {
+// wants it (a file opened for reading). Resolves to `{ name, changed }`: with `changed`
+// nothing was written, as the file isn't what the page last read from it or wrote to it
+// (never so with `replace`).
+export async function saveTo(id, bytes, replace) {
     const copy = new Uint8Array(bytes);
-    const handle = handles.get(id);
-    if (!handle) throw new Error("the file is no longer available: use Save As…");
+    const h = kept(id);
+    const handle = h.handle;
     if (handle.queryPermission && (await handle.queryPermission({ mode: "readwrite" })) !== "granted") {
         if ((await handle.requestPermission({ mode: "readwrite" })) !== "granted") {
             throw new Error(`no permission to write ${handle.name}`);
         }
     }
-    await write(handle, copy);
-    return handle.name;
+    return alone(async () => {
+        if (!replace && (await changedSince(handle, h.known))) return { name: handle.name, changed: true };
+        await write(handle, copy);
+        h.known = await contentsOf(copy);
+        return { name: handle.name, changed: false };
+    });
 }
 
 // Forget a handle.
@@ -383,21 +428,28 @@ export function dropHandle(id) {
 }
 
 // Open a file with the File System Access API's open dialog, keeping its handle so the file
-// can be saved in place. Resolves to `{ id, name, file }` (`file` is the `File`, unread), or
-// null when cancelled.
-export async function openWithHandle(description, ext, mime) {
+// can be saved in place. Resolves to `{ id, name, file }` (`file` is the `File`; larger than
+// `max` bytes it is unread, and can't be saved to), or null when cancelled.
+export async function openWithHandle(description, ext, mime, max) {
     try {
         const [handle] = await showOpenFilePicker({
             types: pickerTypes(description, ext, mime),
             id: "mm-" + ext.split(",")[0],
         });
         if (!handle) return null;
-        const file = await handle.getFile();
-        return { id: keepHandle(handle), name: handle.name, file };
+        return await readAgain(keepHandle(handle), max);
     } catch (err) {
         if (err?.name === "AbortError") return null;
         throw err;
     }
+}
+
+// The file of handle `id` as it is now, as `openWithHandle` resolves to it.
+export async function readAgain(id, max) {
+    const h = kept(id);
+    const file = await h.handle.getFile();
+    if (file.size <= max) h.known = await contentsOf(await file.arrayBuffer());
+    return { id, name: h.handle.name, file };
 }
 
 // --- A small key-value store (IndexedDB) ------------------------------------------------

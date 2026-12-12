@@ -114,6 +114,15 @@ may break things).
   the wrong pack. The same for a pack whose title a movie can't hold (not Windows-1252, or
   longer than 255 characters): the movie could no longer be saved. A movie that already
   has a Unicode title in its source list can be saved now.
+- Movie editor in a browser: a movie replaced (New, Open) while Save As's dialog was open no
+  longer leads to the new one being written to the chosen file and counted as saved.
+- Movie editor in a browser: two tabs (or another program) saving the same file no longer
+  replace each other's changes silently: Save asks when the file isn't what this tab last
+  read or wrote.
+- Movie editor: opening a file that was chosen before the movie was saved to it (from the
+  unsaved-changes question) opens what the file holds then; in a browser *Don't Save, Open*
+  and a save still being written could open the old contents, and the next save put them
+  back. An unrelated file of the same name is not marked as changed.
 - Movie editor: moving the current scene (and undoing or redoing that) keeps the action
   chosen for the selected actor or armed for a recording, and the points clicked for a walk.
 - A background whose default sound is from another pack puts both packs in the movie's

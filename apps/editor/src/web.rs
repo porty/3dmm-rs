@@ -18,7 +18,7 @@
 //!   status line says so, so the page shows what it is doing; there are no threads.
 
 use mm_gui::files::{FileRequest, OpenedFile, OpenedResult};
-use mm_gui::web::{self, FileHandleId, FileKind, SaveTarget};
+use mm_gui::web::{self, FileHandleId, FileKind, SaveTarget, Saved};
 use mm_gui::widgets::{button, caption, label};
 use mm_gui::{El, Theme, col, row};
 
@@ -50,6 +50,12 @@ pub const OPEN: FileKind<'static> = FileKind {
 /// site's other data), and records larger than this are not read.
 pub const MAX_AUTOSAVE_BYTES: usize = 64 << 20;
 
+fn target_name(t: &SaveTarget) -> &str {
+    match t {
+        SaveTarget::File(_, n) | SaveTarget::Download(n) => n,
+    }
+}
+
 /// A job for a later tick, run once the status line saying what it does has been drawn.
 type Job = Box<dyn FnOnce(&mut Studio)>;
 
@@ -67,9 +73,12 @@ pub struct Web {
     picked: Option<FileHandleId>,
     /// A save dialog or write is under way.
     saving: bool,
-    /// The file waiting in Open… may be the one saved meanwhile, read before that: what
-    /// opens is not what the file holds.
-    pub(crate) stale_open: bool,
+    /// The file about to open has waited for an answer since it was read: it is read again,
+    /// as it may have been written meanwhile (by this movie's save, say).
+    pub(crate) waited: bool,
+    /// Save found this file changed since the movie read or wrote it, and asks whether to
+    /// replace it: its handle and name.
+    overwrite: Option<(FileHandleId, String)>,
     /// The job waiting for the next tick, and whether its status has been drawn.
     job: Option<(Job, bool)>,
     autosave: Autosave,
@@ -140,6 +149,7 @@ impl Web {
         if let Some(old) = self.handle.take() {
             old.drop_handle();
         }
+        self.overwrite = None;
         self.drop_picked();
     }
 
@@ -403,20 +413,60 @@ impl Studio {
             return;
         }
         let status = format!("Opening {name}…");
+        // The state replaced: changes made until the job runs are asked about.
+        let agreed = (self.version(), self.typing_pending());
+        if std::mem::take(&mut self.web.waited)
+            && let Some(h) = self.web.picked
+        {
+            self.status = status;
+            web::spawn::<Studio, _, _>(async move {
+                let r = web::read_again(h, project::MAX_MOVIE_BYTES).await;
+                move |s: &mut Studio| {
+                    if s.web.picked != Some(h) {
+                        return; // given up meanwhile
+                    }
+                    match r {
+                        Ok(_) if s.web_writing() => {
+                            s.web.drop_picked();
+                            s.status = format!("Busy saving: open {name} again in a moment");
+                        }
+                        Ok(f) if s.changed_since(agreed) => s.on_opened(Ok(Some(f))),
+                        Ok(f) => s.web_open_bytes(f.name, None, f.bytes),
+                        Err(e) => {
+                            s.web.drop_picked();
+                            s.status = format!("{name}: {e}");
+                        }
+                    }
+                }
+            });
+            return;
+        }
         let picked = self.web.picked.take();
-        let stale = std::mem::take(&mut self.web.stale_open);
         self.defer(status, move |s| {
+            if s.changed_since(agreed) {
+                s.web.picked = picked;
+                s.on_opened(Ok(Some(OpenedFile { name, path, bytes })));
+                return;
+            }
             let serial = s.web.serial;
             s.open_bytes_now(name, path, bytes);
-            if stale && s.web.serial != serial {
-                s.project.editor.forget_saved();
-            }
             match picked {
                 Some(h) if s.web.serial != serial => s.web.handle = Some(h),
                 Some(h) => h.drop_handle(),
                 None => {}
             }
         });
+    }
+
+    /// Whether the movie has unsaved changes, and others than when it was in the state
+    /// `then` (its version, and whether typing was pending).
+    fn changed_since(&self, then: (autosave::Version, bool)) -> bool {
+        then != (self.version(), self.typing_pending()) && self.modified()
+    }
+
+    /// A save (or another job) is under way: a file read now may be of before it.
+    pub(crate) fn web_writing(&self) -> bool {
+        self.web.saving || self.web.job.is_some()
     }
 
     /// Open the site's sample `i` (asking about unsaved changes first, as Open… does).
@@ -456,7 +506,10 @@ impl Studio {
     /// Save: in place when the page may write the movie's file, else Save As.
     pub(crate) fn web_save(&mut self) {
         match self.web.handle {
-            Some(h) => self.web_write(SaveTarget::File(h, self.project.name.clone())),
+            Some(h) => {
+                let target = SaveTarget::File(h, self.project.name.clone());
+                self.web_write(target, false);
+            }
             None => self.web_save_as(),
         }
     }
@@ -471,6 +524,8 @@ impl Studio {
             return;
         }
         self.web.saving = true;
+        self.web.overwrite = None;
+        let serial = self.web.serial;
         let name = self.project.name.clone();
         // A movie carrying v3DMM expansions saves as a .vmm.
         let kind = match self.project.extension() {
@@ -482,7 +537,8 @@ impl Studio {
             move |s: &mut Studio| {
                 s.web.saving = false;
                 match r {
-                    Ok(Some(target)) => s.web_write(target),
+                    Ok(Some(target)) if s.web.serial != serial => s.not_written(&target),
+                    Ok(Some(target)) => s.web_write(target, false),
                     Ok(None) => {
                         s.status = "Save As cancelled".into();
                         // A prompt waiting for the save stays up.
@@ -496,8 +552,10 @@ impl Studio {
     /// Make the movie's file and write it to `target` (one frame after "Saving…" shows).
     /// The movie stays unsaved, whatever state it is undone to (its autosave record kept,
     /// leaving the page asking first), until the write is done; then the state it wrote
-    /// counts as saved.
-    fn web_write(&mut self, target: SaveTarget) {
+    /// counts as saved. A file changed since the movie read or wrote it is asked about
+    /// first, unless the user agreed to `replace` it. If the movie is replaced before its
+    /// file was made (New, Open), nothing is written.
+    fn web_write(&mut self, target: SaveTarget, replace: bool) {
         if self.web.saving || self.web.job.is_some() {
             self.status = "Busy saving: try again in a moment".into();
             self.web.release_target(&target);
@@ -507,10 +565,13 @@ impl Studio {
             self.web.release_target(&target);
             return;
         }
-        let name = match &target {
-            SaveTarget::File(_, n) | SaveTarget::Download(n) => n.clone(),
-        };
-        let queued = self.defer(format!("Saving {name}…"), move |s| {
+        self.web.overwrite = None;
+        let serial = self.web.serial;
+        let queued = self.defer(format!("Saving {}…", target_name(&target)), move |s| {
+            if s.web.serial != serial {
+                s.not_written(&target);
+                return;
+            }
             let (bytes, notes) = match s.project.save_bytes(s.lib.as_deref()) {
                 Ok(b) => b,
                 Err(e) => {
@@ -520,7 +581,6 @@ impl Studio {
                 }
             };
             s.project.start_write();
-            let serial = s.web.serial;
             let note = notes
                 .first()
                 .map_or_else(String::new, |n| format!(" (thumbnail kept: {n})"));
@@ -542,18 +602,28 @@ impl Studio {
                 SaveTarget::File(h, name) => {
                     s.web.saving = true;
                     web::spawn::<Studio, _, _>(async move {
-                        let r = web::save_to(h, &bytes).await;
+                        let r = web::save_to(h, &bytes, replace).await;
                         move |s: &mut Studio| {
                             s.web.saving = false;
                             match r {
-                                Ok(n) if s.web.serial == serial => {
+                                Ok(Saved::Written(n)) if s.web.serial == serial => {
                                     let n = if n.is_empty() { name } else { n };
                                     s.project.finish_write(true);
                                     s.web_saved(n, Some(h), "Saved", &note);
                                 }
                                 // Replaced meanwhile: that movie isn't this file's.
-                                Ok(n) => {
+                                Ok(Saved::Written(n)) => {
                                     s.status = format!("Saved {n}");
+                                    s.web.release_handle(h);
+                                }
+                                Ok(Saved::Changed(n)) if s.web.serial == serial => {
+                                    // The movie stays unsaved, its record kept.
+                                    s.project.finish_write(false);
+                                    s.status = format!("{n} was changed since: not saved yet");
+                                    s.web.overwrite = Some((h, n));
+                                }
+                                Ok(Saved::Changed(n)) => {
+                                    s.status = format!("Not saved: {n} was changed since");
                                     s.web.release_handle(h);
                                 }
                                 Err(e) => {
@@ -570,6 +640,55 @@ impl Studio {
             }
         });
         debug_assert!(queued, "no job waits (checked above)");
+    }
+
+    /// The movie was replaced while its save waited for the dialog or its turn: the chosen
+    /// file isn't for the one open now.
+    fn not_written(&mut self, target: &SaveTarget) {
+        self.status = format!(
+            "{} not saved: another movie was opened meanwhile",
+            target_name(target)
+        );
+        self.web.release_target(target);
+    }
+
+    /// The question about a file changed since the movie read or wrote it.
+    pub(crate) fn overwrite_bar(&self, theme: &Theme) -> Option<El> {
+        let (h, name) = self.web.overwrite.clone()?;
+        let text = format!(
+            "{name} was changed by another tab or program since. Replace it with this movie?"
+        );
+        Some(
+            row()
+                .key("overwrite")
+                .w_full()
+                .h(44.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .fill(theme.hover)
+                .child(label(theme, text))
+                .child(button(
+                    theme,
+                    "overwrite-replace",
+                    "Replace it",
+                    move |s: &mut Studio| {
+                        s.web_write(SaveTarget::File(h, name.clone()), true);
+                    },
+                ))
+                .child(button(
+                    theme,
+                    "overwrite-save-as",
+                    "Save As…",
+                    |s: &mut Studio| s.web_save_as(),
+                ))
+                .child(button(
+                    theme,
+                    "overwrite-cancel",
+                    "Cancel",
+                    |s: &mut Studio| s.web.overwrite = None,
+                )),
+        )
     }
 
     /// The movie was saved ([`Project::finish_write`](project::Project::finish_write)) as `name` (to the file of `handle`, or
