@@ -16,7 +16,7 @@ sample movies the other lacks.
 | Content the tools read: `*.3cn`, `*.3th` | 12 | 9 identical (templates, rooms, materials and six of the seven thumbnail files). 3 differ: `SNDS.3CN`, `SOUND.3TH`, `TDFS.3CN` (below) |
 | Sounds, `SNDS.3CN` | 1 | The same 1,425 chunks with the same numbers and names: 714 `MSND`, 299 `MIDS` (music, all identical), 412 `WAVE`. 25 `WAVE`s differ, every one speech (25 of the 29 speech items): new recordings with British voices. 20 of them are stored as 16-bit PCM at 22,050 Hz instead of MS ADPCM, so the file is 2 MB larger |
 | Sound names, `SOUND.3TH` | 1 | The same 707 browser items (379 effects, 299 music, 29 speech). 7 are named differently (British wording). Written by the chunky file editor (creator `CHED`) instead of the build tools (`CHMP`) |
-| 3-D fonts, `TDFS.3CN` | 1 | The same 5 fonts, 224 characters each, same chunk numbers for the fonts. 74 character models differ across the fonts (9–23 per font): small changes to shape and width (for example one capital letter 0.25% wider), and the no-break space's width in every font. The character models are numbered in another order (`BMDL` numbers differ), but each font finds them by character code, so nothing outside the file sees that |
+| 3-D fonts, `TDFS.3CN` | 1 | The same 5 fonts, 224 characters each, same chunk numbers for the fonts. 74 character models differ across the fonts (9–23 per font), all only in the bounding box, whose width spaces the text (for example one capital letter 0.25% wider), not in their vertices or faces; among them the underscore's in every font. The character models are numbered in another order (`BMDL` numbers differ), but each font finds them by character code, so nothing outside the file sees that |
 | Application files, `*.CHK` | 6 of 9 | Not read by our tools. `HELP.CHK`: 437 of 1,429 help topics, in British spelling (colour, centre, favourite, theatre, organise). `HELPAUD.CHK`: all 746 spoken help clips. `BUILDING.CHK`: 29 of 41 sounds (McZee and the building's voices), `SHARED.CHK`: 4 sounds and a picture, `3DMOVIE.CHK`: one string and the splash screen. `STUDIO.CHK` holds the same chunks, laid out differently |
 | Videos, `*.AVI` | 24 | All re-encoded (the UK ones larger), presumably with the British voices |
 | Program and installer | 4 | `3DMOVIE.EXE` is build 1.0.0.1010 (US: 1.0.0.1009), language en-GB (US: en-US), the same size; the code was rebuilt and moved about, about 95% of it in the same 16-byte blocks. The installer's DLL, `SETUP.INF` and `SETUP.INI` differ |
@@ -26,7 +26,7 @@ sample movies the other lacks.
 
 So the US and UK content files are drop-in replacements for each other: every chunk a movie
 or the studio refers to has the same tag and number on both, and only the speech, a few
-sound names and a few 3-D letter shapes change.
+sound names and the widths of a few 3-D letters change.
 
 ## Movies and the edition
 

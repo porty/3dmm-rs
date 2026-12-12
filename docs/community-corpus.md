@@ -190,7 +190,7 @@ First full run, 2026-12-08, against the US retail disc (24 threads, about 9.5 mi
   Atelier de Cinéma en 3D`) editions. Two files have `osk` 0x0505 rather than 0x0303
   and play the same.
 - Against the UK disc: the same 1,368 load and play to the end; 739 render differently,
-  all from the UK disc's reshaped 3-D letters (see
+  all from the UK disc's 3-D letters of other widths (see
   [editions.md](editions.md#the-community-corpus-under-the-uk-disc)).
 
 `.vmm` files, once read with their expansions (2026-12-08): of the 29, one is an 82-byte

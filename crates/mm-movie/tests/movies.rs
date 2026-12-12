@@ -519,14 +519,15 @@ fn loading_after_the_other_edition_changes_nothing() {
         return;
     }
     let [us, uk] = Edition::ALL.map(|e| both.with_edition(EditionChoice::all(e)).0);
-    // Every sound's data and every 3-D text's shapes.
+    // Every sound's data and every 3-D text's letters: the discs' differ in the boxes
+    // around them, which space the text, not in their vertices.
     let content = |m: &Movie| {
         let sounds: Vec<_> = m.sounds().map(|(k, s)| (*k, s.data())).collect();
         let texts: Vec<_> = (m.scenes.iter().flat_map(|s| &s.bodies).flatten())
             .filter(|b| b.is_text())
             .map(|b| {
                 let mut v: Vec<_> = (b.template.models.iter())
-                    .map(|(k, (_, m))| (*k, format!("{:?}", m.vertices)))
+                    .map(|(k, (_, m))| (*k, format!("{m:?}")))
                     .collect();
                 v.sort();
                 v
@@ -550,5 +551,8 @@ fn loading_after_the_other_edition_changes_nothing() {
         differ.1 += usize::from(ca.1 != cb.1);
     }
     println!("movies with other sounds, other letters: {differ:?}");
-    assert!(differ.0 + differ.1 > 0, "no movie tells the discs apart");
+    assert!(
+        differ.0 > 0 && differ.1 > 0,
+        "no movie tells the discs' sounds, or their letters, apart"
+    );
 }

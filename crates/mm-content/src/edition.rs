@@ -6,7 +6,7 @@
 //!
 //! - `SNDS.3CN`: the same sounds, but some speech recorded again with British voices;
 //! - `SOUND.3TH`: the same sound browser items, a few of them named differently;
-//! - `TDFS.3CN`: the same 3-D fonts, with a few characters' shapes and widths adjusted.
+//! - `TDFS.3CN`: the same 3-D fonts, with a few characters' widths adjusted (their bounding boxes).
 //!
 //! Everything else the tools read (templates, rooms, materials, the other thumbnails) is
 //! the same file on both. So either edition's files can stand in for the other's

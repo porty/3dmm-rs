@@ -29,7 +29,7 @@ may break things).
 - The UK disc as well as the US one, and a choice between them when both are there. The
   two hold the same content with the same chunk numbers; the UK disc has 25 speech sounds
   recorded again with British voices, 7 sound names in British wording and a few 3-D
-  letters reshaped (see `docs/editions.md` for everything that differs). The sounds and
+  letters a little wider or narrower (see `docs/editions.md` for everything that differs). The sounds and
   the 3-D fonts can come from either edition: `edition = us|uk` and `voices = us|uk` in
   the settings file, `--edition` and `--voices` for `mmmovie`, `mmedit` and the movie
   player, `$MM_EDITION` and `$MM_VOICES`. The other edition is a second `--content`,
