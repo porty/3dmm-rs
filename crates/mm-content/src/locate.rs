@@ -946,7 +946,7 @@ fn beside(dir: &Path) -> Vec<PathBuf> {
                 p.is_dir()
                     && p.file_name()
                         .and_then(|n| n.to_str())
-                        .is_some_and(|n| names.iter().any(|w| n.eq_ignore_ascii_case(w)))
+                        .is_some_and(|n| names.iter().any(|w| crate::same_name(n, w)))
             })
             .collect()
     };

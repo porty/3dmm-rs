@@ -83,7 +83,7 @@ fn has_content<R: Read + Seek>(img: &IsoImage<R>, dir: &str) -> bool {
 
 fn child_named<R: Read + Seek>(img: &IsoImage<R>, dir: &str, names: &[&str]) -> Option<String> {
     img.list(dir)
-        .find(|e| e.is_dir && names.iter().any(|n| e.name().eq_ignore_ascii_case(n)))
+        .find(|e| e.is_dir && names.iter().any(|n| crate::same_name(e.name(), n)))
         .map(|e| e.path.clone())
 }
 

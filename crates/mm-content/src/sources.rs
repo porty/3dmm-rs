@@ -17,6 +17,23 @@
 
 use mm_core::{Error, Result};
 
+/// Whether two names of a product (its titles' or its directory's) are the same, as
+/// Windows compares them: each character's upper case, accented letters too (a movie
+/// made beside `ÉTÉ` finds `été`).
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.chars().map(upcase).eq(b.chars().map(upcase))
+}
+
+/// `c` in upper case where that is one character (`ß` stays). As in Windows' table, no
+/// other character becomes an ASCII one (`ı`, `ſ`), and the micro sign stays.
+fn upcase(c: char) -> char {
+    let mut up = c.to_uppercase();
+    match (up.next(), up.next()) {
+        (Some(u), None) if c.is_ascii() || (!u.is_ascii() && c != 'µ') => u,
+        _ => c,
+    }
+}
+
 /// One registration: `sid = "Long/Short"`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Source {
@@ -53,7 +70,7 @@ impl Source {
     /// Whether a directory name is this source's long or short name (case-insensitive,
     /// as `FNI::FDownDir` on Windows).
     pub fn matches_dir(&self, name: &str) -> bool {
-        name.eq_ignore_ascii_case(&self.long) || name.eq_ignore_ascii_case(&self.short)
+        same_name(name, &self.long) || same_name(name, &self.short)
     }
 
     /// Whether two titles are of one product, as far as the titles tell: they share a
@@ -231,6 +248,38 @@ mod tests {
         assert_eq!(t.sid_of_dir("content-files"), None);
         assert_eq!(t.get(2).unwrap().title(), "3D Movie Maker/3DMovie");
         assert_eq!(Source::new(7, "Solo").short, "Solo");
+    }
+
+    #[test]
+    fn names_compare_as_in_windows() {
+        for (a, b) in [
+            ("ÉTÉ/ETE", "été/ete"),
+            ("ÿ", "Ÿ"),
+            ("Œuvre", "œuvre"),
+            ("ж", "Ж"),
+        ] {
+            assert!(same_name(a, b) && same_name(b, a), "{a} {b}");
+        }
+        for (a, b) in [
+            ("été", "ete"),
+            ("ß", "SS"),
+            ("ı", "I"),
+            ("ſ", "s"),
+            ("µ", "Μ"),
+            ("a", "ab"),
+        ] {
+            assert!(!same_name(a, b) && !same_name(b, a), "{a} {b}");
+        }
+        assert!(Source::new(0, "Été/ETE").same_names(&Source::new(0, "other/ÉTÉ")));
+        let own = ProductNames {
+            sid: 9,
+            name: "ÉTÉ".into(),
+            dir_name: "ÎLE".into(),
+            registration: Some("Noël/NOËL~1".into()),
+        };
+        for t in ["été", "x/île", "NOËL", "x/noël~1"] {
+            assert!(own.is_titled(t), "{t}");
+        }
     }
 
     #[test]

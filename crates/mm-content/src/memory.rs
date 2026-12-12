@@ -214,7 +214,7 @@ impl Dir {
     fn child_named(&mut self, names: &[&str]) -> Option<String> {
         self.dirs
             .keys()
-            .find(|k| names.iter().any(|n| k.eq_ignore_ascii_case(n)))
+            .find(|k| names.iter().any(|n| crate::same_name(k, n)))
             .cloned()
     }
 }

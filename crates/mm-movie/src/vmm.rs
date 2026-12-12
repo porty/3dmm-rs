@@ -694,9 +694,8 @@ pub fn portable_library(bytes: &[u8], c: &Container, limits: &Limits) -> Portabl
 /// Whether `p` is v3DMM's portable source: a folder `v3dmm` (an installed v3DMM's
 /// expansions) or a product registered as `Virtual3dmm/v3dmm`.
 fn is_portable_product(p: &mm_content::Product) -> bool {
-    p.dir_name().eq_ignore_ascii_case(PORTABLE_DIR)
-        || p.registered_title()
-            .is_some_and(|t| t.eq_ignore_ascii_case(PORTABLE_TITLE))
+    mm_content::same_name(p.dir_name(), PORTABLE_DIR)
+        || (p.registered_title()).is_some_and(|t| mm_content::same_name(t, PORTABLE_TITLE))
 }
 
 /// A copy of `base` with the carried expansions (`mods`, from [`portable_library`]) for

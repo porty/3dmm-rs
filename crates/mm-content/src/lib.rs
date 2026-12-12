@@ -45,7 +45,7 @@ pub use source::{ContentSource, MemorySource};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub use source::{DirSource, find_product_dirs};
 pub use sources::{
-    BUILTIN_SOURCES, ProductNames, SID_3DMM, SID_UNREGISTERED_BASE, Source, SourceTable,
+    BUILTIN_SOURCES, ProductNames, SID_3DMM, SID_UNREGISTERED_BASE, Source, SourceTable, same_name,
 };
 pub use thumbs::{Tfc, Thumbnail, parse_tfc};
 
@@ -805,7 +805,7 @@ impl Library {
         for mut p in other.products {
             let same = self.products.iter().any(|q| {
                 q.sid == p.sid
-                    && q.dir_name.eq_ignore_ascii_case(&p.dir_name)
+                    && same_name(&q.dir_name, &p.dir_name)
                     && q.describe() == p.describe()
             });
             if same {
