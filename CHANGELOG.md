@@ -93,6 +93,9 @@ may break things).
 
 ### Fixed
 
+- Movie editor: the inspector shows the text, font and shape of a 3-D text actor in a
+  movie just opened; before, only once something in its scene had been changed.
+
 - An empty bitmap (`MBMP`) is written as retail writes it, its rectangle moved by the
   reference point: the three empty bitmaps of the CD's `SHARED.CHK` now re-encode byte
   for byte.

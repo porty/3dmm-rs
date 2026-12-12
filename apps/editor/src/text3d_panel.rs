@@ -168,9 +168,8 @@ impl Studio {
     fn text3d_of(&self, arid: i32) -> Option<TextTemplate> {
         let env = self.env.as_ref()?;
         let doc = self.project.doc();
-        let s = doc.scene(self.cursor().scene?)?;
-        let a = &s.actors[s.actor_index(arid)?];
-        doc.text_template_info(env, &a.actor.template).ok()
+        let template = doc.actor_template(self.cursor().scene?, arid).ok()??;
+        doc.text_template_info(env, &template).ok()
     }
 
     /// Bring the inspector's values up to date with the selected actor, if anything
@@ -348,11 +347,12 @@ impl Studio {
         }
     }
 
-    /// Undo, with text in the field that isn't on the stage and no step being made of the
-    /// typing: that typing is what goes. Returns whether it did.
+    /// Undo, with text in the field that isn't on the stage: the last good text comes back
+    /// to the field, whether or not its run is over, and the next undo takes the run back.
+    /// Returns whether there was such text.
     pub(crate) fn text3d_undo_typing(&mut self) -> bool {
         self.text3d_sync();
-        let undone = !self.project.editor.step_is_open() && self.text3d_restore_field();
+        let undone = self.text3d_restore_field();
         if undone {
             self.status = "Undid the typing".into();
         }
@@ -366,6 +366,9 @@ impl Studio {
         let Some(current) = self.text3d.current.clone() else {
             return;
         };
+        if self.text3d_refuse_blank(&current, "font") {
+            return;
+        }
         let fonts = self.fonts();
         let n = fonts.len();
         let mut at = (fonts.iter().position(|(f, _)| *f == current.font)).unwrap_or(if d < 0 {
@@ -393,12 +396,26 @@ impl Studio {
         self.status = format!("Font{passed}");
     }
 
+    /// A stored text of only spaces (no editor makes one) can't have another font or shape:
+    /// `FChangeActrTdt` would delete the actor. Returns whether it is one, saying so.
+    fn text3d_refuse_blank(&mut self, t: &TextTemplate, what: &str) -> bool {
+        let blank = is_blank(&t.text);
+        if blank {
+            self.status =
+                format!("This 3-D text is only spaces: type some text to change its {what}");
+        }
+        blank
+    }
+
     /// The next or previous shape.
     pub(crate) fn text3d_step_shape(&mut self, d: isize) {
         self.text3d_sync();
         let Some(current) = self.text3d.current.clone() else {
             return;
         };
+        if self.text3d_refuse_blank(&current, "shape") {
+            return;
+        }
         let shape = step(current.shape.max(0) as usize, SHAPE_COUNT as usize, d) as i32;
         if let Err(e) = self.text3d_change(Control::Shape, |arid| ActorOp::EditText {
             arid,
@@ -886,16 +903,134 @@ mod tests {
         let n = s.steps();
         s.over3d("T");
         s.type3d("he quick brown fox");
-        s.tick3d(1.5);
-        // The picture took three seconds; the keys typed meanwhile come after it.
+        // The tick that makes the picture, which takes three seconds.
+        s.clock = 1.5;
+        s.text3d_tick(1.5);
+        s.present();
+        // The next, with nothing typed yet, doesn't take them for a pause.
         s.clock = 4.5;
-        s.text3d_tick(4.5);
+        assert_eq!(s.text3d_tick(4.5), Some(4.5 + PAUSE_S));
+        assert!(s.text3d.run.is_some());
         s.type3d(" jumps");
         s.tick3d(4.6);
         assert_eq!(s.picture3d().0, "The quick brown fox jumps");
         assert_eq!(s.text3d.edit_text.text, "The quick brown fox jumps");
-        s.project.editor.end_step();
-        assert!(s.steps() <= n + 2);
+        assert_eq!(s.steps(), n + 1, "one run");
+        s.undo();
+        assert!(!s.modified());
+    }
+
+    /// The font and shape of a stored text of only spaces don't delete its actor.
+    #[test]
+    fn blank_stored_text_stays() {
+        let Some((s, arid)) = hello() else { return };
+        // The same movie with spaces for the text.
+        let mut bytes = s.saved();
+        let mut found = 0;
+        while let Some(i) = bytes.windows(5).position(|w| w == b"Hello") {
+            bytes[i..i + 5].fill(b' ');
+            found += 1;
+        }
+        assert!(found >= 2, "the TMPL's name and the TDT's: {found}");
+        let mut s = Studio::new(s.lib.as_deref().cloned(), String::new());
+        s.project = Project::open("x.3mm".into(), None, bytes).unwrap();
+        s.goto(0, 2);
+        s.present();
+        s.selected = Some(arid);
+        s.text3d_sync();
+        eprintln!(
+            "DBG {:?} {:?} {:?} {:?}",
+            s.selected,
+            s.scene_arids(),
+            s.cursor(),
+            s.project.doc().scene(0).map(|x| s
+                .project
+                .doc()
+                .text_template_info(s.env.as_ref().unwrap(), &x.actors[0].actor.template))
+        );
+        assert_eq!(s.text3d.current.as_ref().unwrap().text, "     ");
+        let start = s.saved();
+        s.text3d_step_font(1);
+        assert!(s.status.contains("only spaces"), "{}", s.status);
+        s.text3d_step_shape(-1);
+        assert!(s.status.contains("only spaces"), "{}", s.status);
+        assert!(s.saved() == start && s.steps() == 0);
+        assert_eq!(s.selected, Some(arid));
+        // Text makes it an actor like any other.
+        s.over3d("Hi");
+        s.text3d_step_shape(1);
+        assert_eq!(s.steps(), 2);
+        s.present();
+        assert_eq!(s.picture3d().0, "Hi");
+    }
+
+    /// The 3-D text of a movie just opened, in a scene nothing has changed yet.
+    #[test]
+    fn a_movie_just_opened() {
+        let Some((s, arid)) = hello() else { return };
+        let bytes = s.saved();
+        let mut s = Studio::new(s.lib.as_deref().cloned(), String::new());
+        s.project = Project::open("x.3mm".into(), None, bytes).unwrap();
+        s.goto(0, 2);
+        s.present();
+        s.selected = Some(arid);
+        s.tick3d(1.0);
+        assert_eq!(s.text3d.edit_text.text, "Hello");
+        assert!(!s.modified());
+        s.type3d("!");
+        s.tick3d(1.1);
+        assert_eq!(s.picture3d().0, "Hello!");
+        s.undo();
+        s.tick3d(1.2);
+        assert_eq!(s.text3d.edit_text.text, "Hello");
+        assert_eq!(s.picture3d().0, "Hello");
+        assert!(!s.modified());
+    }
+
+    /// The preview made after another shows what one made on its own does: every change of
+    /// a run has the template number of the one before, with another text.
+    #[test]
+    fn the_preview_is_the_movie() {
+        let Some((mut s, _)) = hello() else { return };
+        let same = |s: &Studio| {
+            let lib = s.lib.as_deref().unwrap();
+            let bytes = s.project.doc().to_bytes(&Default::default()).unwrap();
+            let alone = mm_movie::Movie::load_bytes(lib, bytes);
+            let alone = alone.unwrap();
+            let shown = &s.preview.as_ref().unwrap().movie;
+            assert_eq!(shown.warnings, alone.warnings);
+            let mut tags = Vec::new();
+            for (a, b) in shown.scenes.iter().zip(&alone.scenes) {
+                assert_eq!(a.bodies.len(), b.bodies.len());
+                for (a, b) in a.bodies.iter().zip(&b.bodies) {
+                    let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
+                    assert_eq!((a.tag, a.name()), (b.tag, b.name()));
+                    assert_eq!(format!("{:?}", a.text), format!("{:?}", b.text));
+                    let actions = |b: &mm_movie::Body| format!("{:?}", b.template.actions);
+                    assert!(actions(a) == actions(b), "{}", a.name());
+                    tags.push(a.tag);
+                }
+            }
+            tags
+        };
+        let first = same(&s);
+        let mut now = 1.0;
+        let mut seen = Vec::new();
+        for change in 0..12 {
+            match change {
+                0..4 => s.type3d(["a", "b", "c", "d"][change]),
+                4..6 => s.back3d(1),
+                6..8 => s.text3d_step_font(1),
+                8..10 => s.text3d_step_shape(1),
+                10 => s.undo(),
+                _ => s.redo(),
+            }
+            now += 0.1;
+            s.tick3d(now);
+            seen.push(same(&s));
+        }
+        assert_ne!(seen[0], first);
+        assert_eq!(seen[0], seen[3], "the number is used again");
     }
 
     /// The text, the font and the shape are steps of their own, however quickly they
@@ -981,20 +1116,28 @@ mod tests {
         s.type3d("Bye");
         assert_eq!((s.steps(), s.selected), (n + 1, Some(arid + 1)));
         assert_eq!(s.text3d.problem, None);
-        // A step was being made: undo takes all of the typing back.
-        s.over3d("");
+        // Undo takes back what isn't on the stage, then the run: while it goes on, and
+        // after it has paused.
+        for pause in [false, true] {
+            s.over3d("");
+            if pause {
+                s.tick3d(5.0);
+                s.tick3d(6.1);
+            }
+            assert_eq!(s.text3d.run.is_none(), pause);
+            s.undo();
+            assert_eq!(s.text3d.edit_text.text, "Bye", "{pause}");
+            assert_eq!(s.text3d.problem, None);
+            assert_eq!((s.steps(), s.selected), (n + 1, Some(arid + 1)));
+            s.undo();
+            s.text3d_sync();
+            assert_eq!(s.text3d.edit_text.text, "Hello", "{pause}");
+            assert_eq!((s.steps(), s.selected), (n, Some(arid)));
+            assert!(s.saved() == start);
+            s.over3d("Bye");
+        }
         s.undo();
-        s.tick3d(1.2);
-        assert_eq!(s.text3d.edit_text.text, "Hello");
-        assert!(s.saved() == start);
-        // None was: undo takes back what isn't on the stage, then the step before.
-        s.redo();
-        s.over3d(" ");
-        s.undo();
-        assert_eq!(s.text3d.edit_text.text, "Bye");
-        assert_eq!((s.steps(), s.selected), (n + 1, Some(arid + 1)));
-        s.undo();
-        assert!(s.saved() == start);
+        s.text3d_sync();
         // Another control: the field goes back to the stage's text.
         s.over3d("");
         s.text3d_step_shape(1);

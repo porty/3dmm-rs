@@ -709,17 +709,33 @@ if (want('text3d')) {
   check(live, 'every key typed shows on the stage, with nothing pressed and the field focused');
   const typed = await picture();
   check(!typed.equals(before), 'the picture changed');
-  const t0 = Date.now();
-  await p.keyboard.type('ere and everywhere', { delay: 30 });
-  check(await until(/Hi thereere and everywhere · /), `fast typing loses nothing (${Date.now() - t0} ms for 18 keys)`);
+  // Typing that stops for a second is two steps, so a run held up by a busy machine is
+  // typed again.
+  await p.evaluate(() => {
+    window.keyTimes = [];
+    addEventListener('keydown', e => { if (e.key.length === 1) keyTimes.push(performance.now()); }, true);
+  });
+  let gap = Infinity;
+  let was = '';
+  let run = 'Hi there';
+  for (let i = 0; i < 4 && gap > 600; i++) {
+    await sleep(1500);
+    was = run;
+    run += ' and more';
+    await p.evaluate(() => { keyTimes.length = 0; });
+    await p.keyboard.type(' and more', { delay: 30 });
+    gap = await p.evaluate(() => Math.max(...keyTimes.slice(1).map((t, i) => t - keyTimes[i])));
+    check(await until(new RegExp(`(^|\\| )${run} · `)), 'fast typing loses nothing');
+  }
+  check(gap <= 600, `typed without a pause (${Math.round(gap)} ms at most between keys)`);
   await p.keyboard.press('Control+z');
-  check(await until(/3D Movie Maker · /), 'one undo takes the typing back');
+  check(await until(new RegExp(`(^|\\| )${was} · `)), 'one undo takes the typing back');
   await p.keyboard.press('Control+y');
-  check(await until(/Hi thereere and everywhere · /), 'redo brings it back');
+  check(await until(new RegExp(`(^|\\| )${run} · `)), 'redo brings it back');
   await p.keyboard.press('Control+a');
   await p.keyboard.press('Backspace');
   check(await until(/Not on the stage yet/), 'no text: the reason under the field');
-  check(/Hi thereere and everywhere · /.test(await text(p)), 'and the last good text stays on the stage');
+  check((await text(p)).includes(`${run} · `), 'and the last good text stays on the stage');
   await p.keyboard.type('Ok');
   check(await until(/(^|\| )Ok · /), 'typed on from there');
   await ctx.close();
