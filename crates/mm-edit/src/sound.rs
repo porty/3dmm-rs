@@ -517,7 +517,7 @@ impl MovieDoc {
                         })?;
                     }
                 }
-                self.ensure_source(sound.sid);
+                self.ensure_source_in(env.map(|e| e.library()), sound.sid);
                 Ok(Some(*sound))
             }
             SoundOp::Remove { target, sty } => {

@@ -469,7 +469,7 @@ impl MovieDoc {
                     self.text_templates.pop();
                     return Err(e);
                 }
-                self.ensure_source(text.font.sid);
+                self.ensure_source_in(Some(env.library()), text.font.sid);
                 if let Some(m) = material {
                     self.text_material(env, scene, frame, arid, *m)?;
                 }
@@ -621,7 +621,7 @@ impl MovieDoc {
                     ..
                 } = op
                 {
-                    self.ensure_source(material.sid);
+                    self.ensure_source_in(Some(env.library()), material.sid);
                 }
                 let s = self.open_scene(scene)?;
                 if alive && !ap.is_empty() {
@@ -841,7 +841,7 @@ impl MovieDoc {
             self.arid_lim = self.arid_lim.max(new_arid.saturating_add(1));
             // RemFromRollCall(pactrDup): the old entry stays, with one reference less.
             self.count_refs(&[arid], -1);
-            self.ensure_source(new.font.sid);
+            self.ensure_source_in(Some(env.library()), new.font.sid);
             self.dirty = true;
             arid_now = new_arid;
         }

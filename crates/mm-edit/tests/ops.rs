@@ -24,6 +24,7 @@ fn bkgd(cno: u32, name: &str, sound: bool) -> BackgroundInfo {
             looping: true,
             sty: SoundType::Music,
         }),
+        title: None,
     }
 }
 
@@ -1174,6 +1175,23 @@ fn follow_tells_where_the_scene_went() {
             }
         }
     }
+}
+
+/// A pack's background puts the pack's title in the movie's source list (as retail's
+/// `FMergeGstSource` does): without it nothing tells which pack its number means.
+#[test]
+fn a_packs_background_names_the_pack() {
+    let mut b = bkgd(1, "Cellar", false);
+    b.tag.sid = 5000;
+    b.title = Some("Robot Pack/Robots".into());
+    let mut d = MovieDoc::new("m").unwrap();
+    d.add_scene(0, &b).unwrap();
+    let named = (5000, "Robot Pack/Robots".to_string());
+    assert!(d.sources().contains(&named), "{:?}", d.sources());
+    let mut d = MovieDoc::new("m").unwrap();
+    d.add_scene(0, &bkgd(1, "Attic", false)).unwrap();
+    d.set_background(0, &b, 1).unwrap();
+    assert!(d.sources().contains(&named));
 }
 
 /// The limits hold for what can be undone at every moment, also after they were lowered

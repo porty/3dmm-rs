@@ -32,6 +32,9 @@ pub struct BackgroundInfo {
     /// The default sound (`BKGD::GetDefaultSound`), if the background has one that
     /// resolves: `(tag, volume, looping, sty)`.
     pub sound: Option<DefaultSound>,
+    /// The title the product it is from is registered under, for the movie's source list
+    /// (`None`: the built-in registration of its sid, if any).
+    pub title: Option<String>,
 }
 
 /// A background's default sound.
@@ -69,6 +72,9 @@ impl BackgroundInfo {
             name: bkgd.name,
             cameras: bkgd.cameras.len(),
             sound,
+            title: (lib.product(tag.sid))
+                .and_then(|p| p.registered_title())
+                .map(str::to_string),
         })
     }
 
@@ -554,6 +560,17 @@ impl MovieDoc {
         }
     }
 
+    /// [`ensure_source`](Self::ensure_source) for a background and its default sound.
+    fn ensure_background_source(&mut self, bkgd: &BackgroundInfo) {
+        match &bkgd.title {
+            Some(t) => self.ensure_source_titled(bkgd.tag.sid, t),
+            None => self.ensure_source(bkgd.tag.sid),
+        }
+        if let Some(snd) = &bkgd.sound {
+            self.ensure_source(snd.tag.sid);
+        }
+    }
+
     fn source_title(lib: Option<&mm_content::Library>, sid: i32) -> Option<String> {
         lib.and_then(|l| l.product(sid))
             .and_then(|p| p.registered_title().map(str::to_string))
@@ -599,10 +616,7 @@ impl MovieDoc {
         let mut s = SceneDoc::new();
         let first = s.first_frame;
         s.set_background(bkgd, first);
-        self.ensure_source(bkgd.tag.sid);
-        if let Some(snd) = &bkgd.sound {
-            self.ensure_source(snd.tag.sid);
-        }
+        self.ensure_background_source(bkgd);
         self.insert_scene(at, s)
     }
 
@@ -648,10 +662,7 @@ impl MovieDoc {
         let s = self.open_scene(i)?;
         s.check_frame(frame)?;
         s.set_background(bkgd, frame);
-        self.ensure_source(bkgd.tag.sid);
-        if let Some(snd) = &bkgd.sound {
-            self.ensure_source(snd.tag.sid);
-        }
+        self.ensure_background_source(bkgd);
         Ok(())
     }
 

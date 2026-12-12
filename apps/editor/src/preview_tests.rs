@@ -41,6 +41,7 @@ fn bare() -> (Studio, Feed) {
             name: "Nowhere".into(),
             cameras: 1,
             sound: None,
+            title: None,
         },
         camera: 0,
     })

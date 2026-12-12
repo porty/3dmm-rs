@@ -249,7 +249,7 @@ impl MovieDoc {
 
     /// Add a product to the source list with the title another movie gave it, unless
     /// it is there.
-    fn ensure_source_titled(&mut self, sid: i32, title: &str) {
+    pub(crate) fn ensure_source_titled(&mut self, sid: i32, title: &str) {
         if sid == SID_USE_CRF || self.sources.iter().any(|(s, _)| *s == sid) {
             return;
         }
