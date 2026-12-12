@@ -14,7 +14,8 @@ may break things).
   starts at; then Apply (or a double-click, or Enter) puts it on at the current frame, or
   *Record with it* records a walk with it, each as one undoable step. The list marks the
   action the actor has now. The Action section is now the inspector's first (after 3-D
-  text's), with as many actions as fit. `mm_movie::action` makes the pictures.
+  text's), with as many actions as fit. The inspector's buttons wrap in a narrow panel
+  instead of being cut off. `mm_movie::action` makes the pictures.
 
 - v3DMM movies (`.vmm`): `mmmovie` (`info`, `render`, `video`, `audio`, `diff`, `dump`),
   the movie player (Open, drops on the window or web page, movie lists) and the movie

@@ -265,7 +265,8 @@ impl Studio {
             RowAct::Press | RowAct::Step { repeat: false } => self.choose_sound(tag),
             RowAct::Step { repeat: true } => self.pass_sound(tag),
             RowAct::Enter { repeat: false } => self.press_play(vec![tag], PreviewFrom::List),
-            RowAct::Enter { repeat: true } => {}
+            // (The clicks played it.)
+            RowAct::Double | RowAct::Enter { repeat: true } => {}
         }
         true
     }

@@ -160,7 +160,7 @@ fn scripted_action_preview() {
             _ => None,
         })
         .collect();
-    // Paused 0.2 s after it began: the second frame.
+    // The middle of its five frames, and one back.
     assert_eq!(actions.first(), Some(&(2, 1)), "{actions:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -367,6 +367,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("A · N", "The library's actors · sounds"),
             ("↑ ↓ · Enter", "In the sounds: play the next · play or stop"),
+            ("↑ ↓ · Enter", "In the actions: preview the next · apply"),
             ("[ · ]", "Show or hide the library · the inspector"),
             ("? · H", "These shortcuts"),
         ],

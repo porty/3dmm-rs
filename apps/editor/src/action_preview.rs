@@ -20,8 +20,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use mm_edit::{Edit, PathCommand, PathOp};
-use mm_gui::rune::{Pixels, Tx};
-use mm_gui::widgets::slider_with;
+use mm_gui::rune::Pixels;
+use mm_gui::widgets::{ListRow, RowAct, list_rows, slider_with};
 use mm_movie::ActorFrame;
 use mm_movie::action::{ActionPoser, ActionRenderer, CEL_S};
 
@@ -31,7 +31,13 @@ use crate::inspector::Section;
 /// How many rows of the list show at once: as many as fit the panel below the box and its
 /// controls ([`ABOVE_LIST`] points, without the box), within these.
 const ROWS: (usize, usize) = (5, 12);
-const ABOVE_LIST: f32 = 300.0;
+const ABOVE_LIST: f32 = 270.0;
+/// The 3-D text section's height, above this one for such an actor.
+const TEXT3D: f32 = 140.0;
+/// In a low panel the box is this high, with the buttons beside it, this wide: the list is
+/// what's wanted there.
+const LOW_BOX: f32 = 94.0;
+const BESIDE: f32 = 132.0;
 /// The widest and highest picture drawn, in pixels (a larger box scales it up).
 const MAX_PX: (f32, f32) = (900.0, 420.0);
 
@@ -83,7 +89,9 @@ pub struct ActionPreview {
     palette_of: Option<Tag>,
     pixels: Pixels,
     /// What `pixels` shows.
-    drawn: Option<(PoserKey, usize, usize, (u32, u32))>,
+    drawn: Option<(u64, usize, usize, (u32, u32))>,
+    /// Goes up when the body in the box looks different.
+    look: u64,
     /// Why there is no picture.
     error: String,
     /// Pictures drawn so far (for the tests).
@@ -100,6 +108,14 @@ impl ActionPreview {
         self.renderer = ActionRenderer::default();
         self.palette_of = None;
         self.drawn = None;
+        self.error.clear();
+        self.reveal = None;
+    }
+
+    /// The arid of the actor previewed, for the one that takes its place
+    /// ([`Studio::follow_actor`]): the choice, and a recording waiting to start, stay.
+    pub fn actor_mut(&mut self) -> Option<&mut i32> {
+        self.actor.as_mut().map(|a| &mut a.arid)
     }
 
     /// The record tool no longer starts with the choice.
@@ -224,9 +240,9 @@ impl Studio {
         }
         let key = |a: Option<Actor>| a.map(|a| (a.scene, a.arid, a.action));
         if key(actor) != key(self.action.actor) {
-            self.action.choice = None;
+            let chose = self.action.choice.take().is_some();
             self.action.reveal = actor.and_then(|a| usize::try_from(a.action).ok());
-            if std::mem::take(&mut self.action.armed) && self.tool == Tool::Record {
+            if chose && std::mem::take(&mut self.action.armed) && self.tool == Tool::Record {
                 self.set_tool(Tool::Select);
                 self.status = "The action to record with was let go: the actor does something \
                                else here"
@@ -241,7 +257,7 @@ impl Studio {
     /// first cel. The one already chosen stays as it is, so that a double-click applies it
     /// from the frame it was stopped at.
     pub(crate) fn choose_action(&mut self, anid: usize) {
-        self.sync_action();
+        self.look_at_action();
         if self.action.actor.is_none() || self.action.choice.is_some_and(|c| c.anid == anid) {
             return;
         }
@@ -251,10 +267,33 @@ impl Studio {
             playing: self.cel_count(anid) > 1 && !self.action.still.get(),
             next_at: None,
         });
+        self.say_armed();
+    }
+
+    /// The preview is wanted, so the movie pauses (it holds the preview while it plays).
+    fn look_at_action(&mut self) {
+        self.playing = false;
+        self.sync_action();
+    }
+
+    /// [`Studio::sync_action`] with the movie as it is now, not as it was at the last tick:
+    /// before the choice is used. Returns whether it is of the selected actor here.
+    fn action_is_current(&mut self) -> bool {
+        // Typing in the 3-D text before it is a step of its own.
+        self.end_text3d_run();
+        self.playing = false;
+        self.refresh_shown();
+        self.sync_action();
+        let c = self.cursor();
+        let generation = self.project.generation;
+        (self.shown.as_ref()).is_some_and(|s| (s.generation, s.frame) == (generation, c.frame))
+            && (self.action.actor)
+                .is_some_and(|a| (Some(a.scene), Some(a.arid)) == (c.scene, self.selected))
     }
 
     /// Play the preview, or stop at the cel it shows.
     pub(crate) fn toggle_action_play(&mut self) {
+        self.look_at_action();
         if let Some((anid, cel, playing)) = self.previewed()
             && self.cel_count(anid) > 1
         {
@@ -269,6 +308,7 @@ impl Studio {
 
     /// Stop at cel `cel`: the action starts there.
     pub(crate) fn stop_action_at(&mut self, cel: usize) {
+        self.look_at_action();
         if let Some((anid, ..)) = self.previewed() {
             let n = self.cel_count(anid);
             if n > 1 {
@@ -284,6 +324,7 @@ impl Studio {
 
     /// Stop, and go a cel back or on (around the loop).
     pub(crate) fn step_action(&mut self, d: isize) {
+        self.look_at_action();
         if let Some((anid, cel, _)) = self.previewed() {
             self.stop_action_at(wrap(cel, d, self.cel_count(anid)));
         }
@@ -291,7 +332,7 @@ impl Studio {
 
     /// Back to what the actor does here.
     pub(crate) fn drop_action_choice(&mut self) {
-        if self.action.armed {
+        if self.action_armed() {
             self.set_tool(Tool::Select);
         }
         self.action.choice = None;
@@ -299,9 +340,15 @@ impl Studio {
 
     /// Put the chosen action on the actor, from the chosen cel: one undoable step.
     pub(crate) fn apply_action(&mut self) {
-        self.sync_action();
-        let Some((anid, cel)) = self.chosen_action() else {
-            self.status = "Choose an action, or a frame to start it at, first".into();
+        let chose = self.action.choice.is_some();
+        let current = self.action_is_current();
+        let Some((anid, cel)) = self.chosen_action().filter(|_| current) else {
+            self.status = if chose {
+                "Not applied: the actor does something else here now. Choose the action again"
+            } else {
+                "Choose an action, or a frame to start it at, first"
+            }
+            .into();
             return;
         };
         let name = self.action_name(anid);
@@ -309,23 +356,28 @@ impl Studio {
             // The actor has it now: the box follows the actor, and recording goes on
             // with it as it is.
             self.action.choice = None;
-            self.action.armed = false;
             self.status = format!("Action: {name}, from its frame {}", cel + 1);
         }
     }
 
     /// Record a path with the chosen action: the record tool is out, and the press on the
     /// stage puts the action on and records, as one undoable step. Nothing changes before.
-    /// Pressed again, the tool goes away. With nothing chosen this is the record tool.
+    /// Pressed again, the tool goes away. With nothing chosen this is the record tool, until
+    /// an action is.
     pub(crate) fn record_with_action(&mut self) {
-        self.sync_action();
-        if self.action.armed {
+        self.look_at_action();
+        if self.action_armed() {
             self.set_tool(Tool::Select);
             return;
         }
         self.set_tool(Tool::Record);
-        if let Some((anid, _)) = self.chosen_action() {
-            self.action.armed = true;
+        self.action.armed = true;
+        self.say_armed();
+    }
+
+    /// Say what the recording that waits to start is made with.
+    fn say_armed(&mut self) {
+        if let Some((anid, _)) = self.armed_action() {
             self.status = format!(
                 "Drag {} on the stage to record a walk with {}",
                 self.selected
@@ -335,14 +387,20 @@ impl Studio {
         }
     }
 
-    /// Whether a press with the record tool records with the choice.
+    /// Whether "Record with it" is on: it took out the record tool, which is still out.
     pub(crate) fn action_armed(&self) -> bool {
-        self.action.armed
+        self.action.armed && self.tool == Tool::Record
+    }
+
+    /// The press that starts a recording: whether it may. Not if it was to be made with an
+    /// action chosen for something that is no longer so (and then the tool is put away).
+    pub(crate) fn may_record(&mut self) -> bool {
+        self.armed_action().is_none() || (self.action_is_current() && self.armed_action().is_some())
     }
 
     /// The action a recording that starts now puts on first.
     pub(crate) fn armed_action(&self) -> Option<(i32, i32)> {
-        self.action.armed.then(|| self.chosen_action()).flatten()
+        self.action_armed().then(|| self.chosen_action()).flatten()
     }
 
     /// A recording as it would be with `action` put on first, in a copy of the document:
@@ -369,6 +427,7 @@ impl Studio {
         path: PathOp,
     ) {
         self.commit_text();
+        self.end_text3d_run();
         let Some(env) = self.env.as_ref() else {
             return;
         };
@@ -383,7 +442,6 @@ impl Studio {
                 let end = cmd.path.end.unwrap_or(frame);
                 // Done: the next recording goes on with the action it has.
                 self.action.choice = None;
-                self.action.armed = false;
                 self.changed(e);
                 self.status = format!("{label} with {name}: frames {frame}–{end}");
             }
@@ -392,6 +450,14 @@ impl Studio {
     }
 
     // ---- the picture ----
+
+    /// Whether the section stays as it is because the movie plays (with the same actor).
+    fn action_held(&self) -> bool {
+        self.playing
+            && (self.action.actor).is_some_and(|a| {
+                (Some(a.scene), Some(a.arid)) == (self.cursor().scene, self.selected)
+            })
+    }
 
     /// Whether the box is there to be seen.
     fn action_shows(&self) -> bool {
@@ -414,13 +480,16 @@ impl Studio {
         if self.gesture_live() {
             return (false, None);
         }
+        // Nor does it follow the movie while it plays: the stage shows that.
+        if self.action_held() {
+            return (false, None);
+        }
         let mut changed = self.sync_action();
         if !self.action_shows() {
             return (changed, None);
         }
         let mut wake = None;
-        // While the movie plays only the actor's own action is followed.
-        if let Some(c) = self.action.choice.filter(|c| c.playing && !self.playing) {
+        if let Some(c) = self.action.choice.filter(|c| c.playing) {
             let n = self.cel_count(c.anid);
             let (cel, next) = match c.next_at {
                 Some(at) if now >= at => {
@@ -443,9 +512,7 @@ impl Studio {
             });
             wake = Some(next);
         }
-        if !(self.playing && self.action.choice.is_some()) {
-            changed |= self.draw_action();
-        }
+        changed |= self.draw_action();
         (changed, wake)
     }
 
@@ -462,10 +529,19 @@ impl Studio {
         let (Some(a), Some((anid, cel, _))) = (self.action.actor, self.previewed()) else {
             return false;
         };
-        let frame = self.cursor().frame;
-        let key = (self.project.generation, a.scene, frame, a.arid);
+        // Of the picture on the stage, which may be behind the movie while 3-D text is
+        // typed in a large one: the preview goes on with the body it has.
+        let Some(sh) = self.shown.as_ref().filter(|sh| sh.scene == a.scene) else {
+            return false;
+        };
+        let frame = sh.frame;
+        let key = (sh.generation, a.scene, frame, a.arid);
         let size = self.action.space;
-        if size.0 < 8 || size.1 < 8 || self.action.drawn == Some((key, anid, cel, size)) {
+        let same = self.action.poser.as_ref().is_some_and(|p| p.0 == key);
+        if size.0 < 8
+            || size.1 < 8
+            || same && self.action.drawn == Some((self.action.look, anid, cel, size))
+        {
             return false;
         }
         let Some(index) = self.selected_frame().map(|f| f.index) else {
@@ -479,9 +555,24 @@ impl Studio {
         else {
             return false;
         };
-        if self.action.poser.as_ref().is_none_or(|p| p.0 != key) {
-            let p = ActionPoser::new(&movie, a.scene, index, frame);
-            self.action.poser = Some((key, p));
+        if !same {
+            // Posing is quick, its bounds and the picture aren't: they are kept if the actor
+            // looks the same at this frame, or after this edit.
+            let now = ActionPoser::new(&movie, a.scene, index, frame);
+            let ap = &mut self.action;
+            let looks_same = match (&mut ap.poser, now) {
+                (Some((k, Some(was))), Some(now)) => {
+                    *k = key;
+                    was.update(now, anid)
+                }
+                (p, now) => {
+                    *p = Some((key, now));
+                    false
+                }
+            };
+            if !looks_same {
+                ap.look += 1;
+            }
             let bg = movie
                 .scenes
                 .get(a.scene)
@@ -489,6 +580,7 @@ impl Studio {
             if self.action.palette_of != bg.map(|b| b.tag) {
                 let studio = mm_image::Palette::studio();
                 self.action.palette_of = bg.map(|b| b.tag);
+                self.action.look += 1;
                 self.action.renderer.set_palette(match bg {
                     Some(b) => b.background.screen_palette(&studio),
                     None => studio,
@@ -496,15 +588,21 @@ impl Studio {
             }
         }
         let ap = &mut self.action;
-        ap.drawn = Some((key, anid, cel, size));
+        if ap.drawn == Some((ap.look, anid, cel, size)) {
+            return false;
+        }
+        ap.drawn = Some((ap.look, anid, cel, size));
         ap.pictures += 1;
         let Some((_, Some(poser))) = ap.poser.as_mut() else {
             ap.error = "This actor can't be shown".into();
             return true;
         };
         // Large pixels are averaged from four; small ones (a dense display) don't show it.
-        let samples = if size.0 * size.1 <= 200_000 { 2 } else { 1 };
+        let samples = if size.0 * size.1 <= 100_000 { 2 } else { 1 };
         match ap.renderer.render(poser, anid, cel, size, samples) {
+            Ok(_) if poser.bounds(anid).is_none() => {
+                ap.error = "Nothing of the actor shows in this action".into();
+            }
             Ok(img) => {
                 ap.error.clear();
                 ap.pixels.set(img.width, img.height, img.rgba);
@@ -536,7 +634,13 @@ impl Studio {
             .iter()
             .map(|a| a.name.trim().to_string())
             .collect();
-        let current = usize::try_from(a.action).ok().filter(|&i| i < names.len());
+        // While the movie plays the section is as it was, all of it.
+        let held = self.action_held();
+        let action = match self.action.actor {
+            Some(was) if held => was.action,
+            _ => a.action,
+        };
+        let current = usize::try_from(action).ok().filter(|&i| i < names.len());
         let shown = self.previewed();
         let name = |i: Option<usize>| {
             i.and_then(|i| names.get(i))
@@ -606,8 +710,16 @@ impl Studio {
             // Not laid out yet.
             _ => 300.0,
         };
+        let text = a.body.is_text() && self.section_open(Section::Text3d);
+        let panel = panel - if text { TEXT3D } else { 0.0 };
         let least = ROWS.0 as f32 * mm_gui::widgets::ROW_HEIGHT;
-        let height = (width * 0.55).min(panel - least).clamp(90.0, 190.0).round();
+        let beside = width >= 250.0 && panel - least < 130.0;
+        let (box_w, height) = if beside {
+            (width - BESIDE - 6.0, LOW_BOX)
+        } else {
+            let high = (width * 0.55).min(panel - least);
+            (width, high.clamp(90.0, 190.0).round())
+        };
         self.action.placed.set(true);
         let visible = self.action.visible.clone();
         let mut pic = el()
@@ -617,7 +729,7 @@ impl Studio {
                 Some((_, cel, _)) => format!("{}, frame {}", name(anid), cel + 1),
                 None => name(anid),
             })
-            .size(width, height)
+            .size(box_w, height)
             .radius(6.0)
             .fill(theme.bg)
             .border(1.0, theme.panel_border)
@@ -646,10 +758,10 @@ impl Studio {
             pic = pic.child(
                 caption(theme, self.action.error.clone())
                     .wrap()
-                    .max_w(width - 20.0),
+                    .max_w(box_w - 20.0),
             );
         } else if self.action.drawn.is_some() {
-            pic = pic.child(el().size(width, height).pixels(&self.action.pixels));
+            pic = pic.child(el().size(box_w, height).pixels(&self.action.pixels));
         }
 
         if chosen && anid != current {
@@ -659,7 +771,7 @@ impl Studio {
                     caption(theme, format!("Now: {}", name(current)))
                         .max_lines(1)
                         .truncate()
-                        .max_w(width - 16.0),
+                        .max_w(box_w - 16.0),
                 ),
             );
         }
@@ -732,31 +844,32 @@ impl Studio {
             n => format!("Frame {} of {n}", cel + 1),
         };
         let start = match self.chosen_action() {
+            None if held => "the movie plays".to_string(),
             None => "as on the stage".to_string(),
             Some(_) if n < 2 => String::new(),
             Some((_, cel)) => format!("Starts at frame {}", cel + 1),
         };
-        let position = row()
-            .key("action-position")
-            .role("status")
-            .label(format!("{position}. {start}"))
-            .w_full()
-            .gap(6.0)
-            .child(
-                caption(theme, position)
-                    .max_lines(1)
-                    .truncate()
-                    .w(0.0)
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(
-                caption(theme, start)
-                    .color(if chosen { theme.text } else { theme.text_dim })
-                    .max_lines(1),
-            );
+        let says = format!("{position}. {start}");
+        let position = caption(theme, position).max_lines(1).truncate();
+        let start = caption(theme, start)
+            .color(if chosen { theme.text } else { theme.text_dim })
+            .max_lines(1);
+        let position = if beside {
+            col().child(position).child(start)
+        } else {
+            row()
+                .gap(6.0)
+                .child(position.w(0.0).grow(1.0).min_w(0.0))
+                .child(start)
+        }
+        .key("action-position")
+        .role("status")
+        .label(says)
+        .w_full();
 
-        let fit = (panel - height) / mm_gui::widgets::ROW_HEIGHT;
+        // Beside the box the buttons take no height of their own.
+        let spare = if beside { 60.0 } else { 0.0 };
+        let fit = (panel + spare - height) / mm_gui::widgets::ROW_HEIGHT;
         let rows = (fit.max(0.0) as usize).clamp(ROWS.0, ROWS.1);
 
         let can = chosen && n > 0;
@@ -780,7 +893,7 @@ impl Studio {
                 theme,
                 "action-record",
                 "● Record with it",
-                self.action.armed,
+                self.action_armed(),
                 |s: &mut Studio| s.record_with_action(),
             ),
             "Then drag on the stage: a walk with this action, starting at this frame of it",
@@ -791,17 +904,23 @@ impl Studio {
         } else {
             record.disabled(true).opacity(0.4)
         };
-        let buttons = row().w_full().gap(6.0).child(apply).child(record);
-
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(title)
-            .child(pic)
-            .child(controls)
-            .child(position)
-            .child(buttons)
-            .child(action_list(theme, names, anid, current, rows))
+        let top = col().w_full().gap(6.0).child(title);
+        let top = if beside {
+            let side = col()
+                .w(BESIDE)
+                .gap(4.0)
+                .child(apply.w_full())
+                .child(record.w_full())
+                .child(position);
+            top.child(row().w_full().gap(6.0).child(pic).child(side))
+                .child(controls)
+        } else {
+            top.child(pic)
+                .child(controls)
+                .child(position)
+                .child(crate::inspector::buttons().child(apply).child(record))
+        };
+        top.child(action_list(theme, names, anid, current, rows))
     }
 }
 
@@ -814,101 +933,40 @@ fn action_list(
     current: Option<usize>,
     shown: usize,
 ) -> El {
-    let theme = *theme;
+    let th = *theme;
     let n = names.len();
-    let names = Rc::new(names);
-    let rows = col()
-        .key("actions")
-        .w_full()
-        .growth(mm_gui::rune::GrowthSpec::default())
-        .virtual_rows(
-            n,
-            mm_gui::widgets::ROW_HEIGHT,
-            |_: &Studio, i| std::borrow::Cow::Owned(row_key(i)),
-            move |_: &Studio, i| {
-                let on = selected == Some(i);
-                let ink = if on { theme.on_accent } else { theme.text };
-                let name = names.get(i).cloned().unwrap_or_default();
-                let now = current == Some(i);
-                let r = row()
-                    .w_full()
-                    .h(mm_gui::widgets::ROW_HEIGHT)
-                    .px(10.0)
-                    .gap(6.0)
-                    .radius(5.0)
-                    .center_y()
-                    .role("option")
-                    .label(if now {
-                        format!("{name} (now)")
-                    } else {
-                        name.clone()
-                    })
-                    .checked(on)
-                    .fill(if on {
-                        theme.accent
-                    } else {
-                        mm_gui::Color::TRANSPARENT
-                    })
-                    .hover_fill(if on { theme.accent } else { theme.hover })
-                    .on_press(move |s: &mut Studio| s.choose_action(i))
-                    .on_double_press(|s: &mut Studio| s.apply_action())
-                    .child(
-                        label(&theme, name)
-                            .color(ink)
-                            .max_lines(1)
-                            .truncate()
-                            .w(0.0)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    );
-                if now {
-                    r.child(caption(&theme, "now").color(if on {
-                        theme.on_accent
-                    } else {
-                        theme.accent
-                    }))
-                } else {
-                    r
-                }
-            },
-        );
-    let list = col()
-        .key("actions-scroll")
-        .role("listbox")
-        .label("Actions")
-        .scroll(ScrollSpec::default())
-        .grow(1.0)
-        .w_full()
-        .focusable(true)
-        .on_key(move |s: &mut Studio, e, tx: &mut Tx| {
-            let next = match (&e.key, selected) {
-                (Key::Down, Some(i)) if i + 1 < n => i + 1,
-                (Key::Up, Some(i)) if i > 0 => i - 1,
-                // At an end: nothing, and not the app's either.
-                (Key::Down | Key::Up, Some(_)) => return true,
-                (Key::Down, None) | (Key::Home, _) if n > 0 => 0,
-                (Key::End, _) if n > 0 => n - 1,
-                (Key::Enter, _) => {
-                    // A held key applies once.
-                    if !tx.key_repeat() {
-                        s.apply_action();
-                    }
-                    return true;
-                }
-                // Space, J, K, L, the side arrows and the rest are the app's.
-                _ => return false,
-            };
-            s.choose_action(next);
-            tx.scroll_into_view(row_key(next));
-            // The list itself, in a panel too low for it.
-            tx.scroll_into_view("actions-scroll");
+    let list = list_rows(
+        theme,
+        "actions",
+        n,
+        selected,
+        false,
+        move |_: &Studio, i, picked| {
+            let name = names.get(i).cloned().unwrap_or_default();
+            let now = current == Some(i);
+            ListRow {
+                name: now.then(|| format!("{name} (now)")),
+                trailing: now.then(|| {
+                    caption(&th, "now").color(if picked { th.on_accent } else { th.accent })
+                }),
+                label: name,
+                leading: None,
+            }
+        },
+        |s: &mut Studio, i, act| {
+            match act {
+                RowAct::Press | RowAct::Step { .. } => s.choose_action(i),
+                // A held key applies once.
+                RowAct::Double | RowAct::Enter { repeat: false } => s.apply_action(),
+                RowAct::Enter { repeat: true } => {}
+            }
             true
-        })
-        .child(rows);
+        },
+    );
     col()
         .w_full()
         .h(n.clamp(1, shown) as f32 * mm_gui::widgets::ROW_HEIGHT + 4.0)
-        .child(list)
+        .child(list.label("Actions"))
 }
 
 fn row_key(i: usize) -> String {

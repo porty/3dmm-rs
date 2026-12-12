@@ -133,6 +133,7 @@ impl Studio {
                         self.selected_text = None;
                         self.placing = Some((arid, scene, frame));
                         self.tool = Tool::Select;
+                        self.action.disarm();
                         self.panel = Panel::Inspector;
                         self.status =
                             format!("Pasted {}: drag it to place it", self.actor_name(arid));

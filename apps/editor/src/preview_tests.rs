@@ -425,14 +425,18 @@ fn a_null_output_runs_on_the_clock() {
 
 // ---- the window ----
 
-type Rt = mm_gui::rune::Runtime<Studio>;
+pub(crate) type Rt = mm_gui::rune::Runtime<Studio>;
 
-fn window(s: Studio) -> Rt {
+pub(crate) fn window(s: Studio) -> Rt {
+    window_of(s, (1400.0, 860.0))
+}
+
+pub(crate) fn window_of(s: Studio, size: (f32, f32)) -> Rt {
     fn view(s: &Studio, cx: &mut Cx<Studio>) -> El {
         s.view(cx, &Theme::new(true))
     }
     let env = mm_gui::rune::Env::new(true, 1.0);
-    let mut rt = mm_gui::rune::Runtime::new(s, view, (1400.0, 860.0), env);
+    let mut rt = mm_gui::rune::Runtime::new(s, view, size, env);
     // The window's own keys, as in the app.
     rt.on_key = mm_gui::spec::<Studio>().on_key;
     rt.frame(0.0);
@@ -440,11 +444,11 @@ fn window(s: Studio) -> Rt {
     rt
 }
 
-fn rect(rt: &Rt, key: &str) -> [f32; 4] {
+pub(crate) fn rect(rt: &Rt, key: &str) -> [f32; 4] {
     rt.presented(key).unwrap_or_else(|| panic!("no {key}")).0
 }
 
-fn tap(rt: &mut Rt, [x, y, w, h]: [f32; 4]) {
+pub(crate) fn tap(rt: &mut Rt, [x, y, w, h]: [f32; 4]) {
     let (x, y) = (x + w / 2.0, y + h / 2.0);
     rt.pointer_move(x, y);
     rt.frame(0.02);
@@ -455,7 +459,7 @@ fn tap(rt: &mut Rt, [x, y, w, h]: [f32; 4]) {
     rt.frame(0.02);
 }
 
-fn name_of(rt: &Rt, key: &str) -> String {
+pub(crate) fn name_of(rt: &Rt, key: &str) -> String {
     let e = rt.elements();
     let e = e.iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
     e.label.clone().unwrap_or_default()
@@ -553,7 +557,7 @@ fn long_names_keep_the_button_and_the_length() {
     }
 }
 
-fn press(rt: &mut Rt, key: Key) {
+pub(crate) fn press(rt: &mut Rt, key: Key) {
     rt.key(KeyEvent {
         key,
         mods: Default::default(),

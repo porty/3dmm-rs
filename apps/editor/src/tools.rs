@@ -326,6 +326,9 @@ impl Studio {
         self.gesture = Gesture::None;
         self.scratch = None;
         self.refresh_shown();
+        if self.tool == Tool::Record && !self.may_record() {
+            return;
+        }
         let Some((cam, depth)) = self.shown_camera() else {
             return;
         };
@@ -390,7 +393,7 @@ impl Studio {
                     .as_ref()
                     .and_then(|s| stage::pick(&s.state, &cam, depth.as_deref(), x, y))
                     // "Record with it" is about the selected actor, whoever is in front.
-                    .filter(|_| !self.action_armed());
+                    .filter(|_| self.armed_action().is_none());
                 if let Some(a) = picked {
                     if self.selected != Some(a) {
                         self.points = None;

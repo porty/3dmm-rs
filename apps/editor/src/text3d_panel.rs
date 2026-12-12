@@ -281,6 +281,7 @@ impl Studio {
             follow(&mut p.arid)
         }
         self.costume_set.0.as_mut().map(follow);
+        self.action.actor_mut().map(follow);
     }
 
     /// After undo or redo, from the scene's actors before it: the selection follows an
@@ -570,11 +571,10 @@ impl Studio {
                     s.text3d_leave();
                 }
             });
-        let mut c = col()
-            .w_full()
-            .gap(6.0)
-            .child(heading(theme, "3-D text"))
-            .child(text_box(theme, "t3d-edit-text", field));
+        let mut c = col().w_full().gap(6.0).child(
+            text_box(theme, "t3d-edit-text", field)
+                .help("Changes show on the stage as you make them; Undo takes back a run of them"),
+        );
         if let Some(p) = self.text3d.problem.as_ref().filter(|_| synced) {
             let hint = format!("Not on the stage yet: {p}");
             c = c.child(
@@ -598,14 +598,6 @@ impl Studio {
             format!("Shape: {}", shape_name(current.shape)),
             |s: &mut Studio, d| s.text3d_step_shape(d),
         ))
-        .child(
-            caption(
-                theme,
-                "Changes show on the stage as you make them; Undo takes back a run of them. \
-                 The actor is named after its text in the cast.",
-            )
-            .wrap(),
-        )
     }
 }
 
@@ -673,7 +665,7 @@ mod tests {
 
     impl Studio {
         /// Type into the 3-D text field: every character is a change, as Rune makes them.
-        fn type3d(&mut self, what: &str) {
+        pub(crate) fn type3d(&mut self, what: &str) {
             for c in what.chars() {
                 self.text3d_sync();
                 self.text3d.edit_text.insert(c.encode_utf8(&mut [0; 4]));
@@ -695,7 +687,7 @@ mod tests {
         }
 
         /// Select everything in the field and type over it.
-        fn over3d(&mut self, what: &str) {
+        pub(crate) fn over3d(&mut self, what: &str) {
             self.text3d_sync();
             let n = self.text3d.edit_text.text.len();
             self.text3d.edit_text.set_selection(0, n);
@@ -721,7 +713,7 @@ mod tests {
 
         /// The text, shape and font number of the selected actor on the stage (the
         /// picture's, not the document's).
-        fn picture3d(&self) -> (String, i32) {
+        pub(crate) fn picture3d(&self) -> (String, i32) {
             let a = self.selected_frame().expect("on stage");
             let t = a.body.text.as_ref().expect("3-D text");
             (t.text.clone(), t.shape)

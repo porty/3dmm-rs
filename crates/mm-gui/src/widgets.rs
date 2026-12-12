@@ -487,7 +487,7 @@ pub fn list_with<S: 'static>(
             ..ListRow::default()
         },
         move |s: &mut S, i, act| {
-            if matches!(act, RowAct::Enter { .. }) {
+            if matches!(act, RowAct::Enter { .. } | RowAct::Double) {
                 return false;
             }
             on_select(s, i);
@@ -501,6 +501,8 @@ pub fn list_with<S: 'static>(
 pub enum RowAct {
     /// Clicked (it may be the selected one already).
     Press,
+    /// Clicked a second time at once (after a [`RowAct::Press`] for each click).
+    Double,
     /// Reached with Up, Down, Home or End from another row.
     Step { repeat: bool },
     /// Enter on the selected row.
@@ -545,7 +547,7 @@ pub fn list_rows<S: 'static>(
             move |_: &S, i| Cow::Owned(row_key(key, i)),
             move |s: &S, i| {
                 let picked = selected == Some(i);
-                let on_row = press_row.clone();
+                let (on_row, double) = (press_row.clone(), press_row.clone());
                 let ListRow {
                     label,
                     name,
@@ -585,6 +587,9 @@ pub fn list_rows<S: 'static>(
                         if click_lets_go {
                             tx.blur();
                         }
+                    })
+                    .on_double_press(move |s: &mut S| {
+                        double(s, i, RowAct::Double);
                     });
                 if let Some(l) = leading {
                     r = r.child(l);
@@ -630,6 +635,8 @@ pub fn list_rows<S: 'static>(
                 on_row(s, next, RowAct::Step { repeat });
             }
             tx.scroll_into_view(row_key(key, next));
+            // The list itself, in a panel that scrolls and shows only a part of it.
+            tx.scroll_into_view(box_key.clone());
             true
         })
         .child(rows)
