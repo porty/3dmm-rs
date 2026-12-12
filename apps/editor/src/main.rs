@@ -870,16 +870,48 @@ impl Studio {
             (Some(own), None) => own.clone(),
             (None, _) => return,
         };
-        // The sound lists, and maybe the sounds themselves, are others now.
-        self.stop_sound_preview();
         self.env = ActorEnv::shared(lib.clone()).ok();
+        // (With the sounds' lengths and the browsers' pictures.)
         self.catalog = Catalog::new(&lib);
         self.lib = Some(lib);
+        self.forget_made();
+    }
+
+    /// The content or the movie is another one: everything made from them goes, in this
+    /// one place. What is kept by generation (the sound's timeline too) is made again as
+    /// for a changed document.
+    fn forget_made(&mut self) {
+        self.project.touched();
+        // The sound lists, and maybe the sounds themselves, are others now.
+        self.stop_sound_preview();
+        self.sound.here = None;
+        self.sound.here_doc = None;
         self.action.reset();
         self.preview = None;
         self.shown = None;
         self.presented = None;
+        self.base = None;
+        self.track = None;
+        self.scratch = None;
+        self.scratch_due = !matches!(self.gesture, tools::Gesture::None);
         self.stale_all();
+    }
+
+    /// The movie's tag `tag` as the library names that content: with the sid the product
+    /// has here that the movie's source list binds the tag's sid to. The browsers and
+    /// the sounds' lengths go by these.
+    fn library_tag(&self, tag: Tag) -> Tag {
+        let Some(lib) = self.lib.as_deref() else {
+            return tag;
+        };
+        let sources = self.project.doc().sources();
+        let sources = sources.iter().map(|(sid, t)| (*sid, t.as_str()));
+        let sources = mm_content::SourceOverlay::from_sources(lib, sources);
+        // (The sid for the movie's own content, and one nothing has, stay.)
+        match lib.product_in(tag.sid, Some(&sources)) {
+            Some(p) if tag.sid != mm_core::SID_USE_CRF => Tag { sid: p.sid, ..tag },
+            _ => tag,
+        }
     }
 
     /// The picker's choice: open it, remember it.
@@ -1163,25 +1195,17 @@ impl Studio {
         // Everything made for the old movie goes (its generations are never reused).
         let carried = |p: &Project| p.vmm.as_ref().is_some_and(|v| v.content.is_some());
         let relib = carried(&self.project) || carried(&p);
-        self.stop_sound_preview();
         self.project = p;
+        self.gesture = tools::Gesture::None;
         if relib {
             self.use_library();
+        } else {
+            self.forget_made();
         }
-        self.sound.here = None;
-        self.sound.here_doc = None;
-        self.action.reset();
-        self.preview = None;
-        self.shown = None;
-        self.presented = None;
         self.selected = None;
         self.selected_text = None;
         self.editing = None;
         self.points = None;
-        self.gesture = tools::Gesture::None;
-        self.scratch = None;
-        self.base = None;
-        self.track = None;
         self.playing = false;
         self.tool = Tool::Select;
         self.panel = Panel::Inspector;
@@ -1687,9 +1711,11 @@ impl Studio {
     }
 
     /// The background of the current scene (from the preview's movie).
+    /// The background of the current scene, as the library names it.
     fn scene_background(&self) -> Option<Tag> {
         let s = self.cursor().scene?;
-        self.project.doc().scene_background(s).ok().flatten()
+        let tag = self.project.doc().scene_background(s).ok().flatten()?;
+        Some(self.library_tag(tag))
     }
 
     fn camera_count(&self, bkgd: &Tag) -> usize {

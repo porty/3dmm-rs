@@ -55,10 +55,14 @@ pub fn class_name(t: SoundType) -> &'static str {
 pub enum PreviewFrom {
     /// The library's list of sounds.
     List,
-    /// The sounds of `target` at this frame, in the library or the inspector.
+    /// The sound of `target` and type `sty` at frame `frame` of scene `scene`, in the
+    /// library or the inspector.
     Here {
         inspector: bool,
         target: SoundTarget,
+        sty: SoundType,
+        scene: usize,
+        frame: i32,
     },
 }
 
@@ -116,7 +120,8 @@ pub struct SoundUi {
     pub motion_match: bool,
     /// On the selected actor rather than the scene.
     pub on_actor: bool,
-    /// The listener's list: `(generation, scene, frame)` it was made for.
+    /// The listener's list: `(generation, scene, frame)` it was made for. Its sounds are
+    /// the movie's, as the library names them ([`Studio::library_tag`]).
     pub here: Option<((u64, usize, i32), Vec<SoundHere>)>,
     /// The copy of the document the list is made from (listing opens scenes), by
     /// generation: made once per change, not once per frame while playing.
@@ -391,16 +396,27 @@ impl Studio {
             PreviewFrom::List => {
                 self.library_shows(LibTab::Sounds) && p.tags.iter().all(|t| self.lists_sound(t))
             }
-            PreviewFrom::Here { inspector, target } => {
+            PreviewFrom::Here {
+                inspector,
+                target,
+                sty,
+                scene,
+                frame,
+            } => {
+                let at = self.cursor();
                 let only = if inspector { self.selected } else { None };
                 (if inspector {
                     self.inspector_shows_sounds()
                 } else {
                     self.library_shows(LibTab::Sounds)
-                }) && self.sound.here.as_ref().is_some_and(|(_, here)| {
-                    here.iter()
-                        .any(|h| is_of(h, only) && h.target == target && h.sounds == p.tags)
-                })
+                }) && (at.scene, at.frame) == (Some(scene), frame)
+                    && self.sound.here.as_ref().is_some_and(|(_, here)| {
+                        here.iter().any(|h| {
+                            is_of(h, only)
+                                && (h.target, h.sty) == (target, sty)
+                                && h.sounds == p.tags
+                        })
+                    })
             }
         };
         if let Some(p) = self.sound.preview.as_mut() {
@@ -564,9 +580,13 @@ impl Studio {
         let Some((_, doc)) = self.sound.here_doc.as_mut() else {
             return false;
         };
-        let list = doc
+        let mut list = doc
             .sounds_at(self.env.as_ref(), scene, key.2)
             .unwrap_or_default();
+        // From here on (their names, lengths and previews) they are library sounds.
+        for t in list.iter_mut().flat_map(|h| &mut h.sounds) {
+            *t = self.library_tag(*t);
+        }
         self.sound.here = Some((key, list));
         true
     }
@@ -759,7 +779,10 @@ impl Studio {
         let pre = if inspector { "insp-here" } else { "here" };
         let mut c = col().w_full().gap(6.0);
         // The listener.
-        let here = self.sound.here.as_ref().map_or(&[][..], |h| &h.1[..]);
+        let (at, here) = match &self.sound.here {
+            Some(((_, scene, frame), here)) => ((*scene, *frame), &here[..]),
+            None => ((0, 0), &[][..]),
+        };
         let mine = |h: &SoundHere| is_of(h, only);
         if !here.iter().any(mine) {
             c = c.child(caption(theme, "No sounds at this frame."));
@@ -802,6 +825,9 @@ impl Studio {
                                 PreviewFrom::Here {
                                     inspector,
                                     target: h.target,
+                                    sty: h.sty,
+                                    scene: at.0,
+                                    frame: at.1,
                                 },
                                 theme.text_dim,
                             ))

@@ -791,3 +791,46 @@ fn selections_stay_with_their_scene() {
     s.undo();
     nothing(&s, "a text box in a scene brought back");
 }
+
+/// The content changes under an open movie: nothing drawn with the old one stays, on the
+/// stage, for the track or the thumbnails.
+#[test]
+fn another_content_is_drawn_at_once() {
+    let Some(mut s) = studio() else { return };
+    let lib = s.lib.clone().unwrap();
+    let (bg, actor) = (s.catalog.backgrounds[0].tag, s.catalog.templates[0].tag);
+    s.add_scene(bg, 0);
+    s.choose_template(actor);
+    s.click_stage(272.0, 250.0);
+    s.extend_scene();
+    s.set_frame(1);
+    let drawn = |s: &mut Studio| {
+        s.present();
+        let now = (
+            s.base.as_ref().unwrap().1.rgba.clone(),
+            s.track.as_ref().map(|t| t.1.len()),
+            s.selected_frame().is_some(),
+        );
+        while s.refresh_thumbs() {}
+        now
+    };
+    let was = drawn(&mut s);
+    assert_eq!((was.1, was.2), (Some(2), true));
+    assert!(!s.thumbs[0].1);
+    // A pack's empty files in front of the actors' and the rooms'.
+    let empty = |n: &str| {
+        let w = mm_chunky::ChunkyWriter::new(mm_core::ChunkTag::new(b"CHMP"));
+        (format!("3DMOVIE/{n}"), w.finish().unwrap())
+    };
+    let front = Library::from_files([empty("tmpls.3cn"), empty("bkgds.3cn")]).unwrap();
+    let mut other = (*lib).clone();
+    assert_eq!(other.layer_product(2, &front.products()[0]).unwrap(), 2);
+    s.set_library(other.into());
+    assert!(s.thumbs[0].1, "made again");
+    let now = drawn(&mut s);
+    assert!(now.0 != was.0 && !now.2, "the old content's picture");
+    assert!(now.1 != was.1 || now.1 == Some(0), "{:?}", now.1);
+    // And back.
+    s.set_library(lib);
+    assert!(drawn(&mut s) == was);
+}

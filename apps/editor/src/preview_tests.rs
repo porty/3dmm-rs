@@ -18,10 +18,16 @@ const SONG: &[u8] =
 const HERE: PreviewFrom = PreviewFrom::Here {
     inspector: false,
     target: SoundTarget::Scene,
+    sty: SoundType::Effect,
+    scene: 0,
+    frame: 1,
 };
 const INSPECTOR: PreviewFrom = PreviewFrom::Here {
     inspector: true,
     target: SoundTarget::Scene,
+    sty: SoundType::Effect,
+    scene: 0,
+    frame: 1,
 };
 
 /// A studio without content: a scene (its background missing) and the Sounds tab open,
@@ -408,6 +414,229 @@ fn sounds_at_this_frame() {
     s.set_frame(2);
     run(&mut s, &mut cap, 2.7, 2.72);
     assert!(!s.audio.previewing());
+}
+
+// ---- content that changes ----
+
+/// Made-up content in directory `dir`, registered as `registered` (a `products.tsv`
+/// line), with one sound, "sound `name`", and the files an edition is recognised by,
+/// written by `creator`.
+fn content(
+    dir: &str,
+    creator: &[u8; 4],
+    (name, seconds): (&str, f64),
+    registered: Option<&str>,
+) -> Library {
+    use mm_chunky::{ChunkData::Raw, ChunkyWriter};
+    let (msnd, wav) = (ChunkTag::new(b"MSND"), ChunkTag::new(b"WAVE"));
+    let head = [1u8, 0, 3, 3];
+    let mut f = head.to_vec();
+    for v in [2i32, 0x10000, 0] {
+        f.extend(v.to_le_bytes());
+    }
+    let mut w = ChunkyWriter::new(ChunkTag::new(b"CHMP"));
+    w.add(msnd, 7u32, Raw(f)).unwrap();
+    w.set_name(msnd, 7u32, &format!("sound {name}")).unwrap();
+    w.set_loner(msnd, 7u32, true).unwrap();
+    w.add(wav, 7u32, Raw(wave_of(seconds))).unwrap();
+    w.add_child((msnd, 7u32), (wav, 7u32), 0).unwrap();
+    let small = |tag: &[u8; 4]| {
+        let mut w = ChunkyWriter::new(ChunkTag::new(creator));
+        w.add(ChunkTag::new(tag), 0u32, Raw(head.to_vec())).unwrap();
+        w.finish().unwrap()
+    };
+    let mut files = vec![
+        (format!("{dir}/SNDS.3CN"), w.finish().unwrap()),
+        (format!("{dir}/SOUND.3TH"), small(b"GOKD")),
+        (format!("{dir}/TDFS.3CN"), small(b"TDF ")),
+    ];
+    if let Some(r) = registered {
+        files.push((format!("{dir}/products.tsv"), r.as_bytes().to_vec()));
+    }
+    Library::from_files(files).unwrap()
+}
+
+const fn sound_7(sid: i32) -> Tag {
+    Tag {
+        sid,
+        ctg: ChunkTag::new(b"MSND"),
+        cno: ChunkNumber(7),
+    }
+}
+
+/// How long the sounds are the movie plays (seconds, to a tenth).
+fn cues(t: &Timeline) -> Vec<f64> {
+    (t.cues.iter())
+        .map(|c| (c.clip.duration_ms() / 100.0).round() / 10.0)
+        .collect()
+}
+
+/// The content changes under an open movie (the other edition's voices, a pack's files in
+/// front of a product's): what is heard, the sounds' names and lengths are the new one's,
+/// also while the movie plays.
+#[test]
+fn another_content_is_heard_at_once() {
+    use mm_content::{Edition, EditionChoice};
+    let mut both = content("3DMOVIE", b"CHMP", ("us", 1.0), None);
+    both.merge(content("3DMOVIEMAKER", b"CHED", ("uk", 0.5), None));
+    let us = both.with_edition(EditionChoice::all(Edition::Us)).0;
+    let (uk, used) = both.with_edition(EditionChoice::all(Edition::Uk));
+    assert_eq!(used.sounds, Some(Edition::Uk));
+
+    let (mut s, feed) = bare();
+    s.set_library(Arc::new(us.clone()));
+    let mut cap = feed.open();
+    cap.pump(0.1);
+    s.sound_tick(0.1);
+    for _ in 0..12 {
+        s.extend_scene();
+    }
+    s.set_frame(1);
+    s.sound.pick = Some(sound_7(2));
+    s.add_sound();
+    let play = |s: &mut Studio| {
+        s.playing = false;
+        s.toggle_play();
+        assert!(s.playing, "{}", s.status);
+        cues(s.audio.heard.last().expect("the movie's sound"))
+    };
+    assert_eq!(play(&mut s), [1.0]);
+
+    // While it plays.
+    s.set_library(Arc::new(uk.clone()));
+    s.refresh_shown();
+    s.follow_sound();
+    assert_eq!(cues(s.audio.heard.last().unwrap()), [0.5], "while playing");
+    s.playing = false;
+
+    // Between two plays; a pack in front of sid 2's files.
+    s.set_library(Arc::new(us.clone()));
+    assert_eq!(play(&mut s), [1.0]);
+    s.playing = false;
+    let mut layered = us.clone();
+    let front = content("3DMOVIE", b"CHMP", ("new", 0.2), None);
+    layered.layer_product(2, &front.products()[0]).unwrap();
+    s.set_library(Arc::new(layered));
+    assert_eq!(play(&mut s), [0.2]);
+    s.playing = false;
+
+    // The list, and the sounds at this frame.
+    for (lib, name, ms) in [(&uk, "sound uk", 500.0), (&us, "sound us", 1000.0)] {
+        s.set_library(Arc::new(lib.clone()));
+        s.set_frame(1);
+        s.sound_tick(0.1);
+        assert_eq!(s.sound_name(&sound_7(2)), name);
+        assert!((s.sound_ms(&sound_7(2)).unwrap() - ms).abs() < 60.0);
+    }
+}
+
+/// Two packs with the same sid: the movie's source list says which one its sounds are of,
+/// and the sounds at this frame are played, named and measured from that one. The list is
+/// the library's own.
+#[test]
+fn sounds_at_this_frame_are_the_movies_packs() {
+    let pack = |dir: &str, name, seconds| {
+        let tsv = format!("5000\tPack {dir}/{dir}\n");
+        content(dir, b"CHMP", (name, seconds), Some(&tsv))
+    };
+    let (a, b) = (pack("PACKA", "of A", 1.0), pack("PACKB", "of B", 0.3));
+    let (mut s, feed) = bare();
+    s.set_library(Arc::new(b.clone()));
+    let mut cap = feed.open();
+    cap.pump(0.1);
+    s.sound_tick(0.1);
+    s.sound.pick = Some(sound_7(5000));
+    s.add_sound();
+    assert!(
+        (s.project.doc().sources().iter()).any(|(sid, t)| *sid == 5000 && t.contains("PACKB")),
+        "{}: {:?}",
+        s.status,
+        s.project.doc().sources()
+    );
+
+    // The same movie where pack A has that sid, and pack B another one.
+    let mut lib = a;
+    lib.merge(b);
+    let own = lib.products()[1].sid;
+    assert_ne!(own, 5000);
+    s.set_library(Arc::new(lib));
+    s.sound_tick(0.1);
+    let here = s.sound.here.as_ref().unwrap().1.clone();
+    assert_eq!(here.len(), 1);
+    let of = |s: &Studio, t: &Tag| (s.sound_name(t), s.sound_ms(t).unwrap().round());
+    let b = ("sound of B".to_string(), 300.0);
+    assert_eq!(of(&s, &here[0].sounds[0]), b);
+    s.press_play(here[0].sounds.clone(), HERE);
+    assert!(s.audio.previewing(), "{}", s.status);
+    let n = loud(&run(&mut s, &mut cap, 0.1, 2.5));
+    assert!((13_000..16_000).contains(&n), "0.3 s: {n}");
+    // As the movie plays it.
+    s.toggle_play();
+    assert_eq!(cues(s.audio.heard.last().unwrap()), [0.3]);
+    s.playing = false;
+
+    // The library's lists name each its own, and were not mixed up by that.
+    assert_eq!(of(&s, &sound_7(5000)), ("sound of A".into(), 1000.0));
+    assert_eq!(of(&s, &sound_7(own)), b);
+}
+
+/// A preview is of one row: it stops at another frame or scene, also when the same sound
+/// starts there too, and the same sound as another type is another row.
+#[test]
+fn the_same_sound_at_the_next_frame_is_another_one() {
+    let (mut s, _feed, mut cap, [a, ..]) = ready();
+    s.extend_scene();
+    s.sound.pick = Some(a);
+    for f in [1, 2] {
+        s.set_frame(f);
+        s.add_sound();
+    }
+    let sounds_at = |s: &mut Studio, f| {
+        s.set_frame(f);
+        s.sound_tick(0.1);
+        s.sound.here.as_ref().unwrap().1[0].sounds.clone()
+    };
+    assert_eq!(sounds_at(&mut s, 2), [a]);
+    assert_eq!(sounds_at(&mut s, 1), [a]);
+    s.press_play(vec![a], HERE);
+    run(&mut s, &mut cap, 0.1, 0.2);
+    assert!(s.audio.previewing());
+    // A change elsewhere in the movie doesn't stop it.
+    s.run(&mut SceneCommand::Rename {
+        scene: 0,
+        name: "Here".into(),
+    });
+    run(&mut s, &mut cap, 0.2, 0.3);
+    assert!(s.plays_here(&[a], HERE));
+    let PreviewFrom::Here {
+        inspector,
+        target,
+        scene,
+        frame,
+        ..
+    } = HERE
+    else {
+        unreachable!()
+    };
+    let speech = PreviewFrom::Here {
+        inspector,
+        target,
+        sty: SoundType::Speech,
+        scene,
+        frame,
+    };
+    assert!(!s.plays_here(&[a], speech));
+    s.set_frame(2);
+    run(&mut s, &mut cap, 0.3, 0.32);
+    assert!(!s.audio.previewing(), "the next frame's");
+
+    s.set_frame(1);
+    s.sound_tick(0.32);
+    s.press_play(vec![a], HERE);
+    s.duplicate_scene();
+    assert_eq!((s.cursor().scene, s.cursor().frame), (Some(1), 1));
+    run(&mut s, &mut cap, 0.4, 0.42);
+    assert!(!s.audio.previewing(), "the next scene's");
 }
 
 #[test]
