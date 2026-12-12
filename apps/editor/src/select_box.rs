@@ -175,11 +175,22 @@ fn points(a: &ActorFrame) -> impl Iterator<Item = (Mat34, impl Iterator<Item = V
 
 /// The part of a view-space segment at least `hither` in front of the camera.
 fn clip_near(a: Vec3, b: Vec3, hither: f32) -> Option<(Vec3, Vec3)> {
-    let (da, db) = (-a.z - hither, -b.z - hither);
-    // Where the segment crosses the plane, exactly on it.
+    let before = |p: Vec3| -f64::from(p.z) - f64::from(hither);
+    let (da, db) = (before(a), before(b));
+    // Where the segment crosses the plane, exactly on it. Worked out from the end nearer
+    // the plane, the other can be anywhere; so it is the same point either way round.
     let cross = || {
-        let p = a + (b - a) * (da / (da - db));
-        Vec3::new(p.x, p.y, -hither)
+        let ((p, dp), (q, dq)) = if da.abs() <= db.abs() {
+            ((a, da), (b, db))
+        } else {
+            ((b, db), (a, da))
+        };
+        let t = dp / (dp - dq);
+        let at = |p: f32, q: f32| {
+            let (p, q) = (f64::from(p), f64::from(q));
+            (p + (q - p) * t) as f32
+        };
+        Vec3::new(at(p.x, q.x), at(p.y, q.y), -hither)
     };
     match (da >= 0.0, db >= 0.0) {
         (true, true) => Some((a, b)),
@@ -279,6 +290,29 @@ mod tests {
             ]
             .into_iter(),
         )
+    }
+
+    /// Where an edge meets the near plane doesn't depend on which end is far away, nor on
+    /// which comes first.
+    #[test]
+    fn far_ends_cost_no_precision() {
+        let far = Vec3::new(1e9, 0.0, 1e9);
+        let eye = Vec3::new(0.0, 0.0, -2.0);
+        let (a, b) = clip_near(far, eye, 1.0).unwrap();
+        assert_eq!((b, a.z), (eye, -1.0));
+        assert!((a.x - 1.0).abs() < 1e-6, "{a:?}");
+        assert_eq!(clip_near(eye, far, 1.0), Some((b, a)));
+        // The far end in front, the near one just behind the plane.
+        let far = Vec3::new(1e9, -1e9, -1e9);
+        let eye = Vec3::new(3.0, 4.0, -0.5);
+        let (a, b) = clip_near(eye, far, 1.0).unwrap();
+        assert_eq!((b, a.z), (far, -1.0));
+        assert!(
+            (a.x - 3.5).abs() < 1e-5 && (a.y - 3.5).abs() < 1e-5,
+            "{a:?}"
+        );
+        assert_eq!(clip_near(far, eye, 1.0), Some((b, a)));
+        assert_eq!(clip_near(Vec3::ZERO, eye, 1.0), None);
     }
 
     fn near(a: Vec3, b: Vec3) -> bool {
