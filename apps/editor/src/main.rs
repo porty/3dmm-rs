@@ -962,7 +962,7 @@ impl Studio {
 
     /// Whether there are unsaved changes (typing not committed yet counts).
     fn modified(&self) -> bool {
-        self.project.editor.is_modified() || self.typing_pending() || self.project.unsaved
+        self.project.is_modified() || self.typing_pending()
     }
 
     // ---- the document ----
@@ -1396,6 +1396,25 @@ impl Studio {
             // dialog from the prompt's own button.
             Some(Pending::Open) => {
                 if let Some(f) = self.waiting_open.take() {
+                    // Saved since it was read: the movie's own file is another now.
+                    let saved = !self.modified();
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let f = match &f.path {
+                        Some(p) if saved && self.project.path.as_ref() == Some(p) => {
+                            match project::read_movie(p) {
+                                Ok(bytes) => mm_gui::files::OpenedFile { bytes, ..f },
+                                Err(e) => {
+                                    self.status = e;
+                                    return;
+                                }
+                            }
+                        }
+                        _ => f,
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        self.web.stale_open = saved && self.project.name == f.name;
+                    }
                     self.open_bytes(f.name, f.path, f.bytes);
                 }
             }

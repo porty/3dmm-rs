@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use mm_content::Library;
-use mm_edit::{Editor, MovieDoc, SaveOptions};
+use mm_edit::{Editor, MovieDoc, SaveOptions, SavePoint};
 
 /// Largest movie file opened (3DMM's own are well under 10 MB).
 pub const MAX_MOVIE_BYTES: u64 = 256 << 20;
@@ -19,9 +19,12 @@ pub struct Project {
     /// Bumped by every change to the document (commands, undo, redo). Unique across
     /// projects too, so views made for another movie are never taken for this one's.
     pub generation: u64,
-    /// Unsaved apart from the history: restored from a browser autosave, or the last
-    /// save's write failed after the history was marked saved (web).
+    /// Unsaved apart from the history: restored from a browser autosave.
     pub unsaved: bool,
+    /// The state being written to the movie's file, by a save that finishes later (web).
+    /// Until it does, what the file holds isn't known: no state counts as saved, also not
+    /// the one saved before, which the write is about to replace.
+    writing: Option<SavePoint>,
     /// For a v3DMM movie (`.vmm`): what it carries, kept so that every save writes the
     /// movie back behind the same header and expansions.
     pub vmm: Option<Carried>,
@@ -54,6 +57,7 @@ impl Project {
             name: "Untitled.3mm".into(),
             generation: next_generation(),
             unsaved: false,
+            writing: None,
             vmm: None,
         })
     }
@@ -89,12 +93,39 @@ impl Project {
             name,
             generation: next_generation(),
             unsaved: false,
+            writing: None,
             vmm,
         })
     }
 
     pub fn doc(&self) -> &MovieDoc {
         self.editor.doc()
+    }
+
+    /// Whether the movie has changes its file doesn't have, or may not have.
+    pub fn is_modified(&self) -> bool {
+        self.editor.is_modified() || self.unsaved || self.writing.is_some()
+    }
+
+    /// The current state is being written to the movie's file: see
+    /// [`finish_write`](Self::finish_write). One write at a time.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn start_write(&mut self) {
+        self.writing = Some(self.editor.save_point());
+    }
+
+    /// The write ended: the file has the state it started with, which is the saved one,
+    /// wherever the history is now; or it failed, and the file may hold anything.
+    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+    pub fn finish_write(&mut self, written: bool) {
+        match self.writing.take() {
+            Some(point) if written => {
+                self.editor.mark_saved_at(point);
+                self.unsaved = false;
+            }
+            Some(_) => self.editor.forget_saved(),
+            None => {}
+        }
     }
 
     /// The document changed.
@@ -187,6 +218,65 @@ pub fn read_movie(path: &Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mm_edit::SceneCommand;
+
+    fn title(p: &mut Project, t: &str) {
+        p.editor.run(&mut SceneCommand::Title(t.into())).unwrap();
+    }
+
+    /// While a state is being written no state counts as saved, also not the one saved
+    /// before; then the one written is.
+    #[test]
+    fn nothing_is_saved_while_a_write_is_pending() {
+        let mut p = Project::new_movie().unwrap();
+        title(&mut p, "A");
+        p.start_write();
+        assert!(p.is_modified());
+        p.finish_write(true);
+        assert!(!p.is_modified());
+        // B is being written, and undone meanwhile.
+        title(&mut p, "B");
+        p.start_write();
+        p.editor.undo();
+        assert_eq!(p.doc().title(), "A");
+        assert!(p.is_modified(), "A is about to be overwritten");
+        p.finish_write(true);
+        assert!(p.is_modified(), "the file holds B");
+        p.editor.redo();
+        assert!(!p.is_modified());
+        // Two in a row: the second's state is what counts.
+        title(&mut p, "C");
+        p.start_write();
+        title(&mut p, "D");
+        p.finish_write(true);
+        assert!(p.is_modified());
+        p.start_write();
+        p.editor.undo();
+        assert!(p.is_modified(), "C was saved, and D is being written");
+        p.finish_write(true);
+        assert!(p.is_modified());
+        p.editor.redo();
+        assert!(!p.is_modified());
+    }
+
+    /// After a write that failed the file may hold anything.
+    #[test]
+    fn a_failed_write_saves_nothing() {
+        let mut p = Project::new_movie().unwrap();
+        title(&mut p, "A");
+        p.start_write();
+        p.finish_write(true);
+        title(&mut p, "B");
+        p.start_write();
+        p.editor.undo();
+        p.finish_write(false);
+        assert!(p.is_modified(), "A");
+        p.editor.redo();
+        assert!(p.is_modified(), "B");
+        p.start_write();
+        p.finish_write(true);
+        assert!(!p.is_modified());
+    }
 
     #[test]
     fn atomic_write_replaces() {

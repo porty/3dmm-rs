@@ -17,7 +17,6 @@
 //! * Long jobs (saving, opening a movie, parsing the SoundFont) run one frame after the
 //!   status line says so, so the page shows what it is doing; there are no threads.
 
-use mm_edit::SavePoint;
 use mm_gui::files::{FileRequest, OpenedFile, OpenedResult};
 use mm_gui::web::{self, FileHandleId, FileKind, SaveTarget};
 use mm_gui::widgets::{button, caption, label};
@@ -68,6 +67,9 @@ pub struct Web {
     picked: Option<FileHandleId>,
     /// A save dialog or write is under way.
     saving: bool,
+    /// The file waiting in Open… may be the one saved meanwhile, read before that: what
+    /// opens is not what the file holds.
+    pub(crate) stale_open: bool,
     /// The job waiting for the next tick, and whether its status has been drawn.
     job: Option<(Job, bool)>,
     autosave: Autosave,
@@ -366,6 +368,14 @@ impl Studio {
         web::spawn::<Studio, _, _>(async move {
             let r = web::open_with_handle(OPEN, project::MAX_MOVIE_BYTES).await;
             move |s: &mut Studio| {
+                if let Ok(Some((f, h))) = &r
+                    && s.web.saving
+                {
+                    // Maybe the very file being written, read too early.
+                    s.status = format!("Busy saving: open {} again in a moment", f.name);
+                    h.drop_handle();
+                    return;
+                }
                 let r = r.map(|o| {
                     o.map(|(f, h)| {
                         // Kept for the file until it opens (or is given up).
@@ -394,9 +404,13 @@ impl Studio {
         }
         let status = format!("Opening {name}…");
         let picked = self.web.picked.take();
+        let stale = std::mem::take(&mut self.web.stale_open);
         self.defer(status, move |s| {
             let serial = s.web.serial;
             s.open_bytes_now(name, path, bytes);
+            if stale && s.web.serial != serial {
+                s.project.editor.forget_saved();
+            }
             match picked {
                 Some(h) if s.web.serial != serial => s.web.handle = Some(h),
                 Some(h) => h.drop_handle(),
@@ -480,8 +494,9 @@ impl Studio {
     }
 
     /// Make the movie's file and write it to `target` (one frame after "Saving…" shows).
-    /// The movie stays unsaved (its autosave record kept, leaving the page asking first)
-    /// until the write is done; then the state it wrote counts as saved.
+    /// The movie stays unsaved, whatever state it is undone to (its autosave record kept,
+    /// leaving the page asking first), until the write is done; then the state it wrote
+    /// counts as saved.
     fn web_write(&mut self, target: SaveTarget) {
         if self.web.saving || self.web.job.is_some() {
             self.status = "Busy saving: try again in a moment".into();
@@ -504,7 +519,7 @@ impl Studio {
                     return;
                 }
             };
-            let point = s.project.editor.save_point();
+            s.project.start_write();
             let serial = s.web.serial;
             let note = notes
                 .first()
@@ -512,13 +527,17 @@ impl Studio {
             match target {
                 SaveTarget::Download(name) => match web::download(&bytes, &name, MOVIE.mime) {
                     Ok(()) => {
-                        s.web_saved(name, None, "Downloaded", &note, point);
+                        s.project.finish_write(true);
+                        s.web_saved(name, None, "Downloaded", &note);
                         // The browser took the file; whether it was kept, the page can't
                         // tell: the record stays, marked done (deleted by a later visit
                         // once this page is gone unchanged).
                         s.autosave_mark_done(true);
                     }
-                    Err(e) => s.status = format!("Save: {e}"),
+                    Err(e) => {
+                        s.project.finish_write(false);
+                        s.status = format!("Save: {e}");
+                    }
                 },
                 SaveTarget::File(h, name) => {
                     s.web.saving = true;
@@ -529,7 +548,8 @@ impl Studio {
                             match r {
                                 Ok(n) if s.web.serial == serial => {
                                     let n = if n.is_empty() { name } else { n };
-                                    s.web_saved(n, Some(h), "Saved", &note, point);
+                                    s.project.finish_write(true);
+                                    s.web_saved(n, Some(h), "Saved", &note);
                                 }
                                 // Replaced meanwhile: that movie isn't this file's.
                                 Ok(n) => {
@@ -537,6 +557,9 @@ impl Studio {
                                     s.web.release_handle(h);
                                 }
                                 Err(e) => {
+                                    if s.web.serial == serial {
+                                        s.project.finish_write(false);
+                                    }
                                     s.status = format!("Save: {e}");
                                     s.web.release_handle(h);
                                 }
@@ -549,18 +572,9 @@ impl Studio {
         debug_assert!(queued, "no job waits (checked above)");
     }
 
-    /// The movie as it was at `point` was saved as `name` (to the file of `handle`, or
+    /// The movie was saved ([`Project::finish_write`](project::Project::finish_write)) as `name` (to the file of `handle`, or
     /// downloaded).
-    fn web_saved(
-        &mut self,
-        name: String,
-        handle: Option<FileHandleId>,
-        verb: &str,
-        note: &str,
-        point: SavePoint,
-    ) {
-        self.project.editor.mark_saved_at(point);
-        self.project.unsaved = false;
+    fn web_saved(&mut self, name: String, handle: Option<FileHandleId>, verb: &str, note: &str) {
         if !name.is_empty() {
             self.project.name = name.clone();
         }

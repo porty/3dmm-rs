@@ -612,6 +612,12 @@ impl Editor {
         self.open = None;
     }
 
+    /// No state is the saved one any more (a failed write may have left anything in the
+    /// file): the document is modified until the next save.
+    pub fn forget_saved(&mut self) {
+        self.saved = 0; // no state's id
+    }
+
     /// The document's current state, for [`Editor::mark_saved_at`].
     pub fn save_point(&self) -> SavePoint {
         SavePoint(self.state)

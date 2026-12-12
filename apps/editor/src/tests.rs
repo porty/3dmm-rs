@@ -269,6 +269,20 @@ fn prompts_paths_and_history() {
     assert_eq!(s.project.name, "a.3mm");
     assert!(s.waiting_open.is_none());
 
+    // The movie's own file waits, and is saved meanwhile: what opens is the file as it is
+    // now, not as it was read.
+    s.extend_scene();
+    let last = s.frames().unwrap().1;
+    s.on_opened(Ok(Some(mm_gui::files::OpenedFile {
+        name: "a.3mm".into(),
+        path: Some(path.clone()),
+        bytes: saved.clone(),
+    })));
+    assert_eq!(s.prompt, Some(Pending::Open));
+    assert!(s.save());
+    s.finish_pending();
+    assert_eq!(s.frames().unwrap().1, last);
+
     // Save As… with a bare name: `.3mm` is added, but an existing file is not replaced.
     assert_eq!(
         save_as_path(dir.join("b"), "3mm").unwrap(),

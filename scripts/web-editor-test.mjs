@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan preview text3d action]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace preview text3d action]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site); with no names every check runs (about six minutes; `rescan` waits three). Needs
@@ -272,6 +272,7 @@ const fsa = () => {
       write: async () => {},
       close: async () => {
         if (window.__slow) await new Promise(r => { window.__release = r; });
+        if (window.__fail) throw new DOMException('the disk is full', 'QuotaExceededError');
         window.__writes.push(name);
       },
       abort: async () => {},
@@ -374,6 +375,70 @@ if (want('save')) {
   await sleep(3000);
   check((await text(p)).includes('unsaved'), 'a change made during the write is still unsaved');
   check(mine(await records(p)).length === 1, 'and autosaved');
+  await ctx.close();
+}
+
+// The movie saved as A, changed to B, and undone back to A while B is being written: the
+// file will hold B, so A counts as unsaved during the write and after it.
+if (want('saverace')) {
+  console.log('== saverace');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE', fsa);
+  const unsaved = async () => (await text(p)).includes('unsaved');
+  const slow = on => p.evaluate(on => { window.__slow = on; if (on) window.__release = null; else window.__release(); }, on);
+  const pending = () => p.waitForFunction(() => !!window.__release, null, { timeout: 10000 });
+  await loaded(p);
+  await edit(p);
+  await click(p, 'Save As…');
+  await waitText(p, /Saved JUNGLE.3mm/, 10000);
+  await sleep(1500);
+  check(!(await unsaved()) && mine(await records(p)).length === 0, 'A is saved');
+  await p.mouse.click(700, 707);
+  await edit(p);
+  await slow(true);
+  await key(p, 'Control+s');
+  await pending();
+  await key(p, 'Control+z');
+  await sleep(500);
+  check(await unsaved(), 'A again while B is written: unsaved');
+  check(await leaveWarning(p), 'leaving asks');
+  await sleep(3000);
+  check(mine(await records(p)).length === 1, 'A is kept in the recovery record');
+  await click(p, 'New');
+  check(await waitText(p, /Don't Save/, 3000).then(() => true, () => false), 'New asks');
+  if (await has(p, 'Cancel')) await click(p, 'Cancel');
+  await slow(false);
+  await waitText(p, /Saved JUNGLE.3mm/, 5000);
+  await sleep(3000);
+  check(await unsaved(), 'B written: A is still unsaved');
+  check(mine(await records(p)).length === 1, 'and its record stays');
+  await p.mouse.click(700, 707);
+  await key(p, 'Control+y');
+  await sleep(2000);
+  check(!(await unsaved()) && mine(await records(p)).length === 0, 'redone to B: saved, the record goes');
+  // A write that fails: the file may hold either.
+  await edit(p);
+  await slow(true);
+  await p.evaluate(() => { window.__fail = true; });
+  await key(p, 'Control+s');
+  await pending();
+  await key(p, 'Control+z');
+  await slow(false);
+  await waitText(p, /Save: /, 5000);
+  await sleep(3000);
+  check(await unsaved() && mine(await records(p)).length === 1, 'a failed write leaves nothing that counts as saved');
+  // Saved again, and New asked for during the write: it goes ahead once B is written.
+  await p.evaluate(() => { window.__fail = false; });
+  await slow(true);
+  await key(p, 'Control+s');
+  await pending();
+  await key(p, 'Control+s');
+  check(await waitText(p, /Busy saving/, 3000).then(() => true, () => false), 'a second save waits its turn');
+  await click(p, 'New');
+  await waitText(p, /Don't Save/, 3000);
+  await slow(false);
+  check(await waitText(p, /New movie: add a scene/, 10000).then(() => true, () => false), 'New goes ahead once the write is done');
+  // A movie replaced during its save: the new one is not what was saved.
   await ctx.close();
 }
 
