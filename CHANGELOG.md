@@ -108,6 +108,25 @@ may break things).
 
 ### Fixed
 
+- Movie editor in a browser: while a save is being written nothing counts as saved. Undoing
+  to the state saved before during the write made the movie look saved, so leaving or New
+  didn't ask and the recovery record was deleted, and the write then put the other state in
+  the file. After a failed write the movie stays unsaved until the next save.
+- Movie editor: undoing the deletion of a scene no longer moves the selection, an action
+  preview or an armed recording to an actor of the scene brought back.
+- Movie editor: after a change of content (another folder or disc, a content pack, a v3DMM
+  movie's expansions) the stage, the selected actor's path and the sound heard on Play are
+  made from the new content at once. `Movie::load_after` shares nothing between libraries,
+  or with one that changed (`Library::revision`).
+- Movie editor: the sounds at a frame are named, measured and played from the pack the
+  movie means when packs share a number, as the movie plays them, and a preview started at
+  a frame stops at the next one, also when the same sound starts there.
+- Sounds, backgrounds, materials and 3-D fonts of a content pack put the pack's name in the
+  movie's source list, as its actors did, so the movie finds them where the pack has
+  another number.
+- `mm-edit`: a redo keeps to history limits lowered after the undo.
+- Movie editor: the selection box's lines end in the right place when a corner is very far
+  behind the camera, and *Open a sample movie…* is inside its card.
 - Movie editor: the inspector shows the text, font and shape of a 3-D text actor in a
   movie just opened; before, only once something in its scene had been changed.
 

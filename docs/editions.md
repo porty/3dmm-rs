@@ -118,7 +118,8 @@ ISO of the other added after it works the same way.
   copies of a recognised edition are left out of the result, so nothing is listed twice
   (before this, `--content US --content UK` listed every template twice). It shares every
   opened file, so switching is cheap, and keeps the item index and thumbnails when
-  nothing changes.
+  nothing changes. What was read from a library belongs to its `Library::revision`, which
+  every change of its products renews.
 - `Library::edition_part(preload)` is a copy's three differing files as a library of their
   own, to `merge` into another. With `preload` (the browser) they are read at once and the
   rest of the copy is dropped.

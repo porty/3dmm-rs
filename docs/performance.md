@@ -308,7 +308,8 @@ and wasm to wasm.
 
 Every change of a selected 3-D text actor in the editor makes the movie, its library
 content and the frame again, at most once per tick. `Movie::load_after` shares the content
-the movie used before the change. Median milliseconds per key typed (release build, the
+the movie used before the change (only from the same library, unchanged since:
+`Library::revision`). Median milliseconds per key typed (release build, the
 machine busy with other work), *preview* being the saving and loading of the movie, with
 the time before `load_after` in brackets:
 
