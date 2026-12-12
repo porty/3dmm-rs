@@ -781,7 +781,7 @@ if (want('preview')) {
 }
 
 // A 3-D text actor changes on the stage as it is edited, the field keeping the keyboard,
-// and a run of typing is one undo step. (The panel's `NAME · frozen` line is of the
+// and a run of typing is one undo step. (The header's `NAME · frozen` label is of the
 // picture on the stage, not of the document.)
 if (want('text3d')) {
   console.log('== text3d');
@@ -872,6 +872,23 @@ if (want('action')) {
   await p.keyboard.press('Control+z');
   await sleep(500);
   check((await text(p)).includes(`Now: ${first}`) && !/unsaved/.test(await text(p)), 'undone');
+  // Its text typed again while the preview plays: the choice stays, and goes on playing.
+  await p.getByRole('option', { name: other, exact: true }).first().click({ force: true });
+  await waitText(p, /Preview: /, 5000);
+  await click(p, '3-D text');
+  await sleep(300);
+  await p.getByRole('textbox', { name: '3-D text' }).last().click({ force: true });
+  await p.keyboard.press('Control+a');
+  await p.keyboard.type('Retyped', { delay: 60 });
+  await waitText(p, /(^|\| )Retyped · /, 10000);
+  const after = new Set();
+  for (let i = 0; i < 20; i++) { after.add((await text(p)).match(/Frame (\d+) of \d+\. Starts/)?.[1]); await sleep(100); }
+  check((await text(p)).includes(`Preview: ${other}`) && after.size > 2, `it plays on with new letters (${[...after]})`);
+  await click(p, 'Apply');
+  await waitText(p, /Now: /, 5000);
+  await p.keyboard.press('Control+z');
+  await sleep(500);
+  check(/(^|\| )Retyped · /.test(await text(p)) && (await text(p)).includes(`Now: ${first}`), 'undo takes back the action, not the typing');
   await ctx.close();
 }
 

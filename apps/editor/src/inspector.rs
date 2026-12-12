@@ -281,8 +281,8 @@ impl Studio {
             |a| {
                 let state = if a.frozen { "frozen" } else { "moving" };
                 match a.body.template.name.trim() {
-                    t if t == name => format!("{name} · {state}"),
-                    t => format!("{name} ({t}) · {state}"),
+                    t if t == name.trim() => format!("{t} · {state}"),
+                    t => format!("{} ({t}) · {state}", name.trim()),
                 }
             },
         );
