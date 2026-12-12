@@ -2,7 +2,8 @@
 //! text work: every sample movie and a new one, edited by a fixed script of every kind of
 //! command, against the hashes in `baseline.txt`, made by this same test at commit
 //! 109b509 (`MM_BASELINE=write`, which prints them). Needs `MM_CONTENT_DIR` and
-//! `MM_MOVIES_DIR`; skipped when unset, and samples not in the list are left out.
+//! `MM_MOVIES_DIR`; skipped when unset. Samples not in the list are left out, but one that
+//! is in it must be there and open: a movie that isn't tested fails the test.
 
 mod common;
 
@@ -310,19 +311,20 @@ fn retail_content_saves_as_before() {
     let env = ActorEnv::new(&lib).unwrap();
     let c = content(&lib);
     let write = std::env::var_os("MM_BASELINE").is_some();
-    let table: Vec<(u64, u64)> = (include_str!("baseline.txt").lines())
+    let table: Vec<(u64, u64, &str)> = (include_str!("baseline.txt").lines())
         .filter(|l| !l.starts_with('#'))
         .map(|l| {
-            let mut w = l.split(' ');
+            let mut w = l.splitn(3, ' ');
             let mut n = || u64::from_str_radix(w.next().unwrap(), 16).unwrap();
-            (n(), n())
+            let (movie, saved) = (n(), n());
+            (movie, saved, w.next().unwrap())
         })
         .collect();
     let new = ("new movie".to_string(), Vec::new());
-    let (mut same, mut steps) = (0, 0);
+    let (mut same, mut steps) = (std::collections::HashSet::new(), 0);
     for (name, bytes) in std::iter::once(&new).chain(&samples) {
         let key = hash(FNV, bytes);
-        let was = table.iter().find(|(k, _)| *k == key);
+        let was = table.iter().find(|(k, ..)| *k == key);
         if was.is_none() && !write {
             continue;
         }
@@ -331,15 +333,24 @@ fn retail_content_saves_as_before() {
         } else {
             MovieDoc::open(bytes.clone())
         };
-        let Ok(doc) = doc else { continue };
+        let doc = doc.unwrap_or_else(|e| panic!("{name} no longer opens: {e}"));
         let (now, done) = edited(&env, &c, doc, key);
         if write {
             println!("{key:016x} {now:016x} {}", name.rsplit('/').next().unwrap());
         } else {
             assert_eq!(now, was.unwrap().1, "{name}: other bytes than at 109b509");
         }
-        same += 1;
+        same.insert(key);
         steps += done;
     }
-    println!("{same} movies the same after {steps} edits");
+    let untested: Vec<_> = (table.iter())
+        .filter(|(k, ..)| !same.contains(k))
+        .map(|(.., name)| *name)
+        .collect();
+    assert!(
+        write || untested.is_empty(),
+        "MM_MOVIES_DIR doesn't have these retail movies: {}",
+        untested.join(", ")
+    );
+    println!("{} movies the same after {steps} edits", same.len());
 }
