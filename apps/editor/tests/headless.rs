@@ -135,6 +135,35 @@ fn scripted_recording_by_dragging() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Previewing, stepping and "Record with it" from the panel: one walk, with the action
+/// from the frame it was paused at.
+#[test]
+fn scripted_action_preview() {
+    let Some((dir, path)) = run(
+        "action",
+        include_str!("../scripts/action-preview.json"),
+        "target/movie-editor-action.3mm",
+    ) else {
+        return;
+    };
+    let (mut doc, _) = check(&path);
+    let scene = doc.open_scene(0).unwrap();
+    assert!(scene.last_frame > 6, "{}", scene.last_frame);
+    let actor = &scene.actors[0].actor;
+    assert!(actor.route.len() > 6, "{} nodes", actor.route.len());
+    let actions: Vec<_> = actor
+        .events
+        .iter()
+        .filter_map(|e| match e.kind {
+            ActorEventKind::Action { anid, cel } => Some((anid, cel)),
+            _ => None,
+        })
+        .collect();
+    // Paused 0.2 s after it began: the second frame.
+    assert_eq!(actions.first(), Some(&(2, 1)), "{actions:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn scripted_sounds() {
     let Some((dir, path)) = run(

@@ -99,7 +99,7 @@ fn make_a_movie() {
     s.selected = Some(arid);
 
     // Action 1, then undo and redo it.
-    s.set_action(1);
+    s.set_action(1, 0);
     assert_eq!(s.project.editor.undo_label(), Some("Action"));
     s.present();
     assert_eq!(s.selected_frame().unwrap().action, 1);
@@ -325,7 +325,7 @@ fn prompts_paths_and_history() {
     while s.refresh_thumbs() {}
     s.goto_scene(0);
     s.selected = Some(arid);
-    s.set_action(1);
+    s.set_action(1, 0);
     while s.refresh_thumbs() {}
     s.undo();
     assert_eq!(
@@ -571,7 +571,7 @@ fn selection_box_follows_the_actor() {
     let arid = s.selected.expect("placed");
     // "At Rest" holds one pose; "Jump" (16) moves the arms and legs. Placed actors are
     // frozen.
-    s.set_action(16);
+    s.set_action(16, 0);
     s.present();
     if s.selected_frame().unwrap().frozen {
         assert!(s.run_cmd(Cmd::Freeze));

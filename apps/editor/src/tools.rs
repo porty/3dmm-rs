@@ -99,6 +99,8 @@ pub enum Gesture {
         rejoin: bool,
         /// Ctrl at the press: the cels cycle while it is held (`_fCyclingCels`).
         cycle: bool,
+        /// The action (and cel) chosen in the inspector that the actor starts with.
+        action: Option<(i32, i32)>,
         /// How far Up and Down (the mouse's third axis, `kdwrMousePerSecond`) raised
         /// the walk, and when an arrow was last seen.
         lift: f32,
@@ -386,7 +388,9 @@ impl Studio {
                 let picked = self
                     .shown
                     .as_ref()
-                    .and_then(|s| stage::pick(&s.state, &cam, depth.as_deref(), x, y));
+                    .and_then(|s| stage::pick(&s.state, &cam, depth.as_deref(), x, y))
+                    // "Record with it" is about the selected actor, whoever is in front.
+                    .filter(|_| !self.action_armed());
                 if let Some(a) = picked {
                     if self.selected != Some(a) {
                         self.points = None;
@@ -472,6 +476,7 @@ impl Studio {
                             moved: false,
                             rejoin,
                             cycle,
+                            action: self.armed_action(),
                             lift: 0.0,
                             arrow_at: f64::NEG_INFINITY,
                         };
@@ -715,6 +720,15 @@ impl Studio {
             return;
         };
         let mut doc = self.project.doc().clone();
+        if let Gesture::Record {
+            action: Some(a), ..
+        } = self.gesture
+            && let Err(e) = Self::put_action_in(env, &mut doc, (scene, frame), op.arid(), a)
+        {
+            self.status = e;
+            self.scratch = None;
+            return;
+        }
         let end = match doc.path_op(env, scene, frame, &op) {
             Ok(end) => end,
             Err(e) => {
@@ -770,11 +784,18 @@ impl Studio {
                     // The place tool goes back to Compose after its drag.
                     self.placing = None;
                 }
+                let action = match g {
+                    Gesture::Record { action, .. } => action,
+                    _ => None,
+                };
                 self.gesture = g;
                 let op = self.gesture_op();
                 self.gesture = Gesture::None;
                 if let Some((scene, frame, op)) = op {
-                    self.path_command(scene, frame, op);
+                    match action {
+                        Some(a) => self.record_command(scene, frame, a, op),
+                        None => drop(self.path_command(scene, frame, op)),
+                    }
                 }
             }
             Gesture::TextRect { story, from, to } => {
@@ -931,6 +952,7 @@ impl Studio {
         self.gesture = Gesture::None;
         self.scratch = None;
         self.tool = tool;
+        self.action.disarm();
         self.overlay += 1;
         self.status = self.tool_help().to_string();
     }

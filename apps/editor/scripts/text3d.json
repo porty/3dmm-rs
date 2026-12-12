@@ -14,9 +14,11 @@
   {"t": 5.2, "type": "tap", "key": "t3d-edit-shape-next"},
   {"t": 5.4, "type": "tap", "key": "t3d-edit-shape-next"},
   {"t": 5.6, "type": "tap", "key": "t3d-apply"},
-  {"t": 6.0, "type": "tap", "key": "actions-row-2"},
-  {"t": 6.1, "type": "tap", "key": "menu-file"},
-  {"t": 6.3, "type": "tap", "key": "save-as"},
-  {"t": 6.5, "type": "file-dialog", "path": "target/movie-editor-text3d.3mm"},
-  {"t": 7.4, "type": "mark", "name": "end"}
+  {"t": 5.9, "type": "tap", "key": "sec-text3d"},
+  {"t": 6.6, "type": "tap", "key": "actions-row-2"},
+  {"t": 6.65, "type": "tap", "key": "action-apply"},
+  {"t": 6.7, "type": "tap", "key": "menu-file"},
+  {"t": 6.9, "type": "tap", "key": "save-as"},
+  {"t": 7.1, "type": "file-dialog", "path": "target/movie-editor-text3d.3mm"},
+  {"t": 8, "type": "mark", "name": "end"}
 ]}
