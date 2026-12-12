@@ -772,6 +772,187 @@ fn amending_keeps_the_history_limit() {
     assert_eq!(ed.doc().title(), "a");
 }
 
+/// Saved at "c" of a, b, c, d, undone to "b", under each byte budget.
+fn saved_in_redo(budget: usize) -> Editor {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    for t in ["a", "b", "c", "d"] {
+        ed.run(&mut SceneCommand::Title(t.into())).unwrap();
+        if t == "c" {
+            ed.mark_saved();
+        }
+    }
+    ed.undo();
+    ed.undo();
+    ed.set_limits(100, budget);
+    ed
+}
+
+/// A run that pushes old steps out of the byte budget and comes back to its first values
+/// changed nothing: no undo step is lost, and only the saved state reads as saved.
+#[test]
+fn amending_back_over_the_byte_budget() {
+    let mut trimmed = 0;
+    for budget in (0..4000).step_by(50) {
+        let mut ed = saved_in_redo(budget);
+        let before = ed.undo_count();
+        ed.amend(&mut SceneCommand::Title("x".repeat(200))).unwrap();
+        trimmed += usize::from(ed.undo_count() < before + 1);
+        ed.amend(&mut SceneCommand::Title("b".into())).unwrap();
+        assert!(!ed.step_is_open());
+        assert!(ed.is_modified());
+        let mut redone = Vec::new();
+        while ed.redo() {
+            redone.push((ed.doc().title().to_string(), ed.is_modified()));
+        }
+        let want = [("c".to_string(), false), ("d".to_string(), true)];
+        assert_eq!(redone, want, "budget {budget}");
+        assert_eq!(
+            ed.undo_count(),
+            before + 2,
+            "{budget}: undo steps were lost"
+        );
+    }
+    assert!(trimmed > 0, "no budget dropped a step");
+}
+
+/// At the history's limit a run that ends as no change drops nothing either, whatever
+/// failed in it; one that stays drops what one command would.
+#[test]
+fn amending_at_the_limit_holds_what_it_drops() {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    ed.set_limits(3, usize::MAX);
+    for t in ["a", "b", "c"] {
+        ed.run(&mut SceneCommand::Title(t.into())).unwrap();
+    }
+    for t in ["cd", "c"] {
+        ed.amend(&mut SceneCommand::Title(t.into())).unwrap();
+        assert_eq!(ed.undo_count(), 3);
+    }
+    ed.amend(&mut SceneCommand::Title("cd".into())).unwrap();
+    ed.amend(&mut SceneCommand::Remove { scene: 999 })
+        .unwrap_err();
+    assert_eq!((ed.undo_count(), ed.doc().title()), (3, "cd"));
+    ed.amend(&mut SceneCommand::Title("c".into())).unwrap();
+    let mut titles = Vec::new();
+    while ed.undo() {
+        titles.push(ed.doc().title().to_string());
+    }
+    assert_eq!(titles[..2], ["b", "a"]);
+    assert_eq!(titles.len(), 3);
+}
+
+/// A save finishing during a run marks a state that was undone before it: coming back to
+/// the first values brings that state back.
+#[test]
+fn a_save_of_an_undone_state_finishes_during_a_run() {
+    let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+    let title = |ed: &mut Editor, t: &str| {
+        ed.amend(&mut SceneCommand::Title(t.into())).unwrap();
+        // (Left open: the caller ends it.)
+    };
+    title(&mut ed, "a");
+    ed.end_step();
+    title(&mut ed, "b");
+    let b = ed.save_point();
+    ed.undo();
+    title(&mut ed, "ax");
+    ed.mark_saved_at(b);
+    assert!(ed.is_modified() && ed.step_is_open());
+    title(&mut ed, "a");
+    assert!(ed.is_modified());
+    assert!(ed.redo());
+    assert_eq!((ed.doc().title(), ed.is_modified()), ("b", false));
+}
+
+#[derive(Debug, Clone)]
+enum SaveStep {
+    Run(u8, u8, u8, i8),
+    Title(bool, usize),
+    Amend(u8, u8, u8, i8),
+    /// Amend back to the title the open step started from.
+    Back,
+    Undo,
+    Redo,
+    EndStep,
+    Saved,
+    SaveStarts,
+    SaveEnds(usize),
+    Limits(usize, usize),
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 1500, ..ProptestConfig::default() })]
+
+    /// Whatever is done, a movie that reads as saved is, byte for byte, what was last
+    /// saved; and one that is at a state saved last reads as saved.
+    #[test]
+    fn modified_is_never_wrong(steps in prop::collection::vec(
+        prop_oneof![
+            2 => (any::<u8>(), any::<u8>(), any::<u8>(), -6i8..30).prop_map(|(k, a, b, f)| SaveStep::Run(k, a, b, f)),
+            8 => (prop::bool::weighted(0.75), 0usize..4).prop_map(|(a, t)| SaveStep::Title(a, t)),
+            1 => (any::<u8>(), any::<u8>(), any::<u8>(), -6i8..30).prop_map(|(k, a, b, f)| SaveStep::Amend(k, a, b, f)),
+            4 => Just(SaveStep::Undo),
+            4 => Just(SaveStep::Redo),
+            3 => Just(SaveStep::Back),
+            1 => Just(SaveStep::EndStep),
+            2 => Just(SaveStep::Saved),
+            2 => Just(SaveStep::SaveStarts),
+            2 => (0usize..4).prop_map(SaveStep::SaveEnds),
+            1 => (1usize..9, 200usize..1500).prop_map(|(n, b)| SaveStep::Limits(n, b)),
+        ], 1..60)) {
+        let mut ed = Editor::new(MovieDoc::open(common::synthetic()).unwrap());
+        let mut saved = (ed.save_point(), bytes(ed.doc()));
+        let mut saves = vec![saved.clone()];
+        // The document an open step started from, and what undo and redo could reach.
+        let mut base = ed.doc().clone();
+        for s in steps {
+            if !ed.step_is_open() {
+                base = ed.doc().clone();
+            }
+            match s.clone() {
+                SaveStep::Title(amend, t) => {
+                    let mut c = SceneCommand::Title(["a", "b", "c", &"x".repeat(150)][t].into());
+                    if amend { ed.amend(&mut c) } else { ed.run(&mut c) }.unwrap();
+                }
+                SaveStep::Run(k, a, b, f) if ed.doc().scene_count() > 0 => {
+                    let mut c = command(ed.doc(), k, a, b, f);
+                    let _ = ed.run(&mut c);
+                }
+                SaveStep::Amend(k, a, b, f) if base.scene_count() > 0 => {
+                    let mut c = command(&base, k, a, b, f);
+                    let _ = ed.amend(&mut c);
+                }
+                SaveStep::Run(..) | SaveStep::Amend(..) => {}
+                SaveStep::Back => {
+                    let t = base.title().to_string();
+                    ed.amend(&mut SceneCommand::Title(t)).unwrap();
+                }
+                SaveStep::Undo => { ed.undo(); }
+                SaveStep::Redo => { ed.redo(); }
+                SaveStep::EndStep => ed.end_step(),
+                SaveStep::Saved => {
+                    ed.mark_saved();
+                    saved = (ed.save_point(), bytes(ed.doc()));
+                }
+                SaveStep::SaveStarts => saves.push((ed.save_point(), bytes(ed.doc()))),
+                SaveStep::SaveEnds(i) => {
+                    saved = saves[saves.len().saturating_sub(1 + i)].clone();
+                    ed.mark_saved_at(saved.0);
+                }
+                SaveStep::Limits(n, b) => ed.set_limits(n, b),
+            }
+            let now = bytes(ed.doc());
+            if !ed.is_modified() {
+                prop_assert!(now == saved.1, "reads as saved, and isn't: {s:?}");
+            }
+            prop_assert_eq!(ed.is_modified(), ed.save_point() != saved.0, "{:?}", s);
+            for (p, b) in &saves {
+                prop_assert!(*p != ed.save_point() || *b == now, "one state, two contents");
+            }
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 48, ..ProptestConfig::default() })]
 
