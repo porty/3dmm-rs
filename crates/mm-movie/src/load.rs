@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use mm_bkgd::Background;
 use mm_chunky::{ChunkId, ChunkyFile};
-use mm_content::{Crf, Library, SID_USE_CRF, SourceOverlay, Tag};
+use mm_content::{Crf, Library, Revision, SID_USE_CRF, SourceOverlay, Tag};
 use mm_core::{Error, Result};
 use mm_model::{ActorTemplate, Model};
 
@@ -211,6 +211,8 @@ pub struct Movie {
     materials: HashMap<Tag, Arc<LoadedMaterial>>,
     /// The built 3-D text templates, for [`Movie::load_after`].
     texts: TextTemplates,
+    /// The library all this was read from.
+    library: Revision,
 }
 
 impl Movie {
@@ -219,10 +221,11 @@ impl Movie {
         Movie::load_with(lib, file, None)
     }
 
-    /// [`Movie::load_bytes`] for another state of movie `before`, which was loaded with
-    /// this same library: what both use of the library's content is shared instead of
-    /// read again (an editor loads the movie after every change). The movie is the same
-    /// as [`Movie::load_bytes`] makes.
+    /// [`Movie::load_bytes`] for another state of movie `before`: what both use of the
+    /// library's content is shared instead of read again (an editor loads the movie after
+    /// every change). Nothing is shared when `before` was loaded with another library, or
+    /// with this one before it changed ([`Library::revision`]), or binds its sources to
+    /// other products. The movie is the same as [`Movie::load_bytes`] makes.
     pub fn load_after(lib: &Library, bytes: impl Into<Vec<u8>>, before: &Movie) -> Result<Movie> {
         Movie::load_with(lib, Arc::new(ChunkyFile::from_bytes(bytes)?), Some(before))
     }
@@ -238,6 +241,7 @@ impl Movie {
             sounds: BTreeMap::new(),
             materials: HashMap::new(),
             texts: TextTemplates::default(),
+            library: lib.revision(),
         };
         m.resolve(lib, before);
         Ok(m)
@@ -336,9 +340,10 @@ impl Movie {
             self.file.clone(),
         )
         .with_sources(self.sources.clone());
-        // Only with the same sids bound to the same products is a tag the same content.
+        // Only with the same library, and the same sids bound to the same products of it,
+        // is a tag the same content.
         let mut known = before
-            .filter(|b| b.sources == self.sources)
+            .filter(|b| b.library == lib.revision() && b.sources == self.sources)
             .map(Known::of)
             .unwrap_or_default();
         let mut bodies: HashMap<Tag, Option<Arc<Body>>> = HashMap::new();

@@ -459,6 +459,20 @@ fn own_manifest_file(dir: &std::path::Path) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Which content a [`Library`] holds: every library that was made or changed on its own
+/// has another one, a clone the original's until either changes. So content read from a
+/// library is only good for one with the same revision ([`Library::revision`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Revision(u64);
+
+impl Default for Revision {
+    /// One no library has had.
+    fn default() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Revision(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
 /// The content library.
 ///
 /// Cloning is cheap and shares the products' files (each is still read once), so a
@@ -468,12 +482,25 @@ pub struct Library {
     products: Vec<Product>,
     index: OnceLock<Index>,
     thumbs: OnceLock<(Vec<Thumbnail>, Vec<String>)>,
+    revision: Revision,
 }
 
 impl Library {
     /// An empty library.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Which content this is: the same for a clone, another one after any change.
+    pub fn revision(&self) -> Revision {
+        self.revision
+    }
+
+    /// The products changed: what was read from them is to be read again.
+    fn content_changed(&mut self) {
+        self.index = OnceLock::new();
+        self.thumbs = OnceLock::new();
+        self.revision = Revision::default();
     }
 
     /// Add a product. Fails if the sid is already used or listing fails.
@@ -518,8 +545,7 @@ impl Library {
             source,
             files,
         });
-        self.index = OnceLock::new();
-        self.thumbs = OnceLock::new();
+        self.content_changed();
         Ok(())
     }
 
@@ -791,8 +817,9 @@ impl Library {
             self.products.push(p);
             added += 1;
         }
-        self.index = OnceLock::new();
-        self.thumbs = OnceLock::new();
+        if added > 0 {
+            self.content_changed();
+        }
         added
     }
 
@@ -804,6 +831,8 @@ impl Library {
             return false;
         };
         p.registration = Some(title.to_string());
+        // (The title decides which product a movie's sid is bound to.)
+        self.content_changed();
         true
     }
 
@@ -832,8 +861,7 @@ impl Library {
             ..f.clone()
         }));
         p.files.sort_by_key(|f| f.name.to_ascii_lowercase());
-        self.index = OnceLock::new();
-        self.thumbs = OnceLock::new();
+        self.content_changed();
         Ok(hidden)
     }
 

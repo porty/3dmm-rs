@@ -464,3 +464,75 @@ fn text_box_background_stays_inside_the_border() {
     assert!(filled(25, 35) && filled(114, 84));
     assert!(!filled(24, 35) && !filled(25, 34) && !filled(115, 84) && !filled(114, 85));
 }
+
+/// Made-up content: one sound (`MSND` 7) of `ms` milliseconds, with the other files an
+/// edition is recognised by, written by `creator`.
+fn content(dir: &str, creator: &[u8; 4], ms: u32) -> mm_content::Library {
+    let raw = ChunkData::Raw;
+    let msnd = || {
+        let mut f = head();
+        f.extend(le(&[2, 0x10000, 0]));
+        f
+    };
+    let wav = ChunkTag::new(b"WAVE");
+    let mut snds = ChunkyWriter::new(ChunkTag::new(b"CHMP"));
+    snds.add(tags::MSND, 7u32, raw(msnd())).unwrap();
+    snds.set_loner(tags::MSND, 7u32, true).unwrap();
+    snds.add(wav, 7u32, raw(wave(ms))).unwrap();
+    snds.add_child((tags::MSND, 7u32), (wav, 7u32), 0).unwrap();
+    let small = |tag: &[u8; 4]| {
+        let mut w = ChunkyWriter::new(ChunkTag::new(creator));
+        w.add(ChunkTag::new(tag), 0u32, raw(head())).unwrap();
+        w.finish().unwrap()
+    };
+    mm_content::Library::from_files([
+        (format!("{dir}/SNDS.3CN"), snds.finish().unwrap()),
+        (format!("{dir}/SOUND.3TH"), small(b"SVTH")),
+        (format!("{dir}/TDFS.3CN"), small(b"TDF ")),
+    ])
+    .unwrap()
+}
+
+/// What was read from another library, or from this one before it changed, is never
+/// taken for this one's: the sources a movie binds look the same in all of them.
+#[test]
+fn a_changed_library_shares_nothing() {
+    use mm_content::{Edition, EditionChoice, Library, SID_3DMM};
+    let mut s = scene(1, 3);
+    s.events.push(Ev::Sound(1, vec![(0, SID_3DMM, 7)]));
+    let bytes = build(&[s], &[]);
+    let ms = |m: &Movie| {
+        let (_, s) = m.sounds().next().expect("the sound");
+        s.info.duration_ms.expect("its length").round() as u32
+    };
+    let after = |lib: &Library, before: &Movie| {
+        let m = Movie::load_after(lib, bytes.clone(), before).unwrap();
+        assert_eq!(m.sources, before.sources, "the bindings don't tell");
+        m
+    };
+    // The US disc's, then the UK disc's voices.
+    let mut both = content("3DMOVIE", b"CHMP", 100);
+    both.merge(content("3DMOVIEMAKER", b"CHED", 200));
+    let (us, _) = both.with_edition(EditionChoice::all(Edition::Us));
+    let (uk, used) = both.with_edition(EditionChoice::all(Edition::Uk));
+    assert_eq!(used.sounds, Some(Edition::Uk));
+    let m = Movie::load_bytes(&us, bytes.clone()).unwrap();
+    assert_eq!(ms(&m), 100);
+    assert_eq!(ms(&after(&uk, &m)), 200);
+    assert_eq!(ms(&after(&us, &after(&uk, &m))), 100);
+
+    // A pack's files put in front of a product's, in the same library.
+    let mut lib = us.clone();
+    let m = after(&lib, &m);
+    let front = content("3DMOVIE", b"CHMP", 300);
+    lib.layer_product(SID_3DMM, &front.products()[0]).unwrap();
+    assert_eq!(ms(&after(&lib, &m)), 300);
+
+    // The same library, and a clone of it, do share.
+    let shared = |lib: &Library, m: &Movie| {
+        let sound = |m: &Movie| m.sounds().next().unwrap().1.clone();
+        Arc::ptr_eq(&sound(&after(lib, m)), &sound(m))
+    };
+    let m = after(&lib, &m);
+    assert!(shared(&lib, &m) && shared(&lib.clone(), &m));
+}

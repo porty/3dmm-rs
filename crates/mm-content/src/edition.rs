@@ -396,8 +396,7 @@ impl Library {
         });
         // The item index and thumbnails stay when nothing changed (they were cloned).
         if sounds_from != base || fonts_from != base || !drop.is_empty() {
-            out.index = OnceLock::new();
-            out.thumbs = OnceLock::new();
+            out.content_changed();
         }
         (out, used)
     }
@@ -448,8 +447,7 @@ impl Library {
                 source,
                 ..p.clone()
             }],
-            index: OnceLock::new(),
-            thumbs: OnceLock::new(),
+            ..Library::default()
         })
     }
 }
