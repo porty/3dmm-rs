@@ -28,12 +28,22 @@ pub struct Preview {
 }
 
 impl Preview {
-    /// Serialise the document and load it for playback.
-    pub fn build(lib: &Library, doc: &MovieDoc, generation: u64) -> Result<Preview, String> {
+    /// Serialise the document and load it for playback. `before`, the preview of another
+    /// state of this movie made with the same library, saves reading its content again.
+    pub fn build(
+        lib: &Library,
+        doc: &MovieDoc,
+        generation: u64,
+        before: Option<&Preview>,
+    ) -> Result<Preview, String> {
         let bytes = doc
             .to_bytes(&SaveOptions::default())
             .map_err(|e| format!("preview: {e}"))?;
-        let movie = Arc::new(Movie::load_bytes(lib, bytes).map_err(|e| format!("preview: {e}"))?);
+        let movie = match before {
+            Some(p) => Movie::load_after(lib, bytes, &p.movie),
+            None => Movie::load_bytes(lib, bytes),
+        };
+        let movie = Arc::new(movie.map_err(|e| format!("preview: {e}"))?);
         let renderer = FrameRenderer::new(movie.clone(), RenderSettings::default())
             .map_err(|e| format!("preview: {e}"))?;
         Ok(Preview {

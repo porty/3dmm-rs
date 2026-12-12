@@ -1028,12 +1028,17 @@ impl Studio {
     }
 
     fn undo(&mut self) {
+        if self.text3d_undo_typing() {
+            return;
+        }
         self.end_text_edit();
         self.cancel_gesture();
         self.playing = false;
         let label = self.project.editor.undo_label().map(str::to_string);
         let before = (self.cursor().scene, self.scene_count());
+        let actors = (before.0, self.scene_arids());
         if self.project.editor.undo() {
+            self.follow_history(actors);
             self.history_step(label.as_deref(), before);
             self.status = format!("Undid {}", label.unwrap_or_default());
         }
@@ -1045,7 +1050,9 @@ impl Studio {
         self.playing = false;
         let label = self.project.editor.redo_label().map(str::to_string);
         let before = (self.cursor().scene, self.scene_count());
+        let actors = (before.0, self.scene_arids());
         if self.project.editor.redo() {
+            self.follow_history(actors);
             self.history_step(label.as_deref(), before);
             self.status = format!("Redid {}", label.unwrap_or_default());
         }
@@ -1821,7 +1828,7 @@ impl Studio {
             self.shown = None;
             return true;
         }
-        match Preview::build(lib, self.project.doc(), generation) {
+        match Preview::build(lib, self.project.doc(), generation, self.preview.as_ref()) {
             Ok(p) => {
                 self.preview = Some(p);
                 self.preview_error.clear();
@@ -2184,6 +2191,9 @@ impl App for Studio {
         if self.editing.is_some() {
             t.wake_after(std::time::Duration::from_millis(500));
         }
+        if let Some(at) = self.text3d_tick(now) {
+            t.wake_at(at);
+        }
         if std::mem::take(&mut self.focus_text) {
             t.rune().focus("tbox-input", false);
             changed = true;
@@ -2211,9 +2221,13 @@ impl App for Studio {
         if self.playing {
             t.wake_at(self.next_at);
         }
-        changed |= self.present();
-        if !self.playing && !self.gesture_live() && self.editing.is_none() && self.refresh_thumbs()
-        {
+        match self.text3d_present(now) {
+            Ok(c) => changed |= c,
+            Err(at) => t.wake_at(at),
+        }
+        // (Not while text is being changed: a thumbnail costs another picture.)
+        let typing = self.editing.is_some() || self.text3d.run.is_some();
+        if !self.playing && !self.gesture_live() && !typing && self.refresh_thumbs() {
             changed = true;
             // More may be stale: come back next frame.
             t.next_frame();
