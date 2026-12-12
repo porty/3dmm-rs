@@ -4,7 +4,7 @@
 //   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace empty preview text3d action]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
-// deployed site); with no names every check runs (about six minutes; `rescan` waits three). Needs
+// deployed site; `preview` needs its `--soundfont`); with no names every check runs (about six minutes; `rescan` waits three). Needs
 // `playwright-core` (PLAYWRIGHT: its module path or name) and a Chromium (CHROMIUM: its
 // executable, default /usr/bin/chromium). Exits non-zero if a check fails.
 
