@@ -386,7 +386,7 @@ fn squash_materials_and_cast() {
 }
 
 /// A one-second 22 kHz 16-bit mono WAVE.
-fn wave() -> Vec<u8> {
+pub(crate) fn wave() -> Vec<u8> {
     let rate = 22_050u32;
     let samples: Vec<i16> = (0..rate)
         .map(|i| ((i as f32 * 0.05).sin() * 8000.0) as i16)

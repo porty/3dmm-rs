@@ -1,7 +1,7 @@
-// Headless Chromium checks of the web editor's autosave and saving (docs/edit.md, "In a
-// browser"). Usage:
+// Headless Chromium checks of the web editor's autosave, saving and sound previews
+// (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan preview]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site); with no names every check runs (about six minutes; `rescan` waits three). Needs
@@ -679,6 +679,92 @@ if (want('rescan')) {
   check(!/VANISHED/.test(await text(p)), 'a recent record is not offered at first');
   await waitText(p, /Unsaved changes to VANISHED.3mm were kept/, 200000);
   check(true, 'it is offered by the second look');
+  await ctx.close();
+}
+// Sounds played from the Sounds tab: heard (what reaches WebAudio is looked at: the
+// browser itself is mute), once, one at a time, over by themselves; music fetches the
+// SoundFont; the movie is neither changed nor played meanwhile.
+if (want('preview')) {
+  console.log('== preview');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE', () => {
+    // Seconds of sound handed to WebAudio.
+    window.__heard = 0;
+    const start = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...a) {
+      const d = this.buffer?.getChannelData(0);
+      if (d && d.some(x => Math.abs(x) > 1e-3)) window.__heard += this.buffer.duration;
+      return start.apply(this, a);
+    };
+  });
+  let fonts = 0;
+  p.on('request', r => { if (/\.sf2/.test(r.url())) fonts++; });
+  await waitText(p, /Opened JUNGLE/i, 120000);
+  const heard = () => p.evaluate(() => { const h = window.__heard; window.__heard = 0; return h; });
+  const before = await has(p, 'Stop “baby laugh”');
+  await p.mouse.click(700, 707);
+  await key(p, 'n');
+  await waitText(p, /Play “baby laugh”/, 10000);
+  check(!before && /baby laugh, 2\.5 s/.test(await text(p)), 'the rows have play buttons and lengths');
+  check(await heard() === 0, 'opening the tab plays nothing');
+
+  await click(p, 'Play “baby laugh”');
+  await waitText(p, /Stop “baby laugh”/, 5000);
+  await waitText(p, /Play “baby laugh”/, 10000);
+  let h = await heard();
+  check(h > 1.5 && h < 3.5, `the button plays it once, and comes back when it ends (${h.toFixed(1)} s heard)`);
+  check(fonts === 0, 'no SoundFont is fetched for a wave');
+
+  // The row: a press beside the button; then another row at once.
+  const press = async name => {
+    const r = await roles(p, `Play “${name}”`).first().boundingBox();
+    await p.mouse.click(r.x + r.width + 40, r.y + r.height / 2);
+  };
+  await press('balloon blast 2');
+  await waitText(p, /Stop “balloon blast 2”/, 5000);
+  await press('balloon flyby');
+  let t = await waitText(p, /Stop “balloon flyby”/, 5000);
+  check(!/Stop “balloon blast 2”/.test(t), 'a row plays its sound; another replaces it');
+  await sleep(800);
+  check(await heard() > 0.3, 'and is heard');
+  await click(p, 'Stop “balloon flyby”');
+  await waitText(p, /Play “balloon flyby”/, 5000);
+  await sleep(300);
+  await heard();
+  await sleep(700);
+  check(await heard() === 0, 'the button stops it');
+
+  await click(p, 'Music');
+  await waitText(p, /Play “almost ready”/, 10000);
+  await click(p, 'Play “almost ready”');
+  await waitText(p, /Stop “almost ready”/, 5000);
+  t = await waitText(p, /Play “almost ready”/, 120000);
+  h = await heard();
+  check(fonts === 1, 'music fetches the SoundFont');
+  check(h > 1 && h < 5, `and is heard once it is there (${h.toFixed(1)} s)`);
+  check(!/not played/.test(t) && !t.includes('unsaved'), 'nothing to complain about, nothing changed');
+
+  // Left while it plays: it stops. The movie plays its own sound after.
+  await click(p, 'Play “attack”');
+  await waitText(p, /Stop “attack”/, 5000);
+  await click(p, 'Speech');
+  await waitText(p, /Play “Aaahhh!!”/, 5000);
+  await sleep(300);
+  await heard();
+  await sleep(700);
+  check(await heard() === 0, 'another tab stops it');
+  const frame = async () => (await text(p)).match(/Scene \d+\/\d+ · Frame \d+/)?.[0];
+  const f0 = await frame();
+  await key(p, 'k');
+  await sleep(2500);
+  check(await frame() !== f0 && await heard() > 0.5, 'the movie plays with its sound after previews');
+  await press('Each totem...');
+  await waitText(p, /Stop “Each totem/, 5000);
+  await sleep(300);
+  const f1 = await frame();
+  await sleep(700);
+  check(f1 && await frame() === f1, 'a preview pauses the movie');
+  check(!(await text(p)).includes('unsaved') && !(await leaveWarning(p)), 'the movie is unchanged');
   await ctx.close();
 }
 await b.close();

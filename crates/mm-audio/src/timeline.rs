@@ -36,6 +36,27 @@ pub enum Clip {
     Midi(Arc<MidiStream>),
 }
 
+impl Clip {
+    /// Decode a sound's data chunk (`WAVE` or `MIDS`) of kind `kind`.
+    pub fn decode(kind: Option<SoundKind>, data: &[u8]) -> Result<Clip, String> {
+        match kind {
+            Some(SoundKind::Wave { .. }) => wave::decode(data)
+                .map(|p| Clip::Wave(Arc::new(p)))
+                .map_err(|e| e.to_string()),
+            Some(SoundKind::Midi) => Ok(Clip::Midi(Arc::new(mids::parse(data)))),
+            _ => Err("not a WAVE or MIDS".into()),
+        }
+    }
+
+    /// Length of one play in milliseconds.
+    pub fn duration_ms(&self) -> f64 {
+        match self {
+            Clip::Wave(p) => p.duration_ms(),
+            Clip::Midi(m) => m.duration_ms as f64,
+        }
+    }
+}
+
 /// A sound heard from `start_ms` to `end_ms` (movie time).
 #[derive(Debug, Clone)]
 pub struct Cue {
@@ -73,6 +94,9 @@ pub struct Fade {
 
 /// `kdtimVlmFade`: a fade step every quarter second.
 pub const FADE_STEP_MS: f64 = 250.0;
+
+/// How long [`Timeline::once`] lets the last MIDI notes ring.
+pub const RING_OUT_MS: f64 = 400.0;
 
 /// All cues of a movie, ready to mix.
 #[derive(Debug, Clone, Default)]
@@ -137,6 +161,36 @@ impl Timeline {
         }
     }
 
+    /// `clips` played once each, one after another, at full volume, from `lead_ms` on
+    /// (silence before it), to hear sounds outside a movie. MIDI rings out for
+    /// [`RING_OUT_MS`] after its last event. Clips without a length are left out; with
+    /// none left nothing is heard (`cues` is empty).
+    pub fn once(clips: &[Clip], lead_ms: f64) -> Timeline {
+        let mut at = lead_ms;
+        let mut cues = Vec::new();
+        for c in clips {
+            let ms = c.duration_ms();
+            if !(ms > 0.0 && ms.is_finite()) {
+                continue;
+            }
+            cues.push(Cue {
+                id: cues.len() as u64,
+                start_ms: at,
+                end_ms: at + ms,
+                offset_ms: 0.0,
+                volume: 1.0,
+                looping: false,
+                clip: c.clone(),
+                name: String::new(),
+            });
+            at += ms;
+        }
+        if let Some(Clip::Midi(_)) = cues.last().map(|c| &c.clip) {
+            at += RING_OUT_MS;
+        }
+        Timeline::new(cues, None, at)
+    }
+
     /// Build the timeline of a whole movie from every picture its `Player` returned
     /// (posing is not needed). Sounds are decoded once each.
     pub fn from_states<'a>(states: impl IntoIterator<Item = &'a FrameState>) -> Timeline {
@@ -184,21 +238,12 @@ impl TimelineBuilder {
         if let Some(c) = self.decoded.get(&key) {
             return c.clone();
         }
-        let clip = match (s.info.kind, s.data()) {
-            (Some(SoundKind::Wave { .. }), Some(d)) => match wave::decode(&d) {
-                Ok(p) => Some(Clip::Wave(Arc::new(p))),
-                Err(e) => {
-                    self.notes.push(format!("sound \"{}\": {e}", s.info.name));
-                    None
-                }
-            },
-            (Some(SoundKind::Midi), Some(d)) => Some(Clip::Midi(Arc::new(mids::parse(&d)))),
-            _ => {
-                self.notes
-                    .push(format!("sound \"{}\": not a WAVE or MIDS", s.info.name));
-                None
-            }
-        };
+        let clip = match s.data() {
+            Some(d) => Clip::decode(s.info.kind, &d),
+            None => Err("not a WAVE or MIDS".into()),
+        }
+        .map_err(|e| self.notes.push(format!("sound \"{}\": {e}", s.info.name)))
+        .ok();
         self.decoded.insert(key, clip.clone());
         clip
     }
@@ -315,6 +360,27 @@ mod tests {
                 (6000.0, 10_000.0, 1, 6000.0),
             ]
         );
+    }
+
+    #[test]
+    fn clips_played_once_follow_each_other() {
+        let wave = Clip::Wave(Arc::new(Pcm {
+            rate: 1000,
+            samples: vec![0.5; 500],
+        }));
+        let empty = Clip::Wave(Arc::new(Pcm {
+            rate: 1000,
+            samples: Vec::new(),
+        }));
+        let midi = midi_cue(0, 0.0, 0.0).clip;
+        let t = Timeline::once(&[wave.clone(), empty.clone(), midi], 100.0);
+        let at: Vec<_> = t.cues.iter().map(|c| (c.start_ms, c.end_ms)).collect();
+        assert_eq!(at, [(100.0, 600.0), (600.0, 1600.0)]);
+        assert!(t.cues.iter().all(|c| c.volume == 1.0 && !c.looping));
+        assert_eq!(t.end_ms, 1600.0 + RING_OUT_MS);
+        assert_eq!(Timeline::once(&[wave], 0.0).end_ms, 500.0);
+        assert!(Timeline::once(&[empty], 100.0).cues.is_empty());
+        assert!(Clip::decode(None, b"").is_err());
     }
 
     #[test]

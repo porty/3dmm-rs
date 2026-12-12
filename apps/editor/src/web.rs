@@ -1059,8 +1059,9 @@ impl Studio {
 
     // ---- sound ----
 
-    /// The site's SoundFont, downloaded once a movie with MIDI music plays, and parsed on
-    /// a tick of its own while playback waits (parsing blocks the page for a moment).
+    /// The site's SoundFont, downloaded once a movie with MIDI music or a music sound
+    /// plays, and parsed on a tick of its own while playback waits (parsing blocks the
+    /// page for a moment).
     fn font_tick(&mut self) -> bool {
         if self.web.font_asked || !self.audio.wants_font() || web::audio_state() != "running" {
             return false;
@@ -1074,6 +1075,7 @@ impl Studio {
                 Ok(f) => f,
                 Err(e) => {
                     s.audio.notice = format!("no MIDI music: {e}");
+                    s.audio.font_failed(e);
                     return;
                 }
             };
@@ -1085,7 +1087,10 @@ impl Studio {
                         s.audio.set_font(f);
                         s.audio.notice = format!("sound with MIDI music ({name})");
                     }
-                    Err(e) => s.audio.notice = format!("no MIDI music: {e}"),
+                    Err(e) => {
+                        s.audio.notice = format!("no MIDI music: {e}");
+                        s.audio.font_failed(e);
+                    }
                 }
                 s.status = status;
                 if resume && !s.playing {

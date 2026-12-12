@@ -57,6 +57,12 @@ may break things).
   pack zips dropped on the window or page open. More keys: J/K/L, Ctrl+N, Ctrl+O,
   Ctrl+Shift+S; a held key repeats steps but not toggles. Saved movies are unchanged.
 
+- Movie editor: sounds can be heard before they are added. Choosing one in the Sounds tab
+  (effects, music, speech or the movie's own) plays it, and every sound there and under
+  *Sounds at this frame* has a play button, which stops it while it plays, and shows how
+  long it is. Playing a sound pauses the movie and changes nothing in it. `--null-audio`
+  runs the editor's sound without a device.
+
 ### Changed
 
 - Movie editor: the selected actor, prop or 3-D text has a 3-D box round it instead of a

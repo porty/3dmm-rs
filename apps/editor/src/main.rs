@@ -25,7 +25,7 @@
 //!
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`. Command line (besides Rune's
 //! headless flags): `movie-editor [MOVIE.3mm] [--content DIR] [--seek SCENE:FRAME]
-//! [--no-audio]`. Headless: `movie-editor --script apps/editor/scripts/new-movie.json --snap
+//! [--no-audio | --null-audio]`. Headless: `movie-editor --script apps/editor/scripts/new-movie.json --snap
 //! out.png --at mark:end --size 1400x860 --scale 1`.
 
 #![forbid(unsafe_code)]
@@ -43,6 +43,7 @@ mod prefs;
 mod project;
 mod select_box;
 mod sound_panel;
+mod sound_preview;
 mod stage;
 mod text3d_panel;
 mod text_tool;
@@ -56,6 +57,7 @@ use std::sync::Arc;
 
 use browse::Catalog;
 use library::LibTab;
+use mm_audio::timeline::Clip;
 use mm_content::Library;
 use mm_core::Tag;
 use mm_edit::{
@@ -209,6 +211,8 @@ struct Args {
     content: Vec<PathBuf>,
     seek: Option<(usize, i32)>,
     no_audio: bool,
+    /// Sound is mixed and timed but goes nowhere (tries the app without a device).
+    null_audio: bool,
     /// Neither read nor write the remembered layout.
     no_prefs: bool,
     errors: Vec<String>,
@@ -231,6 +235,7 @@ fn parse_args(argv: &[String]) -> Args {
                 None => a.errors.push("--seek SCENE:FRAME".into()),
             },
             "--no-audio" => a.no_audio = true,
+            "--null-audio" => a.null_audio = true,
             "--no-prefs" => a.no_prefs = true,
             s if !s.starts_with("--") && a.movie.is_none() => a.movie = Some(PathBuf::from(s)),
             s => a.errors.push(format!("unknown argument {s:?}")),
@@ -858,6 +863,8 @@ impl Studio {
             (Some(own), None) => own.clone(),
             (None, _) => return,
         };
+        // The sound lists, and maybe the sounds themselves, are others now.
+        self.stop_sound_preview();
         self.env = ActorEnv::shared(lib.clone()).ok();
         self.catalog = Catalog::new(&lib);
         self.lib = Some(lib);
@@ -1113,6 +1120,7 @@ impl Studio {
         // Everything made for the old movie goes (its generations are never reused).
         let carried = |p: &Project| p.vmm.as_ref().is_some_and(|v| v.content.is_some());
         let relib = carried(&self.project) || carried(&p);
+        self.stop_sound_preview();
         self.project = p;
         if relib {
             self.use_library();
@@ -1482,11 +1490,12 @@ impl Studio {
         self.end_text_edit();
         self.refresh_shown();
         if self.cursor().scene.is_some()
-            && let Some(p) = self.preview.as_ref()
+            && let Some(movie) = self.preview.as_ref().map(|p| p.movie.clone())
         {
+            // A sound playing on its own gives way to the movie.
+            self.stop_sound_preview();
             self.playing = true;
             self.next_at = 0.0;
-            let movie = p.movie.clone();
             self.audio.start(&movie, self.project.generation);
             let t = self.shown.as_ref().map_or(0.0, |s| s.state.time_ms);
             self.play_pos = (t, self.clock);
@@ -2023,6 +2032,27 @@ impl Studio {
         }
     }
 
+    /// The sound at clock `now`: it follows the picture while the movie plays, the list of
+    /// the sounds at this frame is kept, and a sound playing on its own goes on, ends, or
+    /// stops with its row. Returns whether what is shown changed.
+    fn sound_tick(&mut self, now: f64) -> bool {
+        let (at, since) = self.play_pos;
+        if self.playing {
+            self.audio
+                .update(at + (now - since).max(0.0) * 1000.0, true);
+        } else {
+            self.audio.update(at, false);
+        }
+        let mut changed = false;
+        if (self.library_shows(LibTab::Sounds) || self.inspector_shows_sounds())
+            && !self.playing
+            && matches!(self.gesture, tools::Gesture::None)
+        {
+            changed |= self.refresh_sounds_here();
+        }
+        self.preview_tick(now) || changed
+    }
+
     /// Play on: show the next picture when it is due.
     fn play_tick(&mut self, now: f64) -> bool {
         if !self.playing {
@@ -2110,6 +2140,9 @@ impl App for Studio {
             status = args.errors.join("; ");
         }
         let mut s = Studio::with_audio(lib, status, !args.no_audio);
+        if args.null_audio && !args.no_audio {
+            s.audio = audio::EditorAudio::null();
+        }
         s.prefs_on = !args.no_prefs;
         if s.prefs_on {
             s.prefs = prefs::load();
@@ -2164,16 +2197,6 @@ impl App for Studio {
         }
         changed |= self.play_tick(now);
         self.follow_sound();
-        if self.playing {
-            let (at, since) = self.play_pos;
-            self.audio
-                .update(at + (now - since).max(0.0) * 1000.0, true);
-        } else {
-            self.audio.update(self.play_pos.0, false);
-        }
-        if self.audio.pending() {
-            t.wake_after(std::time::Duration::from_millis(50));
-        }
         // The tools: the resting mouse while recording, the gesture's live picture, the
         // pause that commits typing.
         self.gesture_tick(now);
@@ -2194,11 +2217,12 @@ impl App for Studio {
             t.rune().scroll_into_view_in("lanes-scroll", "playhead");
         }
         self.playhead_shown = shown;
-        if (self.library_shows(LibTab::Sounds) || self.inspector_shows_sounds())
-            && !self.playing
-            && matches!(self.gesture, tools::Gesture::None)
-        {
-            changed |= self.refresh_sounds_here();
+        changed |= self.sound_tick(now);
+        if self.audio.pending() {
+            t.wake_after(std::time::Duration::from_millis(50));
+        }
+        if let Some(at) = self.audio.preview_wake(now) {
+            t.wake_at(at);
         }
         // The camera views of the current scene's background, for the scene panel.
         if let (Some(lib), Some(bg)) = (self.lib.clone(), self.scene_background())
@@ -2756,6 +2780,9 @@ mod tests;
 
 #[cfg(test)]
 mod tool_tests;
+
+#[cfg(test)]
+mod preview_tests;
 
 #[cfg(test)]
 mod ux_tests;

@@ -4,18 +4,27 @@
 //! to queue), importing a WAVE or MIDI file (`MVIE::FCopySndFileToMvie`), and the listener
 //! (`ESLL`): the sounds at this frame with their volume, and deleting them. Every change is
 //! a `SoundCommand` (`mm_edit::sound`).
+//!
+//! Choosing a sound plays it (a preview, `sound_preview`), as does the button each sound
+//! has here and in the listener; that changes nothing but the panel's own state.
 
 use std::sync::Arc;
 
 use mm_core::Tag;
 use mm_edit::{SoundCommand, SoundHere, SoundOp, SoundTarget};
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
+use mm_gui::rune::text;
 use mm_gui::rune::{TextEdit, text_input};
-use mm_gui::widgets::{button, caption, heading, label, list, toggle_button};
-use mm_gui::{El, Theme, col, el, row};
+use mm_gui::widgets::{
+    ListRow, button, caption, heading, label, list_rows, small_icon_button, toggle_button,
+};
+use mm_gui::{Color, El, Theme, col, el, icons, row};
 use mm_movie::file::SoundType;
 
-use crate::Studio;
+use crate::audio::PreviewEvent;
+use crate::library::LibTab;
+use crate::sound_preview::length_text;
+use crate::{Clip, Studio};
 
 /// Which sounds the browser lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +47,50 @@ pub fn class_name(t: SoundType) -> &'static str {
     }
 }
 
+/// Where a preview was started: it stops when its row there goes (another tab, filtered
+/// away, deleted, undone, another frame), so what plays always has its stop button in view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewFrom {
+    /// The library's list of sounds.
+    List,
+    /// The sounds at this frame, in the library or (true) the inspector.
+    Here(bool),
+}
+
+/// The data of a sound of the movie's own.
+type OwnData = Arc<[u8]>;
+
+/// The preview that plays or waits, as the panel started it.
+pub struct Previewing {
+    from: PreviewFrom,
+    tags: Vec<Tag>,
+    /// The movie's own sounds among them, as they were: an undo and another import can
+    /// put a different sound at the same number.
+    own: Vec<(Tag, OwnData)>,
+    /// The document generation `own` was last compared at.
+    generation: u64,
+}
+
+/// Whether a sound at this frame is actor `only`'s (any is, without one).
+fn is_of(h: &SoundHere, only: Option<i32>) -> bool {
+    match (only, h.target) {
+        (None, _) => true,
+        (Some(a), SoundTarget::Actor { arid, .. }) => a == arid,
+        (Some(_), SoundTarget::Scene) => false,
+    }
+}
+
+/// A sound's length at the right of its name: smaller, in `ink`; a dash if unknown.
+fn length_el(theme: &Theme, length: Option<String>, ink: Color) -> El {
+    text(length.unwrap_or_else(|| "–".into()))
+        .font(mm_gui::rune::TextStyle {
+            size: 11.0,
+            ..theme.label
+        })
+        .color(ink)
+        .max_lines(1)
+}
+
 /// The panel's settings.
 pub struct SoundUi {
     pub tab: SoundTab,
@@ -57,6 +110,10 @@ pub struct SoundUi {
     /// The copy of the document the list is made from (listing opens scenes), by
     /// generation: made once per change, not once per frame while playing.
     pub here_doc: Option<(u64, mm_edit::MovieDoc)>,
+    /// The sound playing on its own.
+    pub preview: Option<Previewing>,
+    /// Why the last preview wasn't heard, as put in the status line.
+    preview_note: Option<String>,
 }
 
 impl Default for SoundUi {
@@ -71,6 +128,8 @@ impl Default for SoundUi {
             on_actor: false,
             here: None,
             here_doc: None,
+            preview: None,
+            preview_note: None,
         }
     }
 }
@@ -92,33 +151,230 @@ impl Studio {
 
     /// The sounds listed under the current tab and filter: `(tag, name)`.
     pub(crate) fn sound_list(&self) -> Vec<(Tag, String)> {
+        self.listed_sounds()
+            .map(|(tag, name)| (tag, name.to_string()))
+            .collect()
+    }
+
+    fn lists_sound(&self, tag: &Tag) -> bool {
+        self.listed_sounds().any(|(t, _)| t == *tag)
+    }
+
+    fn listed_sounds(&self) -> Box<dyn Iterator<Item = (Tag, &str)> + '_> {
         let f = self.sound.filter.text.trim().to_lowercase();
-        let keep = |n: &str| f.is_empty() || n.to_lowercase().contains(&f);
+        let keep = move |n: &str| f.is_empty() || n.to_lowercase().contains(&f);
         match self.sound.tab {
-            SoundTab::Class(c) => self
-                .catalog
-                .sounds_of(c)
-                .filter(|s| keep(&s.name))
-                .map(|s| (s.tag, s.name.clone()))
-                .collect(),
-            SoundTab::Movie => self
-                .project
-                .doc()
-                .sounds()
-                .iter()
-                .filter(|s| !s.info.invalid && keep(&s.info.name))
-                .map(|s| {
-                    (
-                        Tag {
+            SoundTab::Class(c) => Box::new(
+                self.catalog
+                    .sounds_of(c)
+                    .map(|s| (s.tag, s.name.as_str()))
+                    .filter(move |s| keep(s.1)),
+            ),
+            SoundTab::Movie => Box::new(
+                self.project
+                    .doc()
+                    .sounds()
+                    .iter()
+                    .filter(|s| !s.info.invalid)
+                    .map(|s| {
+                        let tag = Tag {
                             sid: mm_core::SID_USE_CRF,
                             ctg: mm_core::ChunkTag::new(b"MSND"),
                             cno: s.id.number,
-                        },
-                        s.info.name.clone(),
-                    )
-                })
-                .collect(),
+                        };
+                        (tag, s.info.name.as_str())
+                    })
+                    .filter(move |s| keep(s.1)),
+            ),
         }
+    }
+
+    /// A sound's length in milliseconds, if it is known. A library sound's is kept in the
+    /// catalog, the movie's own are in the document itself.
+    pub(crate) fn sound_ms(&self, tag: &Tag) -> Option<f64> {
+        if tag.sid == mm_core::SID_USE_CRF {
+            let s = self.project.doc().user_sound(tag.cno)?;
+            return s.info.duration_ms.filter(|_| !s.info.invalid);
+        }
+        self.catalog.sound_ms(self.lib.as_deref()?, tag)
+    }
+
+    /// How the length of sounds played one after another reads, if it is known.
+    fn length_of(&self, tags: &[Tag]) -> Option<String> {
+        let ms: Option<f64> = tags.iter().map(|t| self.sound_ms(t)).sum();
+        length_text(ms?)
+    }
+
+    // ---- previews ----
+
+    /// A sound decoded, and its data if it is the movie's own.
+    pub(crate) fn sound_clip(&self, tag: &Tag) -> Result<(Clip, Option<OwnData>), String> {
+        const NO_DATA: &str = "it is silent (a deleted sound)";
+        if tag.sid == mm_core::SID_USE_CRF {
+            let doc = self.project.doc();
+            let kind = doc.user_sound(tag.cno).and_then(|s| s.info.kind);
+            let (_, data) = doc
+                .user_sound_data(tag.cno)
+                .map_err(|e| e.to_string())?
+                .ok_or(NO_DATA)?;
+            return Ok((Clip::decode(kind, &data)?, Some(data)));
+        }
+        let lib = self.lib.as_deref().ok_or("the content is not loaded")?;
+        let (r, info) = crate::browse::library_sound(lib, tag)?;
+        let id = info.data.ok_or(NO_DATA)?;
+        let data = r
+            .file
+            .data_of(id.tag, id.number)
+            .map_err(|e| e.to_string())?;
+        Ok((Clip::decode(info.kind, &data)?, None))
+    }
+
+    /// A row of the list was chosen (clicked, or reached with the arrow keys): it plays
+    /// from its start, also when it was the chosen one.
+    pub(crate) fn choose_sound(&mut self, tag: Tag) {
+        self.sound.pick = Some(tag);
+        self.play_sounds(vec![tag], PreviewFrom::List);
+    }
+
+    /// A sound's play button: stop it if it plays (or waits to), else play it. In the list
+    /// it is then the chosen sound too, so Add adds what was heard.
+    pub(crate) fn press_play(&mut self, tags: Vec<Tag>, from: PreviewFrom) {
+        if self.audio.is_preview(&tags) {
+            self.stop_sound_preview();
+            return;
+        }
+        if let (PreviewFrom::List, [tag]) = (from, &tags[..]) {
+            self.sound.pick = Some(*tag);
+        }
+        self.play_sounds(tags, from);
+    }
+
+    /// Play sounds once, one after another, at full volume, on their own: the movie
+    /// pauses, and what played before stops.
+    fn play_sounds(&mut self, tags: Vec<Tag>, from: PreviewFrom) {
+        self.stop_sound_preview();
+        if let Some(why) = self.audio.unavailable() {
+            return self.not_played(&tags, &why);
+        }
+        let (mut clips, mut own) = (Vec::new(), Vec::new());
+        for tag in &tags {
+            match self.sound_clip(tag) {
+                Ok((clip, data)) => {
+                    clips.push(clip);
+                    own.extend(data.map(|d| (*tag, d)));
+                }
+                Err(e) => return self.not_played(&tags, &e),
+            }
+        }
+        self.playing = false;
+        // What was said of an earlier one no longer holds.
+        if let Some(note) = self.sound.preview_note.take()
+            && self.status == note
+        {
+            self.status.clear();
+        }
+        self.sound.preview = Some(Previewing {
+            from,
+            tags: tags.clone(),
+            own,
+            generation: self.project.generation,
+        });
+        self.audio.preview(tags, clips);
+    }
+
+    fn not_played(&mut self, tags: &[Tag], why: &str) {
+        let names: Vec<String> = tags.iter().map(|t| self.sound_name(t)).collect();
+        self.status = format!("“{}” is not played: {why}", names.join(" → "));
+        self.sound.preview_note = Some(self.status.clone());
+    }
+
+    pub(crate) fn stop_sound_preview(&mut self) {
+        self.sound.preview = None;
+        self.audio.stop_preview();
+    }
+
+    /// Whether the preview's sounds are still what and where they were.
+    fn preview_stands(&mut self) -> bool {
+        let Some(p) = &self.sound.preview else {
+            return false;
+        };
+        let doc = self.project.doc();
+        if p.generation != self.project.generation
+            && !p.own.iter().all(|(tag, data)| {
+                doc.user_sound_data(tag.cno)
+                    .is_ok_and(|d| d.is_some_and(|d| d.1 == *data))
+            })
+        {
+            return false;
+        }
+        let shown = match p.from {
+            PreviewFrom::List => {
+                self.library_shows(LibTab::Sounds) && p.tags.iter().all(|t| self.lists_sound(t))
+            }
+            PreviewFrom::Here(inspector) => {
+                let only = if inspector { self.selected } else { None };
+                (if inspector {
+                    self.inspector_shows_sounds()
+                } else {
+                    self.library_shows(LibTab::Sounds)
+                }) && self.sound.here.as_ref().is_some_and(|(_, here)| {
+                    here.iter().any(|h| is_of(h, only) && h.sounds == p.tags)
+                })
+            }
+        };
+        if let Some(p) = self.sound.preview.as_mut() {
+            p.generation = self.project.generation;
+        }
+        shown
+    }
+
+    /// Keep the preview going at clock `now`, or stop it when its row went. Returns whether
+    /// what is shown changed.
+    pub(crate) fn preview_tick(&mut self, now: f64) -> bool {
+        if !self.audio.previewing() {
+            return self.sound.preview.take().is_some();
+        }
+        if !self.preview_stands() {
+            self.stop_sound_preview();
+            return true;
+        }
+        match self.audio.preview_tick(now) {
+            None | Some(PreviewEvent::Started) => false,
+            Some(PreviewEvent::Ended) => {
+                self.sound.preview = None;
+                true
+            }
+            Some(PreviewEvent::Failed(why)) => {
+                if let Some(p) = self.sound.preview.take() {
+                    self.not_played(&p.tags, &why);
+                }
+                true
+            }
+        }
+    }
+
+    /// A sound's play button (stop, while it plays), its icon in `ink`.
+    fn play_button(
+        &self,
+        key: &str,
+        tags: &[Tag],
+        name: &str,
+        from: PreviewFrom,
+        ink: Color,
+    ) -> El {
+        let (icon, what) = if self.audio.is_preview(tags) {
+            (&icons::STOP, "Stop")
+        } else {
+            (&icons::PLAY, "Play")
+        };
+        let tags = tags.to_vec();
+        small_icon_button(
+            key,
+            icon,
+            &format!("{what} “{name}”"),
+            ink,
+            move |s: &mut Studio| s.press_play(tags.clone(), from),
+        )
     }
 
     /// Run a sound operation at the cursor; returns the tag it added or imported.
@@ -288,20 +544,51 @@ impl Studio {
                 ),
         );
         let items = self.sound_list();
-        let names: Vec<String> = items.iter().map(|i| i.1.clone()).collect();
         let tags: Vec<Tag> = items.iter().map(|i| i.0).collect();
-        let n = names.len();
+        let n = items.len();
         let picked = self
             .sound
             .pick
             .and_then(|p| tags.iter().position(|t| *t == p));
-        c = c.child(col().w_full().h(26.0 * 9.0 + 4.0).child(list(
+        let th = *theme;
+        c = c.child(col().w_full().h(26.0 * 9.0 + 4.0).child(list_rows(
             theme,
             "sounds",
             n,
             picked,
-            move |_: &Studio, i| names.get(i).cloned().unwrap_or_default(),
-            move |s: &mut Studio, i| s.sound.pick = tags.get(i).copied(),
+            false,
+            move |s: &Studio, i, picked| {
+                let Some((tag, name)) = items.get(i) else {
+                    return ListRow::default();
+                };
+                let (ink, dim) = if picked {
+                    (th.on_accent, th.on_accent.alpha(0.88))
+                } else {
+                    (th.text_dim, th.text_dim)
+                };
+                let length = s.length_of(&[*tag]);
+                let play = s.play_button(
+                    &format!("snd-play-{i}"),
+                    &[*tag],
+                    name,
+                    PreviewFrom::List,
+                    ink,
+                );
+                ListRow {
+                    label: name.clone(),
+                    name: Some(match &length {
+                        Some(l) => format!("{name}, {l}"),
+                        None => name.clone(),
+                    }),
+                    leading: Some(play),
+                    trailing: Some(length_el(&th, length, dim)),
+                }
+            },
+            move |s: &mut Studio, i| {
+                if let Some(t) = tags.get(i) {
+                    s.choose_sound(*t);
+                }
+            },
         )));
         if n == 0 {
             c = c.child(
@@ -388,11 +675,7 @@ impl Studio {
         let mut c = col().w_full().gap(6.0);
         // The listener.
         let here = self.sound.here.as_ref().map_or(&[][..], |h| &h.1[..]);
-        let mine = |h: &SoundHere| match (only, h.target) {
-            (None, _) => true,
-            (Some(a), SoundTarget::Actor { arid, .. }) => a == arid,
-            (Some(_), SoundTarget::Scene) => false,
-        };
+        let mine = |h: &SoundHere| is_of(h, only);
         if !here.iter().any(mine) {
             c = c.child(caption(theme, "No sounds at this frame."));
         }
@@ -422,7 +705,26 @@ impl Studio {
                     .radius(6.0)
                     .fill(theme.track)
                     .on_secondary_press(move |s: &mut Studio, _, _| s.open_sound_menu(i, inspector))
-                    .child(label(theme, what.join(" → ")).truncate())
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(self.play_button(
+                                &format!("{pre}-{i}-play"),
+                                &h.sounds,
+                                &what.join(" → "),
+                                PreviewFrom::Here(inspector),
+                                theme.text_dim,
+                            ))
+                            .child(
+                                label(theme, what.join(" → "))
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(length_el(theme, self.length_of(&h.sounds), theme.text_dim)),
+                    )
                     .child(caption(
                         theme,
                         format!(

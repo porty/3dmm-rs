@@ -149,7 +149,7 @@ Browsers keep an `AudioContext` suspended until the page has had a user gesture.
   the gesture itself) and when the tab becomes visible again. The *Turn sound on* prompt
   shows for every such state.
 - The site's SoundFont (32.3 MB) downloads only once the sound really plays and a movie
-  with MIDI music is open, not at the first click (which may be *Load original content*).
+  with MIDI music is open (in the editor, plays, or a music sound is previewed), not at the first click (which may be *Load original content*).
   Parsing it blocks the page for a moment, so the movie is paused for that tick and plays
   on after, instead of jumping and stuttering mid-playback. *SoundFont…* takes the user's
   own `.sf2` instead.

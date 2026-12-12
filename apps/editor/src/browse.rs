@@ -3,6 +3,7 @@
 //! thumbnail files, and the library's sounds by class (`SFTH`, `SMTH`, `SVTH`, named), as
 //! the Studio's browsers show them (`SRC/STUDIO/BRWD.CPP`: `BRWB`, `BRWC`, `BRWP`, `BRWM`).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 use mm_content::{EntryKind, Library, Tfc, Thumbnail};
@@ -62,6 +63,10 @@ pub struct Catalog {
     pub materials: Vec<MaterialItem>,
     /// Library sounds by name, within each class.
     pub sounds: Vec<SoundItem>,
+    /// The library sounds' lengths (ms; `None`: unknown), read when first shown. Kept here
+    /// because the catalog is made again whenever the content changes (another library, an
+    /// edition, a pack, a movie's expansions), so a length never outlives its sound.
+    lengths: RefCell<HashMap<Tag, Option<f64>>>,
     /// Camera thumbnails by background, made when first asked for.
     cameras: HashMap<Tag, Vec<CameraItem>>,
 }
@@ -74,6 +79,20 @@ pub fn thumbnail_image(lib: &Library, th: &Thumbnail) -> Option<Image> {
     let img = Mbmp::parse(&data).ok()?.to_image();
     let rgba = img.to_rgba_image(&Palette::studio());
     Image::from_rgba(rgba.width, rgba.height, rgba.rgba)
+}
+
+/// A sound of the library: where it is, and what its `MSND` says.
+pub fn library_sound(
+    lib: &Library,
+    tag: &Tag,
+) -> Result<(mm_content::ChunkRef, mm_movie::SoundInfo), String> {
+    let r = lib
+        .resolve(tag)
+        .map_err(|e| e.to_string())?
+        .ok_or("it is not in the content")?;
+    let c = r.chunk().ok_or("it is not in the content")?;
+    let info = mm_movie::SoundInfo::from_chunk(&r.file, c).map_err(|e| e.to_string())?;
+    Ok((r, info))
 }
 
 fn entry_name(lib: &Library, tag: &Tag) -> Option<String> {
@@ -197,6 +216,19 @@ impl Catalog {
             .iter()
             .find(|s| s.tag == *tag)
             .map(|s| s.name.as_str())
+    }
+
+    /// The length of a library sound of `lib` (the library this catalog is of) in
+    /// milliseconds, from its headers; kept, so drawing a list doesn't read it again.
+    pub fn sound_ms(&self, lib: &Library, tag: &Tag) -> Option<f64> {
+        if let Some(ms) = self.lengths.borrow().get(tag) {
+            return *ms;
+        }
+        let ms = library_sound(lib, tag)
+            .ok()
+            .and_then(|(_, i)| i.duration_ms);
+        self.lengths.borrow_mut().insert(*tag, ms);
+        ms
     }
 
     /// The background browser item showing `tag`.

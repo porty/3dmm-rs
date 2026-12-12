@@ -225,6 +225,33 @@ pub fn icon_button<S: 'static>(
         .child(rune::icon(icon, 20.0).color(ink))
 }
 
+/// A small [`icon_button`] for use inside a list row or beside a line of text, its icon in
+/// `ink`. A press of it is not also a press of the row it is in.
+pub fn small_icon_button<S: 'static>(
+    key: &str,
+    icon: &'static rune::Icon,
+    label: &str,
+    ink: rune::Color,
+    on_press: impl Fn(&mut S) + 'static,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .size(22.0, 22.0)
+        .min_w(22.0)
+        .radius(5.0)
+        .center()
+        .fill(rune::Color::TRANSPARENT)
+        .hover_fill(ink.alpha(0.18))
+        .press_fill(ink.alpha(0.3))
+        .cursor(rune::Cursor::Pointer)
+        .on_press(on_press)
+        .focusable(true)
+        .keyboard_focus_only()
+        .child(rune::icon(icon, 14.0).color(ink))
+}
+
 /// A button that opens a menu: `label` and a chevron. `open` marks it expanded (for assistive
 /// technology) and highlights it. `key` is what [`menu`] anchors to.
 pub fn menu_button<S: 'static>(
@@ -412,6 +439,44 @@ pub fn list_with<S: 'static>(
     row_label: impl Fn(&S, usize) -> String + 'static,
     on_select: impl Fn(&mut S, usize) + 'static,
 ) -> El {
+    list_rows(
+        theme,
+        key,
+        count,
+        selected,
+        click_lets_go,
+        move |s: &S, i, _| ListRow {
+            label: row_label(s, i),
+            ..ListRow::default()
+        },
+        on_select,
+    )
+}
+
+/// A row of [`list_rows`]: its text, with an element before it (a button) and one after it
+/// at the row's right edge. A long text is cut short ("…"); the other two keep their size.
+#[derive(Default)]
+pub struct ListRow {
+    pub label: String,
+    /// The row's accessible name, if not `label`.
+    pub name: Option<String>,
+    pub leading: Option<El>,
+    pub trailing: Option<El>,
+}
+
+/// [`list_with`] whose rows have more than a text: `row` makes row `i` ([`ListRow`]), told
+/// whether it is the selected one (drawn in the accent colour). Only rows in view are made.
+/// `on_select` is also called for a click on the row already selected.
+#[allow(clippy::too_many_arguments)]
+pub fn list_rows<S: 'static>(
+    theme: &Theme,
+    key: &'static str,
+    count: usize,
+    selected: Option<usize>,
+    click_lets_go: bool,
+    make_row: impl Fn(&S, usize, bool) -> ListRow + 'static,
+    on_select: impl Fn(&mut S, usize) + 'static,
+) -> El {
     let theme = *theme;
     let on_select = Rc::new(on_select);
     let select_row = on_select.clone();
@@ -426,9 +491,30 @@ pub fn list_with<S: 'static>(
             move |s: &S, i| {
                 let picked = selected == Some(i);
                 let on_select = select_row.clone();
-                el().w_full()
+                let ListRow {
+                    label,
+                    name,
+                    leading,
+                    trailing,
+                } = make_row(s, i, picked);
+                let mut line = text(label)
+                    .font(theme.body)
+                    .color(if picked { theme.on_accent } else { theme.text })
+                    .max_lines(1);
+                let mut r = el();
+                if leading.is_some() || trailing.is_some() {
+                    line = line.truncate().grow(1.0).min_w(0.0);
+                    r = row().gap(6.0);
+                }
+                if let Some(n) = name {
+                    r = r.label(n);
+                }
+                let (pl, pr) = (if leading.is_some() { 4.0 } else { 10.0 }, 10.0);
+                r = r
+                    .w_full()
                     .h(ROW_HEIGHT)
-                    .px(10.0)
+                    .pl(pl)
+                    .pr(pr)
                     .radius(5.0)
                     .center_y()
                     .role("option")
@@ -444,13 +530,15 @@ pub fn list_with<S: 'static>(
                         if click_lets_go {
                             tx.blur();
                         }
-                    })
-                    .child(
-                        text(row_label(s, i))
-                            .font(theme.body)
-                            .color(if picked { theme.on_accent } else { theme.text })
-                            .max_lines(1),
-                    )
+                    });
+                if let Some(l) = leading {
+                    r = r.child(l);
+                }
+                r = r.child(line);
+                match trailing {
+                    Some(t) => r.child(t),
+                    None => r,
+                }
             },
         );
     let rows_box = col()

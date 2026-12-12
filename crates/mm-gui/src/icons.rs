@@ -28,6 +28,12 @@ icon!(
     r#"<rect x="6" y="4.5" width="4.25" height="15" rx="1" fill="currentColor"/><rect x="13.75" y="4.5" width="4.25" height="15" rx="1" fill="currentColor"/>"#
 );
 icon!(
+    /// ■
+    STOP,
+    "stop",
+    r#"<rect x="6" y="6" width="12" height="12" rx="1.5" fill="currentColor"/>"#
+);
+icon!(
     /// To the start: a bar and a left triangle.
     START,
     "start",

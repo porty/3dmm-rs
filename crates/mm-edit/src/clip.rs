@@ -258,7 +258,7 @@ impl MovieDoc {
     }
 
     /// The data chunk's tag and data of user sound `cno` (`None`: a deleted sound).
-    fn user_sound_data(&self, cno: ChunkNumber) -> Result<Option<(ChunkTag, Arc<[u8]>)>> {
+    pub fn user_sound_data(&self, cno: ChunkNumber) -> Result<Option<(ChunkTag, Arc<[u8]>)>> {
         if let Some(i) = self.imported_sound(cno) {
             return Ok(i.wave.map(|w| (w.tag, i.data.clone())));
         }
