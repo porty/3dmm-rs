@@ -637,22 +637,13 @@ impl Studio {
                 "Don't Save, Open",
                 |s: &mut Studio| s.finish_pending(),
             ),
-            #[cfg(target_arch = "wasm32")]
-            Pending::Open => Studio::web_open_button(
+            Pending::Open => button(
                 theme,
                 "prompt-discard",
                 "Don't Save, Open…",
-                Studio::on_opened_confirmed,
-            ),
-            #[cfg(not(target_arch = "wasm32"))]
-            Pending::Open => open_file_button(
-                theme,
-                "prompt-discard",
-                "Don't Save, Open…",
-                FileRequest::new("Open a 3D Movie Maker movie")
-                    .filter("3DMM movies", &["3mm", "vmm"]),
-                |s: &mut Studio, r| s.on_opened_confirmed(r),
-            ),
+                |_: &mut Studio| {},
+            )
+            .on_press_tx(|s: &mut Studio, tx| s.discard_and_open(tx)),
             #[cfg(target_arch = "wasm32")]
             Pending::Restore => button(
                 theme,

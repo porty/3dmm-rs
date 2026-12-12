@@ -595,7 +595,7 @@ pub async fn open_with_handle(
     if r.is_null() || r.is_undefined() {
         return Ok(None);
     }
-    opened(&r, max).await.map(Some)
+    opened(&r).map(Some)
 }
 
 /// The file of `handle` as it is now ([`open_with_handle`] read it a while ago). On an
@@ -604,17 +604,14 @@ pub async fn read_again(
     handle: FileHandleId,
     max: u64,
 ) -> Result<crate::files::OpenedFile, String> {
-    match JsFuture::from(js_read_again(handle.0, max as f64)).await {
-        Ok(r) => opened(&r, max).await.map(|(f, _)| f),
-        Err(e) => {
-            handle.drop_handle();
-            Err(js_error(e))
-        }
-    }
+    let r = JsFuture::from(js_read_again(handle.0, max as f64))
+        .await
+        .map_err(js_error)?;
+    opened(&r).map(|(f, _)| f)
 }
 
-/// Read what `openWithHandle` resolved to.
-async fn opened(r: &JsValue, max: u64) -> Result<(crate::files::OpenedFile, FileHandleId), String> {
+/// What `openWithHandle` resolved to. On an error the handle is forgotten.
+fn opened(r: &JsValue) -> Result<(crate::files::OpenedFile, FileHandleId), String> {
     let id = FileHandleId(
         Reflect::get(r, &"id".into())
             .ok()
@@ -625,21 +622,19 @@ async fn opened(r: &JsValue, max: u64) -> Result<(crate::files::OpenedFile, File
         .ok()
         .and_then(|v| v.as_string())
         .unwrap_or_default();
-    let file = Reflect::get(r, &"file".into()).map_err(js_error)?;
-    match read_js_file(&file, max).await {
-        Ok(bytes) => Ok((
-            crate::files::OpenedFile {
-                name,
-                path: None,
-                bytes,
-            },
-            id,
-        )),
-        Err(e) => {
-            id.drop_handle();
-            Err(format!("{name}: {e}"))
-        }
-    }
+    let bytes = Reflect::get(r, &"bytes".into())
+        .ok()
+        .and_then(|b| b.dyn_into::<Uint8Array>().ok());
+    let Some(bytes) = bytes else {
+        id.drop_handle();
+        return Err(format!("{name}: could not be read"));
+    };
+    let file = crate::files::OpenedFile {
+        name,
+        path: None,
+        bytes: bytes.to_vec(),
+    };
+    Ok((file, id))
 }
 
 // ---- A small key-value store (IndexedDB) ----

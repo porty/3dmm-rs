@@ -23,7 +23,7 @@ use mm_gui::widgets::{button, caption, label};
 use mm_gui::{El, Theme, col, row};
 
 use crate::autosave::{self, Live, Next, RecordInfo, Timing};
-use crate::{Pending, Studio, project};
+use crate::{Pending, State, Studio, project};
 
 /// Movies, for the save dialog.
 pub const MOVIE: FileKind<'static> = FileKind {
@@ -99,10 +99,9 @@ pub struct Web {
 /// A restore under way.
 struct Restoring {
     key: String,
-    /// The movie's version, and whether typing was pending, when the restore was asked
-    /// for: the state the user agreed to replace. Changes made while the record is read
-    /// are asked about again.
-    asked: (autosave::Version, bool),
+    /// The movie when the restore was asked for: the state the user agreed to replace.
+    /// Changes made while the record is read are asked about again.
+    asked: State,
     /// Once open, the serial of the restored movie: the record goes once this tab's own
     /// record has that movie, or it is saved.
     opened: Option<u64>,
@@ -349,20 +348,12 @@ impl Studio {
 
     // ---- opening ----
 
-    /// Open… : the File System Access dialog where there is one (the file can be saved in
-    /// place), else the file input.
-    pub(crate) fn web_open_button(
-        theme: &Theme,
-        key: &str,
-        label: &str,
-        on: fn(&mut Studio, OpenedResult),
-    ) -> El {
-        mm_gui::widgets::button_tx(theme, key, label, move |tx| Studio::web_pick_open(tx, on))
-    }
-
     /// What Open… does when chosen (a button, a menu item, Ctrl+O): the File System Access
     /// dialog where there is one (the file can be saved in place), else the file input.
-    pub(crate) fn web_pick_open(tx: &mut mm_gui::rune::Tx, on: fn(&mut Studio, OpenedResult)) {
+    pub(crate) fn web_pick_open(
+        tx: &mut mm_gui::rune::Tx,
+        on: impl Fn(&mut Studio, OpenedResult) + 'static,
+    ) {
         if !web::can_open_in_place() {
             mm_gui::files::pick_file(
                 tx,
@@ -414,7 +405,7 @@ impl Studio {
         }
         let status = format!("Opening {name}…");
         // The state replaced: changes made until the job runs are asked about.
-        let agreed = (self.version(), self.typing_pending());
+        let agreed = self.state();
         if std::mem::take(&mut self.web.waited)
             && let Some(h) = self.web.picked
         {
@@ -430,7 +421,7 @@ impl Studio {
                             s.web.drop_picked();
                             s.status = format!("Busy saving: open {name} again in a moment");
                         }
-                        Ok(f) if s.changed_since(agreed) => s.on_opened(Ok(Some(f))),
+                        Ok(f) if s.changed_since(&agreed) => s.on_opened(Ok(Some(f))),
                         Ok(f) => s.web_open_bytes(f.name, None, f.bytes),
                         Err(e) => {
                             s.web.drop_picked();
@@ -443,7 +434,7 @@ impl Studio {
         }
         let picked = self.web.picked.take();
         self.defer(status, move |s| {
-            if s.changed_since(agreed) {
+            if s.changed_since(&agreed) {
                 s.web.picked = picked;
                 s.on_opened(Ok(Some(OpenedFile { name, path, bytes })));
                 return;
@@ -456,12 +447,6 @@ impl Studio {
                 None => {}
             }
         });
-    }
-
-    /// Whether the movie has unsaved changes, and others than when it was in the state
-    /// `then` (its version, and whether typing was pending).
-    fn changed_since(&self, then: (autosave::Version, bool)) -> bool {
-        then != (self.version(), self.typing_pending()) && self.modified()
     }
 
     /// A save (or another job) is under way: a file read now may be of before it.
@@ -1066,7 +1051,7 @@ impl Studio {
         }
         self.web.restoring = Some(Restoring {
             key: r.key.clone(),
-            asked: (self.version(), self.typing_pending()),
+            asked: self.state(),
             opened: None,
         });
         self.status = format!("Restoring {}…", r.name);
@@ -1089,7 +1074,7 @@ impl Studio {
                 };
                 // Changed while the record was read: the changes are asked about again (the
                 // answer restores, reading the record anew).
-                if asked != Some((s.version(), s.typing_pending())) && s.modified() {
+                if asked.is_none_or(|a| s.changed_since(&a)) && s.modified() {
                     s.status = format!("Not restored yet: {} changed meanwhile", s.project.name);
                     s.prompt = Some(Pending::Restore);
                     return;
@@ -1106,7 +1091,7 @@ impl Studio {
                         );
                         s.web.restoring = Some(Restoring {
                             key: r.key.clone(),
-                            asked: (s.version(), false),
+                            asked: s.state(),
                             opened: Some(s.web.serial),
                         });
                         s.web.offers.retain(|(o, _)| o.key != r.key);

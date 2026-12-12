@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen conflict empty preview text3d action]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site; `preview` needs its `--soundfont`); with no names every check runs (about six minutes; `rescan` waits three). Needs
@@ -659,6 +659,116 @@ if (want('reopen')) {
   await waitText(p, /Opened movie.3mm/, 10000);
   await sleep(1000);
   check(await frames(p) === 1 && !(await text(p)).includes('unsaved'), 'an unrelated file of the same name opens unchanged');
+  await ctx.close();
+}
+
+// Reading the file chosen in Open…: once, its handle kept only if that worked, and the
+// changes made meanwhile asked about though the ones before were given up.
+if (want('reading')) {
+  console.log('== reading');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE', () => {
+    // The page's file handles (kept in a Map, with what is known of the file).
+    window.__kept = new Set();
+    const { set, delete: del } = Map.prototype;
+    const mine = new WeakSet();
+    Map.prototype.set = function (k, v) {
+      if (v?.handle instanceof FileSystemFileHandle) { mine.add(this); window.__kept.add(k); }
+      return set.call(this, k, v);
+    };
+    Map.prototype.delete = function (k) {
+      if (mine.has(this)) window.__kept.delete(k);
+      return del.call(this, k);
+    };
+    const { getFile } = FileSystemFileHandle.prototype;
+    FileSystemFileHandle.prototype.getFile = async function () {
+      if (window.__noFile) throw new DOMException('the file could not be read', 'NotReadableError');
+      if (window.__readGate) await new Promise(r => { window.__readOn = r; });
+      return getFile.call(this);
+    };
+    window.__reads = 0;
+    const { arrayBuffer } = Blob.prototype;
+    Blob.prototype.arrayBuffer = function () { if (this instanceof File) window.__reads++; return arrayBuffer.call(this); };
+  });
+  await p.evaluate(files);
+  await loaded(p);
+  await p.evaluate(async () => window.__put('movie.3mm', await (await fetch('../data/samples/JUNGLE.3MM')).arrayBuffer()));
+  const kept = () => p.evaluate(() => window.__kept.size);
+  await p.evaluate(() => { window.__noFile = true; });
+  await click(p, /^Open/);
+  await waitText(p, /could not be read/, 10000);
+  check(await kept() === 0, `a file that can't be read is let go (${await kept()} handles kept)`);
+  await p.evaluate(() => { window.__noFile = false; window.__reads = 0; });
+  await click(p, /^Open/);
+  await waitText(p, /Opened movie.3mm/, 10000);
+  const reads = await p.evaluate(() => window.__reads);
+  check(reads === 1, `the file is read once (${reads})`);
+  check(await kept() === 1, 'and its handle kept');
+  // Don't Save, Open…, and a change while the file is read.
+  const discard = async () => {
+    await p.mouse.click(700, 707);
+    await edit(p);
+    await sleep(300);
+    await p.evaluate(() => { window.__readGate = true; window.__readOn = null; });
+    await click(p, /^Open/);
+    await waitText(p, /before opening another movie/, 5000);
+    await click(p, "Don't Save, Open…");
+    await p.waitForFunction(() => !!window.__readOn, null, { timeout: 5000 });
+  };
+  const on = () => p.evaluate(() => { window.__readGate = false; window.__readOn(); });
+  await discard();
+  await p.mouse.click(700, 707);
+  await edit(p);
+  await sleep(300);
+  await on();
+  await sleep(1500);
+  check(/before opening another movie/.test(await text(p)), 'changed while the file was read: asked again');
+  check(await frames(p) === 3 && (await text(p)).includes('unsaved'), `and the movie kept (${await frames(p)} frames)`);
+  if (await has(p, 'Cancel')) await click(p, 'Cancel');
+  await discard();
+  await on();
+  await waitText(p, /Opened movie.3mm/, 10000);
+  await sleep(300);
+  check(await frames(p) === 1 && !(await text(p)).includes('unsaved'), 'not changed: the file opens');
+  await ctx.close();
+}
+
+// No SHA-256 (the browser fails to make one): files are saved, and said to be, all the same.
+if (want('digest')) {
+  console.log('== digest');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE', files);
+  await loaded(p);
+  await p.evaluate(() => {
+    const { digest } = SubtleCrypto.prototype;
+    SubtleCrypto.prototype.digest = function (...a) {
+      return window.__noDigest ? Promise.reject(new DOMException('no digest', 'OperationError')) : digest.apply(this, a);
+    };
+    window.__noDigest = true;
+  });
+  const read = () => p.evaluate(() => window.__read('movie.3mm'));
+  const save = async what => {
+    const before = await read();
+    await p.mouse.click(700, 707);
+    await edit(p);
+    await sleep(200);
+    await key(p, 'Control+s');
+    await sleep(2000);
+    const t = await text(p);
+    check(!same(await read(), before), `${what}: the file is written`);
+    check(/Saved movie.3mm/.test(t) && !t.includes('unsaved'), `${what}: and is said to be`);
+  };
+  await click(p, 'Save As…');
+  await sleep(2000);
+  check(/Saved movie.3mm/.test(await text(p)), 'Save As without a digest');
+  if (await has(p, 'Save')) await save('Save');
+  else check(false, 'the movie has its file');
+  await click(p, /^Open/);
+  await waitText(p, /Opened movie.3mm/, 10000).catch(() => {});
+  check(/Opened movie.3mm/.test(await text(p)), 'Open without a digest');
+  await save('a save after that');
+  await p.evaluate(() => { window.__noDigest = false; });
+  await save('a save with a digest again');
   await ctx.close();
 }
 

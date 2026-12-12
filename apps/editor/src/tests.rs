@@ -53,6 +53,43 @@ fn unsaved_changes_are_asked_about() {
     assert!(s.quit);
 }
 
+/// Don't Save, Open… gives up the changes there were when it was pressed: those made while
+/// the dialog was up or the file was read (more typing in a box too) are asked about.
+#[test]
+fn changes_made_while_a_file_is_read_are_asked_about() {
+    let Some(mut s) = studio() else { return };
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    let bytes = s.project.save_bytes(s.lib.as_deref()).unwrap().0;
+    let file = || {
+        Ok(Some(mm_gui::files::OpenedFile {
+            name: "other.3mm".into(),
+            path: None,
+            bytes: bytes.clone(),
+        }))
+    };
+    let tbox = s.add_text_box([50, 50, 250, 150], true).unwrap();
+    s.begin_text_edit(tbox);
+    s.text_edit.insert("a");
+    assert!(s.typing_pending());
+    let changes: [fn(&mut Studio); 2] = [|s| s.text_edit.insert("b"), |s| s.extend_scene()];
+    for change in changes {
+        assert!(!s.guard(Pending::Open));
+        let agreed = s.state();
+        change(&mut s);
+        let (name, now) = (s.project.name.clone(), s.state());
+        s.on_opened_agreed(&agreed, file());
+        assert_eq!((&s.project.name, s.state()), (&name, now), "kept");
+        assert!(s.prompt == Some(Pending::Open) && s.waiting_open.is_some());
+        s.cancel_pending();
+    }
+    // Nothing changed: it opens.
+    let agreed = s.state();
+    s.on_opened_agreed(&agreed, file());
+    assert!(s.prompt.is_none() && !s.modified());
+    assert_eq!(s.project.name, "other.3mm");
+}
+
 /// The M7a/M7b session: a new movie, a scene, an actor placed by a click on the floor,
 /// its action changed, saved; the file plays cleanly and is the document the same
 /// `mm-edit` commands make.

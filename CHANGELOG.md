@@ -127,6 +127,8 @@ may break things).
   unsaved-changes question) opens what the file holds then; in a browser *Don't Save, Open*
   and a save still being written could open the old contents, and the next save put them
   back. An unrelated file of the same name is not marked as changed.
+- Movie editor: changes made while the file of *Don't Save, Open…* is chosen or read are
+  asked about; they were dropped with the ones before.
 - Movie editor: moving the current scene (and undoing or redoing that) keeps the action
   chosen for the selected actor or armed for a recording, and the points clicked for a walk.
 - A background whose default sound is from another pack puts both packs in the movie's

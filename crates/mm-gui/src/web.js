@@ -293,10 +293,9 @@ export function nextTask() {
 // save dialog and the page keeps the chosen file's handle, so later saves write the same
 // file in place. Elsewhere the bytes are offered as a download. Byte arguments are views
 // of wasm memory: they are copied before anything awaits.
-
 //
-// `known` is what the file held when the page last read or wrote it (its size and SHA-256;
-// null: never), so that a save doesn't replace what another tab or program has written
+// `known` is what the file held when the page last read or wrote it (its size and SHA-256,
+// null where the browser can't make one; null: never), so that a save doesn't replace what another tab or program has written
 // since. The contents are compared, not the time: that also changes when a file is only
 // copied back or synchronised, and can be too coarse to tell two saves apart.
 
@@ -315,10 +314,15 @@ function kept(id) {
     return h;
 }
 
-// `bytes`: an ArrayBuffer or a view.
+// `bytes`: an ArrayBuffer or a view. Never fails: without a hash only the size is known.
 async function contentsOf(bytes) {
-    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-    return { size: bytes.byteLength, hash: hash.join() };
+    const size = bytes.byteLength;
+    try {
+        return { size, hash: new Uint8Array(await crypto.subtle.digest("SHA-256", bytes)).join() };
+    } catch (err) {
+        console.warn("no SHA-256 of a file:", err);
+        return { size, hash: null };
+    }
 }
 
 // Whether the file of `handle` holds something else than `known`. A file that is gone has
@@ -333,7 +337,9 @@ async function changedSince(handle, known) {
         throw err;
     }
     if (file.size !== known.size) return true;
-    return (await contentsOf(await file.arrayBuffer())).hash !== known.hash;
+    if (known.hash === null) return false;
+    const { hash } = await contentsOf(await file.arrayBuffer());
+    return hash !== null && hash !== known.hash;
 }
 
 // Run `f` while no other tab of the site is in here.
@@ -415,9 +421,12 @@ export async function saveTo(id, bytes, replace) {
         }
     }
     return alone(async () => {
+        // First, so that nothing can fail once the file is replaced, nor time pass between
+        // the check and the write.
+        const known = await contentsOf(copy);
         if (!replace && (await changedSince(handle, h.known))) return { name: handle.name, changed: true };
         await write(handle, copy);
-        h.known = await contentsOf(copy);
+        h.known = known;
         return { name: handle.name, changed: false };
     });
 }
@@ -428,8 +437,8 @@ export function dropHandle(id) {
 }
 
 // Open a file with the File System Access API's open dialog, keeping its handle so the file
-// can be saved in place. Resolves to `{ id, name, file }` (`file` is the `File`; larger than
-// `max` bytes it is unread, and can't be saved to), or null when cancelled.
+// can be saved in place. Resolves to `{ id, name, bytes }`, or null when cancelled. Fails,
+// keeping no handle, when the file can't be read or is larger than `max` bytes.
 export async function openWithHandle(description, ext, mime, max) {
     try {
         const [handle] = await showOpenFilePicker({
@@ -437,19 +446,44 @@ export async function openWithHandle(description, ext, mime, max) {
             id: "mm-" + ext.split(",")[0],
         });
         if (!handle) return null;
-        return await readAgain(keepHandle(handle), max);
+        let whole;
+        try {
+            whole = await readWhole(handle, max);
+        } catch (err) {
+            throw new Error(`${handle.name}: ${err?.message ?? err}`);
+        }
+        const { bytes, known } = whole;
+        return { id: keepHandle(handle, known), name: handle.name, bytes };
     } catch (err) {
         if (err?.name === "AbortError") return null;
         throw err;
     }
 }
 
-// The file of handle `id` as it is now, as `openWithHandle` resolves to it.
+// The bytes of `handle`'s file, and what is known of them.
+async function readWhole(handle, max) {
+    const tooLarge = (size) => {
+        if (size > max) throw new Error(`larger than ${Math.floor(max / 2 ** 20)} MB`);
+    };
+    const file = await handle.getFile();
+    tooLarge(file.size);
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    tooLarge(bytes.length);
+    return { bytes, known: await contentsOf(bytes) };
+}
+
+// The file of handle `id` as it is now, as `openWithHandle` resolves to it. On an error the
+// handle is forgotten.
 export async function readAgain(id, max) {
     const h = kept(id);
-    const file = await h.handle.getFile();
-    if (file.size <= max) h.known = await contentsOf(await file.arrayBuffer());
-    return { id, name: h.handle.name, file };
+    try {
+        const { bytes, known } = await readWhole(h.handle, max);
+        h.known = known;
+        return { id, name: h.handle.name, bytes };
+    } catch (err) {
+        dropHandle(id);
+        throw err;
+    }
 }
 
 // --- A small key-value store (IndexedDB) ------------------------------------------------

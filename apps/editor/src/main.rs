@@ -67,7 +67,7 @@ use mm_edit::{
 };
 use mm_gui::files::OpenedResult;
 #[cfg(not(target_arch = "wasm32"))]
-use mm_gui::files::{FileRequest, FileResult, open_file_button, save_button};
+use mm_gui::files::{FileRequest, FileResult, save_button};
 use mm_gui::rune::ScrollSpec;
 use mm_gui::rune::{Align, Side};
 use mm_gui::widgets::{
@@ -107,6 +107,10 @@ enum Tool {
     /// Drag a rectangle for a new text box (story or credits).
     Text { story: bool },
 }
+
+/// [`Studio::state`]: the movie's generation (no two movies share one) and the typing not
+/// committed yet.
+type State = (u64, Option<String>);
 
 /// What the place tool puts on stage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -742,10 +746,20 @@ impl Studio {
         if !self.guard(Pending::Open) {
             return;
         }
+        Studio::pick_movie(tx, Studio::on_opened);
+    }
+
+    /// Don't Save, Open…: the dialog, the changes there are now given up.
+    pub(crate) fn discard_and_open(&mut self, tx: &mut mm_gui::rune::Tx) {
+        let agreed = self.state();
+        Studio::pick_movie(tx, move |s, r| s.on_opened_agreed(&agreed, r));
+    }
+
+    fn pick_movie(tx: &mut mm_gui::rune::Tx, on: impl Fn(&mut Studio, OpenedResult) + 'static) {
         #[cfg(target_arch = "wasm32")]
-        Studio::web_pick_open(tx, Studio::on_opened);
+        Studio::web_pick_open(tx, on);
         #[cfg(not(target_arch = "wasm32"))]
-        mm_gui::files::pick_file(tx, open_request(), |s: &mut Studio, r| s.on_opened(r));
+        mm_gui::files::pick_file(tx, open_request(), on);
     }
 
     /// Save: to the movie's file, or Save As… when it has none.
@@ -995,6 +1009,17 @@ impl Studio {
     /// Whether there are unsaved changes (typing not committed yet counts).
     fn modified(&self) -> bool {
         self.project.is_modified() || self.typing_pending()
+    }
+
+    /// The movie and its typing as they are now: what the user agrees to lose.
+    fn state(&self) -> State {
+        let typing = (self.typing_pending()).then(|| self.text_edit.text.clone());
+        (self.project.generation, typing)
+    }
+
+    /// Whether there are unsaved changes, and others than in the state `then`.
+    fn changed_since(&self, then: &State) -> bool {
+        *then != self.state() && self.modified()
     }
 
     // ---- the document ----
@@ -1347,6 +1372,16 @@ impl Studio {
         match read_bounded(p, max) {
             Ok(bytes) => self.dropped(name, Some(p.to_path_buf()), bytes),
             Err(e) => self.status = format!("{name}: {e}"),
+        }
+    }
+
+    /// The file chosen after giving up the changes there were in the state `agreed`: those
+    /// made while the dialog was up or the file was read are asked about.
+    fn on_opened_agreed(&mut self, agreed: &State, r: OpenedResult) {
+        if matches!(r, Ok(Some(_))) && self.changed_since(agreed) {
+            self.on_opened(r);
+        } else {
+            self.on_opened_confirmed(r);
         }
     }
 
