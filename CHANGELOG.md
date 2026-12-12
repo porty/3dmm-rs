@@ -59,6 +59,11 @@ may break things).
 
 ### Changed
 
+- Movie editor: the selected actor, prop or 3-D text has a 3-D box round it instead of a
+  flat rectangle. The box turns and tilts with the actor and fits its pose at every
+  frame, so it grows and shrinks as the actor moves its arms or is squashed. Its near
+  edges are solid, the hidden ones dashed.
+
 - Content given twice (`--content US --content UK`, or the same edition twice) no longer
   lists every template, sound and thumbnail twice: further copies of 3D Movie Maker's
   content only supply the edition's files.

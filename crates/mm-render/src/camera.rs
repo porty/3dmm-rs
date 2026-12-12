@@ -173,14 +173,21 @@ impl Camera {
         if d < self.hither {
             return None;
         }
+        let (x, y) = self.project_view(v, width, height);
+        Some((x, y, self.depth_of_distance(d)))
+    }
+
+    /// The `(x, y)` of [`Camera::project`] for a point already in view space (see
+    /// [`Camera::world_to_view`]), which must be in front of the camera (`v.z < 0`).
+    pub fn project_view(&self, v: Vec3, width: u32, height: u32) -> (f32, f32) {
+        let d = -v.z;
         let s = self.projection_scale();
         let nx = v.x * s / self.aspect / d;
         let ny = v.y * s / d;
-        Some((
+        (
             (nx * 0.5 + 0.5) * width as f32,
             (0.5 - ny * 0.5) * height as f32,
-            self.depth_of_distance(d),
-        ))
+        )
     }
 
     /// The inverse of [`Camera::project`]: the ray from the eye through position `(x, y)` of

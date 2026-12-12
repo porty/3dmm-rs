@@ -41,6 +41,7 @@ mod inspector;
 mod library;
 mod prefs;
 mod project;
+mod select_box;
 mod sound_panel;
 mod stage;
 mod text3d_panel;
@@ -77,6 +78,7 @@ use mm_gui::{
 use mm_movie::play::actor::MoveScope;
 use mm_movie::{FrameState, PartMaterial, Transition};
 use project::Project;
+use select_box::SelectBox;
 use stage::Preview;
 
 /// Browser tiles.
@@ -1933,9 +1935,9 @@ impl Studio {
             .and_then(|p| p.camera(scene, state.camera))
         {
             if let Some(arid) = self.selected
-                && let Some(r) = stage::bounds(state, arid, &cam)
+                && let Some(b) = SelectBox::of(state, arid)
             {
-                stage::draw_outline(&mut img, r, [255, 214, 10]);
+                b.draw(&mut img, &cam);
             }
             let track = self
                 .track

@@ -389,7 +389,9 @@ fn pick_at(f: &FrameState, cam: &Camera, depth: Option<&Zbmp>, x: f32, y: f32) -
     best.map(|(_, arid)| arid)
 }
 
-/// The screen rectangle `[left, top, right, bottom]` an actor covers.
+/// The screen rectangle `[left, top, right, bottom]` an actor covers: where the tests
+/// click (what is drawn around the selected actor is [`crate::select_box`]).
+#[cfg(test)]
 pub fn bounds(f: &FrameState, arid: i32, cam: &Camera) -> Option<[f32; 4]> {
     let a = f.actors.iter().find(|a| a.arid == arid)?;
     let mut r = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
@@ -399,26 +401,6 @@ pub fn bounds(f: &FrameState, arid: i32, cam: &Camera) -> Option<[f32; 4]> {
         }
     }
     (r[0] <= r[2]).then_some(r)
-}
-
-/// Outline `r` (2 px) on a stage picture.
-pub fn draw_outline(img: &mut RgbaImage, r: [f32; 4], rgb: [u8; 3]) {
-    let [l, t, rr, b] = [r[0] - 3.0, r[1] - 3.0, r[2] + 3.0, r[3] + 3.0].map(|v| v.round() as i32);
-    for k in 0..2 {
-        for x in l..=rr {
-            // Dashed, so the outline reads over any colour.
-            if (x / 4) % 2 == 0 {
-                put(img, x, t + k, rgb);
-                put(img, x, b - k, rgb);
-            }
-        }
-        for y in t..=b {
-            if (y / 4) % 2 == 0 {
-                put(img, l + k, y, rgb);
-                put(img, rr - k, y, rgb);
-            }
-        }
-    }
 }
 
 #[cfg(test)]

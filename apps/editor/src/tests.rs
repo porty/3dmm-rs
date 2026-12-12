@@ -552,3 +552,77 @@ fn context_menu_commands() {
     s.context_at(2.0, 2.0);
     assert_eq!((s.selected, s.selected_text), (None, None));
 }
+
+/// The selection box fits the posed actor at every frame of an action, changes with its
+/// pose, turns and tilts with the actor, and is drawn in the presented picture.
+#[test]
+fn selection_box_follows_the_actor() {
+    let Some(mut s) = studio() else { return };
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    for _ in 0..11 {
+        s.extend_scene();
+    }
+    s.set_frame(1);
+    let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap();
+    let actor = actor.tag;
+    s.choose_template(actor);
+    s.click_stage(272.0, 250.0);
+    let arid = s.selected.expect("placed");
+    // "At Rest" holds one pose; "Jump" (16) moves the arms and legs. Placed actors are
+    // frozen.
+    s.set_action(16);
+    s.present();
+    if s.selected_frame().unwrap().frozen {
+        assert!(s.run_cmd(Cmd::Freeze));
+    }
+    let fitted = |s: &mut Studio| {
+        s.present();
+        let state = &s.shown.as_ref().unwrap().state;
+        let b = SelectBox::of(state, arid).expect("a box");
+        let a = state.actors.iter().find(|a| a.arid == arid).unwrap();
+        for g in b.gaps(a) {
+            assert!(g.abs() < 1e-3, "frame {}: {:?}", state.frame, b.gaps(a));
+        }
+        b
+    };
+    let mut sizes = Vec::new();
+    for f in 1..=12 {
+        s.set_frame(f);
+        sizes.push(fitted(&mut s).size());
+    }
+    for (what, of) in [
+        ("width", (|v| v.x) as fn(&mm_math::Vec3) -> f32),
+        ("height", |v| v.y),
+        ("depth", |v| v.z),
+    ] {
+        let (lo, hi) = sizes
+            .iter()
+            .map(of)
+            .fold((f32::MAX, f32::MIN), |r, v| (r.0.min(v), r.1.max(v)));
+        assert!(hi > lo * 1.05, "{what} {lo}..{hi} over the action");
+    }
+
+    // Turned and tilted, it is the same box, not a wider one.
+    s.set_frame(1);
+    let before = fitted(&mut s);
+    s.rotate(0.0, 45.0);
+    s.rotate(-30.0, 0.0);
+    let after = fitted(&mut s);
+    let d = (after.size() - before.size()).length();
+    assert!(d < 0.01, "{:?} -> {:?}", before.size(), after.size());
+    let mut moved = before.corners().into_iter().zip(after.corners());
+    assert!(moved.any(|(a, b)| (a - b).length() > 0.1));
+
+    // Drawn over the picture while selected only. `fb` is the picture before the one
+    // presented (the view keeps that).
+    let yellow_before = |s: &mut Studio, selected| {
+        s.selected = selected;
+        s.present();
+        let px = s.fb.rgba_mut().chunks(4);
+        px.filter(|p| p[..3] == [255, 214, 10]).count()
+    };
+    let with = yellow_before(&mut s, None);
+    let without = yellow_before(&mut s, Some(arid));
+    assert!(with > without + 100, "{with} {without}");
+}
