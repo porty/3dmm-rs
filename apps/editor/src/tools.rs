@@ -80,6 +80,8 @@ pub enum Gesture {
         arid: i32,
         scene: usize,
         frame: i32,
+        /// The frame it has come to, as of the last live picture.
+        end: i32,
         cam: Camera,
         plane_y: f32,
         /// Window clock at the press.
@@ -136,6 +138,8 @@ pub struct Points {
     pub frame: i32,
     pub plane_y: f32,
     pub points: Vec<PathPoint>,
+    /// The frame the walk through them ends at.
+    pub end: Option<i32>,
 }
 
 pub fn xyz(p: Vec3) -> Xyz {
@@ -462,6 +466,7 @@ impl Studio {
                             arid,
                             scene,
                             frame,
+                            end: frame,
                             cam,
                             plane_y,
                             t0: inp.time,
@@ -741,9 +746,13 @@ impl Studio {
             }
         };
         let shown_at = if let PathOp::Record { arid, .. } = op {
+            if let Gesture::Record { end: to, .. } = &mut self.gesture {
+                *to = end;
+            }
             self.status = format!(
-                "Recording {}: frames {frame}–{end}; release to stop",
-                self.actor_name(arid)
+                "Recording {}: {}; release to stop",
+                self.actor_name(arid),
+                self.walk_text(frame, end)
             );
             end
         } else {
@@ -836,7 +845,13 @@ impl Studio {
                 let end = cmd.end;
                 self.changed(e);
                 self.status = match end {
-                    Some(f) if f != frame => format!("{label}: frames {frame}–{f}"),
+                    Some(f) if f != frame => {
+                        format!(
+                            "{label}: frames {}–{}",
+                            self.frame_no(frame),
+                            self.frame_no(f)
+                        )
+                    }
                     _ => label.to_string(),
                 };
                 true
@@ -908,16 +923,48 @@ impl Studio {
                 frame,
                 plane_y,
                 points: Vec::new(),
+                end: None,
             });
         }
         if let Some(p) = self.points.as_mut() {
             let mut at = xyz(at);
             at.y = fixed(f64::from(p.plane_y));
             p.points.push(PathPoint { at, hold: 0 });
-            self.status = format!(
-                "{} points: click more, then Finish (Enter); Esc cancels",
-                p.points.len()
-            );
+            let n = p.points.len();
+            self.points_changed();
+            let walk = self
+                .points
+                .as_ref()
+                .and_then(|p| p.end)
+                .map_or_else(String::new, |end| {
+                    format!(", {}", self.walk_text(frame, end))
+                });
+            self.status = format!("{n} points{walk}: click more, then Finish (Enter); Esc cancels");
+        }
+    }
+
+    /// Works out where the walk through the clicked points ends (recorded on a copy of the
+    /// document), for the timeline.
+    fn points_changed(&mut self) {
+        let Some(p) = &self.points else { return };
+        let end = self.env.as_ref().and_then(|env| {
+            let mut doc = self.project.doc().clone();
+            let op = self.points_op(p);
+            doc.path_op(env, p.scene, p.frame, &op).ok()
+        });
+        if let Some(p) = self.points.as_mut() {
+            p.end = end;
+        }
+    }
+
+    fn points_op(&self, p: &Points) -> PathOp {
+        PathOp::Record {
+            arid: p.arid,
+            input: PathInput::Points(p.points.clone()),
+            freeze: false,
+            ground: self.ground,
+            cycle: false,
+            rejoin: false,
         }
     }
 
@@ -926,6 +973,7 @@ impl Studio {
         if let Some(p) = self.points.as_mut().and_then(|p| p.points.last_mut()) {
             p.hold += 6;
             self.overlay += 1;
+            self.points_changed();
         }
     }
 
@@ -935,14 +983,7 @@ impl Studio {
             return false;
         };
         self.overlay += 1;
-        let op = PathOp::Record {
-            arid: p.arid,
-            input: PathInput::Points(p.points),
-            freeze: false,
-            ground: self.ground,
-            cycle: false,
-            rejoin: false,
-        };
+        let op = self.points_op(&p);
         self.path_command(p.scene, p.frame, op)
     }
 

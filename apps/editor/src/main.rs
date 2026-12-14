@@ -8,7 +8,7 @@
 //! * Scenes: a strip of the scenes' thumbnails (add from the background browser with its
 //!   camera views, duplicate, delete, move), the camera view of the current frame, the
 //!   transition, and a frame timeline with play (with sound), pause, scrubbing, stepping
-//!   and "+ Frame" (extend the scene).
+//!   "+ Frame" (extend the scene) and Trim (`scene_time`: end or start the scene here).
 //! * Actors and props: the actor browser (`actor.3th`, `prop.3th`) and the cast; click the
 //!   floor to place one; click an actor to select it; then action, costumes (custom and
 //!   generic), rotation, size, squash and stretch, freezing, leaving the stage and
@@ -42,6 +42,7 @@ mod inspector;
 mod library;
 mod prefs;
 mod project;
+mod scene_time;
 mod select_box;
 mod sound_panel;
 mod sound_preview;
@@ -141,6 +142,12 @@ enum Menu {
     /// Right-clicked at this stage pixel: the selection's menu (an actor's, a text box's),
     /// or the stage's.
     Stage(f32, f32),
+    /// The camera views (under the stage).
+    Cameras,
+    /// The camera change at this frame was right-clicked on the timeline.
+    CameraMark(i32),
+    /// Where the scene starts and ends (by the timeline).
+    Trim,
     /// A scene's thumbnail was right-clicked.
     Scene(usize),
     /// A sound of the listener (the sounds at this frame) was right-clicked.
@@ -195,6 +202,11 @@ enum Cmd {
     /// Sound `i` of the listener: a volume step up or down, delete.
     SoundVolume(usize, i32),
     SoundDelete(usize),
+    /// The scene ends, or starts, at this frame.
+    EndHere,
+    StartHere,
+    /// Take away the camera change at this frame.
+    RemoveCamera(i32),
 }
 
 /// What waits for an answer about unsaved changes.
@@ -421,6 +433,8 @@ struct Studio {
     zoom: f32,
     /// The frame and zoom the lanes were last scrolled to show the playhead at.
     playhead_shown: (i32, f32),
+    /// The scene's end being dragged on the timeline.
+    end_drag: Option<scene_time::EndDrag>,
     /// The inspector's collapsed sections.
     collapsed: Vec<inspector::Section>,
     /// The background chosen in the library (its cameras are shown).
@@ -548,6 +562,7 @@ impl Studio {
             sound_menu: None,
             zoom: 1.0,
             playhead_shown: (0, 1.0),
+            end_drag: None,
             collapsed: Vec::new(),
             bg_choice: None,
             lib_tab: LibTab::Actors,
@@ -699,6 +714,15 @@ impl Studio {
                     self.here_delete(&h);
                 }
                 self.sound_menu = None;
+            }
+            Cmd::EndHere => {
+                self.trim_end(self.cursor().frame);
+            }
+            Cmd::StartHere => {
+                self.trim_start(self.cursor().frame);
+            }
+            Cmd::RemoveCamera(f) => {
+                self.remove_camera(f);
             }
             _ => return false,
         }
@@ -1068,12 +1092,16 @@ impl Studio {
 
     /// Run an actor operation at the cursor; returns the arid it changed.
     fn actor_op(&mut self, op: ActorOp) -> Option<i32> {
+        self.actor_op_at(op, self.cursor().frame)
+    }
+
+    /// [`Self::actor_op`] at another frame of the scene (the cursor goes there).
+    fn actor_op_at(&mut self, op: ActorOp, frame: i32) -> Option<i32> {
         self.commit_text();
         let (Some(env), Some(scene)) = (self.env.as_ref(), self.cursor().scene) else {
             self.status = "Actors need the content library".into();
             return None;
         };
-        let frame = self.cursor().frame;
         let label = op.label();
         let mut cmd = ActorCommand::new(env, scene, frame, op);
         match self.project.editor.run(&mut cmd) {
@@ -1106,11 +1134,14 @@ impl Studio {
         }
         self.end_text_edit();
         self.cancel_gesture();
+        self.end_drag = None;
         self.playing = false;
         let label = self.project.editor.undo_label().map(str::to_string);
         let before = self.scene_count();
+        let boxes = self.box_count();
         if self.project.editor.undo() {
             self.history_step(label.as_deref(), before);
+            self.boxes_moved(boxes);
             self.status = format!("Undid {}", label.unwrap_or_default());
         }
     }
@@ -1118,11 +1149,14 @@ impl Studio {
     fn redo(&mut self) {
         self.end_text_edit();
         self.cancel_gesture();
+        self.end_drag = None;
         self.playing = false;
         let label = self.project.editor.redo_label().map(str::to_string);
         let before = self.scene_count();
+        let boxes = self.box_count();
         if self.project.editor.redo() {
             self.history_step(label.as_deref(), before);
+            self.boxes_moved(boxes);
             self.status = format!("Redid {}", label.unwrap_or_default());
         }
     }
@@ -1183,6 +1217,7 @@ impl Studio {
         self.editing = None;
         self.points = None;
         self.placing = None;
+        self.end_drag = None;
         self.sound_menu = None;
         self.costume_set = (None, 0);
         self.action.forget_actor();
@@ -1201,6 +1236,15 @@ impl Studio {
             && !self.scene_arids().contains(&arid)
         {
             self.selected = None;
+        }
+        // Clicked points of an actor, or from a frame, the scene has no more.
+        if let Some(p) = &self.points
+            && (!self.scene_arids().contains(&p.arid)
+                || self
+                    .frames()
+                    .is_none_or(|(a, b)| p.frame < a || p.frame > b))
+        {
+            self.points = None;
         }
         if self.editing.is_some() && self.editing_scene != self.cursor().scene {
             self.editing = None;
@@ -1233,6 +1277,7 @@ impl Studio {
         let relib = carried(&self.project) || carried(&p);
         self.project = p;
         self.gesture = tools::Gesture::None;
+        self.end_drag = None;
         if relib {
             self.use_library();
         } else {
@@ -1550,6 +1595,7 @@ impl Studio {
             self.selected = None;
             self.selected_text = None;
             self.points = None;
+            self.end_drag = None;
         } else if self.cursor().frame != frame {
             self.end_text_edit();
         }
@@ -1597,16 +1643,20 @@ impl Studio {
         }
     }
 
-    /// Where the cursor is, for the transport bar: "Scene 2/5 · Frame 37/120", the frame
-    /// counted from the scene's first.
+    /// Where the cursor is, for the transport bar: "Frame 37/120 · Scene 2/5", the frame
+    /// counted from the scene's first (and before the scene: a narrow window cuts the end).
+    /// While recording it is how far the recording is.
     fn position_text(&self) -> String {
+        if let (Some(w), Some((a, b))) = (self.recording(), self.frames()) {
+            return format!("Frame {}/{}", w.end - a + 1, b - a + 1);
+        }
         match (self.cursor().scene, self.frames()) {
             (Some(i), Some((a, b))) => format!(
-                "Scene {}/{} · Frame {}/{}",
-                i + 1,
-                self.scene_count(),
+                "Frame {}/{} · Scene {}/{}",
                 self.cursor().frame - a + 1,
-                b - a + 1
+                b - a + 1,
+                i + 1,
+                self.scene_count()
             ),
             _ => "No scenes yet".into(),
         }
@@ -1688,17 +1738,6 @@ impl Studio {
         }
     }
 
-    fn set_camera(&mut self, camera: i32) {
-        if let Some(scene) = self.cursor().scene {
-            let frame = self.cursor().frame;
-            self.run(&mut SceneCommand::Camera {
-                scene,
-                frame,
-                camera,
-            });
-        }
-    }
-
     fn delete_scene(&mut self) {
         if let Some(scene) = self.cursor().scene {
             // Typing in the scene is kept (committed) first.
@@ -1725,16 +1764,6 @@ impl Studio {
                     to: to as usize,
                 });
             }
-        }
-    }
-
-    fn extend_scene(&mut self) {
-        if let (Some(scene), Some((_, last))) = (self.cursor().scene, self.frames()) {
-            self.playing = false;
-            self.run(&mut SceneCommand::Extend {
-                scene,
-                frame: last + 1,
-            });
         }
     }
 
@@ -2221,10 +2250,11 @@ impl Studio {
         let c = self.cursor();
         let mut s = match (c.scene, self.frames()) {
             (Some(i), Some((a, b))) => format!(
-                "scene {}/{} · frame {} ({a}–{b}) · {} actors",
+                "scene {}/{} · frame {} (1–{}) · {} actors",
                 i + 1,
                 self.scene_count(),
-                c.frame,
+                self.frame_shown() - a + 1,
+                b - a + 1,
                 self.scene_arids().len()
             ),
             _ => "no scenes".into(),
@@ -2339,7 +2369,7 @@ impl App for Studio {
             changed = true;
         }
         // Zoomed in, the lanes follow the playhead.
-        let shown = (self.cursor().frame, self.zoom);
+        let shown = (self.frame_shown(), self.zoom);
         if self.zoom > 1.0 && shown != self.playhead_shown {
             t.rune().scroll_into_view_in("lanes-scroll", "playhead");
         }
@@ -2388,7 +2418,10 @@ impl App for Studio {
         let stale = match self.menu {
             Some(Menu::Scene(i)) => i >= self.scene_count(),
             Some(Menu::Sound(i, _)) => self.playing || self.sound_menu_target(i).is_none(),
-            Some(Menu::Stage(..)) => self.cursor().scene.is_none() || self.playing,
+            Some(Menu::Stage(..) | Menu::Cameras | Menu::Trim) => {
+                self.cursor().scene.is_none() || self.playing
+            }
+            Some(Menu::CameraMark(f)) => !self.camera_changes().iter().any(|c| c.0 == f),
             _ => false,
         };
         if stale {
@@ -2491,7 +2524,9 @@ impl App for Studio {
                 }
             }
             Key::Escape => {
-                if !matches!(self.gesture, tools::Gesture::None) {
+                if self.end_drag.take().is_some() {
+                    self.status = "Cancelled".into();
+                } else if !matches!(self.gesture, tools::Gesture::None) {
                     self.gesture = tools::Gesture::None;
                     self.scratch = None;
                     self.overlay += 1;

@@ -1,9 +1,10 @@
 //! The bottom of the window, across its whole width: the scenes as a strip of thumbnails
-//! (with Add scene at its end), then the current scene's frames: the scrubber and a lane
-//! per actor with its lifetime.
+//! (with Add scene at its end), then the current scene's frames: the scrubber, a lane with
+//! the camera changes and one per actor with its lifetime, and the scene's end, which drags.
 
-use mm_gui::rune::ScrollSpec;
+use mm_gui::rune::{Drag, Phase, ScrollSpec};
 
+use super::scene_time::{EndDrag, frames_text, lanes_room, left_text, record_color};
 use super::*;
 
 /// Scene thumbnails in the strip (`THUM` is 144 × 81).
@@ -13,6 +14,10 @@ const NAME_W: f32 = 120.0;
 /// A lane's height, and the room between lanes.
 const LANE_H: f32 = 16.0;
 const LANE_GAP: f32 = 2.0;
+/// The note in the camera lane (how far a recording is from the end), and how wide the
+/// handle of the scene's end is.
+const NOTE_W: f32 = 108.0;
+const HANDLE_W: f32 = 10.0;
 
 impl Studio {
     /// The scene strip and the timeline.
@@ -126,16 +131,24 @@ impl Studio {
                 .center_y()
                 .child(caption(theme, "Add a scene to start the movie"));
         };
-        let frame = self.cursor().frame;
-        // The zoom controls' room at the scrub bar's end.
-        let zoom_w = 120.0;
+        // A recording moves the scrubber, the playhead and its actor's lane as it goes.
+        let frame = self.frame_shown();
+        let walk = self.walk();
+        let end = walk.map_or(last, |w| w.end);
+        let room = match self.end_drag {
+            Some(d) => d.room,
+            None => lanes_room(first, last, end),
+        };
+        // The zoom controls' room at the scrub bar's end, and that of Trim and + Frame.
+        let (zoom_w, trim_w) = (106.0, 138.0);
         let bar_w = (width - NAME_W - 8.0).max(50.0);
+        let scrub_to = if frame > last { room } else { last };
         let scrub = row()
             .w_full()
             .gap(8.0)
             .center_y()
             .child(
-                caption(theme, format!("Frame {frame}"))
+                caption(theme, format!("Frame {}", frame - first + 1))
                     .w(NAME_W)
                     .max_lines(1),
             )
@@ -144,10 +157,40 @@ impl Studio {
                 "scrub",
                 frame as f32,
                 first as f32,
-                (last as f32).max(first as f32 + 0.001),
-                (bar_w - zoom_w - 8.0).max(50.0),
+                (scrub_to as f32).max(first as f32 + 0.001),
+                (bar_w - zoom_w - trim_w - 16.0).max(50.0),
                 |s: &mut Studio, v| s.set_frame(v.round() as i32),
             ))
+            .child(
+                row()
+                    .w(trim_w)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        menu_button(
+                            theme,
+                            "trim",
+                            "Trim",
+                            "End or start the scene at this frame",
+                            self.menu == Some(Menu::Trim),
+                            |s: &mut Studio| {
+                                s.playing = false;
+                                s.toggle_menu(Menu::Trim);
+                            },
+                        )
+                        .help_side(Side::Top),
+                    )
+                    .child(
+                        tip(
+                            button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
+                                s.extend_scene()
+                            }),
+                            "Add a frame at the end of the scene",
+                            &["+"],
+                        )
+                        .help_side(Side::Top),
+                    ),
+            )
             .child(
                 row()
                     .w(zoom_w)
@@ -181,13 +224,16 @@ impl Studio {
                         |s: &mut Studio| s.zoom = 1.0,
                     )),
             );
-        // One lane per actor: its lifetime in the scene. The names stay put; the bars
-        // scroll sideways when zoomed in. A press or drag on the bars seeks (and selects
-        // the lane's actor).
-        let actors: Vec<(i32, i32, i32)> = self
-            .preview
-            .as_ref()
-            .and_then(|p| p.movie.data.scenes.get(self.cursor().scene?))
+        // The camera's lane, then one per actor: its lifetime in the scene (as the live
+        // picture of a recording has it). The names stay put; the bars scroll sideways when
+        // zoomed in. A press or drag on the bars seeks (and selects the lane's actor).
+        let scene = self.cursor().scene;
+        let live = (self.scratch.as_ref())
+            .filter(|_| self.recording().is_some())
+            .map(|s| &s.preview);
+        let actors: Vec<(i32, i32, i32)> = live
+            .or(self.preview.as_ref())
+            .and_then(|p| p.movie.data.scenes.get(scene?))
             .map(|s| {
                 s.actors
                     .iter()
@@ -195,21 +241,58 @@ impl Studio {
                     .collect()
             })
             .unwrap_or_default();
-        if actors.is_empty() {
-            return col()
-                .key("timeline")
-                .w_full()
-                .px(10.0)
-                .pb(8.0)
-                .gap(6.0)
-                .child(scrub)
-                .child(caption(theme, "No actors in this scene yet."));
-        }
         let lanes_w = bar_w * self.zoom;
-        let span = (last - first).max(1) as f32;
-        let at = |f: i32| ((f - first) as f32 / span).clamp(0.0, 1.0) * (lanes_w - 2.0);
-        let mut names = col().w(NAME_W).gap(LANE_GAP);
-        let mut bars = col().w(lanes_w).gap(LANE_GAP);
+        let pitch = (lanes_w - 2.0) / (room - first).max(1) as f32;
+        let at = |f: i32| (f.clamp(first, room) - first) as f32 * pitch;
+        // Where the scene ends as shown: dragged there, or pushed on by the walk.
+        let ends = self.end_drag.map_or(last, |d| d.to).max(end.min(room));
+        let track = || {
+            el().absolute(0.0, 2.0)
+                .size(at(ends) + 2.0, 12.0)
+                .radius(3.0)
+                .fill(theme.track)
+        };
+        let mut names = col().w(NAME_W).gap(LANE_GAP).child(
+            caption(theme, "Camera")
+                .key("lane-camera")
+                .max_lines(1)
+                .w(NAME_W)
+                .h(LANE_H)
+                .center_y(),
+        );
+        let mut cameras = el().key("camera-lane").w(lanes_w).h(LANE_H).child(track());
+        for (f, view) in self.camera_changes() {
+            let what = format!("Camera {} from frame {}", view + 1, f - first + 1);
+            cameras = cameras.child(
+                el().key(format!("cam-mark-{f}").as_str())
+                    .role("button")
+                    .label(what.as_str())
+                    .help(format!("{what} (right-click: change or remove it)"))
+                    .help_side(Side::Top)
+                    .absolute(at(f), 0.0)
+                    .h(LANE_H)
+                    .min_w(16.0)
+                    .px(4.0)
+                    .radius(3.0)
+                    .center()
+                    .fill(theme.accent)
+                    .border(1.0, theme.panel)
+                    .cursor(mm_gui::rune::Cursor::Pointer)
+                    .on_press(move |s: &mut Studio| s.set_frame(f))
+                    .on_secondary_press(move |s: &mut Studio, _, _| {
+                        s.playing = false;
+                        s.menu = Some(Menu::CameraMark(f));
+                    })
+                    .focusable(true)
+                    .keyboard_focus_only()
+                    .child(
+                        mm_gui::text(format!("{}", view + 1))
+                            .font(theme.section)
+                            .color(theme.on_accent),
+                    ),
+            );
+        }
+        let mut bars = col().w(lanes_w).gap(LANE_GAP).child(cameras);
         for &(arid, a, b) in &actors {
             let picked = self.selected == Some(arid);
             let (x0, x1) = (at(a), at(b.max(a)));
@@ -232,32 +315,108 @@ impl Studio {
                         }
                     }),
             );
+            let mut lane = el()
+                .key(format!("lane-{arid}-bar").as_str())
+                .w(lanes_w)
+                .h(LANE_H)
+                .child(track())
+                .child(
+                    el().absolute(x0, 2.0)
+                        .size((x1 - x0).max(4.0), 12.0)
+                        .radius(3.0)
+                        .fill(color),
+                );
+            if let Some(w) = walk.filter(|w| w.arid == arid) {
+                lane = lane.child(
+                    el().key("walk-bar")
+                        .absolute(at(w.from), 2.0)
+                        .size((at(w.end) - at(w.from)).max(4.0), 12.0)
+                        .radius(3.0)
+                        .fill(record_color(theme)),
+                );
+            }
+            bars = bars.child(lane);
+        }
+        let n = actors.len() as f32 + 1.0;
+        let lanes_h = n * LANE_H + (n - 1.0) * LANE_GAP;
+        // What a drag of the end would cut.
+        if let Some(d) = self.end_drag.filter(|d| d.to < d.last) {
             bars = bars.child(
-                el().key(format!("lane-{arid}-bar").as_str())
-                    .w(lanes_w)
-                    .h(LANE_H)
-                    .center_y()
-                    .child(
-                        el().w(lanes_w).h(12.0).radius(3.0).fill(theme.track).child(
-                            el().absolute(x0, 0.0)
-                                .size((x1 - x0).max(4.0), 12.0)
-                                .radius(3.0)
-                                .fill(color),
-                        ),
-                    ),
+                el().key("end-cut")
+                    .absolute(at(d.to) + 2.0, 0.0)
+                    .size(at(d.last) - at(d.to), lanes_h)
+                    .fill(theme.panel.alpha(0.75)),
             );
         }
         // The playhead: a line across every lane.
-        let n = actors.len() as f32;
-        let lanes_h = n * LANE_H + (n - 1.0) * LANE_GAP;
         bars = bars.child(
             el().key("playhead")
                 .absolute(at(frame), 0.0)
                 .size(2.0, lanes_h)
-                .fill(theme.text),
+                .fill(match walk {
+                    Some(_) if self.recording().is_some() => record_color(theme),
+                    _ => theme.text,
+                }),
         );
+        // The scene's end, just after its last frame.
+        let handle_x = at(self.end_drag.map_or(last, |d| d.to)) + 2.0;
+        bars = bars.child(self.end_handle(theme, (handle_x, lanes_h), last, pitch, room));
+        let note = match (self.end_drag, walk) {
+            (Some(d), _) if d.to != d.last => Some((
+                if d.to < d.last {
+                    format!("{} cut", frames_text(d.last - d.to))
+                } else {
+                    format!("{} added", frames_text(d.to - d.last))
+                },
+                format!("Ends at frame {}", d.to - first + 1),
+                at(d.to),
+                theme.accent,
+            )),
+            (None, Some(w)) => Some((
+                left_text(w.end, last),
+                String::new(),
+                at(w.end),
+                record_color(theme),
+            )),
+            _ => None,
+        };
+        if let Some((text, ends, x, color)) = note {
+            let text = if ends.is_empty() {
+                text
+            } else {
+                format!("{ends} · {text}")
+            };
+            let w = if ends.is_empty() {
+                NOTE_W
+            } else {
+                2.0 * NOTE_W
+            };
+            // Beside the line, on the side with the room (before the end's handle).
+            let x = if x >= w + 4.0 {
+                x - w - 4.0
+            } else {
+                x + HANDLE_W + 6.0
+            };
+            bars = bars.child(
+                row()
+                    .key("walk-note")
+                    .role("status")
+                    .label(text.as_str())
+                    .absolute(x, 0.0)
+                    .size(w, LANE_H)
+                    .radius(3.0)
+                    .center()
+                    .fill(color)
+                    .child(
+                        mm_gui::text(text)
+                            .font(theme.label)
+                            .color(theme.on_accent)
+                            .max_lines(1),
+                    ),
+            );
+        }
         let seek = move |s: &mut Studio, x: f32| {
-            let f = first + ((x / lanes_w.max(1.0)) * span).round() as i32;
+            let f = first.saturating_add((x / pitch).round() as i32);
             s.set_frame(f.clamp(first, last));
         };
         let arids: Vec<i32> = actors.iter().map(|a| a.0).collect();
@@ -265,17 +424,17 @@ impl Studio {
             .key("lanes")
             .cursor(mm_gui::rune::Cursor::Pointer)
             .on_drag(move |s: &mut Studio, d, _tx| match d.phase {
-                mm_gui::rune::Phase::Down => {
+                Phase::Down => {
                     let lane = (d.y / (LANE_H + LANE_GAP)).max(0.0) as usize;
-                    if let Some(&arid) = arids.get(lane) {
+                    if let Some(&arid) = lane.checked_sub(1).and_then(|i| arids.get(i)) {
                         s.select_actor(arid);
                     }
                     seek(s, d.x);
                 }
-                mm_gui::rune::Phase::Move => seek(s, d.x),
-                mm_gui::rune::Phase::Up => {}
+                Phase::Move => seek(s, d.x),
+                Phase::Up => {}
             });
-        col()
+        let timeline = col()
             .key("timeline")
             .w_full()
             .px(10.0)
@@ -305,7 +464,111 @@ impl Studio {
                             .scroll_x()
                             .child(bars),
                     ),
+            );
+        if actors.is_empty() {
+            timeline.child(caption(theme, "No actors in this scene yet."))
+        } else {
+            timeline
+        }
+    }
+
+    /// The handle at the scene's end, `(x, height)` in the lanes: dragged left it cuts what
+    /// comes after, dragged right it adds frames, both on the release.
+    fn end_handle(
+        &self,
+        theme: &Theme,
+        (x, h): (f32, f32),
+        last: i32,
+        pitch: f32,
+        room: i32,
+    ) -> El {
+        const TIP: &str = "The scene's end: drag it to trim the scene, or to make it longer";
+        let dragged = self.end_drag.is_some();
+        el().key("end-handle")
+            .role("slider")
+            .label(TIP)
+            .help(TIP)
+            .a11y_value(format!("Frame {}", self.frame_no(last)))
+            .range_value(
+                f64::from(self.frame_no(last)),
+                1.0,
+                f64::from(self.frame_no(room)),
             )
+            .range_step(1.0)
+            .help_side(Side::Top)
+            .absolute(x, 0.0)
+            .size(HANDLE_W, h)
+            .hit()
+            .cursor(mm_gui::rune::Cursor::ResizeEw)
+            .on_drag(move |s: &mut Studio, d: &mut Drag, tx| match d.phase {
+                Phase::Down => {
+                    s.playing = false;
+                    s.end_drag = Some(EndDrag {
+                        last,
+                        to: last,
+                        pitch,
+                        room,
+                    });
+                }
+                Phase::Move => {
+                    s.drag_end(d.dx);
+                    tx.instant();
+                }
+                Phase::Up => s.drop_end(d.cancelled()),
+            })
+            .focusable(true)
+            .keyboard_focus_only()
+            .on_step(move |s: &mut Studio, n, _tx| {
+                let first = s.frames().map_or(last, |f| f.0);
+                s.trim_end(last.saturating_add(n).max(first));
+            })
+            .child(el().absolute(0.0, 0.0).size(2.0, h).fill(if dragged {
+                theme.accent
+            } else {
+                theme.text_dim
+            }))
+            .child(
+                el().absolute(0.0, 0.0)
+                    .size(HANDLE_W, LANE_H)
+                    .radius(3.0)
+                    .center()
+                    .fill(if dragged {
+                        theme.accent
+                    } else {
+                        theme.text_dim
+                    })
+                    .child(el().size(2.0, 8.0).radius(1.0).fill(theme.panel)),
+            )
+    }
+
+    /// The scene's end was dragged `dx` points from where it was.
+    pub(crate) fn drag_end(&mut self, dx: f32) {
+        let Some(first) = self.frames().map(|f| f.0) else {
+            return;
+        };
+        let Some(d) = &mut self.end_drag else { return };
+        let by = (dx / d.pitch.max(0.001)).round() as i32;
+        d.to = d.last.saturating_add(by).clamp(first, d.room);
+        let to = d.to;
+        self.status = format!(
+            "The scene's end: frame {} (release to end it there, Esc cancels)",
+            to - first + 1
+        );
+    }
+
+    /// The scene's end was let go: the scene ends there, unless the drag was cancelled or
+    /// the scene changed meanwhile.
+    pub(crate) fn drop_end(&mut self, cancelled: bool) {
+        let Some(d) = self.end_drag.take() else {
+            return;
+        };
+        if cancelled {
+            self.status = "Cancelled".into();
+        } else if d.to == d.last {
+            self.status = "The scene ends where it did".into();
+        } else if self.frames().is_some_and(|f| f.1 == d.last) {
+            self.trim_end(d.to);
+        }
     }
 
     /// Zooms the lanes by `by` (1 fits the scene; up to 32 times).

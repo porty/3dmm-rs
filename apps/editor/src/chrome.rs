@@ -187,7 +187,7 @@ impl Studio {
                 (
                     "menu-edit".to_string(),
                     Side::Bottom,
-                    240.0,
+                    330.0,
                     vec![
                         item("edit-undo", &undo, "Ctrl+Z", Cmd::Undo),
                         item("edit-redo", &redo, "Ctrl+Y", Cmd::Redo),
@@ -195,7 +195,10 @@ impl Studio {
                         item("edit-copy", "Copy", "Ctrl+C", Cmd::Copy),
                         item("edit-paste", "Paste", "Ctrl+V", Cmd::Paste),
                         item("edit-delete", "Delete", "Del", Cmd::Delete),
-                    ],
+                    ]
+                    .into_iter()
+                    .chain(self.trim_items(theme))
+                    .collect(),
                 )
             }
             Menu::View => (
@@ -288,6 +291,14 @@ impl Studio {
                 }
                 ("stage-menu-anchor".to_string(), Side::Bottom, 230.0, v)
             }
+            Menu::Trim => ("trim".to_string(), Side::Top, 330.0, self.trim_items(theme)),
+            Menu::CameraMark(f) => (
+                format!("cam-mark-{f}"),
+                Side::Top,
+                240.0,
+                self.camera_mark_items(theme, f),
+            ),
+            Menu::Cameras => return self.camera_menu(theme),
             Menu::Scene(i) => {
                 let n = self.scene_count();
                 let mut v = vec![
@@ -490,7 +501,8 @@ impl Studio {
     }
 
     /// The transport bar under the stage: where the cursor is, start, a frame back,
-    /// play/pause, a frame on, end, and + Frame.
+    /// play/pause, a frame on, end, and the camera view (while recording, how far the
+    /// scene's end is).
     pub(crate) fn transport(&self, theme: &Theme) -> El {
         let has = self.frames().is_some();
         let b = |key: &str,
@@ -566,17 +578,18 @@ impl Studio {
             ));
         let side = |e: El| row().w(0.0).grow(1.0).min_w(0.0).center_y().child(e);
         let mut right = row().w(0.0).grow(1.0).min_w(0.0).center_y().child(spacer());
-        if has {
+        if let (Some(w), Some((_, last))) = (self.recording(), self.frames()) {
+            let left = scene_time::left_text(w.end, last);
             right = right.child(
-                tip(
-                    button(theme, "frame-add", "+ Frame", |s: &mut Studio| {
-                        s.extend_scene()
-                    }),
-                    "Add a frame at the end of the scene",
-                    &["+"],
-                )
-                .help_side(Side::Top),
+                label(theme, left.as_str())
+                    .key("frames-left")
+                    .role("status")
+                    .label(left)
+                    .color(scene_time::record_color(theme))
+                    .max_lines(1),
             );
+        } else if has {
+            right = right.child(self.camera_button(theme));
         }
         row()
             .key("transport")

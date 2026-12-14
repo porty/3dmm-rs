@@ -823,6 +823,7 @@ fn selections_stay_with_their_scene() {
         }
         s.points = Some(tools::Points {
             arid: a,
+            frame: 1,
             ..tools::Points::default()
         });
         s.move_scene(1);

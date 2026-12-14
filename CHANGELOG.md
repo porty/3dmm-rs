@@ -8,6 +8,19 @@ may break things).
 
 ### Added
 
+- Movie editor: the camera view of the current frame is a button under the stage, there
+  with an actor selected too. It opens the background's views; choosing one changes the
+  view from that frame on, the actors staying where they are. The timeline marks each
+  change: click a mark to go there, right-click it to change or remove it.
+
+- Movie editor: Trim, by the timeline and in the Edit menu: *End scene here* and *Start
+  scene here*. The scene's end is also a handle on the timeline: drag it left to cut, with
+  what goes dimmed, or right to add frames. Each is one step to undo.
+
+- Movie editor: while you record a walk, the frame counter, the scrubber and the timeline
+  follow it, next to the other actors' lanes, and say how many frames are left until the
+  scene's end, or how far past it the recording is. Points shows where its walk ends.
+
 - Movie editor: an action preview. Choosing an action in the inspector (which used to apply
   it at once) now plays it in a box, on the selected actor or prop in its costume or on the
   3-D text, and leaves the movie alone. Pause, step or scrub to choose the frame the action
@@ -57,7 +70,7 @@ may break things).
   panels hide, show (`[`, `]`) and resize, and the editor remembers that (`editor.*` in
   the settings file, the browser's storage; `--no-prefs` turns that off). File, Edit and
   View menus, undo/redo/save buttons, the tools as a segmented control, a transport bar
-  under the stage (first, back, play, on, last, *Scene 2/5 · Frame 37/120*), tooltips
+  under the stage (first, back, play, on, last, *Frame 37/120 · Scene 2/5*), tooltips
   with the keys on every button, and a list of all the keys (? or H). Unsaved changes
   show as • after the name (and in the window title); saving says *Saved*. Right-click
   menus on actors, the stage, scene thumbnails and sounds. The stage says what to do
@@ -73,6 +86,10 @@ may break things).
   runs the editor's sound on the clock only, without a device.
 
 ### Changed
+
+- Movie editor: *+ Frame* is by the timeline, next to Trim. The status line counts frames
+  from the scene's first, as the counter under the stage does (which now comes before the
+  scene's number, so that a narrow window doesn't cut it off).
 
 - Movie editor (desktop and web): a selected 3-D text actor's text, font and shape show on
   the stage as you change them; the *Change text* and *Revert* buttons are gone. A run of
