@@ -19,7 +19,8 @@ may break things).
 
 - Movie editor: while you record a walk, the frame counter, the scrubber and the timeline
   follow it, next to the other actors' lanes, and say how many frames are left until the
-  scene's end, or how far past it the recording is. Points shows where its walk ends.
+  scene's end, or how far past it the recording is. Points shows where its walk ends. The scrubber and
+  the lanes have one scale, the scrubber's knob right above the playhead.
 
 - Movie editor: an action preview. Choosing an action in the inspector (which used to apply
   it at once) now plays it in a box, on the selected actor or prop in its costume or on the
