@@ -341,8 +341,8 @@ impl ActorOp {
             ActorOp::DeleteForward { .. } => "Delete Path",
             ActorOp::Delete { .. } => "Delete Actor",
             ActorOp::Rename { .. } => "Rename Actor",
-            ActorOp::Chop => "Chop",
-            ActorOp::ChopBack => "Chop Back",
+            ActorOp::Chop => "Trim Scene End",
+            ActorOp::ChopBack => "Trim Scene Start",
         }
     }
 

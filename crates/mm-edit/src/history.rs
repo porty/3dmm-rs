@@ -797,8 +797,8 @@ impl Command for SceneCommand {
             SceneCommand::Transition { .. } => "Transition",
             SceneCommand::Pause { .. } => "Pause",
             SceneCommand::Extend { .. } => "Add Frames",
-            SceneCommand::Chop { .. } => "Chop",
-            SceneCommand::ChopBack { .. } => "Chop Back",
+            SceneCommand::Chop { .. } => "Trim Scene End",
+            SceneCommand::ChopBack { .. } => "Trim Scene Start",
             SceneCommand::Rename { .. } => "Rename Scene",
             SceneCommand::Title(_) => "Title",
         }
