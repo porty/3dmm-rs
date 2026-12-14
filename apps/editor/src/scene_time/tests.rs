@@ -7,11 +7,28 @@ use crate::tool_tests::{at, down, drag, env_of, plane, same_file, setup, up, wav
 
 #[test]
 fn how_far_the_end_is() {
-    assert_eq!(left_text(1, 13), "12 frames left");
-    assert_eq!(left_text(12, 13), "1 frame left");
-    assert_eq!(left_text(13, 13), "Last frame");
-    assert_eq!(left_text(16, 13), "+3 past the end");
-    assert_eq!(left_text(i32::MIN, i32::MAX), "4294967295 frames left");
+    assert_eq!(left_text((1, 13), 1), "12 frames left");
+    assert_eq!(left_text((1, 13), 12), "1 frame left");
+    assert_eq!(left_text((1, 13), 13), "Last frame");
+    assert_eq!(left_text((1, 13), 16), "+3 past the end");
+    assert_eq!(
+        left_text((i32::MIN, i32::MAX), i32::MIN),
+        "4294967295 frames left"
+    );
+    let pace = |end| Pace::of((1, 13), end);
+    assert_eq!(
+        (pace(9), pace(10), pace(13)),
+        (Pace::Calm, Pace::Near, Pace::Near)
+    );
+    assert_eq!(pace(14), Pace::Past);
+    // A new scene has no end to keep to.
+    assert_eq!(left_text((4, 4), 4), "Now 1 frame");
+    assert_eq!(left_text((4, 4), 15), "Now 12 frames");
+    assert_eq!(Pace::of((4, 4), 15), Pace::Calm);
+    assert_eq!(
+        (length_shown((4, 4), 15), length_shown((1, 13), 15)),
+        (12, 13)
+    );
     // Room past the end, the same until a walk comes near it, then more at once.
     let room = |end| lanes_room(1, 121, end);
     assert_eq!((room(1), room(121), room(135)), (136, 136, 136));
@@ -327,7 +344,7 @@ fn the_counter_follows_a_recording() {
     assert!(s.status.contains(&format!(
         "frames 3–{}, {}; release",
         w.end,
-        left_text(w.end, 13)
+        left_text((1, 13), w.end)
     )));
     // Resting the mouse goes on, past the end.
     for k in 1..=10 {
@@ -619,6 +636,25 @@ fn one_view_is_no_choice() {
     assert_eq!(rt.state.menu, None);
 }
 
+/// A background that has come to have one view under a camera change: its mark can't
+/// change it either.
+#[test]
+fn one_view_on_a_mark() {
+    let Some((s, ..)) = busy() else { return };
+    let bg = s.scene_background().unwrap();
+    let mut rt = window(s, (1400.0, 860.0));
+    rt.update(|s, _| {
+        assert!(s.one_view().is_none());
+        s.catalog.keep_cameras(&bg, 1);
+        assert!(s.one_view().is_some());
+        s.menu = Some(Menu::CameraMark(10));
+    });
+    settle(&mut rt);
+    click(&mut rt, "camera-change");
+    assert_ne!(rt.state.menu, Some(Menu::Cameras));
+    assert_eq!(rt.state.cursor().frame, 1);
+}
+
 /// An action being looked at stays so; the trim is of the scene only.
 #[test]
 fn trimming_with_an_action_chosen() {
@@ -639,4 +675,221 @@ fn trimming_with_an_action_chosen() {
     assert_eq!(rt.state.project.editor.undo_count(), n + 1);
     assert_eq!(rt.state.selected, Some(first));
     assert!(rt.presented("action-box").is_some());
+}
+
+/// Playing gives up a drag of the scene's end; and one that is of another scene, or of one
+/// that ends elsewhere now, does nothing.
+#[test]
+fn a_drag_stays_in_its_scene() {
+    let Some((mut s, ..)) = busy() else { return };
+    let bg = s.catalog.backgrounds[0].tag;
+    let stale = EndDrag {
+        scene: 0,
+        last: 21,
+        to: 15,
+        pitch: 5.0,
+        room: 33,
+    };
+    s.add_scene(bg, 0);
+    // The other scene starts past the drag's room.
+    s.trim_end(60);
+    s.set_frame(50);
+    assert!(s.trim_start(50));
+    let before = saved(&s);
+    s.end_drag = Some(stale);
+    s.drag_end(-20.0);
+    assert_eq!(s.end_drag, None);
+    s.end_drag = Some(stale);
+    s.drop_end(false);
+    assert!(saved(&s) == before);
+    assert_eq!(s.cursor().scene, Some(1));
+
+    s.goto_scene(0);
+    s.end_drag = Some(stale);
+    s.toggle_play();
+    assert!(s.playing);
+    assert_eq!(s.end_drag, None);
+    s.drag_end(-20.0);
+    s.drop_end(false);
+    assert!(saved(&s) == before);
+}
+
+/// The camera's status is right with the history full, where a step more is none.
+#[test]
+fn a_full_history_still_tells_a_change() {
+    let Some((mut s, ..)) = setup() else { return };
+    s.trim_end(9);
+    s.project.editor.set_limits(1, usize::MAX);
+    s.set_frame(5);
+    s.set_camera(0);
+    assert_eq!(s.status, "Camera 1 from frame 5");
+    s.set_camera(0);
+    assert_eq!(s.status, "Camera 1 is the view here already");
+}
+
+/// The end shown for clicked points is of the movie as it is now.
+#[test]
+fn points_follow_the_movie() {
+    let Some((mut s, ..)) = setup() else { return };
+    s.trim_end(30);
+    s.set_tool(Tool::Points);
+    plane(&mut s);
+    down(&mut s, 420.0, 255.0, at(1.0));
+    up(&mut s, at(1.1));
+    let end = s.walk().unwrap().end;
+    assert!(!s.points_tick(), "as it was");
+    assert!(
+        s.actor_op(ActorOp::Size {
+            arid: s.selected.unwrap(),
+            factor: 2 << 16,
+        })
+        .is_some()
+    );
+    assert!(s.points_tick());
+    let bigger = s.walk().unwrap().end;
+    assert!(bigger < end, "longer steps: {bigger} of {end}");
+    s.undo();
+    assert!(s.points_tick());
+    assert_eq!(s.walk().unwrap().end, end);
+    s.redo();
+    s.points_tick();
+    s.finish_points();
+    assert_eq!(s.cursor().frame, bigger);
+}
+
+/// Without the content an actor's path can't be cut, so Trim says why; adding frames works.
+#[test]
+fn no_trim_without_the_content() {
+    let Some((mut s, ..)) = busy() else { return };
+    s.env = None;
+    let before = saved(&s);
+    assert!(!s.trim_end(9));
+    assert!(s.status.contains("needs the 3D Movie Maker content"));
+    s.set_frame(9);
+    assert!(!s.trim_start(9));
+    let mut rt = window(s, (1400.0, 860.0));
+    pull(&mut rt, -100.0);
+    assert_eq!(rt.state.end_drag.map(|d| d.to), Some(21));
+    let_go(&mut rt);
+    assert!(rt.state.status.contains("needs the 3D"));
+    click(&mut rt, "trim");
+    click(&mut rt, "trim-end");
+    assert!(saved(&rt.state) == before);
+    rt.update(|s, _| s.menu = None);
+    pull(&mut rt, 100.0);
+    let_go(&mut rt);
+    assert!(rt.state.frames().unwrap().1 > 21);
+}
+
+/// The Edit menu stops the movie as it opens, so that its trims are where it was seen.
+#[test]
+fn the_edit_menu_stops_the_movie() {
+    let Some((s, ..)) = busy() else { return };
+    let mut rt = window(s, (1400.0, 860.0));
+    rt.update(|s, _| s.toggle_play());
+    for _ in 0..40 {
+        rt.frame(0.02);
+    }
+    assert!(rt.state.playing);
+    click(&mut rt, "menu-edit");
+    assert!(!rt.state.playing && rt.state.menu == Some(Menu::Edit));
+    let f = rt.state.cursor().frame;
+    assert!(f > 1);
+    settle(&mut rt);
+    click(&mut rt, "trim-end");
+    assert_eq!(rt.state.frames(), Some((1, f)));
+    // Played again under the menu, it closes.
+    rt.update(|s, _| s.set_frame(1));
+    click(&mut rt, "menu-edit");
+    rt.update(|s, _| s.toggle_play());
+    rt.frame(0.02);
+    assert_eq!(rt.state.menu, None);
+}
+
+fn middle(rt: &Rt, key: &str) -> f32 {
+    let [x, _, w, _] = rect(rt, key);
+    x + w / 2.0
+}
+
+/// The scrubber's knob is right above the playhead at every frame, at both window sizes,
+/// while recording past the end and while the end is dragged; a press on either goes to
+/// the same frame.
+#[test]
+fn the_knob_is_above_the_playhead() {
+    for size in [(1400.0, 860.0), (900.0, 600.0)] {
+        let Some((s, _, [first, _])) = busy() else {
+            return;
+        };
+        let mut rt = window(s, size);
+        let above = |rt: &Rt, what: &str| {
+            let (a, b) = (middle(rt, "scrub-knob"), middle(rt, "playhead"));
+            assert!((a - b).abs() < 0.6, "{what} at {size:?}: {a} and {b}");
+            b
+        };
+        let mut seen = Vec::new();
+        for f in 1..=21 {
+            rt.update(|s, _| s.set_frame(f));
+            settle(&mut rt);
+            seen.push(above(&rt, "a frame"));
+        }
+        assert!(seen.windows(2).all(|w| w[1] > w[0]));
+        let end = rect(&rt, "end-handle")[0];
+        assert!(
+            (end - seen[20] - 1.0).abs() < 0.6,
+            "the end is the last frame"
+        );
+        let (bar, lanes) = (rect(&rt, "scrub"), rect(&rt, "lanes"));
+        assert!((bar[0] - lanes[0]).abs() < 0.6 && (bar[2] - lanes[2]).abs() < 0.6);
+        for key in ["scrub", "lanes"] {
+            for f in [1, 8, 21] {
+                let [_, y, _, h] = rect(&rt, key);
+                tap(&mut rt, [seen[f - 1], y, 0.0, h - 4.0]);
+                settle(&mut rt);
+                assert_eq!(rt.state.cursor().frame, f as i32, "{key}");
+            }
+        }
+        // Past the end there is nothing to go to.
+        let [x, y, w, h] = rect(&rt, "scrub");
+        tap(&mut rt, [x + w - 4.0, y, 0.0, h]);
+        assert_eq!(rt.state.cursor().frame, 21);
+
+        pull(&mut rt, -60.0);
+        above(&rt, "the end dragged");
+        press(&mut rt, Key::Escape);
+        let_go(&mut rt);
+
+        rt.update(|s, _| {
+            s.set_frame(1);
+            s.select_actor(first);
+            record(s, 1.0);
+        });
+        for _ in 0..40 {
+            rt.update(|s, _| s.gesture_tick(s.clock + 0.17));
+            // (On the way there too.)
+            rt.frame(0.02);
+            above(&rt, "recording, moving");
+            settle(&mut rt);
+            above(&rt, "recording");
+        }
+        assert!(
+            rt.state.recording().unwrap().end > 36,
+            "past the first room"
+        );
+    }
+}
+
+/// The first walk of a new scene makes its length: no warning, a count.
+#[test]
+fn the_first_walk_of_a_scene() {
+    let Some((s, ..)) = setup() else { return };
+    let mut rt = window(s, (900.0, 600.0));
+    rt.update(|s, _| {
+        record(s, 2.0);
+    });
+    settle(&mut rt);
+    let end = rt.state.recording().unwrap().end;
+    assert!(end > 3);
+    assert_eq!(name_of(&rt, "frames-left"), format!("Now {end} frames"));
+    assert_eq!(rt.state.position_text(), format!("Frame {end}/{end}"));
+    assert!(!rt.state.status.contains("past"), "{}", rt.state.status);
 }

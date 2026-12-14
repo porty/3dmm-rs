@@ -309,6 +309,14 @@ impl Catalog {
     pub fn cameras_of(&self, bkgd: &Tag) -> &[CameraItem] {
         self.cameras.get(bkgd).map_or(&[], Vec::as_slice)
     }
+
+    /// The background has only its first `n` camera views from now on.
+    #[cfg(test)]
+    pub fn keep_cameras(&mut self, bkgd: &Tag, n: usize) {
+        if let Some(c) = self.cameras.get_mut(bkgd) {
+            c.truncate(n);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -140,6 +140,8 @@ pub struct Points {
     pub points: Vec<PathPoint>,
     /// The frame the walk through them ends at.
     pub end: Option<i32>,
+    /// What `end` was worked out for: the document's generation, and "Respect ground".
+    pub end_for: (u64, bool),
 }
 
 pub fn xyz(p: Vec3) -> Xyz {
@@ -924,6 +926,7 @@ impl Studio {
                 plane_y,
                 points: Vec::new(),
                 end: None,
+                end_for: (0, false),
             });
         }
         if let Some(p) = self.points.as_mut() {
@@ -952,9 +955,22 @@ impl Studio {
             let op = self.points_op(p);
             doc.path_op(env, p.scene, p.frame, &op).ok()
         });
+        let key = (self.project.generation, self.ground);
         if let Some(p) = self.points.as_mut() {
-            p.end = end;
+            (p.end, p.end_for) = (end, key);
         }
+    }
+
+    /// Where the clicked points' walk ends, once the document (or "Respect ground") is
+    /// another one than it was worked out for; returns whether it was worked out again.
+    pub(crate) fn points_tick(&mut self) -> bool {
+        let key = (self.project.generation, self.ground);
+        let stale =
+            (self.points.as_ref()).is_some_and(|p| !p.points.is_empty() && p.end_for != key);
+        if stale {
+            self.points_changed();
+        }
+        stale
     }
 
     fn points_op(&self, p: &Points) -> PathOp {

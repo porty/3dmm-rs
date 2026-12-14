@@ -11,7 +11,8 @@ use super::*;
 /// The scene's end being dragged on the timeline. Nothing changes until the release.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EndDrag {
-    /// The scene's last frame, and the one it is dragged to.
+    /// The scene, its last frame, and the one it is dragged to.
+    pub scene: usize,
     pub last: i32,
     pub to: i32,
     /// Points a frame, and the last frame the lanes have room for.
@@ -28,13 +29,52 @@ pub struct Walk {
     pub end: i32,
 }
 
-/// How far frame `end` is from the scene's last.
-pub fn left_text(end: i32, last: i32) -> String {
+/// How far a walk that ends at `end` is from the end of its scene, of frames `first` to
+/// `last`. One with a single frame has no end to keep to: the walk makes its length.
+pub fn left_text((first, last): (i32, i32), end: i32) -> String {
+    if last == first {
+        let n = i64::from(end) - i64::from(first) + 1;
+        return format!("Now {n} frame{}", if n == 1 { "" } else { "s" });
+    }
     match i64::from(last) - i64::from(end) {
         0 => "Last frame".into(),
         1 => "1 frame left".into(),
         n if n > 0 => format!("{n} frames left"),
         n => format!("+{} past the end", -n),
+    }
+}
+
+/// How many frames the scene has as shown: a scene of one frame grows with the walk.
+pub fn length_shown((first, last): (i32, i32), end: i32) -> i32 {
+    (if last == first { end.max(last) } else { last }) - first + 1
+}
+
+/// How a walk's end is to the scene's, for the colour of its note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Pace {
+    Calm,
+    /// Half a second from the end, or at it.
+    Near,
+    Past,
+}
+
+impl Pace {
+    pub fn of((first, last): (i32, i32), end: i32) -> Self {
+        match i64::from(last) - i64::from(end) {
+            _ if last == first => Pace::Calm,
+            n if n < 0 => Pace::Past,
+            0..=3 => Pace::Near,
+            _ => Pace::Calm,
+        }
+    }
+
+    pub fn color(self, theme: &Theme) -> mm_gui::Color {
+        let l = if theme.dark { 0.78 } else { 0.5 };
+        match self {
+            Pace::Calm => walk_color(theme),
+            Pace::Near => mm_gui::rune::oklch(l, 0.15, 75.0),
+            Pace::Past => mm_gui::rune::oklch(l - 0.06, 0.18, 30.0),
+        }
     }
 }
 
@@ -50,10 +90,13 @@ pub fn lanes_room(first: i32, last: i32, end: i32) -> i32 {
     room
 }
 
-/// What is being recorded is drawn in.
-pub fn record_color(theme: &Theme) -> mm_gui::Color {
-    mm_gui::rune::oklch(if theme.dark { 0.7 } else { 0.55 }, 0.19, 25.0)
+/// A walk that isn't in the movie yet is drawn in.
+pub fn walk_color(theme: &Theme) -> mm_gui::Color {
+    mm_gui::rune::oklch(if theme.dark { 0.78 } else { 0.5 }, 0.11, 180.0)
 }
+
+/// Why the scene can't be trimmed.
+const NO_CONTENT: &str = "needs the 3D Movie Maker content";
 
 impl Studio {
     /// Frame `f` of the current scene as it is shown: counted from the scene's first.
@@ -98,8 +141,8 @@ impl Studio {
 
     /// "frames 1–37, 12 frames left", for the status line.
     pub(crate) fn walk_text(&self, from: i32, end: i32) -> String {
-        let left = self.frames().map_or_else(String::new, |(_, last)| {
-            format!(", {}", left_text(end, last).to_lowercase())
+        let left = self.frames().map_or_else(String::new, |f| {
+            format!(", {}", left_text(f, end).to_lowercase())
         });
         format!(
             "frames {}–{}{left}",
@@ -129,7 +172,7 @@ impl Studio {
             return false;
         };
         self.end_drag = None;
-        if to == last || to < first {
+        if to == last || to < first || (to < last && !self.may_trim()) {
             return false;
         }
         self.before_trim();
@@ -161,7 +204,7 @@ impl Studio {
         let Some((first, last)) = self.frames() else {
             return false;
         };
-        if from <= first || from > last {
+        if from <= first || from > last || !self.may_trim() {
             return false;
         }
         self.before_trim();
@@ -174,6 +217,15 @@ impl Studio {
             );
         }
         done
+    }
+
+    /// Whether the scene can be cut: what that does to the actors takes their templates.
+    /// Says so if not.
+    pub(crate) fn may_trim(&mut self) -> bool {
+        if self.env.is_none() {
+            self.status = format!("Trimming the scene {NO_CONTENT}");
+        }
+        self.env.is_some()
     }
 
     /// Typing is kept (a step of its own), and the movie stops.
@@ -211,8 +263,11 @@ impl Studio {
             return Vec::new();
         };
         let f = self.cursor().frame;
+        let can = self.env.is_some();
         let item = |key: &str, label: &str, cut: i32, none: &str, cmd: Cmd| {
+            let cut = if can { cut } else { 0 };
             let hint = match cut {
+                _ if !can => NO_CONTENT.to_string(),
                 n if n > 0 => format!("cuts {}", frames_text(n)),
                 _ => none.to_string(),
             };
@@ -251,14 +306,16 @@ impl Studio {
         if let Some(scene) = self.cursor().scene {
             self.playing = false;
             let frame = self.cursor().frame;
-            let before = self.project.editor.undo_count();
+            // (Not the number of steps, which stops growing at the history's limits.)
+            self.commit_text();
+            let before = self.project.editor.save_point();
             let ran = self.run(&mut SceneCommand::Camera {
                 scene,
                 frame,
                 camera,
             });
             if ran.is_some() {
-                self.status = if self.project.editor.undo_count() == before {
+                self.status = if self.project.editor.save_point() == before {
                     format!("Camera {} is the view here already", camera + 1)
                 } else {
                     format!("Camera {} from frame {}", camera + 1, self.frame_no(frame))
@@ -359,17 +416,26 @@ impl Studio {
             .map_or_else(|| self.first_camera(), |c| c.1)
     }
 
-    /// The button of the camera views, with the current one's name.
-    pub(crate) fn camera_button(&self, theme: &Theme) -> El {
-        let name = format!("Camera {}", self.camera_here() + 1);
+    /// Why there is no view to choose for the current scene, if there is none.
+    fn one_view(&self) -> Option<&'static str> {
         let n = self
             .scene_background()
             .map_or(0, |bg| self.catalog.cameras_of(&bg).len());
-        let (tipt, on) = match n {
-            0 => ("This scene's background isn't in the content", false),
-            1 => ("This background has only one camera view", false),
-            _ => ("Change the camera view from this frame on", true),
-        };
+        match n {
+            0 => Some("This scene's background isn't in the content"),
+            1 => Some("This background has only one camera view"),
+            _ => None,
+        }
+    }
+
+    /// The button of the camera views, with the current one's name.
+    pub(crate) fn camera_button(&self, theme: &Theme) -> El {
+        let name = format!("Camera {}", self.camera_here() + 1);
+        let no = self.one_view();
+        let (tipt, on) = (
+            no.unwrap_or("Change the camera view from this frame on"),
+            no.is_none(),
+        );
         let b = menu_button(
             theme,
             "camera",
@@ -462,22 +528,31 @@ impl Studio {
             .iter()
             .find(|c| c.0 == f)
             .map_or(0, |c| c.1);
+        let no = self.one_view();
+        let on = no.is_none();
+        let change = menu_item(
+            theme,
+            "camera-change",
+            "Change the view…",
+            "",
+            None,
+            move |s: &mut Studio, _| {
+                if on {
+                    s.set_frame(f);
+                    s.menu = Some(Menu::Cameras);
+                }
+            },
+        );
+        let change = match no {
+            Some(why) => off(change.help(why)),
+            None => change,
+        };
         vec![
             mm_gui::widgets::menu_heading(
                 theme,
                 &format!("Camera {} from frame {}", view + 1, self.frame_no(f)),
             ),
-            menu_item(
-                theme,
-                "camera-change",
-                "Change the view…",
-                "",
-                None,
-                move |s: &mut Studio, _| {
-                    s.set_frame(f);
-                    s.menu = Some(Menu::Cameras);
-                },
-            ),
+            change,
             self.remove_camera_item(theme, f),
         ]
     }

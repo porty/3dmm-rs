@@ -459,7 +459,11 @@ impl Studio {
                 // Done: the next recording goes on with the action it has.
                 self.action.choice = None;
                 self.changed(e);
-                self.status = format!("{label} with {name}: frames {frame}–{end}");
+                self.status = format!(
+                    "{label} with {name}: frames {}–{}",
+                    self.frame_no(frame),
+                    self.frame_no(end)
+                );
             }
             Err(e) => self.status = format!("{label}: {e}"),
         }

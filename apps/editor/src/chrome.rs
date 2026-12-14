@@ -370,6 +370,10 @@ impl Studio {
 
     /// Opens menu `m`, or closes it if it is open.
     pub(crate) fn toggle_menu(&mut self, m: Menu) {
+        if matches!(m, Menu::Edit | Menu::Trim) {
+            // Their trims are at this frame, not where the movie would be by the click.
+            self.playing = false;
+        }
         self.menu = (self.menu != Some(m)).then_some(m);
     }
 
@@ -578,14 +582,14 @@ impl Studio {
             ));
         let side = |e: El| row().w(0.0).grow(1.0).min_w(0.0).center_y().child(e);
         let mut right = row().w(0.0).grow(1.0).min_w(0.0).center_y().child(spacer());
-        if let (Some(w), Some((_, last))) = (self.recording(), self.frames()) {
-            let left = scene_time::left_text(w.end, last);
+        if let (Some(w), Some(frames)) = (self.recording(), self.frames()) {
+            let left = scene_time::left_text(frames, w.end);
             right = right.child(
                 label(theme, left.as_str())
                     .key("frames-left")
                     .role("status")
                     .label(left)
-                    .color(scene_time::record_color(theme))
+                    .color(scene_time::Pace::of(frames, w.end).color(theme))
                     .max_lines(1),
             );
         } else if has {

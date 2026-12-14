@@ -1648,7 +1648,11 @@ impl Studio {
     /// While recording it is how far the recording is.
     fn position_text(&self) -> String {
         if let (Some(w), Some((a, b))) = (self.recording(), self.frames()) {
-            return format!("Frame {}/{}", w.end - a + 1, b - a + 1);
+            return format!(
+                "Frame {}/{}",
+                w.end - a + 1,
+                scene_time::length_shown((a, b), w.end)
+            );
         }
         match (self.cursor().scene, self.frames()) {
             (Some(i), Some((a, b))) => format!(
@@ -1675,6 +1679,7 @@ impl Studio {
             return;
         }
         self.end_text_edit();
+        self.end_drag = None;
         self.refresh_shown();
         if self.cursor().scene.is_some()
             && let Some(movie) = self.preview.as_ref().map(|p| p.movie.clone())
@@ -2231,6 +2236,7 @@ impl Studio {
             self.selected = None;
             self.selected_text = None;
             self.points = None;
+            self.end_drag = None;
         }
         self.play_pos = (f.time_ms, now);
         self.project.editor.set_cursor(Cursor {
@@ -2254,7 +2260,7 @@ impl Studio {
                 i + 1,
                 self.scene_count(),
                 self.frame_shown() - a + 1,
-                b - a + 1,
+                scene_time::length_shown((a, b), self.recording().map_or(b, |w| w.end)),
                 self.scene_arids().len()
             ),
             _ => "no scenes".into(),
@@ -2368,6 +2374,7 @@ impl App for Studio {
             t.rune().focus("tbox-input", false);
             changed = true;
         }
+        changed |= self.points_tick();
         // Zoomed in, the lanes follow the playhead.
         let shown = (self.frame_shown(), self.zoom);
         if self.zoom > 1.0 && shown != self.playhead_shown {
@@ -2418,6 +2425,8 @@ impl App for Studio {
         let stale = match self.menu {
             Some(Menu::Scene(i)) => i >= self.scene_count(),
             Some(Menu::Sound(i, _)) => self.playing || self.sound_menu_target(i).is_none(),
+            // (It trims at the frame it was opened at.)
+            Some(Menu::Edit) => self.playing,
             Some(Menu::Stage(..) | Menu::Cameras | Menu::Trim) => {
                 self.cursor().scene.is_none() || self.playing
             }

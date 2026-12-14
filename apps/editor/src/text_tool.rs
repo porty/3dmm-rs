@@ -660,11 +660,11 @@ impl Studio {
                 format!(
                     "{} · frames {}–{}",
                     if story { "story" } else { "credits (scrolls)" },
-                    b.first_frame,
+                    self.frame_no(b.first_frame),
                     if b.end_frame == mm_movie::file::NFRM_INVALID {
                         "end".to_string()
                     } else {
-                        (b.end_frame - 1).to_string()
+                        self.frame_no(b.end_frame - 1).to_string()
                     }
                 ),
             ))

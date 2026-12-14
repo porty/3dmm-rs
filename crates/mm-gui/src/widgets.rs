@@ -137,6 +137,10 @@ pub fn wide_button<S: 'static>(
         .keyboard_focus_only()
 }
 
+/// The width of a [`slider`]'s knob: its centre goes from half of it after the slider's left
+/// edge to half of it before the right one.
+pub const SLIDER_KNOB: f32 = 14.0;
+
 /// A horizontal slider over `min..=max`, `width` points wide. `on_change` gets the new value
 /// on press and while dragging.
 pub fn slider<S: 'static>(
@@ -148,7 +152,7 @@ pub fn slider<S: 'static>(
     width: f32,
     on_change: impl Fn(&mut S, f32) + 'static,
 ) -> El {
-    let (h, knob, bar) = (20.0, 14.0, 4.0);
+    let (h, knob, bar) = (20.0, SLIDER_KNOB, 4.0);
     let travel = width - knob;
     let span = if max > min { max - min } else { 1.0 };
     let u = ((value - min) / span).clamp(0.0, 1.0);
@@ -177,7 +181,8 @@ pub fn slider<S: 'static>(
                 .fill(theme.accent),
         )
         .child(
-            el().size(knob, knob)
+            el().key(format!("{key}-knob").as_str())
+                .size(knob, knob)
                 .absolute(u * travel, (h - knob) / 2.0)
                 .radius(knob / 2.0)
                 .fill(theme.knob),
