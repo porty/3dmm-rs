@@ -1,10 +1,10 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action time]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
-// deployed site; `preview` needs its `--soundfont`); with no names every check runs (about six minutes; `rescan` waits three). Needs
+// deployed site; `preview` needs its `--soundfont`); with no names every check runs (about seven minutes; `rescan` waits three). Needs
 // `playwright-core` (PLAYWRIGHT: its module path or name) and a Chromium (CHROMIUM: its
 // executable, default /usr/bin/chromium). Exits non-zero if a check fails.
 
@@ -1229,7 +1229,7 @@ if (want('preview')) {
   await heard();
   await sleep(700);
   check(await heard() === 0, 'another tab stops it');
-  const frame = async () => (await text(p)).match(/Scene \d+\/\d+ · Frame \d+/)?.[0];
+  const frame = async () => (await text(p)).match(/Frame \d+\/\d+ · Scene \d+/)?.[0];
   const f0 = await frame();
   await key(p, 'k');
   await sleep(2500);
@@ -1316,6 +1316,7 @@ if (want('action')) {
   const p = await open(ctx, '?movie=JUNGLE');
   await loaded(p);
   await p.setViewportSize({ width: 1400, height: 900 });
+  await sleep(700);
   // Scene 1's 3-D text, its text section folded so that the list shows.
   await click(p, 'Search through the Civilized Jungle');
   await sleep(500);
@@ -1373,6 +1374,105 @@ if (want('action')) {
   await p.keyboard.press('Control+z');
   await sleep(500);
   check(/(^|\| )Retyped · /.test(await text(p)) && (await text(p)).includes(`Now: ${first}`), 'undo takes back the action, not the typing');
+  await ctx.close();
+}
+
+// The scene over its frames (docs/edit.md): the camera button and its changes, Trim and the
+// scene's end dragged, and the counter that follows a recording.
+if (want('time')) {
+  console.log('== time');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE');
+  await loaded(p);
+  const until = (re, ms = 10000) => waitText(p, re, ms).then(() => true, () => false);
+  const at = async l => { const r = await l.first().boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2]; };
+  const end = p.getByRole('slider', { name: /scene's end/ });
+  const pull = async (dx, held) => {
+    await sleep(700); // (The lanes glide to where they are.)
+    const [x, y] = await at(end);
+    await p.mouse.move(x, y);
+    await p.mouse.down();
+    await p.mouse.move(x + dx, y, { steps: 10 });
+    await sleep(300);
+    const t = await text(p);
+    if (held) await held();
+    await p.mouse.up();
+    await sleep(400);
+    return t;
+  };
+  // Scene 1, its title selected, made 21 frames long.
+  await click(p, 'Search through the Civilized Jungle');
+  await sleep(500);
+  for (let i = 0; i < 20; i++) { await edit(p); await sleep(50); }
+  check(await until(/Frame 21\/21 · Scene 1/), '20 frames more');
+
+  // The camera, from frame 5 on.
+  await key(p, 'Home');
+  for (let i = 0; i < 4; i++) await key(p, 'ArrowRight');
+  check(await until(/Frame 5\/21 · Scene 1/), 'at frame 5');
+  const view = async () => (await text(p)).match(/Camera view: Camera (\d+)/)?.[1];
+  const v0 = await view();
+  const v1 = v0 === '2' ? '1' : '2';
+  await click(p, /^Camera view: /);
+  check(await until(/actors stay where they are/), 'the camera button opens the views');
+  await click(p, `Camera ${v1}`);
+  check(await until(new RegExp(`Camera ${v1} from frame 5`)) && await view() === v1, `camera ${v1} from frame 5 on`);
+  check(await until(/Done/, 2000), 'the actor is still selected');
+  await key(p, 'Home');
+  await sleep(400);
+  check(await view() === v0, `camera ${v0} before it`);
+  await click(p, `Camera ${v1} from frame 5`);
+  check(await until(/Frame 5\/21/), 'its mark goes there');
+  await p.mouse.click(...await at(roles(p, `Camera ${v1} from frame 5`)), { button: 'right' });
+  await sleep(400);
+  await click(p, 'Remove this camera change');
+  check(await until(/Camera change at frame 5 removed/) && await view() === v0, 'removed');
+  await key(p, 'Control+z');
+  check(await until(/Undid/) && await view() === v1, 'and back');
+
+  // The scene's end, dragged to the left and to the right.
+  let t = await pull(-200);
+  const cut = t.match(/Ends at frame (\d+) · (\d+) frames cut/);
+  check(cut && +cut[1] + +cut[2] === 21 && /Frame 5\/21/.test(t), `the drag says what it cuts (${cut?.[0]})`);
+  check(await until(new RegExp(`Frame 5/${cut?.[1]} ·`)), 'cut on the release');
+  await key(p, 'Control+z');
+  check(await until(/Frame 5\/21/), 'one undo brings it back');
+  await pull(-200, () => key(p, 'Escape'));
+  check(await until(/Cancelled/) && await until(/Frame 5\/21/), 'Escape gives a drag up');
+  t = await pull(60);
+  const more = t.match(/Ends at frame (\d+) · \d+ frames? added/)?.[1];
+  check(+more > 21 && await until(new RegExp(`Frame 5/${more} ·`)), `dragged right, it ends at frame ${more}`);
+  await key(p, 'Control+z');
+  await until(/Frame 5\/21/);
+
+  // Trim's menu.
+  await key(p, 'ArrowRight');
+  await click(p, /^(Trim|End or start the scene)/);
+  await sleep(400);
+  await click(p, 'End scene here');
+  check(await until(/Frame 6\/6 ·/), 'the scene ends at this frame');
+  await key(p, 'Control+z');
+  check(await until(/Frame 6\/21/), 'undone');
+
+  // The counter while recording.
+  await key(p, 'Home');
+  await until(/Frame 1\/21/);
+  await key(p, 'r');
+  await sleep(300);
+  const seen = [];
+  await p.mouse.move(640, 380);
+  await p.mouse.down();
+  for (let i = 1; i <= 40; i++) {
+    await p.mouse.move(640 + (i % 20) * 8, 380 + (i % 20) * 2);
+    await sleep(60);
+    const m = (await text(p)).match(/Frame (\d+)\/(\d+)(?= \|).*?(\d+ frames? left|Last frame|\+\d+ past the end)/);
+    if (m && seen.at(-1)?.[1] !== m[1]) seen.push([...m].slice(0, 4));
+  }
+  const counts = seen.map(m => +m[1]);
+  check(counts.length > 4 && counts.every((n, i) => !i || n > counts[i - 1]), `the counter follows the recording (${counts})`);
+  check(seen.every(([, n, of, left]) => +of === 21 && (+n > 21 ? left === `+${n - 21} past the end` : +n === 21 ? left === 'Last frame' : left.startsWith(`${21 - n} frame`))), `with the frames left (${seen.map(m => m[3])})`);
+  await p.mouse.up();
+  check(await until(/Record Path: frames 1–(\d+).*/) && await until(/Frame (\d+)\/\d+ · Scene 1/), 'recorded');
   await ctx.close();
 }
 
