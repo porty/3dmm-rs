@@ -278,6 +278,26 @@ fn short_pauses_belong_to_the_motion() {
         ]
     );
     assert_eq!(stops, [6, 11]);
+    // However short, it is a stop if another action begins at it, or goes on from it.
+    let mut other = shots(&[0, 1, 2, 2, 3, 4]);
+    for s in other[2..].iter_mut().flatten() {
+        s.action = WAVE;
+    }
+    let (spans, stops) = track(8, &other);
+    assert_eq!(
+        spans,
+        [
+            span(8, 9, WALK, Doing::Moving),
+            span(10, 10, WAVE, Doing::Still),
+            span(11, 13, WAVE, Doing::Moving)
+        ]
+    );
+    assert_eq!(stops, [10, 13]);
+    let mut other = shots(&[0, 1, 2, 2, 3, 4]);
+    for s in other[4..].iter_mut().flatten() {
+        s.action = WAVE;
+    }
+    assert_eq!(track(8, &other).1, [10, 13]);
     // Leaving the stage ends it.
     let (_, stops) = track(1, &shots(&[0, 1, 2, -1, -1, 2, 3]));
     assert_eq!(stops, [3, 7]);

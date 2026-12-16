@@ -137,7 +137,8 @@ fn track(first: i32, shots: &[Option<Shot>]) -> (Vec<ActorSpan>, Vec<i32>) {
     let mut moves: Vec<bool> = (0..edges)
         .map(|i| pair(i).is_some_and(|(a, b)| a.place != b.place))
         .collect();
-    // Short pauses within one action are part of the motion.
+    // Short pauses within one action are part of the motion. (The steps before and after
+    // are in it too: one that arrives as another action begins is the end of a motion.)
     let mut last_move: Option<usize> = None;
     for i in 0..edges {
         if !moves[i] {
@@ -145,7 +146,7 @@ fn track(first: i32, shots: &[Option<Shot>]) -> (Vec<ActorSpan>, Vec<i32>) {
         }
         if let Some(l) = last_move
             && (1..=SHORT_PAUSE).contains(&(i - l - 1))
-            && (l + 1..i).all(|k| pair(k).is_some_and(|(a, b)| a.action == b.action))
+            && (l..=i).all(|k| pair(k).is_some_and(|(a, b)| a.action == b.action))
         {
             moves[l + 1..i].fill(true);
         }
