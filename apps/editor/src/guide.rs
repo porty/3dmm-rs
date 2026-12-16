@@ -179,7 +179,10 @@ mod tests {
             assert!(name_of(&rt, "next-step").contains("floor"));
             inside(&rt, "stage-box");
             rt.update(|s, _| {
+                // (A text box selected before gives way to the new actor.)
+                s.selected_text = Some(0);
                 s.click_stage(272.0, 250.0);
+                assert!(s.selected.is_some() && s.selected_text.is_none());
                 s.present();
             });
             settle(&mut rt);

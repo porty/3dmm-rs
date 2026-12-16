@@ -1921,6 +1921,7 @@ impl Studio {
         })?;
         self.last_place = Some(place);
         self.selected = Some(arid);
+        self.selected_text = None;
         self.tool = Tool::Select;
         self.panel = Panel::Inspector;
         self.lib_over = false;
