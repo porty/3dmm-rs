@@ -41,7 +41,7 @@ pub struct Carried {
 }
 
 /// A generation no project has had.
-fn next_generation() -> u64 {
+pub(crate) fn next_generation() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)

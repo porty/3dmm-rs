@@ -1190,7 +1190,6 @@ impl Studio {
         if self.project.editor.undo() {
             self.history_step(label.as_deref(), before);
             self.boxes_moved(boxes);
-            self.finish.forget_back();
             self.status = format!("Undid {}", label.unwrap_or_default());
         }
     }
@@ -1230,6 +1229,7 @@ impl Studio {
     fn follow_change(&mut self) {
         let f = self.project.editor.follow().clone();
         let now = self.cursor().scene;
+        self.finish.follow(&f);
         if f.to != f.from {
             self.placing = None;
             self.sound_menu = None;
@@ -1268,7 +1268,6 @@ impl Studio {
         self.placing = None;
         self.end_drag = None;
         self.sound_menu = None;
-        self.finish.forget();
         self.costume_set = (None, 0);
         self.action.forget_actor();
         self.cancel_gesture();
@@ -2123,7 +2122,8 @@ impl Studio {
     /// Present the picture at the cursor if it differs from what is on screen: the frame
     /// (or a gesture's live picture) with the tools' marks over it.
     fn present(&mut self) -> bool {
-        let changed = self.refresh_shown();
+        let mut changed = self.refresh_shown();
+        changed |= self.follow_finish();
         let Some(sh) = self.shown.as_ref() else {
             return changed;
         };
@@ -2617,15 +2617,15 @@ impl App for Studio {
                 }
             }
             Key::Escape => {
-                if self.end_drag.take().is_some() {
-                    self.status = "Cancelled".into();
-                } else if std::mem::take(&mut self.lib_over) {
-                    // (It was over the stage.)
+                if self.end_drag.is_some() {
+                    self.drop_end(true);
                 } else if !matches!(self.gesture, tools::Gesture::None) {
                     self.gesture = tools::Gesture::None;
                     self.scratch = None;
                     self.overlay += 1;
                     self.status = "Cancelled".into();
+                } else if std::mem::take(&mut self.lib_over) {
+                    // (It was over the stage.)
                 } else if self.trimming.take().is_some() {
                     self.status = "The scene stays as it is".into();
                 } else if std::mem::take(&mut self.scenes_open) {

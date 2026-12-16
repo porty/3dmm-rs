@@ -8,9 +8,13 @@ use crate::tools::Gesture;
 
 use super::*;
 
-/// The scene's end being dragged on the timeline. Nothing changes until the release.
+/// The scene's end being dragged on the timeline. Nothing changes until the release, and
+/// nothing at all if the movie has changed meanwhile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EndDrag {
+    /// The state of the movie ([`Project::generation`](crate::Project::generation)) at the
+    /// press: a scene has no name of its own, and another one can come to have its number.
+    pub generation: u64,
     /// The scene, its last frame, and the one it is dragged to.
     pub scene: usize,
     pub last: i32,
@@ -244,7 +248,6 @@ impl Studio {
         self.playing = false;
         self.cancel_gesture();
         self.end_text_edit();
-        self.finish.forget_back();
     }
 
     fn chop(&mut self, op: ActorOp, frame: i32) -> bool {

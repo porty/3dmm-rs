@@ -686,6 +686,7 @@ fn a_drag_stays_in_its_scene() {
     let Some((mut s, ..)) = busy() else { return };
     let bg = s.catalog.backgrounds[0].tag;
     let stale = EndDrag {
+        generation: s.project.generation,
         scene: 0,
         last: 21,
         to: 15,
@@ -955,6 +956,12 @@ fn what_the_timeline_costs() {
             "  a recording's live picture: {:.2} ms",
             ms(t0.elapsed(), 20)
         );
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            s.timeline_cache.get_mut().clear();
+            s.live_rows();
+        }
+        println!("  and its timeline: {:.2} ms", ms(t0.elapsed(), 20));
         s.cancel_gesture();
     }
 }

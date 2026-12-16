@@ -111,9 +111,9 @@ fn what_there_is_to_finish_with() {
     // Another scene, and another movie.
     s.finish.stop_there = true;
     s.choose_finish(None);
-    s.recorded_from(0, 1);
+    s.recorded_from(0, second, 1);
     s.new_movie();
-    assert!(s.finish.choice.is_none() && s.finish.back.is_none() && !s.finish.stop_there);
+    assert!(s.finish.choice.is_none() && s.finish.backs.is_empty() && !s.finish.stop_there);
 }
 
 /// It is a guide: the count is to that frame and past it, and the recording goes on.
@@ -350,4 +350,202 @@ fn the_switch() {
     let e = rt.elements();
     let e = e.iter().find(|e| e.key.as_deref() == Some("finish-stop"));
     assert_eq!(e.unwrap().role, "switch");
+}
+
+/// Let go by hand at the very frame to finish with: nothing stopped by itself, and the
+/// status line doesn't say so.
+#[test]
+fn let_go_at_the_stop_by_hand() {
+    let Some((mut s, _, stop)) = two() else {
+        return;
+    };
+    // (The switch goes on once the mouse is there, so that only the release sees it.)
+    let t = walk(&mut s, 1.0 / 30.0, |s, _| {
+        s.recording().unwrap().end == stop
+    });
+    s.finish.stop_there = true;
+    let text = s.finish_text(s.finish_target().unwrap());
+    up(&mut s, at(t));
+    assert_eq!(s.cursor().frame, stop);
+    assert!(!s.status.contains(&text), "{}", s.status);
+}
+
+/// Where the last recording began is known as long as it is in the movie: through other
+/// changes and their undoing, and in its scene wherever that goes.
+#[test]
+fn the_way_back_lasts() {
+    let Some((mut s, _, _)) = two() else { return };
+    let start = |s: &mut Studio| {
+        let (scene, last) = (s.cursor().scene, s.frames().unwrap().1);
+        s.set_frame(last);
+        let f = s.back_to();
+        assert_eq!(s.cursor().scene, scene);
+        f
+    };
+    s.set_frame(3);
+    walk_for(&mut s, 1.0);
+    s.present();
+    assert_eq!(start(&mut s), Some(3));
+    // A later step, undone.
+    s.extend_scene();
+    assert_eq!(start(&mut s), Some(3));
+    s.undo();
+    assert_eq!(start(&mut s), Some(3));
+    // Undone itself, the one before it is the last; redone, it is back.
+    s.undo();
+    assert_eq!(
+        start(&mut s),
+        None,
+        "(that one began at 1, and was another actor's)"
+    );
+    s.redo();
+    assert_eq!(start(&mut s), Some(3));
+    // Another scene before it, after it, and away for a while.
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    assert_eq!((s.cursor().scene, start(&mut s)), (Some(1), None));
+    s.run_cmd(Cmd::MoveScene(1, -1));
+    assert_eq!((s.cursor().scene, start(&mut s)), (Some(0), None));
+    s.goto_scene(1);
+    assert_eq!(start(&mut s), Some(3));
+    s.run_cmd(Cmd::MoveScene(1, -1));
+    assert_eq!((s.cursor().scene, start(&mut s)), (Some(0), Some(3)));
+    s.run_cmd(Cmd::DeleteScene(0));
+    assert_eq!(start(&mut s), None);
+    s.undo();
+    s.goto_scene(0);
+    assert_eq!(start(&mut s), Some(3));
+    // Without its actor there is no such recording.
+    s.set_frame(1);
+    let arid = s.scene_arids()[1];
+    s.select_actor(arid);
+    s.delete_actor();
+    assert_eq!(start(&mut s), None);
+}
+
+/// The choice is the scene's and the actor's, whatever number the scene gets.
+#[test]
+fn the_choice_moves_with_its_scene() {
+    let Some((mut s, [_, second], _)) = two() else {
+        return;
+    };
+    s.choose_finish(None);
+    let bg = s.catalog.backgrounds[0].tag;
+    s.add_scene(bg, 0);
+    s.run_cmd(Cmd::MoveScene(0, 1));
+    s.goto_scene(1);
+    s.select_actor(second);
+    s.set_frame(1);
+    s.present();
+    assert!(s.finish_options().len() > 1);
+    assert_eq!(s.finish_target(), None);
+    s.undo();
+    s.goto_scene(0);
+    s.select_actor(second);
+    s.set_frame(1);
+    s.present();
+    assert!(s.finish_options().len() > 1);
+    assert_eq!(s.finish_target(), None);
+}
+
+/// A chosen actor's stop is followed when it moves; when it has gone there is nothing to
+/// finish with, and that is said: never another actor's stop.
+#[test]
+fn a_chosen_stop_is_followed() {
+    let Some((mut s, [first, second], _)) = two() else {
+        return;
+    };
+    // A third one, that stops much sooner.
+    let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
+    s.choose_template(actor);
+    s.click_stage(200.0, 260.0);
+    let third = s.selected.unwrap();
+    walk_for(&mut s, 0.7);
+    let walk_first = |s: &mut Studio, seconds: f64| {
+        s.select_actor(first);
+        s.set_frame(1);
+        walk_for(s, seconds);
+        let end = s.cursor().frame;
+        s.select_actor(second);
+        s.set_frame(1);
+        s.present();
+        end
+    };
+    let a = walk_first(&mut s, 2.0);
+    assert_eq!(s.finish_target().unwrap().arid, Some(third), "the soonest");
+    s.choose_finish(target(first, a));
+    s.finish.stop_there = true;
+    for seconds in [3.0, 1.5, 3.5] {
+        let b = walk_first(&mut s, seconds);
+        assert_ne!(a, b);
+        assert_eq!(s.finish_target(), target(first, b));
+    }
+    // Past it, and back.
+    let b = s.finish_target().unwrap().frame;
+    s.set_frame(b);
+    s.present();
+    assert_eq!(s.finish_target(), None);
+    s.set_frame(1);
+    s.present();
+    assert_eq!(s.finish_target(), target(first, b));
+    assert!(!s.status.contains("Finish with is None"), "{}", s.status);
+
+    s.select_actor(first);
+    s.delete_actor();
+    s.select_actor(second);
+    s.set_frame(1);
+    s.present();
+    assert_eq!(s.finish_target(), None);
+    assert!(s.status.contains("Finish with is None"), "{}", s.status);
+    s.undo();
+    s.select_actor(second);
+    s.set_frame(1);
+    s.present();
+    assert_eq!(s.finish_target(), target(first, b));
+}
+
+/// Many stops scroll in a menu that stays in the window; the scene's end and None show.
+#[test]
+fn many_stops() {
+    let Some((mut s, [_, second], _)) = two() else {
+        return;
+    };
+    let actor = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
+    for i in 0..24 {
+        s.set_frame(1);
+        s.choose_template(actor);
+        s.click_stage(60.0 + 18.0 * i as f32, 255.0);
+        walk_for(&mut s, 0.6 + 0.1 * f64::from(i));
+    }
+    s.select_actor(second);
+    s.set_frame(1);
+    s.present();
+    let n = s.finish_options().len();
+    assert!(n > 10, "{n}");
+    let mut s = Some(s);
+    for size in [(1440.0, 900.0), (900.0, 600.0), (1100.0, 520.0)] {
+        let mut rt = window(s.take().unwrap(), size);
+        click(&mut rt, "finish-pick");
+        let within = |rt: &Rt, key: &str| {
+            let [x, y, w, h] = rect(rt, key);
+            assert!(
+                x >= 0.0 && y >= 0.0 && x + w <= size.0 && y + h <= size.1,
+                "{key} at {:?} in {size:?}",
+                [x, y, w, h]
+            );
+        };
+        within(&rt, "finish-list");
+        within(&rt, "finish-item-0");
+        within(&rt, &format!("finish-item-{}", n - 1));
+        within(&rt, &format!("finish-item-{n}"));
+        click(&mut rt, &format!("finish-item-{n}"));
+        assert_eq!((rt.state.menu, rt.state.finish_target()), (None, None));
+        click(&mut rt, "finish-pick");
+        click(&mut rt, &format!("finish-item-{}", n - 1));
+        assert_eq!(rt.state.finish_target().unwrap().arid, None);
+        s = Some(std::mem::replace(
+            &mut rt.state,
+            Studio::new(None, String::new()),
+        ));
+    }
 }

@@ -193,6 +193,7 @@ impl Studio {
         scale: &Scale,
         (arid, walk, last): (i32, Option<Walk>, i32),
         rows: Option<&Rows>,
+        live: bool,
     ) -> El {
         let name = self.actor_name(arid);
         let mut lane = lane
@@ -204,30 +205,40 @@ impl Studio {
             let i = r.actors.iter().position(|a| a.arid == arid)?;
             Some((&r.tracks.actors[i], &r.actors[i].labels))
         });
-        // A recording takes the place of all that was from its first frame on.
-        let cut = walk.map_or(i32::MAX, |w| w.from - 1);
+        // A recording goes over what was. What comes after it is what will be left there
+        // (an old walk gone on with, a later entrance), quieter; until that is known,
+        // nothing.
+        let parts = |s: &mm_movie::ActorSpan| match walk {
+            None => [Some((s.first, s.last, false)), None],
+            Some(w) => [
+                Some((s.first, s.last.min(w.from - 1), false)),
+                live.then_some((s.first.max(w.end + 1), s.last, true)),
+            ],
+        };
         let mut slivers: Vec<(f32, f32, mm_gui::Color)> = Vec::new();
         if let Some((track, labels)) = found {
-            for (s, what) in track.spans.iter().zip(labels) {
-                let b = s.last.min(cut);
-                if s.first > b {
+            let all = (track.spans.iter().zip(labels))
+                .flat_map(|(s, what)| parts(s).into_iter().flatten().map(move |p| (s, what, p)));
+            for (s, what, (a, b, after)) in all {
+                if a > b {
                     continue;
                 }
                 let colors = match (s.doing, picked) {
+                    (Doing::Moving | Doing::InPlace, _) if after => (rgb(0x33403f), rgb(0xc4d6d2)),
                     (Doing::Moving, true) => (rgb(0x63ddc4), rgb(0x062e22)),
                     (Doing::Moving, false) => (rgb(0xbba8fc), rgb(0x251647)),
                     (Doing::InPlace, true) => (rgb(0x1f5c50), rgb(0xc9fff0)),
                     (Doing::InPlace, false) => (rgb(0x4a3f78), rgb(0xe4dcff)),
                     (Doing::Still, _) => (rgb(0x30353d), rgb(0xc6cbd4)),
                 };
-                let Some((x, w)) = scale.span(s.first, b) else {
+                let Some((x, w)) = scale.span(a, b) else {
                     continue;
                 };
                 if w < LEAST_SPAN {
                     slivers.push((x, (w - 0.5).max(1.0), colors.0));
                     continue;
                 }
-                let (n0, n1) = (self.frame_no(s.first), self.frame_no(b));
+                let (n0, n1) = (self.frame_no(a), self.frame_no(b));
                 let words = match s.doing {
                     Doing::Still => what.clone(),
                     _ => format!("{what} · {n0}–{n1}"),
@@ -237,8 +248,8 @@ impl Studio {
                     _ => format!("{what}, frames {n0} to {n1}"),
                 };
                 let still = (s.doing == Doing::Still).then(|| hatch(rgb(0x383d46), 14.0));
-                if let Some(e) = self.span_el(scale, (s.first, b), colors, &words, label, still) {
-                    lane = lane.child(e.key(format!("span-{arid}-{}", s.first).as_str()));
+                if let Some(e) = self.span_el(scale, (a, b), colors, &words, label, still) {
+                    lane = lane.child(e.key(format!("span-{arid}-{a}").as_str()));
                 }
             }
         }
@@ -271,9 +282,8 @@ impl Studio {
             ) {
                 lane = lane.child(e.key("walk-bar"));
             }
-            // Where it ends the actor stands.
             let still = (rgb(0x30353d), rgb(0xc6cbd4));
-            if w.end < last {
+            if !live && w.end < last {
                 let label = "Not recorded yet".into();
                 let pattern = Some(hatch(rgb(0x383d46), 14.0));
                 let rest = self.span_el(scale, (w.end + 1, last), still, "", label, pattern);

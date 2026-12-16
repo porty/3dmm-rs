@@ -43,6 +43,8 @@ pub struct TextItem {
 /// A scene's rows.
 #[derive(Default)]
 pub struct Rows {
+    /// The scene's last frame.
+    pub last: i32,
     pub tracks: SceneTracks,
     /// As `tracks.actors`.
     pub actors: Vec<ActorRow>,
@@ -65,7 +67,9 @@ impl Rows {
 pub struct Cache {
     /// Of the document's generation and the scene.
     rows: Option<((u64, usize), Rc<Rows>)>,
-    /// How often they were worked out (for the tests).
+    /// Those of a walk that isn't in the movie yet, for its live picture and the scene.
+    live: Option<((u64, usize), Rc<Rows>)>,
+    /// How often the movie's were worked out (for the tests).
     pub made: u32,
     /// By sound: its loudness, 0 to 1, [`PEAKS_PER_S`] to a second; none for music in notes
     /// (MIDI) and what can't be read.
@@ -76,6 +80,7 @@ impl Cache {
     /// The movie or the content is another one.
     pub fn clear(&mut self) {
         self.rows = None;
+        self.live = None;
         self.waves.clear();
     }
 
@@ -140,6 +145,37 @@ impl Studio {
         let rows = Rc::new(self.make_rows(&p.movie, scene)?);
         cache.rows = Some((key, rows.clone()));
         cache.made += 1;
+        Some(rows)
+    }
+
+    /// The movie as it would be with the walk being recorded (or clicked), and what tells it
+    /// from others.
+    fn live_movie(&self) -> Option<(u64, &Arc<mm_movie::Movie>)> {
+        if self.recording().is_some() {
+            let p = &self.scratch.as_ref()?.preview;
+            return Some((p.generation, &p.movie));
+        }
+        let p = self.points.as_ref().filter(|p| p.end.is_some())?;
+        p.live.as_ref().map(|l| (l.generation, &l.movie))
+    }
+
+    pub(crate) fn live_key(&self) -> Option<u64> {
+        self.live_movie().map(|m| m.0)
+    }
+
+    /// The rows of the scene as it would be if the walk being recorded ended now.
+    pub(crate) fn live_rows(&self) -> Option<Rc<Rows>> {
+        let scene = self.cursor().scene?;
+        let (generation, movie) = self.live_movie()?;
+        let key = (generation, scene);
+        let mut cache = self.timeline_cache.borrow_mut();
+        if let Some((k, rows)) = &cache.live
+            && *k == key
+        {
+            return Some(rows.clone());
+        }
+        let rows = Rc::new(self.make_rows(movie, scene)?);
+        cache.live = Some((key, rows.clone()));
         Some(rows)
     }
 
@@ -223,6 +259,7 @@ impl Studio {
             })
             .collect();
         Some(Rows {
+            last: file.last_frame,
             tracks,
             actors,
             sounds,

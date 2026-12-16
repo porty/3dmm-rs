@@ -5,7 +5,7 @@
 //!
 //! Nothing of this is in the movie.
 
-use mm_edit::{PathOp, path::MouseSample};
+use mm_edit::{PathOp, SavePoint, history::Follow, path::MouseSample};
 
 use crate::look::{self, Kind};
 use crate::scene_time::{Pace, Walk, left_text};
@@ -27,27 +27,56 @@ enum Choice {
     At(Target),
 }
 
-/// What was chosen, and the recording to go back to the start of.
+/// A recording, and where it began.
+#[derive(Debug, Clone, Copy)]
+struct Back {
+    /// The document as the recording left it: tells whether it is in the movie.
+    step: SavePoint,
+    /// As numbered then.
+    scene: usize,
+    arid: i32,
+    frame: i32,
+}
+
+/// What was chosen, and the recordings to go back to the start of.
 #[derive(Debug, Default)]
 pub struct Finish {
     /// The choice, and what it is for: the scene and the actor to be recorded.
     choice: Option<((usize, i32), Choice)>,
+    /// The movie's state when the stop chosen was last looked for, and whether it had gone.
+    looked: Option<u64>,
+    lost: bool,
     /// End the recording there, though the mouse is still down.
     pub stop_there: bool,
-    /// The scene and frame the last recording began at.
-    back: Option<(usize, i32)>,
+    /// The recordings there are steps for, the last one last.
+    backs: Vec<Back>,
 }
 
 impl Finish {
-    /// Another scene or movie: what was chosen meant something else.
-    pub fn forget(&mut self) {
-        self.choice = None;
-        self.back = None;
-    }
-
-    /// The last recording is no more, or the frames before it.
-    pub fn forget_back(&mut self) {
-        self.back = None;
+    /// The movie changed: the choice goes with its scene and its actors.
+    pub fn follow(&mut self, f: &Follow) {
+        let Some(((scene, arid), choice)) = &mut self.choice else {
+            return;
+        };
+        match f.scenes.get(*scene).copied().flatten() {
+            Some(s) => *scene = s,
+            None => {
+                self.choice = None;
+                return;
+            }
+        }
+        if let Some((of, from, to)) = f.arid
+            && of == *scene
+        {
+            if *arid == from {
+                *arid = to;
+            }
+            if let Choice::At(Target { arid: Some(a), .. }) = choice
+                && *a == from
+            {
+                *a = to;
+            }
+        }
     }
 }
 
@@ -85,30 +114,89 @@ impl Studio {
         v
     }
 
-    /// What the recording is to finish with: what was chosen for this actor and is still
-    /// there, or else where another one stops next. With no other actor stopping later,
-    /// nothing.
+    /// Where actor `arid` stops, nearest to `frame`.
+    fn stop_near(&self, arid: i32, frame: i32) -> Option<i32> {
+        let rows = self.rows()?;
+        let stops = rows.tracks.actor(arid)?.stops.iter().copied();
+        stops.min_by_key(|s| (s.abs_diff(frame), std::cmp::Reverse(*s)))
+    }
+
+    /// What the recording is to finish with: what was chosen for this actor, or else where
+    /// another one stops next (nothing if none does). A chosen actor's stop is followed
+    /// where it goes, or is its next one once the cursor is past it; if there is none,
+    /// nothing: never another actor's.
     pub(crate) fn finish_target(&self) -> Option<Target> {
         let (scene, arid, _) = self.finish_for()?;
         let options = self.finish_options();
         match self.finish.choice {
             Some((of, Choice::None)) if of == (scene, arid) => return None,
             Some((of, Choice::At(t))) if of == (scene, arid) => {
-                // The scene's end may be another frame now.
-                let same = |o: &&Target| **o == t || (t.arid.is_none() && o.arid.is_none());
-                if let Some(o) = options.iter().find(same) {
-                    return Some(*o);
-                }
+                let near = t.arid.and_then(|a| self.stop_near(a, t.frame));
+                let mut his = options.into_iter().filter(|o| o.arid == t.arid);
+                let next = his.next()?;
+                return Some(his.find(|o| Some(o.frame) == near).unwrap_or(next));
             }
             _ => {}
         }
         options.into_iter().find(|t| t.arid.is_some())
     }
 
+    /// After a change of the movie: the stop chosen is looked for again, and the status line
+    /// says so if its actor has none ahead any more. Returns whether it does.
+    pub(crate) fn follow_finish(&mut self) -> bool {
+        let generation = self.project.generation;
+        if self.finish.looked == Some(generation)
+            || self.recording().is_some()
+            || self.rows().is_none()
+        {
+            return false;
+        }
+        let Some((
+            of,
+            Choice::At(Target {
+                arid: Some(a),
+                frame,
+            }),
+        )) = self.finish.choice
+        else {
+            return false;
+        };
+        let Some((scene, arid, from)) = self.finish_for().filter(|f| (f.0, f.1) == of) else {
+            return false;
+        };
+        self.finish.looked = Some(generation);
+        let gone = self.finish_target().is_none();
+        if let Some(f) = self.stop_near(a, frame) {
+            let t = Target {
+                arid: Some(a),
+                frame: f,
+            };
+            self.finish.choice = Some(((scene, arid), Choice::At(t)));
+        }
+        // (With the cursor past it, as after a recording up to it, nothing has gone.)
+        let lost = gone && (self.finish.lost || frame > from);
+        let say = lost && !self.finish.lost;
+        self.finish.lost = lost;
+        if say {
+            let name = match self.scene_arids().contains(&a) {
+                true => self.actor_name(a),
+                false => "The actor to finish with".into(),
+            };
+            let dot = if self.status.is_empty() { "" } else { ". " };
+            self.status = format!(
+                "{}{dot}{name} doesn’t stop after this frame any more: Finish with is None",
+                self.status
+            );
+        }
+        say
+    }
+
     pub(crate) fn choose_finish(&mut self, t: Option<Target>) {
         if let Some((scene, arid, _)) = self.finish_for() {
             let c = t.map_or(Choice::None, Choice::At);
             self.finish.choice = Some(((scene, arid), c));
+            self.finish.looked = Some(self.project.generation);
+            self.finish.lost = false;
         }
     }
 
@@ -156,7 +244,7 @@ impl Studio {
     // ---- Stop there ----
 
     /// With "Stop there" on, cuts the recording's mouse off where it reaches the frame to
-    /// finish with, as if it had been let go there. Returns whether it got that far.
+    /// finish with, as if it had been let go there. Returns whether it went further than that.
     pub(crate) fn stop_at_finish(&mut self) -> bool {
         if !self.finish.stop_there {
             return false;
@@ -170,8 +258,7 @@ impl Studio {
         let all = samples.clone();
         let ends = |s: &Self, v: &[MouseSample]| s.recorded_to(v.to_vec()).unwrap_or(i32::MIN);
         match ends(self, &all).cmp(&t) {
-            std::cmp::Ordering::Less => return false,
-            std::cmp::Ordering::Equal => return true,
+            std::cmp::Ordering::Less | std::cmp::Ordering::Equal => return false,
             std::cmp::Ordering::Greater if all.len() < 2 => return false,
             std::cmp::Ordering::Greater => {}
         }
@@ -241,18 +328,36 @@ impl Studio {
 
     // ---- back to the start ----
 
-    /// A recording from `frame` is in the movie: the next actor's may begin there too.
-    pub(crate) fn recorded_from(&mut self, scene: usize, frame: i32) {
-        self.finish.back = Some((scene, frame));
+    /// The last step recorded actor `arid` from `frame`: the next actor's may begin there
+    /// too.
+    pub(crate) fn recorded_from(&mut self, scene: usize, arid: i32, frame: i32) {
+        let editor = &self.project.editor;
+        let step = editor.save_point();
+        let backs = &mut self.finish.backs;
+        // (Those undone can't be redone now.)
+        backs.retain(|b| editor.since(b.step, b.scene, b.arid).is_some());
+        backs.push(Back {
+            step,
+            scene,
+            arid,
+            frame,
+        });
         self.guide = false;
     }
 
-    /// The frame to go back to, if the cursor isn't there.
+    /// The frame to go back to, if the cursor isn't there: where the last recording that is
+    /// still in the movie began.
     pub(crate) fn back_to(&self) -> Option<i32> {
-        let (scene, f) = self.finish.back?;
+        let editor = &self.project.editor;
+        let (f, (scene, arid)) = (self.finish.backs.iter().rev())
+            .find_map(|b| Some((b.frame, editor.since(b.step, b.scene, b.arid)?)))?;
         let (first, last) = self.frames()?;
         let c = self.cursor();
-        (c.scene == Some(scene) && c.frame != f && (first..=last).contains(&f)).then_some(f)
+        (c.scene == Some(scene)
+            && c.frame != f
+            && (first..=last).contains(&f)
+            && self.scene_arids().contains(&arid))
+        .then_some(f)
     }
 
     pub(crate) fn go_back(&mut self) {
@@ -270,10 +375,8 @@ impl Studio {
     /// The items of the "Finish with" menu.
     pub(crate) fn finish_items(&self, theme: &Theme) -> Vec<El> {
         let now = self.finish_target();
-        let mut v = vec![mm_gui::widgets::menu_heading(theme, "Finish with")];
-        let all = self.finish_options().into_iter().map(Some).chain([None]);
-        for (i, t) in all.enumerate() {
-            v.push(mm_gui::widgets::menu_choice(
+        let item = |i: usize, t: Option<Target>| {
+            mm_gui::widgets::menu_choice(
                 theme,
                 &format!("finish-item-{i}"),
                 &self.finish_name(t),
@@ -283,8 +386,29 @@ impl Studio {
                     s.menu = None;
                     s.choose_finish(t);
                 },
-            ));
+            )
+        };
+        let all = self.finish_options();
+        // The actors' stops scroll if there are many; the scene's end and None stay.
+        let n = all.iter().filter(|t| t.arid.is_some()).count();
+        let mut v = vec![mm_gui::widgets::menu_heading(theme, "Finish with")];
+        if n > 0 {
+            let mut list = col().key("finish-items").w_full().gap(1.0);
+            for (i, &t) in all[..n].iter().enumerate() {
+                list = list.child(item(i, Some(t)));
+            }
+            v.push(
+                col()
+                    .key("finish-list")
+                    .w_full()
+                    .max_h((self.fit().h * 0.5 - 130.0).clamp(88.0, 280.0))
+                    .scroll(mm_gui::rune::ScrollSpec::default())
+                    .child(list),
+            );
+            v.push(el().w_full().h(1.0).my(3.0).fill(theme.panel_border));
         }
+        let rest = all[n..].iter().copied().map(Some).chain([None]);
+        v.extend(rest.enumerate().map(|(k, t)| item(n + k, t)));
         v
     }
 

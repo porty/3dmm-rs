@@ -90,6 +90,8 @@ impl Scale {
 /// The scene being trimmed: nothing changes until Apply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Trimming {
+    /// The state of the movie it began in, as [`EndDrag::generation`].
+    pub generation: u64,
     pub scene: usize,
     pub last: i32,
     /// The last frame kept.
@@ -246,7 +248,10 @@ impl Studio {
         self.scale.set(scale);
         let zoomed = self.zoom > 1.0;
 
-        let rows = self.rows();
+        let live = self.live_rows();
+        // While something is recorded, the scene as it would be if it ended now.
+        let frames = live.as_ref().map_or(frames, |r| (first, r.last));
+        let rows = live.clone().or_else(|| self.rows());
         let list = self.row_list(rows.as_deref());
         let space = h - ruler_h - if zoomed { PAN_H } else { 0.0 } - 6.0;
         let n = list.len() as f32;
@@ -269,10 +274,10 @@ impl Studio {
             [w, self.zoom, scale.pan, row_h, names_w].map(f32::to_bits),
             (self.selected, self.selected_text, walk),
             self.timeline_cache.borrow().waves_known(),
-            (self.recording().is_some(), fit.small()),
+            (self.live_key(), self.recording().is_some(), fit.small()),
         );
         let ruler = memo("ruler", version, || {
-            self.ruler(theme, &scale, last, ruler_h)
+            self.ruler(theme, &scale, frames.1, ruler_h)
         });
         let body = memo("rows", version, || {
             self.lanes(
@@ -483,6 +488,7 @@ impl Studio {
         list: &[Row],
         rows: Option<&Rows>,
     ) -> El {
+        let live = self.live_key().is_some();
         let mut names = col().w(names_w).min_w(names_w).gap(ROW_GAP).pr(8.0);
         let mut bars = col()
             .key("lanes")
@@ -497,7 +503,7 @@ impl Studio {
                 Row::Camera => self.camera_row(theme, lane, scale, frames),
                 Row::Actor(arid) => {
                     let walk = walk.filter(|w| w.arid == arid);
-                    self.actor_row(theme, lane, scale, (arid, walk, frames.1), rows)
+                    self.actor_row(theme, lane, scale, (arid, walk, frames.1), rows, live)
                 }
                 Row::Text(i) => self.text_row(theme, lane, scale, i, rows),
                 Row::Sound(i) => self.sound_row_el(theme, lane, scale, i, rows),
@@ -539,7 +545,9 @@ impl Studio {
     fn press_row(&mut self, r: Option<Row>, x: f32) {
         self.seek_to(x);
         let f = self.scale.get().frame_at(x);
-        let Some(rows) = self.rows() else { return };
+        let Some(rows) = self.live_rows().or_else(|| self.rows()) else {
+            return;
+        };
         match r {
             Some(Row::Actor(arid)) => self.select_actor(arid),
             Some(Row::Sound(lane)) => {
@@ -676,6 +684,7 @@ impl Studio {
                     s.playing = false;
                     let to = s.trimming().map_or(last, |t| t.to);
                     s.end_drag = s.cursor().scene.map(|scene| EndDrag {
+                        generation: s.project.generation,
                         scene,
                         last,
                         to,
@@ -740,10 +749,10 @@ impl Studio {
     }
 
     /// The first frame of the scene whose end is dragged, while it is still the current one
-    /// and ends where it did.
+    /// and the movie is as it was at the press.
     fn drag_scene(&self, d: &EndDrag) -> Option<i32> {
-        let (first, last) = self.frames()?;
-        (self.cursor().scene == Some(d.scene) && last == d.last).then_some(first)
+        let same = (self.cursor().scene, self.project.generation) == (Some(d.scene), d.generation);
+        self.frames().filter(|_| same).map(|f| f.0)
     }
 
     /// The scene's end was let go: the scene ends there, unless the drag was cancelled, the
@@ -755,6 +764,7 @@ impl Studio {
         if self.trimming().is_some() {
             if cancelled {
                 self.trim_to(d.from);
+                self.status = "The trim is where it was (Esc again ends it)".into();
             }
         } else if cancelled {
             self.status = "Cancelled".into();
@@ -769,11 +779,11 @@ impl Studio {
 
     // ---- trimming ----
 
-    /// The trim under way, while the scene is still as it was when it began.
+    /// The trim under way, while the movie is still as it was when it began.
     pub(crate) fn trimming(&self) -> Option<Trimming> {
         let t = self.trimming?;
-        let last = self.frames()?.1;
-        (self.cursor().scene == Some(t.scene) && last == t.last).then_some(t)
+        ((self.cursor().scene, self.project.generation) == (Some(t.scene), t.generation))
+            .then_some(t)
     }
 
     /// Trim scene: the bar shows, cutting what is after this frame (nothing yet at the
@@ -793,7 +803,12 @@ impl Studio {
         }
         let f = self.cursor().frame;
         let to = if f > first && f < last { f } else { last };
-        self.trimming = Some(Trimming { scene, last, to });
+        self.trimming = Some(Trimming {
+            generation: self.project.generation,
+            scene,
+            last,
+            to,
+        });
         self.status = "Drag the scene's end to what to keep, then Apply trim (Esc cancels)".into();
     }
 

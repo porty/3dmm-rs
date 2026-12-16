@@ -471,13 +471,16 @@ impl Studio {
             path: PathCommand::new(env, scene, frame, path),
         };
         let name = self.action_name(action.0);
+        let was = self.project.editor.save_point();
         match self.project.editor.run(&mut cmd) {
             Ok(e) => {
-                let end = cmd.path.end.unwrap_or(frame);
+                let (end, arid) = (cmd.path.end.unwrap_or(frame), cmd.path.op.arid());
                 // Done: the next recording goes on with the action it has.
                 self.action.choice = None;
                 self.changed(e);
-                self.recorded_from(scene, frame);
+                if self.project.editor.save_point() != was {
+                    self.recorded_from(scene, arid, frame);
+                }
                 self.status = format!(
                     "{label} with {name}: frames {}–{}",
                     self.frame_no(frame),

@@ -130,6 +130,19 @@ pub struct Scratch {
     pub state: FrameState,
 }
 
+/// A movie with a walk in it that isn't recorded yet.
+#[derive(Clone)]
+pub struct Live {
+    pub generation: u64,
+    pub movie: std::sync::Arc<mm_movie::Movie>,
+}
+
+impl std::fmt::Debug for Live {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Live({})", self.generation)
+    }
+}
+
 /// Clicked points waiting for Finish.
 #[derive(Debug, Clone, Default)]
 pub struct Points {
@@ -140,6 +153,8 @@ pub struct Points {
     pub points: Vec<PathPoint>,
     /// The frame the walk through them ends at.
     pub end: Option<i32>,
+    /// The movie with that walk in it.
+    pub live: Option<Live>,
     /// What `end` was worked out for: the document's generation, and "Respect ground".
     pub end_for: (u64, bool),
 }
@@ -753,7 +768,7 @@ impl Studio {
             && self.finish_target().is_some_and(|t| end >= t.frame)
         {
             // "Stop there": the same as if the mouse had been let go at that frame.
-            self.release(false);
+            self.let_go(false, true);
             return;
         }
         let shown_at = if let PathOp::Record { arid, .. } = op {
@@ -769,17 +784,27 @@ impl Studio {
         } else {
             frame
         };
-        self.scratch = Preview::build(lib, &doc, u64::MAX, self.preview.as_ref())
-            .ok()
-            .and_then(|mut preview| {
-                let state = preview.frame(scene, shown_at)?;
-                Some(Scratch { preview, state })
-            });
+        self.scratch = Preview::build(
+            lib,
+            &doc,
+            crate::project::next_generation(),
+            self.preview.as_ref(),
+        )
+        .ok()
+        .and_then(|mut preview| {
+            let state = preview.frame(scene, shown_at)?;
+            Some(Scratch { preview, state })
+        });
         self.overlay += 1;
     }
 
     fn release(&mut self, cancelled: bool) {
-        let stopped = (!cancelled && self.stop_at_finish())
+        self.let_go(cancelled, false);
+    }
+
+    /// The gesture ends: by the mouse, or (`by_itself`) at the frame to finish with.
+    fn let_go(&mut self, cancelled: bool, by_itself: bool) {
+        let stopped = (!cancelled && (self.stop_at_finish() || by_itself))
             .then(|| self.finish_target())
             .flatten()
             .map(|t| self.finish_text(t));
@@ -819,13 +844,13 @@ impl Studio {
                 let op = self.gesture_op();
                 self.gesture = Gesture::None;
                 if let Some((scene, frame, op)) = op {
-                    let steps = self.project.editor.undo_count();
+                    let was = self.project.editor.save_point();
                     match action {
                         Some(a) => self.record_command(scene, frame, a, op),
                         None => drop(self.path_command(scene, frame, op)),
                     }
                     if let Some(s) = stopped
-                        && self.project.editor.undo_count() != steps
+                        && self.project.editor.save_point() != was
                     {
                         self.status = format!("{}. {s}", self.status);
                     }
@@ -861,13 +886,15 @@ impl Studio {
         };
         let label = op.label();
         let mut cmd = PathCommand::new(env, scene, frame, op);
+        let was = self.project.editor.save_point();
         match self.project.editor.run(&mut cmd) {
             Ok(e) => {
-                let end = cmd.end;
-                let recorded = matches!(cmd.op, PathOp::Record { .. });
+                let (end, arid) = (cmd.end, cmd.op.arid());
+                let recorded = matches!(cmd.op, PathOp::Record { .. })
+                    && self.project.editor.save_point() != was;
                 self.changed(e);
                 if recorded {
-                    self.recorded_from(scene, frame);
+                    self.recorded_from(scene, arid, frame);
                 }
                 self.status = match end {
                     Some(f) if f != frame => {
@@ -949,6 +976,7 @@ impl Studio {
                 plane_y,
                 points: Vec::new(),
                 end: None,
+                live: None,
                 end_for: (0, false),
             });
         }
@@ -973,14 +1001,24 @@ impl Studio {
     /// document), for the timeline.
     fn points_changed(&mut self) {
         let Some(p) = &self.points else { return };
-        let end = self.env.as_ref().and_then(|env| {
+        let done = self.env.as_ref().and_then(|env| {
             let mut doc = self.project.doc().clone();
             let op = self.points_op(p);
-            doc.path_op(env, p.scene, p.frame, &op).ok()
+            let end = doc.path_op(env, p.scene, p.frame, &op).ok()?;
+            let generation = crate::project::next_generation();
+            let lib = self.lib.as_deref()?;
+            let live = Preview::build(lib, &doc, generation, self.preview.as_ref());
+            let live = live.ok().map(|p| Live {
+                generation,
+                movie: p.movie,
+            });
+            Some((end, live))
         });
         let key = (self.project.generation, self.ground);
         if let Some(p) = self.points.as_mut() {
-            (p.end, p.end_for) = (end, key);
+            p.end = done.as_ref().map(|d| d.0);
+            p.live = done.and_then(|d| d.1);
+            p.end_for = key;
         }
     }
 
