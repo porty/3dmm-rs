@@ -243,6 +243,27 @@ impl Studio {
             .gap(12.0)
             .center_y()
             .child(buttons);
+        if let Some(f) = self
+            .back_to()
+            .filter(|_| !self.playing && !self.gesture_live())
+        {
+            let text = format!("Back to {}", self.frame_no(f));
+            bar = bar.child(
+                look::big_button(
+                    theme,
+                    "back-to-start",
+                    &text,
+                    Some(&icons::BACK_TO),
+                    look::Kind::Plain,
+                    fit.button() - 4.0,
+                )
+                .px(10.0)
+                .help("To the frame the last recording began at, for the next actor")
+                .help_keys(["B"])
+                .help_side(Side::Top)
+                .on_press(|s: &mut Studio| s.go_back()),
+            );
+        }
         if let Some((first, last)) = self.frames() {
             let frame = self.frame_shown();
             let end = scene_time::length_shown((first, last), frame) + first - 1;
@@ -255,18 +276,25 @@ impl Studio {
                 ..*theme
             };
             bar = bar.child(
-                el().key("scrub-box").w(0.0).grow(1.0).min_w(40.0).h(20.0).child(
-                    slider_with(
-                        &th,
-                        "scrub",
-                        "Frame",
-                        format!("{} of {}", frame - first + 1, end - first + 1),
-                        (frame as f32, first as f32, end.max(first + 1) as f32, 1.0),
-                        w,
-                        move |s: &mut Studio, v| s.set_frame((v.round() as i32).clamp(first, last)),
-                    )
-                    .help_side(Side::Top),
-                ),
+                el().key("scrub-box")
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(40.0)
+                    .h(20.0)
+                    .child(
+                        slider_with(
+                            &th,
+                            "scrub",
+                            "Frame",
+                            format!("{} of {}", frame - first + 1, end - first + 1),
+                            (frame as f32, first as f32, end.max(first + 1) as f32, 1.0),
+                            w,
+                            move |s: &mut Studio, v| {
+                                s.set_frame((v.round() as i32).clamp(first, last))
+                            },
+                        )
+                        .help_side(Side::Top),
+                    ),
             );
             bar = bar.child(
                 row()
@@ -302,16 +330,17 @@ impl Studio {
         ((bw - fw as f32 * k) / 2.0, (bh - fh as f32 * k) / 2.0, k)
     }
 
-    /// The names over the actors, as of the picture on the stage: the selected one's.
+    /// The names over the actors, as of the picture on the stage: the selected one's, and
+    /// while recording that of the one to finish with, with the frame it stops at.
     pub(crate) fn name_tags(&self, state: &FrameState, cam: &mm_render::Camera) -> Vec<Tag> {
         let one = |arid: i32, name: String, selected: bool| {
             let at = SelectBox::of(state, arid)?.crown(cam)?;
             Some(Tag { name, at, selected })
         };
-        self.selected
-            .and_then(|a| one(a, self.actor_name(a), true))
-            .into_iter()
-            .collect()
+        let with = (self.recording().and(self.finish_target()))
+            .and_then(|t| one(t.arid?, self.finish_name(Some(t)), false));
+        let own = self.selected.and_then(|a| one(a, self.actor_name(a), true));
+        with.into_iter().chain(own).collect()
     }
 
     /// What is drawn over the picture: the names, and what is being recorded.
@@ -319,6 +348,7 @@ impl Studio {
         /// Room for a name, which is in the middle of it.
         const W: f32 = 200.0;
         const H: f32 = 26.0;
+        const BADGE_W: f32 = 320.0;
         let (ox, oy, k) = self.picture_at(cx);
         if k <= 0.0 || self.shown.is_none() || self.empty_state(theme).is_some() {
             return Vec::new();
@@ -331,6 +361,10 @@ impl Studio {
         for (i, t) in self.tags.iter().enumerate() {
             let x = (t.at.0 * k).clamp(30.0, (pw - 30.0).max(30.0));
             let y = (t.at.1 * k - H - 4.0).clamp(2.0, (ph - H - 2.0).max(2.0));
+            // (Not under the recording's badge, which says who it is as well.)
+            if t.selected && self.recording().is_some() && y < 46.0 && x < BADGE_W {
+                continue;
+            }
             let (fill, ink) = match t.selected {
                 true => (theme.accent, theme.on_accent),
                 false => (look::rgb(0x202032), theme.text),
@@ -363,7 +397,7 @@ impl Studio {
             );
         }
         if let (Some(w), Some(frames)) = (self.recording(), self.frames()) {
-            let left = scene_time::left_text(frames, w.end);
+            let left = self.countdown(frames, w.end).0;
             v.push(
                 row()
                     .key("recording-badge")

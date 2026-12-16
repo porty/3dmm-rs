@@ -58,6 +58,7 @@ pub fn rail_on() -> Color {
 
 pub const H1: TextStyle = TextStyle::new(17.0, 700.0);
 pub const H2: TextStyle = TextStyle::new(14.0, 650.0);
+pub const SMALL_CAPS: TextStyle = TextStyle::new(10.5, 700.0).tracking(0.08);
 pub const STRONG: TextStyle = TextStyle::new(13.0, 600.0);
 
 /// How big the window's parts are, from the window's size.
@@ -222,7 +223,13 @@ mod tests {
 
     #[test]
     fn the_parts_leave_the_stage_room() {
-        for (w, h) in [(900.0, 600.0), (900.0, 1000.0), (1400.0, 860.0), (1440.0, 900.0), (1600.0, 620.0)] {
+        for (w, h) in [
+            (900.0, 600.0),
+            (900.0, 1000.0),
+            (1400.0, 860.0),
+            (1440.0, 900.0),
+            (1600.0, 620.0),
+        ] {
             let f = Fit { w, h };
             let parts = f.header() + f.stage_head() + f.transport() + f.timeline() + f.status();
             assert!(h - parts >= 230.0, "{w}×{h}: {}", h - parts);

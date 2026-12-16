@@ -1,7 +1,12 @@
 //! The inspector (right): the properties of what is selected (the scene, an actor, a
 //! text box).
 
+use crate::look;
+
 use super::*;
+
+/// Beside what is in the panel.
+const PAD: f32 = 10.0;
 
 /// A collapsible group of the inspector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,42 +93,150 @@ impl Studio {
                 .color(theme.text_dim),
             )
             .child(heading(theme, title));
+        // (The first one is right under the actor's name.)
+        let first = match id {
+            Section::Text3d => true,
+            Section::Action => !self.selected_frame().is_some_and(|a| a.body.is_text()),
+            _ => false,
+        };
+        let line = if first { 0.0 } else { 1.0 };
         let c = col()
             .w_full()
             .gap(6.0)
-            .py(4.0)
-            .border_sides([1.0, 0.0, 0.0, 0.0], theme.panel_border)
+            .py(if first { 0.0 } else { 4.0 })
+            .border_sides([line, 0.0, 0.0, 0.0], theme.panel_border)
             .child(header);
         if open { c.child(body()) } else { c }
     }
 
     pub(crate) fn right_panel(&self, theme: &Theme, width: f32) -> El {
+        let mut foot = None;
+        let mut head = None;
+        let inner = width - 2.0 * PAD;
         let content = match self.panel {
             Panel::Materials => self.material_browser(theme),
             Panel::Inspector => match (self.selected_text, self.selected) {
                 (Some(t), _) => self.text_panel(theme, t),
-                (None, Some(arid)) => self.actor_panel(theme, arid, width - 20.0),
-                (None, None) => self.scene_panel(theme, width - 20.0),
+                (None, Some(arid)) => {
+                    head = Some(self.actor_head(theme, arid));
+                    // (Only an actor on the stage can be recorded.)
+                    foot = (self.selected_frame().is_some()).then(|| self.record_footer(theme));
+                    self.actor_panel(theme, arid, inner)
+                }
+                (None, None) => self.scene_panel(theme, inner),
             },
         };
-        col()
-            .key("inspector")
-            .w(width)
-            .h_full()
-            .padding(10.0)
-            .gap(8.0)
-            .fill(theme.panel)
-            .border(1.0, theme.panel_border)
+        let mut body = col()
+            .key("inspector-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
             .child(
                 col()
                     .key("inspector-scroll")
                     .w_full()
                     .grow(1.0)
                     .min_h(0.0)
+                    .px(PAD)
+                    .py(8.0)
                     .gap(8.0)
                     .scroll(ScrollSpec::default())
                     .child(content),
+            );
+        if let Some(f) = foot {
+            body = body.child(f);
+        }
+        if let Some(w) = self.recording() {
+            // Over the sections, which stay as they are for after it.
+            body = body.child(
+                el().absolute(0.0, 0.0)
+                    .w_full()
+                    .h_full()
+                    .child(self.recording_panel(theme, w)),
+            );
+        }
+        let mut c = col()
+            .key("inspector")
+            .role("region")
+            .label("Inspector")
+            .w(width)
+            .h_full()
+            .fill(theme.panel)
+            .border_sides([0.0, 0.0, 0.0, 1.0], theme.panel_border);
+        if let Some(h) = head {
+            c = c.child(h);
+        }
+        c.child(body)
+    }
+
+    /// The selected actor's face and name, Delete and Done. What it is on the stage (its
+    /// template, which an actor can be named differently from) is its tooltip.
+    fn actor_head(&self, theme: &Theme, arid: i32) -> El {
+        let small = self.fit().small();
+        let name = self.actor_name(arid);
+        let what = self.selected_frame().map_or_else(
+            || name.clone(),
+            |a| {
+                let state = if a.frozen { "frozen" } else { "moving" };
+                match a.body.template.name.trim() {
+                    t if t == name.trim() => format!("{t} · {state}"),
+                    t => format!("{} ({t}) · {state}", name.trim()),
+                }
+            },
+        );
+        let mut names = col()
+            .key("actor-name")
+            .role("status")
+            .label(what.as_str())
+            .help(what.as_str())
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0);
+        if !small {
+            names = names.child(
+                mm_gui::text("SELECTED")
+                    .font(look::SMALL_CAPS)
+                    .color(theme.text_dim)
+                    .max_lines(1),
+            );
+        }
+        row()
+            .key("actor-head")
+            .w_full()
+            .px(PAD)
+            .py(if small { 6.0 } else { 10.0 })
+            .gap(if small { 6.0 } else { 8.0 })
+            .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.panel_border)
+            .child(self.face(theme, arid, if small { 32.0 } else { 42.0 }))
+            .child(
+                names.child(
+                    mm_gui::text(name)
+                        .font(look::H1)
+                        .color(theme.text)
+                        .max_lines(1)
+                        .truncate()
+                        .min_w(0.0),
+                ),
             )
+            .child(icon_button(
+                theme,
+                "actor-delete",
+                &icons::TRASH,
+                "Delete actor",
+                &["Delete"],
+                false,
+                |s: &mut Studio| s.delete_actor(),
+            ))
+            .child(tip(
+                button(theme, "actor-deselect", "Done", |s: &mut Studio| {
+                    s.selected = None
+                })
+                .px(8.0),
+                "Deselect (show the scene)",
+                &["Esc"],
+            ))
     }
 
     /// Tiles two to a row.
@@ -186,8 +299,7 @@ impl Studio {
                 .child(
                     caption(
                         theme,
-                        "Add a scene: Add scene (below the stage) or the library's Backgrounds \
-                         tab, then a camera view.",
+                        "Add a scene: choose a set in the Sets panel, then a camera view.",
                     )
                     .wrap(),
                 );
@@ -252,8 +364,8 @@ impl Studio {
             .child(
                 caption(
                     theme,
-                    "Click an actor on the stage to select it; the library's Actors tab puts a \
-                     new one on stage.",
+                    "Click an actor on the stage to select it; the Actors panel puts a new one \
+                     on the stage.",
                 )
                 .wrap(),
             );
@@ -273,55 +385,23 @@ impl Studio {
     }
 
     fn actor_panel(&self, theme: &Theme, arid: i32, width: f32) -> El {
-        // The header: the actor's name, Delete and Done. What it is on the stage (its
-        // template, which an actor can be named differently from) is its tooltip.
-        let name = self.actor_name(arid);
-        let what = self.selected_frame().map_or_else(
-            || name.clone(),
-            |a| {
-                let state = if a.frozen { "frozen" } else { "moving" };
-                match a.body.template.name.trim() {
-                    t if t == name.trim() => format!("{t} · {state}"),
-                    t => format!("{} ({t}) · {state}", name.trim()),
-                }
-            },
-        );
-        let header = row()
-            .w_full()
-            .gap(4.0)
-            .center_y()
-            .child(
-                el().key("actor-name")
-                    .role("status")
-                    .label(what.as_str())
-                    .help(what.as_str())
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(label(theme, name).font(theme.title).truncate()),
-            )
-            .child(icon_button(
-                theme,
-                "actor-delete",
-                &icons::TRASH,
-                "Delete actor",
-                &["Delete"],
-                false,
-                |s: &mut Studio| s.delete_actor(),
-            ))
-            .child(tip(
-                button(theme, "actor-deselect", "Done", |s: &mut Studio| {
-                    s.selected = None
-                }),
-                "Deselect (show the scene)",
-                &["Esc"],
-            ));
-        let mut c = col().w_full().gap(8.0).child(header);
+        let mut c = col().w_full().gap(8.0);
         let Some(a) = self.selected_frame() else {
             return c.child(caption(theme, "Not on stage at this frame.").wrap());
         };
         let body = a.body.clone();
         let template = body.template.clone();
         let frozen = a.frozen;
+        if body.is_text() {
+            c = c.child(self.section(theme, Section::Text3d, "3-D text", || {
+                self.text3d_edit_section(theme, arid)
+            }));
+        }
+        // Actions (the template's named ACTNs), previewed before they are applied: first, so that the
+        // box and the list are in reach without scrolling.
+        c = c.child(self.section(theme, Section::Action, "Action", || {
+            self.action_section(theme, a, width)
+        }));
         c = c
             .child(
                 buttons()
@@ -365,16 +445,6 @@ impl Studio {
                         &["Ctrl+V"],
                     )),
             );
-        if body.is_text() {
-            c = c.child(self.section(theme, Section::Text3d, "3-D text", || {
-                self.text3d_edit_section(theme, arid)
-            }));
-        }
-        // Actions (the template's named ACTNs), previewed before they are applied: first, so that the
-        // box and the list are in reach without scrolling.
-        c = c.child(self.section(theme, Section::Action, "Action", || {
-            self.action_section(theme, a, width)
-        }));
         c = c.child(self.section(theme, Section::Transform, "Transform", || {
             col()
                 .w_full()

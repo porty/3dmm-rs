@@ -144,7 +144,15 @@ impl Studio {
     /// "frames 1–37, 12 frames left", for the status line.
     pub(crate) fn walk_text(&self, from: i32, end: i32) -> String {
         let left = self.frames().map_or_else(String::new, |f| {
-            format!(", {}", left_text(f, end).to_lowercase())
+            let left = self.countdown(f, end).0;
+            // ("+3 past Alexander’s stop" keeps its name.)
+            let mut c = left.chars();
+            let first = c.next().map(|c| c.to_ascii_lowercase());
+            format!(
+                ", {}{}",
+                first.map_or_else(String::new, String::from),
+                c.as_str()
+            )
         });
         format!(
             "frames {}–{}{left}",
@@ -236,6 +244,7 @@ impl Studio {
         self.playing = false;
         self.cancel_gesture();
         self.end_text_edit();
+        self.finish.forget_back();
     }
 
     fn chop(&mut self, op: ActorOp, frame: i32) -> bool {

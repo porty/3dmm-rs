@@ -10,7 +10,7 @@ use mm_gui::text;
 use mm_gui::widgets::slider_with;
 use mm_movie::Doing;
 
-use super::scene_time::{EndDrag, Pace, Walk, frames_text, lanes_room, left_text};
+use super::scene_time::{EndDrag, Walk, frames_text, lanes_room};
 use super::tracks::{PEAKS_PER_S, Rows};
 use super::*;
 use crate::look::{self, Kind, rgb};
@@ -136,7 +136,12 @@ fn hatch(color: mm_gui::Color, step: f32) -> El {
         let mut p = Path::new();
         let mut x = -h;
         while x < w {
-            p = p.polygon(vec![[x, h], [x + step / 2.0, h], [x + step / 2.0 + h, 0.0], [x + h, 0.0]]);
+            p = p.polygon(vec![
+                [x, h],
+                [x + step / 2.0, h],
+                [x + step / 2.0 + h, 0.0],
+                [x + h, 0.0],
+            ]);
             x += step;
         }
         Shape::new().fill_path(&p, color)
@@ -258,9 +263,12 @@ impl Studio {
             .child(
                 row()
                     .key("zoom")
-                    .child(zoom("zoom-out", &icons::MINUS, "Zoom the timeline out", |s| {
-                        s.zoom_timeline(0.5)
-                    }))
+                    .child(zoom(
+                        "zoom-out",
+                        &icons::MINUS,
+                        "Zoom the timeline out",
+                        |s| s.zoom_timeline(0.5),
+                    ))
                     .child(zoom("zoom-in", &icons::PLUS, "Zoom the timeline in", |s| {
                         s.zoom_timeline(2.0)
                     }))
@@ -269,7 +277,11 @@ impl Studio {
                             s.zoom_timeline(0.0)
                         })
                         .disabled(self.zoom <= 1.0)
-                        .opacity(if self.zoom <= 1.0 { 0.45 } else { 1.0 }),
+                        .opacity(if self.zoom <= 1.0 {
+                            0.45
+                        } else {
+                            1.0
+                        }),
                     ),
             );
         let open = self.menu == Some(Menu::Trim);
@@ -318,6 +330,28 @@ impl Studio {
     /// What is going on, at the right of the head: the end being dragged, or how far a
     /// recording is.
     fn head_notes(&self, theme: &Theme, frames: (i32, i32)) -> Vec<El> {
+        let mut v = Vec::new();
+        // (A narrow window has room for one of them.)
+        if let Some(t) = self.finish_target()
+            && !(self.fit().narrow() && (self.walk().is_some() || self.end_drag.is_some()))
+        {
+            let text = self.finish_text(t);
+            v.push(
+                row()
+                    .key("finish-note")
+                    .role("note")
+                    .label(text.clone())
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::FLAG, 18.0).color(theme.accent))
+                    .child(
+                        mm_gui::text(text)
+                            .font(look::STRONG)
+                            .color(theme.accent)
+                            .max_lines(1),
+                    ),
+            );
+        }
         let (text, color) = match (self.end_drag, self.walk()) {
             (Some(d), _) if d.to != d.last => {
                 let (n, what) = match d.to < d.last {
@@ -329,13 +363,13 @@ impl Studio {
                 let cut = d.to < d.last;
                 (text, if cut { look::red() } else { theme.accent })
             }
-            (None, Some(w)) => (
-                left_text(frames, w.end),
-                Pace::of(frames, w.end).color(theme),
-            ),
-            _ => return Vec::new(),
+            (None, Some(w)) => {
+                let (text, pace) = self.countdown(frames, w.end);
+                (text, pace.color(theme))
+            }
+            _ => return v,
         };
-        vec![
+        v.push(
             mm_gui::text(text.clone())
                 .key("walk-note")
                 .role("status")
@@ -343,7 +377,8 @@ impl Studio {
                 .font(look::STRONG)
                 .color(color)
                 .max_lines(1),
-        ]
+        );
+        v
     }
 
     /// The bar that stands in for the head while the scene is trimmed.
@@ -468,14 +503,21 @@ impl Studio {
         let list = self.row_list(rows.as_deref());
         let space = h - ruler_h - if zoomed { PAN_H } else { 0.0 } - 6.0;
         let n = list.len() as f32;
-        let (least, most) = if fit.small() { (24.0, 34.0) } else { (26.0, 40.0) };
+        let (least, most) = if fit.small() {
+            (24.0, 34.0)
+        } else {
+            (26.0, 40.0)
+        };
         let row_h = ((space - (n - 1.0) * ROW_GAP) / n)
             .clamp(least, most)
             .floor();
 
         // Built again only when something in them changes: not for the playhead.
         let version = (
-            (self.preview.as_ref().map(|p| p.generation), self.cursor().scene),
+            (
+                self.preview.as_ref().map(|p| p.generation),
+                self.cursor().scene,
+            ),
             (self.project.generation, frames, room),
             [w, self.zoom, scale.pan, row_h, names_w].map(f32::to_bits),
             (self.selected, self.selected_text, walk),
@@ -486,7 +528,14 @@ impl Studio {
             self.ruler(theme, &scale, last, ruler_h)
         });
         let body = memo("rows", version, || {
-            self.lanes(theme, &scale, frames, (names_w, row_h), &list, rows.as_deref())
+            self.lanes(
+                theme,
+                &scale,
+                frames,
+                (names_w, row_h),
+                &list,
+                rows.as_deref(),
+            )
         });
 
         let mut over = Vec::new();
@@ -508,6 +557,29 @@ impl Studio {
                     .fill(rgb(0x280c1a).alpha(0.78))
                     .clip_rounded(3.0)
                     .child(hatch(rgb(0x6b2440).alpha(0.7), 18.0)),
+            );
+        }
+        // Where a recording is to finish: a dashed line, with a flag on the ruler.
+        if let Some(t) = self.finish_target().filter(|_| self.trimming().is_none())
+            && let line = scale.line(t.frame)
+            && (-1.0..=w + 1.0).contains(&line)
+        {
+            let color = theme.accent;
+            over.push(
+                canvas_with(move |[_, h], _| {
+                    let mut s = Shape::new();
+                    let mut y = ruler_h - 8.0;
+                    while y < h {
+                        s = s.rect([0.0, y, 2.0, 6.0f32.min(h - y)], color);
+                        y += 10.0;
+                    }
+                    // (The flag: its pole, and the cloth to the right of it.)
+                    s = s.rect([0.0, 0.0, 2.0, ruler_h - 8.0], color);
+                    s.rect([2.0, 0.0, 10.0, 7.0], color)
+                })
+                .key("finish-line")
+                .absolute(names_w + line - 1.0, 4.0)
+                .size(14.0, full - 4.0),
             );
         }
         let line = scale.line(frame);
@@ -560,12 +632,7 @@ impl Studio {
                     .w_full()
                     .h(ruler_h)
                     .min_h(ruler_h)
-                    .child(
-                        caption(theme, "Frames")
-                            .w(names_w)
-                            .min_w(names_w)
-                            .pl(7.0),
-                    )
+                    .child(caption(theme, "Frames").w(names_w).min_w(names_w).pl(7.0))
                     .child(ruler),
             )
             .child(
@@ -604,7 +671,9 @@ impl Studio {
         let step = ruler_step(pitch);
         // Ticks at least 5 points apart.
         let mut tick = 1;
-        for t in [1, 2, 3, 6, 12, 30, 60, 120, 300, 600, 1800, 3600, 18_000, 36_000] {
+        for t in [
+            1, 2, 3, 6, 12, 30, 60, 120, 300, 600, 1800, 3600, 18_000, 36_000,
+        ] {
             tick = t;
             if t as f32 * pitch >= 5.0 {
                 break;
@@ -640,7 +709,11 @@ impl Studio {
             r = r.child(
                 row().absolute(x - 30.0, 1.0).w(60.0).center().child(
                     caption(theme, format!("{no}"))
-                        .color(if no <= n { theme.text_dim } else { rgb(0x7b8494) })
+                        .color(if no <= n {
+                            theme.text_dim
+                        } else {
+                            rgb(0x7b8494)
+                        })
                         .max_lines(1),
                 ),
             );
@@ -668,11 +741,7 @@ impl Studio {
         let walk = self.walk();
         for &r in list {
             names = names.child(self.row_name(theme, r, row_h, rows));
-            let lane = el()
-                .w_full()
-                .h(row_h)
-                .clip_rounded(5.0)
-                .role("list");
+            let lane = el().w_full().h(row_h).clip_rounded(5.0).role("list");
             bars = bars.child(match r {
                 Row::Camera => self.camera_row(theme, lane, scale, frames),
                 Row::Actor(arid) => {
@@ -733,11 +802,7 @@ impl Studio {
                     if let Some(a) = s.span.arid {
                         self.select_actor(a);
                     }
-                    self.status = format!(
-                        "{}: from frame {}",
-                        s.name,
-                        self.frame_no(s.span.first)
-                    );
+                    self.status = format!("{}: from frame {}", s.name, self.frame_no(s.span.first));
                 }
             }
             Some(Row::Text(lane)) => {
@@ -763,7 +828,12 @@ impl Studio {
                 .child(icon(i, 18.0).color(theme.text_dim))
         };
         let (key, name, face, on) = match r {
-            Row::Camera => ("lane-camera".into(), "Camera".into(), pic(&icons::CAMERA), false),
+            Row::Camera => (
+                "lane-camera".into(),
+                "Camera".into(),
+                pic(&icons::CAMERA),
+                false,
+            ),
             Row::Text(i) => (
                 format!("lane-text-{i}"),
                 if i == 0 { "Text" } else { "" }.to_string(),
@@ -809,7 +879,10 @@ impl Studio {
             .and_then(|r| r.tracks.actor(arid))
             .map(|a| a.spans.clone())
             .unwrap_or_default();
-        let on_stage = spans.first().map(|a| a.first).zip(spans.last().map(|a| a.last));
+        let on_stage = spans
+            .first()
+            .map(|a| a.first)
+            .zip(spans.last().map(|a| a.last));
         e.role("button")
             .label(name)
             .checked(on)
@@ -845,7 +918,11 @@ impl Studio {
     pub(crate) fn face(&self, theme: &Theme, arid: i32, size: f32) -> El {
         let doc = self.project.doc();
         let image = doc.roll_call_entry(arid).and_then(|e| {
-            let t = self.catalog.templates.iter().find(|t| t.tag == e.template)?;
+            let t = self
+                .catalog
+                .templates
+                .iter()
+                .find(|t| t.tag == e.template)?;
             t.image.as_ref().filter(|i| i.size().1 > 0)
         });
         let e = el()
@@ -904,14 +981,20 @@ impl Studio {
                     .center_y()
                     .child(
                         // (Readable over a wave.)
-                        el().px(4.0).ml(-4.0).min_w(0.0).shrink().radius(3.0).fill(fill).child(
-                            text(words.to_string())
-                                .font(look::STRONG)
-                                .color(ink)
-                                .max_lines(1)
-                                .truncate()
-                                .min_w(0.0),
-                        ),
+                        el().px(4.0)
+                            .ml(-4.0)
+                            .min_w(0.0)
+                            .shrink()
+                            .radius(3.0)
+                            .fill(fill)
+                            .child(
+                                text(words.to_string())
+                                    .font(look::STRONG)
+                                    .color(ink)
+                                    .max_lines(1)
+                                    .truncate()
+                                    .min_w(0.0),
+                            ),
                     ),
             );
         }
@@ -1070,14 +1153,10 @@ impl Studio {
                     .focusable(true)
                     .keyboard_focus_only()
                     .child(
-                        text(if wide {
-                            words
-                        } else {
-                            format!("{}", view + 1)
-                        })
-                        .font(look::STRONG)
-                        .color(mm_gui::Color::WHITE)
-                        .max_lines(1),
+                        text(if wide { words } else { format!("{}", view + 1) })
+                            .font(look::STRONG)
+                            .color(mm_gui::Color::WHITE)
+                            .max_lines(1),
                     ),
             );
         }
@@ -1096,7 +1175,11 @@ impl Studio {
             .key(format!("text-lane-{i}").as_str())
             .label("Text")
             .fill(theme.bg.alpha(0.45));
-        for t in rows.map_or(&[][..], |r| &r.texts).iter().filter(|t| t.lane == i) {
+        for t in rows
+            .map_or(&[][..], |r| &r.texts)
+            .iter()
+            .filter(|t| t.lane == i)
+        {
             let colors = match self.selected_text == Some(t.tbox) {
                 true => (rgb(0x63ddc4), rgb(0x062e22)),
                 false => (rgb(0x3b4a52), rgb(0xd5eaf2)),
@@ -1160,8 +1243,7 @@ impl Studio {
                 label.clone(),
                 wave,
             );
-            lane = lane
-                .children(e.map(|e| e.key(format!("sound-span-{k}").as_str()).help(label)));
+            lane = lane.children(e.map(|e| e.key(format!("sound-span-{k}").as_str()).help(label)));
         }
         lane
     }

@@ -174,11 +174,7 @@ impl Studio {
     /// it, or the background replaces the current scene's.
     pub(crate) fn backgrounds_tab(&self, theme: &Theme, width: f32) -> El {
         if self.catalog.backgrounds.is_empty() {
-            return caption(
-                theme,
-                "No sets: load the 3D Movie Maker content first.",
-            )
-            .wrap();
+            return caption(theme, "No sets: load the 3D Movie Maker content first.").wrap();
         }
         // Step 2: the chosen background's camera views.
         if let Some(tag) = self.bg_choice {

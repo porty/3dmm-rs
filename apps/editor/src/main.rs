@@ -38,6 +38,7 @@ mod autosave;
 mod browse;
 mod chrome;
 mod clipboard;
+mod finish;
 mod inspector;
 mod library;
 mod look;
@@ -155,6 +156,8 @@ enum Menu {
     Trim,
     /// The movie's scenes (by the timeline).
     Scenes,
+    /// What a recording is to finish with (by the button that records).
+    Finish,
     /// A scene's thumbnail was right-clicked.
     Scene(usize),
     /// A sound of the listener (the sounds at this frame) was right-clicked.
@@ -349,6 +352,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("← → · J L", "A frame back or on (held: repeats)"),
             ("Home · End", "The scene's first or last frame"),
             ("Page Up · Page Down", "The scene before or after"),
+            ("B", "Back to where the last recording began"),
             ("+", "Add a frame at the end of the scene"),
         ],
     ),
@@ -450,6 +454,8 @@ struct Studio {
     /// The scene's end being dragged on the timeline, and the scene being trimmed.
     end_drag: Option<scene_time::EndDrag>,
     trimming: Option<timeline::Trimming>,
+    /// What a recording is to finish with, and where the last one began.
+    finish: finish::Finish,
     /// The scenes' panel is open.
     scenes_open: bool,
     /// The inspector's collapsed sections.
@@ -591,6 +597,7 @@ impl Studio {
             row_shown: None,
             end_drag: None,
             trimming: None,
+            finish: Default::default(),
             scenes_open: false,
             collapsed: Vec::new(),
             bg_choice: None,
@@ -1175,6 +1182,7 @@ impl Studio {
         if self.project.editor.undo() {
             self.history_step(label.as_deref(), before);
             self.boxes_moved(boxes);
+            self.finish.forget_back();
             self.status = format!("Undid {}", label.unwrap_or_default());
         }
     }
@@ -1252,6 +1260,7 @@ impl Studio {
         self.placing = None;
         self.end_drag = None;
         self.sound_menu = None;
+        self.finish.forget();
         self.costume_set = (None, 0);
         self.action.forget_actor();
         self.cancel_gesture();
@@ -1312,6 +1321,7 @@ impl Studio {
         self.gesture = tools::Gesture::None;
         self.end_drag = None;
         self.trimming = None;
+        self.finish = Default::default();
         self.scenes_open = false;
         if relib {
             self.use_library();
@@ -2490,6 +2500,7 @@ impl App for Studio {
             // (It trims at the frame it was opened at.)
             Some(Menu::Edit) => self.playing,
             Some(Menu::Scenes) => self.scene_count() == 0,
+            Some(Menu::Finish) => self.playing || self.selected.is_none(),
             Some(Menu::Stage(..) | Menu::Cameras | Menu::Trim) => {
                 self.cursor().scene.is_none() || self.playing
             }
@@ -2648,6 +2659,7 @@ impl App for Studio {
                     self.status =
                         format!("Respect ground {}", if self.ground { "on" } else { "off" });
                 }
+                "b" => self.go_back(),
                 "+" | "=" => self.extend_scene(),
                 "[" => self.toggle_library(),
                 "]" => self.toggle_inspector(),
@@ -2759,7 +2771,9 @@ impl App for Studio {
             inspector_w: if beside {
                 self.layout.inspector_w
             } else {
-                self.layout.inspector_w.min((w * 0.26).max(prefs::PANEL_MIN_W))
+                self.layout
+                    .inspector_w
+                    .min((w * 0.26).max(prefs::PANEL_MIN_W))
             },
             ..self.layout
         }
@@ -2864,14 +2878,7 @@ impl App for Studio {
             .h_full()
             .fill(theme.stage)
             .child(self.tool_bar(theme, centre_w))
-            .child(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .px(8.0)
-                    .child(stage_box),
-            )
+            .child(col().w_full().grow(1.0).min_h(0.0).px(8.0).child(stage_box))
             .child(self.transport(cx, theme));
         let mut body = row()
             .key("body")
@@ -2930,7 +2937,13 @@ impl App for Studio {
             .gap(16.0)
             .center_y()
             .fill(theme.bg)
-            .child(caption(theme, self.info()).key("info").max_lines(1).truncate().max_w(420.0))
+            .child(
+                caption(theme, self.info())
+                    .key("info")
+                    .max_lines(1)
+                    .truncate()
+                    .max_w(420.0),
+            )
             .child(
                 caption(theme, self.status.clone())
                     .key("status")
@@ -2949,10 +2962,12 @@ impl App for Studio {
         let status = status.child(caption(theme, sound).truncate());
         let mut root = main.child(body).child(status);
         if self.scenes_open {
-            root = root.child(
-                self.scenes_panel(theme, w)
-                    .pin(None, Some(fit.header() + 6.0), Some(12.0), None),
-            );
+            root = root.child(self.scenes_panel(theme, w).pin(
+                None,
+                Some(fit.header() + 6.0),
+                Some(12.0),
+                None,
+            ));
         }
         if let Some(d) = self.dialog {
             root = root.child(self.dialog_el(theme, d));

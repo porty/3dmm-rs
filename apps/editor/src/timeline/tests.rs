@@ -16,7 +16,10 @@ fn ruler_numbers_fit_any_scene() {
         [1, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60]
     );
     // None so close to the first or the last that they run into it.
-    assert_eq!(ruler_numbers(103, 115, 12), [1, 12, 24, 36, 48, 60, 72, 84, 103]);
+    assert_eq!(
+        ruler_numbers(103, 115, 12),
+        [1, 12, 24, 36, 48, 60, 72, 84, 103]
+    );
     assert_eq!(ruler_numbers(1, 13, 1), (1..=13).collect::<Vec<_>>());
     assert_eq!(ruler_numbers(3, 24, 6), [3, 12, 18, 24]);
     // Any length and zoom: they keep apart.
@@ -242,7 +245,10 @@ fn zoomed_in() {
     tap(&mut rt, [x + w - 2.0, y, 0.0, h]);
     settle(&mut rt);
     assert_eq!(rt.state.pan, 3.0 * rt.state.scale.get().w);
-    assert!(rt.presented("playhead").is_none(), "frame 1 is out of sight");
+    assert!(
+        rt.presented("playhead").is_none(),
+        "frame 1 is out of sight"
+    );
     tap(&mut rt, [x + w / 2.0, y, 0.0, h]);
     settle(&mut rt);
     // A press is at the frame under it.

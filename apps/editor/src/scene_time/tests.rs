@@ -951,7 +951,10 @@ fn what_the_timeline_costs() {
         for _ in 0..20 {
             s.rebuild_scratch();
         }
-        println!("  a recording's live picture: {:.2} ms", ms(t0.elapsed(), 20));
+        println!(
+            "  a recording's live picture: {:.2} ms",
+            ms(t0.elapsed(), 20)
+        );
         s.cancel_gesture();
     }
 }

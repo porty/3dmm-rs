@@ -53,11 +53,11 @@ impl Studio {
     pub(crate) fn rail(&self, theme: &Theme) -> El {
         let fit = self.fit();
         let w = fit.rail();
-        let mut items = col().w_full().gap(4.0).px(5.0).py(if fit.small() {
-            4.0
-        } else {
-            10.0
-        });
+        let mut items = col()
+            .w_full()
+            .gap(4.0)
+            .px(5.0)
+            .py(if fit.small() { 4.0 } else { 10.0 });
         for tab in LibTab::ALL {
             let (key, name) = tab.key_name();
             let on = self.library_shows(tab);
@@ -219,9 +219,12 @@ impl Studio {
                     .gap(4.0)
                     .center_y()
                     .child(
-                        button(theme, &format!("libcam-go-{at}"), &what, move |s: &mut Studio| {
-                            s.set_frame(at)
-                        })
+                        button(
+                            theme,
+                            &format!("libcam-go-{at}"),
+                            &what,
+                            move |s: &mut Studio| s.set_frame(at),
+                        )
                         .help("Go to this frame")
                         .grow(1.0),
                     )

@@ -657,7 +657,7 @@ impl Studio {
     }
 
     /// The path operation a gesture would commit now, at `(scene, frame)`.
-    fn gesture_op(&self) -> Option<(usize, i32, PathOp)> {
+    pub(crate) fn gesture_op(&self) -> Option<(usize, i32, PathOp)> {
         match &self.gesture {
             Gesture::Move {
                 arid,
@@ -748,6 +748,14 @@ impl Studio {
                 return;
             }
         };
+        if matches!(op, PathOp::Record { .. })
+            && self.finish.stop_there
+            && self.finish_target().is_some_and(|t| end >= t.frame)
+        {
+            // "Stop there": the same as if the mouse had been let go at that frame.
+            self.release(false);
+            return;
+        }
         let shown_at = if let PathOp::Record { arid, .. } = op {
             if let Gesture::Record { end: to, .. } = &mut self.gesture {
                 *to = end;
@@ -771,6 +779,10 @@ impl Studio {
     }
 
     fn release(&mut self, cancelled: bool) {
+        let stopped = (!cancelled && self.stop_at_finish())
+            .then(|| self.finish_target())
+            .flatten()
+            .map(|t| self.finish_text(t));
         let g = std::mem::take(&mut self.gesture);
         self.scratch = None;
         self.scratch_due = false;
@@ -807,9 +819,15 @@ impl Studio {
                 let op = self.gesture_op();
                 self.gesture = Gesture::None;
                 if let Some((scene, frame, op)) = op {
+                    let steps = self.project.editor.undo_count();
                     match action {
                         Some(a) => self.record_command(scene, frame, a, op),
                         None => drop(self.path_command(scene, frame, op)),
+                    }
+                    if let Some(s) = stopped
+                        && self.project.editor.undo_count() != steps
+                    {
+                        self.status = format!("{}. {s}", self.status);
                     }
                 }
             }
@@ -846,7 +864,11 @@ impl Studio {
         match self.project.editor.run(&mut cmd) {
             Ok(e) => {
                 let end = cmd.end;
+                let recorded = matches!(cmd.op, PathOp::Record { .. });
                 self.changed(e);
+                if recorded {
+                    self.recorded_from(scene, frame);
+                }
                 self.status = match end {
                     Some(f) if f != frame => {
                         format!(

@@ -59,9 +59,7 @@ impl Studio {
                 .radius(8.0)
                 .center()
                 .fill(theme.accent)
-                .child(
-                    mm_gui::rune::icon(&icons::CLAPPER, badge * 0.6).color(theme.on_accent),
-                ),
+                .child(mm_gui::rune::icon(&icons::CLAPPER, badge * 0.6).color(theme.on_accent)),
             name.max_w(if fit.narrow() { 170.0 } else { 340.0 }),
             line(),
             row()
@@ -158,7 +156,11 @@ impl Studio {
                 button_h,
             )
             .expanded(self.scenes_open)
-            .fill(if self.scenes_open { theme.hover } else { theme.track })
+            .fill(if self.scenes_open {
+                theme.hover
+            } else {
+                theme.track
+            })
             .help("The movie's scenes: add, copy, move or delete them")
             .on_press(|s: &mut Studio| s.scenes_open = !s.scenes_open),
             self.preview_button(theme, button_h),
@@ -384,7 +386,18 @@ impl Studio {
                 330.0,
                 self.trim_items(theme),
             ),
-            Menu::Scenes => ("scene-pick".to_string(), Side::Top, 280.0, self.scene_items(theme)),
+            Menu::Finish => (
+                "finish-pick".to_string(),
+                Side::Top,
+                240.0,
+                self.finish_items(theme),
+            ),
+            Menu::Scenes => (
+                "scene-pick".to_string(),
+                Side::Top,
+                280.0,
+                self.scene_items(theme),
+            ),
             Menu::CameraMark(f) => (
                 format!("cam-mark-{f}"),
                 Side::Top,

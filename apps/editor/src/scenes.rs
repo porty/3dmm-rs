@@ -32,7 +32,10 @@ impl Studio {
         row()
             .key("scene-pick")
             .role("button")
-            .label(format!("Scene {i} of {}: go to another", self.scene_count()))
+            .label(format!(
+                "Scene {i} of {}: go to another",
+                self.scene_count()
+            ))
             .help("Go to another scene")
             .help_keys(["Page Up", "Page Down"])
             .help_side(Side::Top)
@@ -226,9 +229,8 @@ impl Studio {
                 .disabled(!on)
                 .opacity(if on { 1.0 } else { 0.45 })
         };
-        let transition = (self.project.doc().scene_info(i)).map_or("none", |s| {
-            transition_name(s.transition)
-        });
+        let transition =
+            (self.project.doc().scene_info(i)).map_or("none", |s| transition_name(s.transition));
         inspector::buttons()
             .child(b(
                 "mgr-dup",

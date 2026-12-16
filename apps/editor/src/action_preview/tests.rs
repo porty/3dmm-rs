@@ -943,9 +943,9 @@ fn it_stops_out_of_sight() {
         assert!(rt.state.action.pictures > n + 4, "{why}");
     };
     // Scrolled away (the wheel over the header, where there is no list).
-    let [x, y, w, _] = rect(&rt, "actor-name");
+    let [x, y, w, _] = rect(&rt, "sec-action");
     for _ in 0..6 {
-        rt.wheel(x + w / 2.0, y + 60.0, -120.0);
+        rt.wheel(x + w / 2.0, y + 8.0, -120.0);
         rt.frame(0.02);
     }
     if rt.presented("action-box").is_some_and(|b| b.0[1] > y) {
@@ -955,7 +955,7 @@ fn it_stops_out_of_sight() {
         }
     }
     still(&mut rt, "scrolled away");
-    rt.update(|_, tx| tx.scroll_into_view("actor-name"));
+    rt.update(|_, tx| tx.scroll_into_view("sec-action"));
     plays(&mut rt, "back");
     click(&mut rt, "sec-action");
     still(&mut rt, "folded");

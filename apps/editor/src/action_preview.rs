@@ -31,13 +31,16 @@ use crate::inspector::Section;
 /// How many rows of the list show at once: as many as fit the panel below the box and its
 /// controls ([`ABOVE_LIST`] points, without the box), within these.
 const ROWS: (usize, usize) = (5, 12);
-const ABOVE_LIST: f32 = 270.0;
+const ABOVE_LIST: f32 = 170.0;
 /// The 3-D text section's height, above this one for such an actor.
 const TEXT3D: f32 = 140.0;
 /// In a low panel the box is this high, with the buttons beside it, this wide: the list is
 /// what's wanted there.
 const LOW_BOX: f32 = 94.0;
-const BESIDE: f32 = 132.0;
+/// In one lower still it is this high, under the list.
+const TINY: f32 = 250.0;
+const TINY_BOX: f32 = 60.0;
+const BESIDE: f32 = 106.0;
 /// The widest and highest picture drawn, in pixels (a larger box scales it up).
 const MAX_PX: (f32, f32) = (900.0, 420.0);
 
@@ -474,6 +477,7 @@ impl Studio {
                 // Done: the next recording goes on with the action it has.
                 self.action.choice = None;
                 self.changed(e);
+                self.recorded_from(scene, frame);
                 self.status = format!(
                     "{label} with {name}: frames {}–{}",
                     self.frame_no(frame),
@@ -740,17 +744,19 @@ impl Studio {
         };
 
         // A low panel has a lower box, for the list's sake.
-        let panel = match self.action.panel_h.get() {
-            h if h > 0.0 => h - ABOVE_LIST,
-            // Not laid out yet.
-            _ => 300.0,
-        };
         let text = a.body.is_text() && self.section_open(Section::Text3d);
-        let panel = panel - if text { TEXT3D } else { 0.0 };
+        let panel = match self.action.panel_h.get() {
+            h if h > 0.0 => h,
+            // Not laid out yet.
+            _ => 470.0,
+        } - if text { TEXT3D } else { 0.0 };
+        let tiny = panel < TINY;
+        let panel = panel - ABOVE_LIST;
         let least = ROWS.0 as f32 * mm_gui::widgets::ROW_HEIGHT;
-        let beside = width >= 250.0 && panel - least < 130.0;
+        let beside = width >= 200.0 && (tiny || panel - least < 130.0);
         let (box_w, height) = if beside {
-            (width - BESIDE - 6.0, LOW_BOX)
+            let high = if tiny { TINY_BOX } else { LOW_BOX };
+            (width - BESIDE - 6.0, high)
         } else {
             let high = (width * 0.55).min(panel - least);
             (width, high.clamp(90.0, 190.0).round())
@@ -905,7 +911,10 @@ impl Studio {
         // Beside the box the buttons take no height of their own.
         let spare = if beside { 60.0 } else { 0.0 };
         let fit = (panel + spare - height) / mm_gui::widgets::ROW_HEIGHT;
-        let rows = (fit.max(0.0) as usize).clamp(ROWS.0, ROWS.1);
+        let rows = match tiny {
+            true => 3,
+            false => (fit.max(0.0) as usize).clamp(ROWS.0, ROWS.1),
+        };
 
         let can = chosen && n > 0;
         let apply = tip(
@@ -923,39 +932,31 @@ impl Studio {
         } else {
             apply.disabled(true).opacity(0.4)
         };
-        let record = tip(
-            toggle_button(
-                theme,
-                "action-record",
-                "● Record with it",
-                self.action_armed(),
-                |s: &mut Studio| s.record_with_action(),
-            ),
-            "Then drag on the stage: a walk with this action, starting at this frame of it",
-            &[],
-        );
-        let record = if n > 0 {
-            record
-        } else {
-            record.disabled(true).opacity(0.4)
+        let mut top = col().w_full().gap(6.0).child(title);
+        let list = action_list(theme, names, anid, current, rows);
+        // With so little room the list comes first.
+        let list = match tiny {
+            true => {
+                top = top.child(list);
+                None
+            }
+            false => Some(list),
         };
-        let top = col().w_full().gap(6.0).child(title);
         let top = if beside {
             let side = col()
                 .w(BESIDE)
                 .gap(4.0)
                 .child(apply.w_full())
-                .child(record.w_full())
                 .child(position);
             top.child(row().w_full().gap(6.0).child(pic).child(side))
                 .child(controls)
         } else {
-            top.child(pic)
-                .child(controls)
-                .child(position)
-                .child(crate::inspector::buttons().child(apply).child(record))
+            top.child(pic).child(controls).child(position).child(apply)
         };
-        top.child(action_list(theme, names, anid, current, rows))
+        match list {
+            Some(l) => top.child(l),
+            None => top,
+        }
     }
 }
 
