@@ -16,6 +16,7 @@
 
 pub mod actor;
 pub mod sound;
+pub mod tracks;
 
 use std::collections::VecDeque;
 use std::sync::Arc;

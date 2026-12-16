@@ -536,3 +536,35 @@ fn a_changed_library_shares_nothing() {
     let m = after(&lib, &m);
     assert!(shared(&lib, &m) && shared(&lib.clone(), &m));
 }
+
+/// How long sounds are heard, in frames.
+#[test]
+fn sound_spans() {
+    let mut a = scene(1, 20);
+    // 1 s = 6 frames; replaced by another sound effect after 3.
+    a.events = vec![
+        Ev::Sound(4, vec![(1, 0, 1)]),
+        Ev::Sound(7, vec![(2, 0, 2)]),
+        Ev::Sound(18, vec![(1, 0, 1)]),
+    ];
+    a.sounds = vec![(1, 1), (2, 2)];
+    let m = movie(&[scene(1, 3), a, scene(1, 3)], &[(1, 1000), (2, 500)]);
+    let t = mm_movie::scene_tracks(&m, 1);
+    let spans: Vec<_> = t
+        .sounds
+        .iter()
+        .map(|s| (s.first, s.last, s.arid, s.looping, s.timed, s.motion))
+        .collect();
+    assert_eq!(
+        spans,
+        [
+            (4, 6, None, false, true, false),
+            (7, 9, None, false, true, false),
+            // Goes on past the scene's end.
+            (18, 20, None, false, true, false),
+        ]
+    );
+    assert!(t.actors.is_empty() && t.scene == 1);
+    assert!(mm_movie::scene_tracks(&m, 0).sounds.is_empty());
+    assert!(mm_movie::scene_tracks(&m, 9).sounds.is_empty(), "no scene");
+}

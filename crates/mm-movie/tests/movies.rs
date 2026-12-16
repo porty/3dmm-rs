@@ -556,3 +556,75 @@ fn loading_after_the_other_edition_changes_nothing() {
         "no movie tells the discs' sounds, or their letters, apart"
     );
 }
+
+/// The timeline's spans say of every frame what playing the movie shows there.
+#[test]
+fn tracks_agree_with_playback() {
+    use mm_movie::{Doing, scene_tracks};
+    use std::collections::HashMap;
+
+    let Some((lib, list)) = setup() else { return };
+    let (mut kinds, mut stops, mut sounds) = (HashMap::new(), 0, 0);
+    for path in &list {
+        let bytes = std::fs::read(path).unwrap();
+        let movie = Arc::new(Movie::load_bytes(&lib, bytes).unwrap());
+        let name = path.file_name().unwrap().to_string_lossy();
+        let mut played: HashMap<(usize, i32), Vec<(i32, i32)>> = HashMap::new();
+        let mut started = vec![0; movie.data.scenes.len()];
+        let player = Player::new(
+            movie.clone(),
+            PlayerOptions {
+                pose: false,
+                ..PlayerOptions::default()
+            },
+        );
+        for f in player {
+            started[f.scene] += f.sounds_started.len();
+            if f.kind == ShotKind::Frame {
+                let mut on: Vec<_> = f.actors.iter().map(|a| (a.arid, a.action)).collect();
+                on.sort();
+                played.insert((f.scene, f.frame), on);
+            }
+        }
+        for (i, sf) in movie.data.scenes.iter().enumerate() {
+            let t = scene_tracks(&movie, i);
+            for frame in sf.first_frame..=sf.last_frame {
+                let mut on: Vec<_> = t
+                    .actors
+                    .iter()
+                    .filter_map(|a| a.at(frame).map(|s| (a.arid, s.action)))
+                    .collect();
+                on.sort();
+                assert_eq!(on, played[&(i, frame)], "{name}: scene {i} frame {frame}");
+            }
+            for a in &t.actors {
+                for w in a.spans.windows(2) {
+                    assert!(w[0].last < w[1].first, "{name}: {w:?}");
+                }
+                for s in &a.spans {
+                    assert!(s.first <= s.last && s.first >= sf.first_frame);
+                    assert!(s.last <= sf.last_frame);
+                    *kinds.entry(s.doing).or_insert(0) += 1;
+                }
+                // It is on stage where it stops, and was moving just before.
+                for &f in &a.stops {
+                    assert!(a.at(f).is_some(), "{name}: stop {f}");
+                    assert_eq!(a.at(f - 1).unwrap().doing, Doing::Moving, "{name}: {f}");
+                }
+                stops += a.stops.len();
+            }
+            assert!(
+                t.sounds
+                    .iter()
+                    .all(|s| s.first >= sf.first_frame && s.last <= sf.last_frame)
+            );
+            // Nothing heard is missing, though music from before isn't in the spans and a
+            // motion's sounds are put together.
+            // (A scene can ask for the music that is playing already: it isn't started again.)
+            assert!(!t.sounds.is_empty() || started[i] == 0, "{name}: scene {i}");
+            sounds += t.sounds.len();
+        }
+    }
+    println!("spans {kinds:?}, {stops} stops, {sounds} sounds");
+    assert!(kinds.len() == 3 && stops > 0 && sounds > 0);
+}

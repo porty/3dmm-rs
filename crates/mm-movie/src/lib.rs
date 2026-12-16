@@ -59,6 +59,7 @@ pub use file::{
     SceneEventKind, SceneFile, SceneSound, SoundType, TextBoxFile, Transition, Wait, Warning,
 };
 pub use load::{Body, LoadedBackground, Movie, ResolvedSound, Source};
+pub use play::tracks::{ActorSpan, ActorTrack, Doing, SceneTracks, SoundSpan, scene_tracks};
 pub use play::{
     ActorFrame, FramePart, FrameState, PartMaterial, Player, PlayerOptions, ShotKind, SoundCue,
     SoundStop, TextBoxFrame, TextMeasure, Timeline, WindowsMeasure, timeline,

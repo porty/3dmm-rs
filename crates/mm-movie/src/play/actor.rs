@@ -280,6 +280,13 @@ impl ActorPlay {
         self.body.is_text()
     }
 
+    /// Which entrance the actor on stage made and where on its route it is; `None` off
+    /// stage.
+    pub(crate) fn standing(&self) -> Option<(usize, Rtel)> {
+        self.on_stage
+            .then_some((self.iaev_add_cur.unwrap_or(0), self.rtel_cur))
+    }
+
     // ---- template queries -------------------------------------------------------
 
     fn action(&self, anid: i32) -> Option<&mm_model::Action> {
