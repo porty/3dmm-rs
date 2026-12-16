@@ -40,17 +40,22 @@ mod chrome;
 mod clipboard;
 mod inspector;
 mod library;
+mod look;
 mod prefs;
 mod project;
+mod rail;
 mod scene_time;
+mod scenes;
 mod select_box;
 mod sound_panel;
 mod sound_preview;
 mod stage;
+mod stage_bar;
 mod text3d_panel;
 mod text_tool;
 mod timeline;
 mod tools;
+mod tracks;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -73,7 +78,7 @@ use mm_gui::rune::ScrollSpec;
 use mm_gui::rune::{Align, Side};
 use mm_gui::widgets::{
     button, caption, heading, icon_button, label, menu, menu_button, menu_item, resize_grip,
-    slider, spacer, tile, toggle_button, toolbar,
+    spacer, tile, toggle_button, toolbar,
 };
 use mm_gui::{
     App, Cx, El, Filter, Framebuffer, FramebufferView, Image, Key, KeyEvent, Scaling, Theme,
@@ -88,7 +93,7 @@ use stage::Preview;
 /// Browser tiles.
 const TILE: (f32, f32) = (136.0, 77.0);
 /// The stage keeps at least this width (points) when the side panels are wide.
-const CENTRE_MIN_W: f32 = 420.0;
+const CENTRE_MIN_W: f32 = 480.0;
 /// How long a notice ("Saved") shows, in seconds.
 const TOAST_S: f64 = 2.5;
 /// Remembered preferences are written this long (seconds) after the last change.
@@ -148,6 +153,8 @@ enum Menu {
     CameraMark(i32),
     /// Where the scene starts and ends (by the timeline).
     Trim,
+    /// The movie's scenes (by the timeline).
+    Scenes,
     /// A scene's thumbnail was right-clicked.
     Scene(usize),
     /// A sound of the listener (the sounds at this frame) was right-clicked.
@@ -429,18 +436,34 @@ struct Studio {
     panel: Panel,
     /// The sound a sound's context menu was opened on: its scene, frame and the sound.
     sound_menu: Option<(usize, i32, mm_edit::SoundHere)>,
-    /// The timeline lanes' zoom (1 fits the scene).
+    /// The timeline's zoom (1 fits the scene), and how far along it is then, in points.
     zoom: f32,
-    /// The frame and zoom the lanes were last scrolled to show the playhead at.
+    pan: f32,
+    /// How its frames were last laid out.
+    scale: std::cell::Cell<timeline::Scale>,
+    /// What its rows show, kept for each state of the document.
+    timeline_cache: std::cell::RefCell<tracks::Cache>,
+    /// The frame and zoom it was last moved along for, to show the playhead.
     playhead_shown: (i32, f32),
-    /// The scene's end being dragged on the timeline.
+    /// The actor whose row was last scrolled to.
+    row_shown: Option<i32>,
+    /// The scene's end being dragged on the timeline, and the scene being trimmed.
     end_drag: Option<scene_time::EndDrag>,
+    trimming: Option<timeline::Trimming>,
+    /// The scenes' panel is open.
+    scenes_open: bool,
     /// The inspector's collapsed sections.
     collapsed: Vec<inspector::Section>,
     /// The background chosen in the library (its cameras are shown).
     bg_choice: Option<Tag>,
     /// The library's tab, and its filters.
     lib_tab: LibTab,
+    /// In a narrow window the library is over the stage: whether it is open.
+    lib_over: bool,
+    /// The window's size as last laid out.
+    fit: std::cell::Cell<look::Fit>,
+    /// The names drawn over the actors on the stage.
+    tags: Vec<stage_bar::Tag>,
     actor_filter: mm_gui::rune::TextEdit,
     bg_filter: mm_gui::rune::TextEdit,
     /// The next placement point "Place at the camera's spot" uses (retail's cycle).
@@ -561,11 +584,24 @@ impl Studio {
             panel: Panel::Inspector,
             sound_menu: None,
             zoom: 1.0,
+            pan: 0.0,
+            scale: Default::default(),
+            timeline_cache: Default::default(),
             playhead_shown: (0, 1.0),
+            row_shown: None,
             end_drag: None,
+            trimming: None,
+            scenes_open: false,
             collapsed: Vec::new(),
             bg_choice: None,
-            lib_tab: LibTab::Actors,
+            // (A new movie starts with a set.)
+            lib_tab: LibTab::Backgrounds,
+            lib_over: false,
+            fit: std::cell::Cell::new(look::Fit {
+                w: <Studio as App>::SIZE.0,
+                h: <Studio as App>::SIZE.1,
+            }),
+            tags: Vec::new(),
             actor_filter: Default::default(),
             bg_filter: Default::default(),
             place_point: 0,
@@ -822,11 +858,6 @@ impl Studio {
 
     // ---- the layout ----
 
-    fn toggle_library(&mut self) {
-        self.layout.library = !self.layout.library;
-        self.remember();
-    }
-
     fn toggle_inspector(&mut self) {
         self.layout.inspector = !self.layout.inspector;
         self.remember();
@@ -845,6 +876,7 @@ impl Studio {
     /// Both panels shown at their usual widths.
     fn reset_layout(&mut self) {
         self.layout = prefs::Layout::default();
+        self.lib_over = false;
         self.remember();
         self.status = "Layout reset".into();
     }
@@ -932,6 +964,7 @@ impl Studio {
         self.track = None;
         self.scratch = None;
         self.scratch_due = !matches!(self.gesture, tools::Gesture::None);
+        self.timeline_cache.get_mut().clear();
         self.stale_all();
     }
 
@@ -961,7 +994,7 @@ impl Studio {
                 self.picker = None;
                 self.status = match mm_content::locate::Settings::remember_content(&path) {
                     Ok(f) => format!(
-                        "Content: {} (remembered in {}) · add a scene (Add scene, under the stage)",
+                        "Content: {} (remembered in {}) · choose a set (left) to add a scene",
                         path.display(),
                         f.display()
                     ),
@@ -1278,6 +1311,8 @@ impl Studio {
         self.project = p;
         self.gesture = tools::Gesture::None;
         self.end_drag = None;
+        self.trimming = None;
+        self.scenes_open = false;
         if relib {
             self.use_library();
         } else {
@@ -1290,6 +1325,13 @@ impl Studio {
         self.playing = false;
         self.tool = Tool::Select;
         self.panel = Panel::Inspector;
+        self.lib_over = false;
+        self.bg_choice = None;
+        self.lib_tab = if self.scene_count() == 0 {
+            LibTab::Backgrounds
+        } else {
+            LibTab::Actors
+        };
         self.thumbs = (0..self.scene_count()).map(|_| (None, true)).collect();
         #[cfg(target_arch = "wasm32")]
         self.web.replaced();
@@ -1299,7 +1341,7 @@ impl Studio {
         match Project::new_movie() {
             Ok(p) => {
                 self.replace_project(p);
-                self.status = "New movie: add a scene (Add scene, under the stage)".into();
+                self.status = "New movie: choose a set (left) to add a scene".into();
             }
             Err(e) => self.status = e,
         }
@@ -1680,6 +1722,7 @@ impl Studio {
         }
         self.end_text_edit();
         self.end_drag = None;
+        self.trimming = None;
         self.refresh_shown();
         if self.cursor().scene.is_some()
             && let Some(movie) = self.preview.as_ref().map(|p| p.movie.clone())
@@ -1721,6 +1764,9 @@ impl Studio {
             self.selected = None;
             self.panel = Panel::Inspector;
             self.bg_choice = None;
+            // Next, someone to put in it.
+            self.lib_tab = LibTab::Actors;
+            self.lib_over = false;
         }
     }
 
@@ -1738,6 +1784,7 @@ impl Studio {
                     frame,
                 });
                 self.panel = Panel::Inspector;
+                self.lib_over = false;
             }
             Err(e) => self.status = format!("Background: {e}"),
         }
@@ -1857,6 +1904,7 @@ impl Studio {
         self.selected = Some(arid);
         self.tool = Tool::Select;
         self.panel = Panel::Inspector;
+        self.lib_over = false;
         Some(arid)
     }
 
@@ -2096,6 +2144,7 @@ impl Studio {
             (None, Some(sh)) => &sh.state,
             (None, None) => return changed,
         };
+        let mut tags = Vec::new();
         if let Some(cam) = self
             .preview
             .as_ref()
@@ -2112,10 +2161,12 @@ impl Studio {
                 .filter(|t| self.scratch.is_none() && t.0.1 == scene)
                 .map(|t| t.1.as_slice());
             self.draw_overlays(&mut img, &cam, state, track);
+            tags = self.name_tags(state, &cam);
         }
         if self.fb.try_resize(img.width, img.height).is_err() {
             return changed;
         }
+        self.tags = tags;
         self.fb.rgba_mut().copy_from_slice(&img.rgba);
         self.presented = Some(key);
         self.view.present(&mut self.fb);
@@ -2286,7 +2337,7 @@ impl App for Studio {
         let (lib, mut status) = match load_library(&args.content) {
             Ok(l) => (
                 Some(l),
-                "New movie: add a scene (Add scene, under the stage)".to_string(),
+                "New movie: choose a set (left) to add a scene".to_string(),
             ),
             Err(e) => (None, e),
         };
@@ -2375,12 +2426,18 @@ impl App for Studio {
             changed = true;
         }
         changed |= self.points_tick();
-        // Zoomed in, the lanes follow the playhead.
+        // Zoomed in, the timeline follows the playhead.
         let shown = (self.frame_shown(), self.zoom);
-        if self.zoom > 1.0 && shown != self.playhead_shown {
-            t.rune().scroll_into_view_in("lanes-scroll", "playhead");
+        if self.zoom > 1.0 && shown != self.playhead_shown && shown.1 == self.playhead_shown.1 {
+            self.follow_playhead();
+            changed = true;
         }
         self.playhead_shown = shown;
+        self.show_selected_row(t.rune());
+        if self.trimming.is_some() && self.trimming().is_none() {
+            self.trimming = None;
+            changed = true;
+        }
         changed |= self.sound_tick(now);
         if self.audio.pending() {
             t.wake_after(std::time::Duration::from_millis(50));
@@ -2421,12 +2478,18 @@ impl App for Studio {
             // More may be stale: come back next frame.
             t.next_frame();
         }
+        // The waves of the sounds on the timeline, one at a time.
+        if !self.playing && !self.gesture_live() && self.wave_tick() {
+            changed = true;
+            t.next_frame();
+        }
         // A context menu whose scene or sound has gone closes.
         let stale = match self.menu {
             Some(Menu::Scene(i)) => i >= self.scene_count(),
             Some(Menu::Sound(i, _)) => self.playing || self.sound_menu_target(i).is_none(),
             // (It trims at the frame it was opened at.)
             Some(Menu::Edit) => self.playing,
+            Some(Menu::Scenes) => self.scene_count() == 0,
             Some(Menu::Stage(..) | Menu::Cameras | Menu::Trim) => {
                 self.cursor().scene.is_none() || self.playing
             }
@@ -2535,11 +2598,17 @@ impl App for Studio {
             Key::Escape => {
                 if self.end_drag.take().is_some() {
                     self.status = "Cancelled".into();
+                } else if std::mem::take(&mut self.lib_over) {
+                    // (It was over the stage.)
                 } else if !matches!(self.gesture, tools::Gesture::None) {
                     self.gesture = tools::Gesture::None;
                     self.scratch = None;
                     self.overlay += 1;
                     self.status = "Cancelled".into();
+                } else if self.trimming.take().is_some() {
+                    self.status = "The scene stays as it is".into();
+                } else if std::mem::take(&mut self.scenes_open) {
+                    // (Its panel.)
                 } else if self.editing.is_some() {
                     self.end_text_edit();
                 } else if self.points.take().is_some() {
@@ -2657,6 +2726,10 @@ impl App for Studio {
         self.save_prefs();
     }
 
+    fn theme(&self) -> Theme {
+        look::theme()
+    }
+
     fn scenes() -> mm_gui::Scenes<Self> {
         &[
             ("no-panels", |s| {
@@ -2673,8 +2746,24 @@ impl App for Studio {
     fn view(&self, cx: &mut Cx<Self>, theme: &Theme) -> El {
         let panel_h = cx.layout_size("inspector-scroll").map(|[_, h]| h);
         self.action.note_view(cx.is_reduced_motion(), panel_h);
-        let root_w = cx.layout_size("root").map_or(Self::SIZE.0, |[w, _]| w);
-        let (library_w, inspector_w) = self.layout.fitted(root_w, CENTRE_MIN_W);
+        cx.focus_ring(2.0, 2.0, look::focus());
+        let [w, h] = cx
+            .layout_size("root")
+            .unwrap_or([Self::SIZE.0, Self::SIZE.1]);
+        self.fit.set(look::Fit { w, h });
+        let fit = self.fit();
+        let beside = !fit.narrow();
+        let (library_w, inspector_w) = prefs::Layout {
+            library: self.layout.library && beside,
+            // A small window has a slimmer inspector than the one asked for.
+            inspector_w: if beside {
+                self.layout.inspector_w
+            } else {
+                self.layout.inspector_w.min((w * 0.26).max(prefs::PANEL_MIN_W))
+            },
+            ..self.layout
+        }
+        .fitted(w - fit.rail(), CENTRE_MIN_W);
         let main = col()
             .key("root")
             .w_full()
@@ -2729,17 +2818,15 @@ impl App for Studio {
             .child(stage);
         // A context menu opened on the stage hangs from where it was right-clicked.
         if let Some(Menu::Stage(x, y)) = self.menu {
-            let (bw, bh) = cx
-                .layout_size("stage-box")
-                .map_or((0.0, 0.0), |[w, h]| (w, h));
-            let (fw, fh) = stage::stage_size();
-            let k = (bw / fw as f32).min(bh / fh as f32).max(0.0);
-            let (ox, oy) = ((bw - fw as f32 * k) / 2.0, (bh - fh as f32 * k) / 2.0);
+            let (ox, oy, k) = self.picture_at(cx);
             stage_box = stage_box.child(
                 el().key("stage-menu-anchor")
                     .absolute(ox + x * k, oy + y * k)
                     .size(1.0, 1.0),
             );
+        }
+        for e in self.stage_marks(cx, theme) {
+            stage_box = stage_box.child(e);
         }
         if let Some((msg, _)) = &self.toast {
             stage_box = stage_box.child(
@@ -2768,17 +2855,31 @@ impl App for Studio {
         if let Some(o) = self.text_overlay(cx, theme) {
             stage_box = stage_box.child(o);
         }
+        let centre_w = cx.layout_size("centre").map_or(800.0, |[w, _]| w);
         let centre = col()
             .key("centre")
             .w(0.0)
             .min_w(0.0)
             .grow(1.0)
             .h_full()
-            .child(self.tool_bar(theme))
-            .child(stage_box)
-            .child(self.transport(theme));
-        let mut body = row().w_full().grow(1.0).min_h(0.0);
-        if self.layout.library {
+            .fill(theme.stage)
+            .child(self.tool_bar(theme, centre_w))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .px(8.0)
+                    .child(stage_box),
+            )
+            .child(self.transport(cx, theme));
+        let mut body = row()
+            .key("body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(self.rail(theme));
+        if self.layout.library && beside {
             body = body
                 .child(self.library_panel(theme, library_w))
                 .child(resize_grip(
@@ -2807,6 +2908,15 @@ impl App for Studio {
                 ))
                 .child(self.right_panel(theme, inspector_w));
         }
+        if self.lib_over && !beside {
+            // Over the stage, from the rail.
+            body = body.child(
+                self.library_panel(theme, self.layout.library_w.min(w * 0.4))
+                    .pin(Some(fit.rail()), Some(0.0), None, Some(0.0))
+                    .hit()
+                    .shadow(4.0, 24.0, mm_gui::Color::BLACK.alpha(0.5)),
+            );
+        }
         let body = col()
             .w_full()
             .grow(1.0)
@@ -2815,12 +2925,12 @@ impl App for Studio {
             .child(self.bottom(cx, theme));
         let status = row()
             .w_full()
-            .h(26.0)
-            .px(10.0)
+            .h(fit.status())
+            .px(12.0)
             .gap(16.0)
             .center_y()
-            .fill(theme.panel)
-            .child(label(theme, self.info()).truncate().max_w(420.0))
+            .fill(theme.bg)
+            .child(caption(theme, self.info()).key("info").max_lines(1).truncate().max_w(420.0))
             .child(
                 caption(theme, self.status.clone())
                     .key("status")
@@ -2838,6 +2948,12 @@ impl App for Studio {
         let sound = self.audio.notice.clone();
         let status = status.child(caption(theme, sound).truncate());
         let mut root = main.child(body).child(status);
+        if self.scenes_open {
+            root = root.child(
+                self.scenes_panel(theme, w)
+                    .pin(None, Some(fit.header() + 6.0), Some(12.0), None),
+            );
+        }
         if let Some(d) = self.dialog {
             root = root.child(self.dialog_el(theme, d));
         }

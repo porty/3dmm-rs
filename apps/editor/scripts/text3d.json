@@ -1,5 +1,5 @@
 {"events": [
-  {"t": 0.3, "type": "tap", "key": "scene-add"},
+  {"t": 0.3, "type": "tap", "key": "empty-new-scene"},
   {"t": 1.2, "type": "tap", "key": "bg-0"},
   {"t": 2.1, "type": "tap", "key": "cam-0"},
   {"t": 2.4, "type": "tap", "key": "frame-add"},
@@ -10,7 +10,7 @@
   {"t": 3.7, "type": "tap", "key": "t3d-new-font-next"},
   {"t": 3.9, "type": "tap", "key": "t3d-add"},
   {"t": 4.6, "type": "mark", "name": "browser"},
-  {"t": 4.7, "type": "tap", "x": 745, "y": 490},
+  {"t": 4.7, "type": "tap", "x": 789, "y": 479},
   {"t": 5.2, "type": "mark", "name": "placed"},
   {"t": 5.3, "type": "tap", "key": "t3d-edit-text"},
   {"t": 5.4, "type": "key", "name": "a", "cmd": true},

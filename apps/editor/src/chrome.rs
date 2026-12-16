@@ -1,17 +1,19 @@
-//! The window's chrome: the top bar and its menus, the stage tools, the transport bar
-//! under the stage, the unsaved-changes prompt.
+//! The window's chrome: the top bar and its menus, the unsaved-changes prompt, dialogs, and
+//! what there is instead of a stage before the first scene.
 
 use mm_gui::text;
-use mm_gui::widgets::{Segment, menu_heading, segmented};
+use mm_gui::widgets::menu_heading;
 
+use crate::look::{self, Kind};
 use crate::sound_panel::VOLUME_STEP;
 
 use super::*;
 
 impl Studio {
-    /// The top bar: the library's button, File, Edit and View, undo, redo and save, the
-    /// movie's name, the keys, the inspector's button.
+    /// The top bar: the movie's name and whether it is saved, the menus, undo, redo and
+    /// save, the keys, the inspector's button, the scenes, and the movie from its start.
     pub(crate) fn toolbar(&self, theme: &Theme) -> El {
+        let fit = self.fit();
         let undo = match self.project.editor.undo_label() {
             Some(l) => format!("Undo {l}"),
             None => "Nothing to undo".into(),
@@ -20,103 +22,188 @@ impl Studio {
             Some(l) => format!("Redo {l}"),
             None => "Nothing to redo".into(),
         };
+        // Words with nothing behind them until the pointer is there, as in a menu bar.
         let menu_b = |key: &str, label: &str, tipt: &str, m: Menu| {
-            menu_button(
-                theme,
-                key,
-                label,
-                tipt,
-                self.menu == Some(m),
-                move |s: &mut Studio| s.toggle_menu(m),
-            )
+            let open = self.menu == Some(m);
+            let mut b = menu_button(theme, key, label, tipt, open, move |s: &mut Studio| {
+                s.toggle_menu(m)
+            });
+            if !open {
+                b = b.fill(mm_gui::Color::TRANSPARENT);
+            }
+            b.pl(8.0).pr(2.0)
         };
-        let items = vec![
-            icon_button(
-                theme,
-                "library-toggle",
-                &icons::SIDEBAR,
-                if self.layout.library {
-                    "Hide the library"
-                } else {
-                    "Show the library"
-                },
-                &["["],
-                false,
-                |s: &mut Studio| s.toggle_library(),
-            )
-            .help_side(Side::Right),
-            menu_b("menu-file", "File", "New, open and save movies", Menu::File),
-            menu_b(
-                "menu-edit",
-                "Edit",
-                "Undo, redo, cut, copy, paste",
-                Menu::Edit,
-            ),
-            menu_b("menu-view", "View", "The panels and the layout", Menu::View),
-            el().w(8.0),
-            icon_button(
-                theme,
-                "undo",
-                &icons::UNDO,
-                &undo,
-                &["Ctrl", "Z"],
-                false,
-                |s: &mut Studio| s.undo(),
-            ),
-            icon_button(
-                theme,
-                "redo",
-                &icons::REDO,
-                &redo,
-                &["Ctrl", "Y"],
-                false,
-                |s: &mut Studio| s.redo(),
-            ),
-            icon_button(
-                theme,
-                "save",
-                &icons::SAVE,
-                "Save the movie",
-                &["Ctrl", "S"],
-                false,
-                |_: &mut Studio| {},
-            )
-            .on_press_tx(|s: &mut Studio, tx| s.file_save(tx)),
-            spacer(),
+        let badge = fit.badge();
+        let mut name = col().min_w(0.0).shrink().child(
             text(self.title_text())
                 .key("title")
-                .font(theme.title)
+                .font(look::H1)
                 .color(theme.text)
                 .max_lines(1)
                 .truncate()
                 .min_w(0.0),
+        );
+        if !fit.small() {
+            name = name.child(
+                caption(theme, self.saved_text())
+                    .key("save-state")
+                    .role("status")
+                    .max_lines(1),
+            );
+        }
+        let line = || el().w(1.0).h(24.0).fill(theme.panel_border);
+        let button_h = fit.button();
+        let items = vec![
+            el().size(badge, badge)
+                .min_w(badge)
+                .radius(8.0)
+                .center()
+                .fill(theme.accent)
+                .child(
+                    mm_gui::rune::icon(&icons::CLAPPER, badge * 0.6).color(theme.on_accent),
+                ),
+            name.max_w(if fit.narrow() { 170.0 } else { 340.0 }),
+            line(),
+            row()
+                .key("menu-bar")
+                .gap(2.0)
+                .child(menu_b(
+                    "menu-file",
+                    "File",
+                    "New, open and save movies",
+                    Menu::File,
+                ))
+                .child(menu_b(
+                    "menu-edit",
+                    "Edit",
+                    "Undo, redo, cut, copy, paste",
+                    Menu::Edit,
+                ))
+                .child(menu_b(
+                    "menu-view",
+                    "View",
+                    "The panels and the layout",
+                    Menu::View,
+                )),
+            line(),
+            row()
+                .gap(2.0)
+                .child(icon_button(
+                    theme,
+                    "undo",
+                    &icons::UNDO,
+                    &undo,
+                    &["Ctrl", "Z"],
+                    false,
+                    |s: &mut Studio| s.undo(),
+                ))
+                .child(icon_button(
+                    theme,
+                    "redo",
+                    &icons::REDO,
+                    &redo,
+                    &["Ctrl", "Y"],
+                    false,
+                    |s: &mut Studio| s.redo(),
+                ))
+                .child(
+                    icon_button(
+                        theme,
+                        "save",
+                        &icons::SAVE,
+                        "Save the movie",
+                        &["Ctrl", "S"],
+                        false,
+                        |_: &mut Studio| {},
+                    )
+                    .on_press_tx(|s: &mut Studio, tx| s.file_save(tx)),
+                ),
             spacer(),
-            icon_button(
+            row()
+                .gap(2.0)
+                .child(
+                    icon_button(
+                        theme,
+                        "help",
+                        &icons::HELP,
+                        "Keyboard shortcuts",
+                        &["?"],
+                        self.dialog == Some(Dialog::Shortcuts),
+                        |s: &mut Studio| s.toggle_dialog(Dialog::Shortcuts),
+                    )
+                    .help_side(Side::Bottom),
+                )
+                .child(
+                    icon_button(
+                        theme,
+                        "inspector-toggle",
+                        &icons::SIDEBAR_RIGHT,
+                        if self.layout.inspector {
+                            "Hide the inspector"
+                        } else {
+                            "Show the inspector"
+                        },
+                        &["]"],
+                        false,
+                        |s: &mut Studio| s.toggle_inspector(),
+                    )
+                    .help_side(Side::Bottom),
+                ),
+            look::big_button(
                 theme,
-                "help",
-                &icons::HELP,
-                "Keyboard shortcuts",
-                &["?"],
-                self.dialog == Some(Dialog::Shortcuts),
-                |s: &mut Studio| s.toggle_dialog(Dialog::Shortcuts),
+                "scenes-button",
+                "Scenes",
+                Some(&icons::LAYERS),
+                Kind::Plain,
+                button_h,
             )
-            .help_side(Side::Left),
-            icon_button(
-                theme,
-                "inspector-toggle",
-                &icons::SIDEBAR_RIGHT,
-                if self.layout.inspector {
-                    "Hide the inspector"
-                } else {
-                    "Show the inspector"
-                },
-                &["]"],
-                false,
-                |s: &mut Studio| s.toggle_inspector(),
-            )
-            .help_side(Side::Left),
+            .expanded(self.scenes_open)
+            .fill(if self.scenes_open { theme.hover } else { theme.track })
+            .help("The movie's scenes: add, copy, move or delete them")
+            .on_press(|s: &mut Studio| s.scenes_open = !s.scenes_open),
+            self.preview_button(theme, button_h),
         ];
         toolbar(theme, items)
+            .h(fit.header())
+            .px(if fit.small() { 12.0 } else { 20.0 })
+            .gap(if fit.small() { 8.0 } else { 12.0 })
+            .border_sides([0.0, 0.0, 1.0, 0.0], theme.panel_border)
+    }
+
+    /// Plays the whole movie, from its first scene; pressed again, stops it.
+    fn preview_button(&self, theme: &Theme, h: f32) -> El {
+        let (label, pic, tipt) = if self.playing {
+            ("Stop", &icons::PAUSE, "Stop the movie here")
+        } else {
+            ("Preview", &icons::PLAY, "Play the movie from its start")
+        };
+        look::big_button(theme, "preview", label, Some(pic), Kind::Main, h)
+            .min_w(108.0)
+            .help(tipt)
+            .on_press(|s: &mut Studio| s.preview_movie())
+    }
+
+    /// The movie from its first scene's first frame, or a stop.
+    pub(crate) fn preview_movie(&mut self) {
+        if !self.playing {
+            if self.scene_count() == 0 {
+                self.status = "Nothing to play yet: add a scene first".into();
+                return;
+            }
+            self.goto_scene(0);
+        }
+        self.toggle_play();
+    }
+
+    /// Whether the movie is saved, under its name.
+    fn saved_text(&self) -> &'static str {
+        if self.modified() {
+            "Unsaved changes"
+        } else if self.scene_count() == 0 {
+            "New movie"
+        } else {
+            "All changes saved"
+        }
     }
 
     /// The movie's name for the top bar, with a dot while there are unsaved changes.
@@ -291,7 +378,13 @@ impl Studio {
                 }
                 ("stage-menu-anchor".to_string(), Side::Bottom, 230.0, v)
             }
-            Menu::Trim => ("trim".to_string(), Side::Top, 330.0, self.trim_items(theme)),
+            Menu::Trim => (
+                "trim-menu".to_string(),
+                Side::Top,
+                330.0,
+                self.trim_items(theme),
+            ),
+            Menu::Scenes => ("scene-pick".to_string(), Side::Top, 280.0, self.scene_items(theme)),
             Menu::CameraMark(f) => (
                 format!("cam-mark-{f}"),
                 Side::Top,
@@ -391,228 +484,6 @@ impl Studio {
             _ => FileRequest::new("Save the movie").filter("3DMM movies", &["3mm"]),
         };
         r.file_name_opt(self.project.name.clone())
-    }
-
-    /// The stage tools, over the stage: one segmented control.
-    pub(crate) fn tool_bar(&self, theme: &Theme) -> El {
-        let tools: [(&str, &'static mm_gui::rune::Icon, &str, Tool, &str, &str); 5] = [
-            (
-                "tool-select",
-                &icons::POINTER,
-                "Select",
-                Tool::Select,
-                "Select and move actors and text boxes",
-                "V",
-            ),
-            (
-                "tool-record",
-                &icons::RECORD,
-                "Record",
-                Tool::Record,
-                "Drag to record the selected actor's walk",
-                "R",
-            ),
-            (
-                "tool-points",
-                &icons::POINTS,
-                "Points",
-                Tool::Points,
-                "Click the points of a walk (Enter finishes)",
-                "P",
-            ),
-            (
-                "tool-text",
-                &icons::TEXT,
-                "Story Text",
-                Tool::Text { story: true },
-                "Drag a rectangle for a story text box",
-                "T",
-            ),
-            (
-                "tool-credits",
-                &icons::CREDITS,
-                "Credits",
-                Tool::Text { story: false },
-                "Drag a rectangle for scrolling credits",
-                "C",
-            ),
-        ];
-        let segs: Vec<Segment> = tools
-            .iter()
-            .map(|(key, icon, label, _, tipt, k)| Segment {
-                key: key.to_string(),
-                icon: Some(*icon),
-                label: label.to_string(),
-                tip: tipt.to_string(),
-                keys: vec![k.to_string()],
-            })
-            .collect();
-        let selected = tools.iter().position(|t| t.3 == self.tool);
-        let mut r = row()
-            .key("tools")
-            .w_full()
-            .h(40.0)
-            .px(8.0)
-            .gap(6.0)
-            .center_y()
-            .fill(theme.panel)
-            .child(segmented(
-                theme,
-                "tool-group",
-                &segs,
-                selected,
-                move |s: &mut Studio, i| s.set_tool(tools[i].3),
-            ));
-        if let Tool::Place(_) = self.tool {
-            r = r.child(
-                caption(theme, "Placing: click the floor (Esc cancels)")
-                    .key("placing-note")
-                    .max_lines(1),
-            );
-        }
-        if let Some(p) = &self.points {
-            r = r
-                .child(
-                    button(
-                        theme,
-                        "points-finish",
-                        &format!("Finish ({})", p.points.len()),
-                        |s: &mut Studio| {
-                            s.finish_points();
-                        },
-                    )
-                    .help("Record the walk through the points clicked")
-                    .help_keys(["Enter"]),
-                )
-                .child(
-                    button(theme, "points-hold", "Stand 1 s", |s: &mut Studio| {
-                        s.hold_point()
-                    })
-                    .help("Stand still for a second at the last point"),
-                );
-        }
-        r.child(spacer()).child(
-            toggle_button(
-                theme,
-                "ground",
-                "Respect ground",
-                self.ground,
-                |s: &mut Studio| s.ground = !s.ground,
-            )
-            .help("Paths stay on or above the floor")
-            .help_keys(["G"]),
-        )
-    }
-
-    /// The transport bar under the stage: where the cursor is, start, a frame back,
-    /// play/pause, a frame on, end, and the camera view (while recording, how far the
-    /// scene's end is).
-    pub(crate) fn transport(&self, theme: &Theme) -> El {
-        let has = self.frames().is_some();
-        let b = |key: &str,
-                 icon: &'static mm_gui::rune::Icon,
-                 help: &str,
-                 keys: &[&str],
-                 f: fn(&mut Studio)| {
-            icon_button(
-                theme,
-                key,
-                icon,
-                help,
-                keys,
-                false,
-                move |s: &mut Studio| {
-                    if s.frames().is_some() {
-                        f(s)
-                    }
-                },
-            )
-            .help_side(Side::Top)
-        };
-        let play = icon_button(
-            theme,
-            "play",
-            if self.playing {
-                &icons::PAUSE
-            } else {
-                &icons::PLAY
-            },
-            if self.playing {
-                "Pause"
-            } else {
-                "Play from here"
-            },
-            &["Space"],
-            self.playing,
-            |s: &mut Studio| s.toggle_play(),
-        )
-        .help_side(Side::Top);
-        let buttons = row()
-            .key("transport-buttons")
-            .gap(2.0)
-            .center_y()
-            .child(b(
-                "frame-first",
-                &icons::START,
-                "The scene's first frame",
-                &["Home"],
-                Studio::goto_first_frame,
-            ))
-            .child(b(
-                "frame-prev",
-                &icons::FRAME_BACK,
-                "One frame back",
-                &["←"],
-                |s| s.step_frame(-1),
-            ))
-            .child(play)
-            .child(b(
-                "frame-next",
-                &icons::FRAME_ON,
-                "One frame on",
-                &["→"],
-                |s| s.step_frame(1),
-            ))
-            .child(b(
-                "frame-last",
-                &icons::END,
-                "The scene's last frame",
-                &["End"],
-                Studio::goto_last_frame,
-            ));
-        let side = |e: El| row().w(0.0).grow(1.0).min_w(0.0).center_y().child(e);
-        let mut right = row().w(0.0).grow(1.0).min_w(0.0).center_y().child(spacer());
-        if let (Some(w), Some(frames)) = (self.recording(), self.frames()) {
-            let left = scene_time::left_text(frames, w.end);
-            right = right.child(
-                label(theme, left.as_str())
-                    .key("frames-left")
-                    .role("status")
-                    .label(left)
-                    .color(scene_time::Pace::of(frames, w.end).color(theme))
-                    .max_lines(1),
-            );
-        } else if has {
-            right = right.child(self.camera_button(theme));
-        }
-        row()
-            .key("transport")
-            .w_full()
-            .h(44.0)
-            .px(10.0)
-            .gap(8.0)
-            .center_y()
-            .fill(theme.panel)
-            .border_sides([1.0, 0.0, 0.0, 0.0], theme.panel_border)
-            .child(side(
-                label(theme, self.position_text())
-                    .key("position")
-                    .font(theme.mono)
-                    .max_lines(1)
-                    .truncate(),
-            ))
-            .child(buttons)
-            .child(right)
     }
 
     pub(crate) fn prompt_bar(&self, theme: &Theme, p: Pending) -> El {

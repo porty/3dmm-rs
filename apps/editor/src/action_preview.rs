@@ -216,7 +216,7 @@ impl Studio {
         Some((i32::try_from(c.anid).ok()?, i32::try_from(cel).ok()?))
     }
 
-    fn action_name(&self, anid: i32) -> String {
+    pub(crate) fn action_name(&self, anid: i32) -> String {
         self.selected_frame()
             .and_then(|a| {
                 a.body
@@ -226,6 +226,21 @@ impl Studio {
                     .map(|a| a.name.trim().to_string())
             })
             .unwrap_or_default()
+    }
+
+    /// The name of the action a recording is made with: the one chosen for it, or the one
+    /// the actor has.
+    pub(crate) fn recording_name(&self) -> String {
+        let anid = match self.gesture {
+            tools::Gesture::Record { action, .. } => action.map(|a| a.0),
+            _ => self.chosen_action().map(|a| a.0),
+        };
+        let anid = anid.or_else(|| self.selected_frame().map(|a| a.action));
+        let name = anid.map_or_else(String::new, |a| self.action_name(a));
+        match tracks::plain_name(&name) {
+            "" => "Walk".into(),
+            n => n.to_string(),
+        }
     }
 
     /// Take over what the selected actor does at the cursor, dropping a choice made for

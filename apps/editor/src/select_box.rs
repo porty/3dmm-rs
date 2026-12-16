@@ -82,6 +82,23 @@ impl SelectBox {
         )
     }
 
+    /// The middle of the box's top as it shows on the stage, in stage pixels: where a label
+    /// goes. None if a corner is behind the camera.
+    pub fn crown(&self, cam: &Camera) -> Option<Pixel> {
+        let to_view = self.frame.then(&cam.world_to_view());
+        let hither = cam.hither.max(MIN_HITHER);
+        let (mut left, mut right, mut top) = (f32::INFINITY, f32::NEG_INFINITY, f32::INFINITY);
+        for i in 0..8 {
+            let p = to_view.transform_point(self.corner(i));
+            if !finite(p) || -p.z <= hither {
+                return None;
+            }
+            let (x, y) = cam.project_view(p, STAGE.0, STAGE.1);
+            (left, right, top) = (left.min(x), right.max(x), top.min(y));
+        }
+        Some(((left + right) / 2.0, top))
+    }
+
     /// The edges in front of the camera on the stage, in stage pixels, and whether each
     /// is drawn solid: on a side of the box that faces the camera, or all of them where
     /// the camera is inside the box.

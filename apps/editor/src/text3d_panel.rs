@@ -635,6 +635,7 @@ fn picker(
 ) -> El {
     let g = f.clone();
     row()
+        .w_full()
         .gap(6.0)
         .center_y()
         .child(button(
@@ -643,7 +644,15 @@ fn picker(
             "◀",
             move |s: &mut Studio| f(s, -1),
         ))
-        .child(label(theme, name).w(200.0))
+        .child(
+            label(theme, name.clone())
+                .help(name)
+                .max_lines(1)
+                .truncate()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0),
+        )
         .child(button(
             theme,
             &format!("{key}-next"),

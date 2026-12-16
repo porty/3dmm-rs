@@ -663,7 +663,7 @@ pub(crate) fn window(s: Studio) -> Rt {
 
 pub(crate) fn window_of(s: Studio, size: (f32, f32)) -> Rt {
     fn view(s: &Studio, cx: &mut Cx<Studio>) -> El {
-        s.view(cx, &Theme::new(true))
+        s.view(cx, &s.theme())
     }
     let env = mm_gui::rune::Env::new(true, 1.0);
     let mut rt = mm_gui::rune::Runtime::new(s, view, size, env);

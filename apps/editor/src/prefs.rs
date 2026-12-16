@@ -20,8 +20,8 @@ pub struct Layout {
 }
 
 /// Default and allowed widths of the library (left) and the inspector (right).
-pub const LIBRARY_W: f32 = 300.0;
-pub const INSPECTOR_W: f32 = 312.0;
+pub const LIBRARY_W: f32 = 252.0;
+pub const INSPECTOR_W: f32 = 256.0;
 pub const PANEL_MIN_W: f32 = 220.0;
 pub const PANEL_MAX_W: f32 = 560.0;
 
@@ -267,8 +267,8 @@ mod tests {
     fn panels_shrink_to_leave_the_stage_room() {
         let l = Layout::default();
         assert_eq!(l.fitted(2000.0, 400.0), (LIBRARY_W, INSPECTOR_W));
-        let (a, b) = l.fitted(1000.0, 400.0);
-        assert!((a + b - 600.0).abs() < 0.01 && a < LIBRARY_W && b < INSPECTOR_W);
+        let (a, b) = l.fitted(800.0, 400.0);
+        assert!((a + b - 400.0).abs() < 0.01 && a < LIBRARY_W && b < INSPECTOR_W);
         let hidden = Layout {
             library: false,
             inspector: false,

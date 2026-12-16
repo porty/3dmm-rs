@@ -329,6 +329,7 @@ impl Studio {
 
     fn press(&mut self, x: f32, y: f32, inp: ViewInput) {
         self.playing = false;
+        self.lib_over = false;
         self.gesture = Gesture::None;
         self.scratch = None;
         self.refresh_shown();
@@ -1011,6 +1012,10 @@ impl Studio {
         }
         self.gesture = Gesture::None;
         self.scratch = None;
+        if tool != Tool::Select {
+            // The stage is wanted now.
+            self.lib_over = false;
+        }
         self.tool = tool;
         self.action.disarm();
         self.overlay += 1;

@@ -41,7 +41,7 @@ fn how_far_the_end_is() {
 }
 
 /// What the movie saves as, and where it is in its history.
-fn saved(s: &Studio) -> (Vec<u8>, usize) {
+pub(crate) fn saved(s: &Studio) -> (Vec<u8>, usize) {
     (
         s.project.save_bytes(s.lib.as_deref()).unwrap().0,
         s.project.editor.undo_count(),
@@ -50,7 +50,7 @@ fn saved(s: &Studio) -> (Vec<u8>, usize) {
 
 /// A scene of 21 frames: an actor walking, a second one entering at frame 15, a sound and
 /// a story box at 12, and camera 3 from frame 10. The cursor is on frame 1.
-fn busy() -> Option<(Studio, &'static Library, [i32; 2])> {
+pub(crate) fn busy() -> Option<(Studio, &'static Library, [i32; 2])> {
     let (mut s, _, lib, _, first) = setup()?;
     walk_for(&mut s, 3.0);
     let (_, last) = s.frames().unwrap();
@@ -80,14 +80,14 @@ fn busy() -> Option<(Studio, &'static Library, [i32; 2])> {
 }
 
 /// Records the selected actor for `seconds`, walking to and fro.
-fn walk_for(s: &mut Studio, seconds: f64) {
+pub(crate) fn walk_for(s: &mut Studio, seconds: f64) {
     let t = record(s, seconds);
     up(s, at(t));
     s.set_tool(Tool::Select);
 }
 
 /// The same, still held at the end; returns the time it is then.
-fn record(s: &mut Studio, seconds: f64) -> f64 {
+pub(crate) fn record(s: &mut Studio, seconds: f64) -> f64 {
     plane(s);
     s.set_tool(Tool::Record);
     let t0 = s.clock + 1.0;
@@ -429,27 +429,27 @@ fn points_say_where_they_end() {
 
 // ---- in the window ----
 
-fn window(s: Studio, size: (f32, f32)) -> Rt {
+pub(crate) fn window(s: Studio, size: (f32, f32)) -> Rt {
     let mut rt = window_of(s, size);
     rt.poll = mm_gui::spec::<Studio>().poll;
     settle(&mut rt);
     rt
 }
 
-fn settle(rt: &mut Rt) {
+pub(crate) fn settle(rt: &mut Rt) {
     for _ in 0..25 {
         rt.frame(0.02);
     }
 }
 
-fn click(rt: &mut Rt, key: &str) {
+pub(crate) fn click(rt: &mut Rt, key: &str) {
     let r = rect(rt, key);
     tap(rt, r);
     settle(rt);
 }
 
 /// Presses the end's handle and moves it by `dx`.
-fn pull(rt: &mut Rt, dx: f32) {
+pub(crate) fn pull(rt: &mut Rt, dx: f32) {
     let [x, y, w, h] = rect(rt, "end-handle");
     let (x, y) = (x + w / 2.0, y + h - 4.0);
     rt.pointer_move(x, y);
@@ -461,7 +461,7 @@ fn pull(rt: &mut Rt, dx: f32) {
     }
 }
 
-fn let_go(rt: &mut Rt) {
+pub(crate) fn let_go(rt: &mut Rt) {
     let [x, y, w, h] = rect(rt, "end-handle");
     rt.pointer_up(x + w / 2.0, y + h - 4.0);
     settle(rt);
@@ -574,7 +574,7 @@ fn the_buttons_by_the_timeline() {
         rt.update(|s, _| s.set_frame(21));
         settle(&mut rt);
         let n = rt.state.project.editor.undo_count();
-        click(&mut rt, "trim");
+        click(&mut rt, "trim-menu");
         click(&mut rt, "trim-end");
         assert_eq!(rt.state.project.editor.undo_count(), n);
         assert_eq!(rt.state.frames(), Some((1, 21)));
@@ -583,7 +583,7 @@ fn the_buttons_by_the_timeline() {
             s.set_frame(15);
         });
         settle(&mut rt);
-        click(&mut rt, "trim");
+        click(&mut rt, "trim-menu");
         click(&mut rt, "trim-end");
         assert_eq!(rt.state.frames(), Some((1, 15)));
         assert_eq!(rt.state.project.editor.undo_count(), n + 1);
@@ -613,8 +613,10 @@ fn a_recording_in_the_lanes() {
     let later = rect(&rt, "walk-bar");
     assert!(later[0] == early[0] && later[2] > early[2], "it grows");
     assert_eq!(rect(&rt, &key), other);
-    let line = rect(&rt, "playhead");
-    assert!((line[0] - (later[0] + later[2])).abs() < 4.0);
+    // The playhead is on its last frame.
+    let (line, right) = (middle(&rt, "playhead"), later[0] + later[2]);
+    let pitch = rt.state.scale.get().pitch();
+    assert!((right - line - pitch / 2.0).abs() < 1.6, "{line} {right}");
     assert_eq!(name_of(&rt, "frames-left"), name_of(&rt, "walk-note"));
     assert!(saved(&rt.state) == before);
 }
@@ -687,6 +689,7 @@ fn a_drag_stays_in_its_scene() {
         scene: 0,
         last: 21,
         to: 15,
+        from: 15,
         pitch: 5.0,
         room: 33,
     };
@@ -772,7 +775,10 @@ fn no_trim_without_the_content() {
     assert_eq!(rt.state.end_drag.map(|d| d.to), Some(21));
     let_go(&mut rt);
     assert!(rt.state.status.contains("needs the 3D"));
+    // Trimming doesn't start.
     click(&mut rt, "trim");
+    assert_eq!(rt.state.trimming(), None);
+    click(&mut rt, "trim-menu");
     click(&mut rt, "trim-end");
     assert!(saved(&rt.state) == before);
     rt.update(|s, _| s.menu = None);
@@ -806,55 +812,54 @@ fn the_edit_menu_stops_the_movie() {
     assert_eq!(rt.state.menu, None);
 }
 
-fn middle(rt: &Rt, key: &str) -> f32 {
+pub(crate) fn middle(rt: &Rt, key: &str) -> f32 {
     let [x, _, w, _] = rect(rt, key);
     x + w / 2.0
 }
 
-/// The scrubber's knob is right above the playhead at every frame, at both window sizes,
-/// while recording past the end and while the end is dragged; a press on either goes to
-/// the same frame.
+/// The playhead and its number are in the middle of their frame at both window sizes,
+/// while recording past the end and while the end is dragged; a press on the rows goes to
+/// the frame there, and the scrubber's ends are the scene's.
 #[test]
-fn the_knob_is_above_the_playhead() {
+fn the_playhead_is_on_its_frame() {
     for size in [(1400.0, 860.0), (900.0, 600.0)] {
         let Some((s, _, [first, _])) = busy() else {
             return;
         };
         let mut rt = window(s, size);
-        let above = |rt: &Rt, what: &str| {
-            let (a, b) = (middle(rt, "scrub-knob"), middle(rt, "playhead"));
+        let on = |rt: &Rt, what: &str| {
+            let (a, b) = (middle(rt, "playhead-number"), middle(rt, "playhead"));
             assert!((a - b).abs() < 0.6, "{what} at {size:?}: {a} and {b}");
+            let cell = rt.state.scale.get().line(rt.state.frame_shown());
+            let x = rect(rt, "lanes")[0] + cell;
+            assert!((x - b).abs() < 0.6, "{what} at {size:?}: {x} and {b}");
             b
         };
         let mut seen = Vec::new();
         for f in 1..=21 {
             rt.update(|s, _| s.set_frame(f));
             settle(&mut rt);
-            seen.push(above(&rt, "a frame"));
+            seen.push(on(&rt, "a frame"));
         }
         assert!(seen.windows(2).all(|w| w[1] > w[0]));
-        let end = rect(&rt, "end-handle")[0];
-        assert!(
-            (end - seen[20] - 1.0).abs() < 0.6,
-            "the end is the last frame"
-        );
-        let (bar, lanes) = (rect(&rt, "scrub"), rect(&rt, "lanes"));
-        assert!((bar[0] - lanes[0]).abs() < 0.6 && (bar[2] - lanes[2]).abs() < 0.6);
-        for key in ["scrub", "lanes"] {
-            for f in [1, 8, 21] {
-                let [_, y, _, h] = rect(&rt, key);
-                tap(&mut rt, [seen[f - 1], y, 0.0, h - 4.0]);
-                settle(&mut rt);
-                assert_eq!(rt.state.cursor().frame, f as i32, "{key}");
-            }
+        let pitch = rt.state.scale.get().pitch();
+        let end = rect(&rt, "end-handle")[0] + 1.0;
+        assert!((end - seen[20] - pitch / 2.0).abs() < 0.6, "after the last");
+        for f in [1, 8, 21] {
+            let [_, y, _, h] = rect(&rt, "lanes");
+            tap(&mut rt, [seen[f - 1], y, 0.0, h - 4.0]);
+            settle(&mut rt);
+            assert_eq!(rt.state.cursor().frame, f as i32);
         }
-        // Past the end there is nothing to go to.
+        // The scrubber has the scene's frames and no others.
         let [x, y, w, h] = rect(&rt, "scrub");
-        tap(&mut rt, [x + w - 4.0, y, 0.0, h]);
-        assert_eq!(rt.state.cursor().frame, 21);
+        for (at, f) in [(x + 2.0, 1), (x + w - 2.0, 21), (x + w / 2.0, 11)] {
+            tap(&mut rt, [at, y, 0.0, h]);
+            assert_eq!(rt.state.cursor().frame, f);
+        }
 
         pull(&mut rt, -60.0);
-        above(&rt, "the end dragged");
+        on(&rt, "the end dragged");
         press(&mut rt, Key::Escape);
         let_go(&mut rt);
 
@@ -865,11 +870,8 @@ fn the_knob_is_above_the_playhead() {
         });
         for _ in 0..40 {
             rt.update(|s, _| s.gesture_tick(s.clock + 0.17));
-            // (On the way there too.)
-            rt.frame(0.02);
-            above(&rt, "recording, moving");
             settle(&mut rt);
-            above(&rt, "recording");
+            on(&rt, "recording");
         }
         assert!(
             rt.state.recording().unwrap().end > 36,
@@ -892,4 +894,64 @@ fn the_first_walk_of_a_scene() {
     assert_eq!(name_of(&rt, "frames-left"), format!("Now {end} frames"));
     assert_eq!(rt.state.position_text(), format!("Frame {end}/{end}"));
     assert!(!rt.state.status.contains("past"), "{}", rt.state.status);
+}
+
+/// What drawing the window costs with many actors (run with `--ignored --nocapture` in a
+/// release build): a frame of the movie shown while the timeline is up, and one live
+/// picture of a recording.
+#[test]
+#[ignore = "a measurement"]
+fn what_the_timeline_costs() {
+    for actors in [1, 10, 40] {
+        let Some((mut s, _, _, _, first)) = setup() else {
+            return;
+        };
+        let tmpl = s.catalog.templates.iter().find(|t| !t.prop).unwrap().tag;
+        walk_for(&mut s, 8.0);
+        for i in 1..actors {
+            s.set_frame(1 + i % 7);
+            s.choose_template(tmpl);
+            s.click_stage(60.0 + (i * 37 % 420) as f32, 250.0);
+            walk_for(&mut s, 2.0 + f64::from(i % 5));
+        }
+        s.select_actor(first);
+        let (a, b) = s.frames().unwrap();
+        let mut rt = window(s, (1440.0, 900.0));
+        let mut view = std::time::Duration::ZERO;
+        let mut all = std::time::Duration::ZERO;
+        let mut n = 0;
+        for _ in 0..4 {
+            for f in a..=b {
+                // The stage's picture first, as a tick does: what is left is the window.
+                rt.update(move |s, _| {
+                    s.set_frame(f);
+                });
+                let t0 = std::time::Instant::now();
+                rt.update(|s, _| {
+                    s.present();
+                });
+                let t1 = std::time::Instant::now();
+                rt.frame(0.02);
+                view += t1.elapsed();
+                all += t0.elapsed();
+                n += 1;
+            }
+        }
+        let ms = |d: std::time::Duration, n: u32| d.as_secs_f64() * 1000.0 / f64::from(n);
+        println!(
+            "{actors} actors, {} frames: window {:.2} ms, with the picture {:.2} ms",
+            b - a + 1,
+            ms(view, n),
+            ms(all, n)
+        );
+        let s = &mut rt.state;
+        s.set_frame(1);
+        record(s, 4.0);
+        let t0 = std::time::Instant::now();
+        for _ in 0..20 {
+            s.rebuild_scratch();
+        }
+        println!("  a recording's live picture: {:.2} ms", ms(t0.elapsed(), 20));
+        s.cancel_gesture();
+    }
 }

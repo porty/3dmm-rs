@@ -736,6 +736,8 @@ pub struct Segment {
     /// Its tooltip, and the keys shown in it.
     pub tip: String,
     pub keys: Vec<String>,
+    /// Show only the icon (where there is little room).
+    pub icon_only: bool,
 }
 
 /// A row of mutually exclusive choices drawn as one control (a segmented control): the one
@@ -765,6 +767,7 @@ pub fn segmented<S: 'static>(
             label,
             tip,
             keys,
+            icon_only,
         } = seg;
         let on = selected == Some(i);
         let ink = if on { theme.on_accent } else { theme.text };
@@ -795,7 +798,7 @@ pub fn segmented<S: 'static>(
         if let Some(icon) = icon {
             b = b.child(rune::icon(icon, 16.0).color(ink));
         }
-        if !label.is_empty() {
+        if !label.is_empty() && !icon_only {
             b = b.child(text(label.clone()).font(theme.label).color(ink));
         }
         r = r.child(b);

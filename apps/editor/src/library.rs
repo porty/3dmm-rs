@@ -1,37 +1,59 @@
-//! The library (left): what can be added to the movie, in tabs: actors and props (and the
-//! cast), backgrounds (a new scene, or the scene's new background), sounds, and text (text
-//! boxes and 3-D text). Each list has a filter. What is selected is edited in the inspector
-//! (right).
+//! The library (left): what can be added to the movie, in panels the rail (`rail`) opens:
+//! actors and props (and the cast), sets (a background for a new scene, or the scene's new
+//! one), sounds, text (text boxes and 3-D text), and the scene's camera views. The long lists
+//! have a filter. What is selected is edited in the inspector (right).
 
-use mm_gui::rune::{ScrollSpec, TextEdit, text_input};
-use mm_gui::widgets::tabs;
+use mm_gui::rune::{TextEdit, text_input};
 
 use super::*;
 
-/// The library's tabs.
+/// The library's panels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibTab {
     Actors,
     Backgrounds,
     Sounds,
     Text,
+    Camera,
 }
 
 impl LibTab {
-    pub const ALL: [LibTab; 4] = [
+    pub const ALL: [LibTab; 5] = [
         LibTab::Actors,
         LibTab::Backgrounds,
         LibTab::Sounds,
         LibTab::Text,
+        LibTab::Camera,
     ];
 
-    /// The tab's key (scripts tap it) and its name.
+    /// The key of its button in the rail (scripts tap it) and its name.
     pub fn key_name(self) -> (&'static str, &'static str) {
         match self {
             LibTab::Actors => ("lib-actors", "Actors"),
-            LibTab::Backgrounds => ("lib-backgrounds", "Backgrounds"),
-            LibTab::Sounds => ("lib-sounds", "Sounds"),
+            LibTab::Backgrounds => ("lib-backgrounds", "Sets"),
+            LibTab::Sounds => ("lib-sounds", "Sound"),
             LibTab::Text => ("lib-text", "Text"),
+            LibTab::Camera => ("lib-camera", "Camera"),
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            LibTab::Actors => "Actors and props to put on the stage",
+            LibTab::Backgrounds => "Backgrounds for a new scene, or for this one",
+            LibTab::Sounds => "Sounds, music and speech",
+            LibTab::Text => "Text boxes, credits and 3-D text",
+            LibTab::Camera => "The scene's camera views",
+        }
+    }
+
+    pub fn icon(self) -> &'static mm_gui::rune::Icon {
+        match self {
+            LibTab::Actors => &icons::PEOPLE,
+            LibTab::Backgrounds => &icons::PICTURE,
+            LibTab::Sounds => &icons::MUSIC,
+            LibTab::Text => &icons::TEXT,
+            LibTab::Camera => &icons::CAMERA,
         }
     }
 }
@@ -54,11 +76,12 @@ pub fn filter_box(
     row()
         .key(format!("{key}-box").as_str())
         .w_full()
-        .h(30.0)
-        .px(8.0)
+        .h(34.0)
+        .px(9.0)
         .gap(6.0)
-        .radius(6.0)
-        .fill(theme.track)
+        .radius(7.0)
+        .fill(theme.bg)
+        .border(1.0, theme.panel_border)
         .center_y()
         .child(mm_gui::rune::icon(&icons::SEARCH, 16.0).color(theme.text_dim))
         .child(
@@ -78,64 +101,6 @@ pub fn filter_box(
 pub type Pick = std::rc::Rc<dyn Fn(&mut Studio)>;
 
 impl Studio {
-    /// Shows the library at `tab`.
-    pub(crate) fn open_library(&mut self, tab: LibTab) {
-        self.lib_tab = tab;
-        if !self.layout.library {
-            self.toggle_library();
-        }
-    }
-
-    /// Whether the library shows tab `tab`.
-    pub(crate) fn library_shows(&self, tab: LibTab) -> bool {
-        self.layout.library && self.lib_tab == tab
-    }
-
-    pub(crate) fn library_panel(&self, theme: &Theme, width: f32) -> El {
-        let items: Vec<(&str, &str)> = LibTab::ALL.iter().map(|t| t.key_name()).collect();
-        let selected = LibTab::ALL
-            .iter()
-            .position(|t| *t == self.lib_tab)
-            .unwrap_or(0);
-        // The room inside the panel's padding.
-        let inner = (width - 20.0).max(100.0);
-        let content = match self.lib_tab {
-            LibTab::Actors => self.actors_tab(theme, inner),
-            LibTab::Backgrounds => self.backgrounds_tab(theme, inner),
-            LibTab::Sounds => col()
-                .w_full()
-                .gap(8.0)
-                .child(self.sound_panel(theme))
-                .child(heading(theme, "Sounds at this frame"))
-                .child(self.sounds_here_view(theme, None, false)),
-            LibTab::Text => self.text_tab(theme),
-        };
-        col()
-            .key("library")
-            .w(width)
-            .h_full()
-            .fill(theme.panel)
-            .border(1.0, theme.panel_border)
-            .child(tabs(
-                theme,
-                "library-tabs",
-                &items,
-                selected,
-                |s: &mut Studio, i| s.lib_tab = LibTab::ALL[i],
-            ))
-            .child(
-                col()
-                    .key("library-scroll")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .padding(10.0)
-                    .gap(8.0)
-                    .scroll(ScrollSpec::default())
-                    .child(content),
-            )
-    }
-
     /// Picture tiles filling `width`: `(key, picture, caption, selected, pick)` each.
     fn grid(
         theme: &Theme,
@@ -144,7 +109,8 @@ impl Studio {
         tiles: Vec<(String, Option<&Image>, String, bool, Pick)>,
     ) -> El {
         let gap = 4.0;
-        let cols = (((width + gap) / (TILE.0 * 0.85 + 8.0 + gap)).floor() as usize).max(1);
+        // (At the panel's usual width, two.)
+        let cols = (((width + gap) / (100.0 + 8.0 + gap)).floor() as usize).max(1);
         let w = ((width - gap * (cols - 1) as f32) / cols as f32 - 8.0)
             .floor()
             .max(40.0);
@@ -206,11 +172,11 @@ impl Studio {
 
     /// Backgrounds: a click shows the background's camera views; a view adds a scene with
     /// it, or the background replaces the current scene's.
-    fn backgrounds_tab(&self, theme: &Theme, width: f32) -> El {
+    pub(crate) fn backgrounds_tab(&self, theme: &Theme, width: f32) -> El {
         if self.catalog.backgrounds.is_empty() {
             return caption(
                 theme,
-                "No backgrounds: load the 3D Movie Maker content first.",
+                "No sets: load the 3D Movie Maker content first.",
             )
             .wrap();
         }
@@ -224,10 +190,10 @@ impl Studio {
                 .w_full()
                 .gap(8.0)
                 .child(row().w_full().gap(6.0).center_y().child(tip(
-                    button(theme, "bg-back", "◀ Backgrounds", |s: &mut Studio| {
+                    button(theme, "bg-back", "◀ Sets", |s: &mut Studio| {
                         s.bg_choice = None
                     }),
-                    "Back to all the backgrounds",
+                    "Back to all the sets",
                     &[],
                 )))
                 .child(label(theme, name).font(theme.title))
@@ -286,19 +252,19 @@ impl Studio {
                 theme,
                 "bg-filter",
                 &self.bg_filter,
-                "Filter backgrounds",
+                "Find a set",
                 |s| &mut s.bg_filter,
             ))
             .child(
                 caption(
                     theme,
-                    "Click a background to see its camera views and start a scene.",
+                    "A set is a scene's background. Click one to see its camera views and start a scene.",
                 )
                 .wrap(),
             )
             .child(Self::grid(theme, width, TILE.1 / TILE.0, tiles));
         if empty {
-            c = c.child(caption(theme, "No background has that name."));
+            c = c.child(caption(theme, "No set has that name."));
         }
         c
     }
@@ -313,7 +279,7 @@ impl Studio {
     }
 
     /// Actors and props, and the cast: the movie's actors not in this scene.
-    fn actors_tab(&self, theme: &Theme, width: f32) -> El {
+    pub(crate) fn actors_tab(&self, theme: &Theme, width: f32) -> El {
         let chosen = match self.tool {
             Tool::Place(Placing::Template(t)) => Some(t),
             _ => None,
@@ -327,7 +293,7 @@ impl Studio {
             theme,
             "actor-filter",
             &self.actor_filter,
-            "Filter actors and props",
+            "Find an actor or prop",
             |s| &mut s.actor_filter,
         ));
         if self.catalog.templates.is_empty() {
@@ -344,7 +310,7 @@ impl Studio {
                     |s: &mut Studio| s.place_at_point(),
                 ));
         } else if self.cursor().scene.is_none() {
-            c = c.child(caption(theme, "Add a scene first (Backgrounds).").wrap());
+            c = c.child(caption(theme, "Add a scene first (Sets).").wrap());
         } else {
             c = c.child(caption(theme, "Click one, then click the floor on the stage.").wrap());
         }
@@ -415,7 +381,7 @@ impl Studio {
     }
 
     /// Text boxes (the two text tools) and 3-D text.
-    fn text_tab(&self, theme: &Theme) -> El {
+    pub(crate) fn text_tab(&self, theme: &Theme) -> El {
         col()
             .w_full()
             .gap(8.0)

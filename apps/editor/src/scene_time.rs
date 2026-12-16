@@ -15,13 +15,15 @@ pub struct EndDrag {
     pub scene: usize,
     pub last: i32,
     pub to: i32,
+    /// Where the handle was at the press.
+    pub from: i32,
     /// Points a frame, and the last frame the lanes have room for.
     pub pitch: f32,
     pub room: i32,
 }
 
 /// A walk that isn't in the movie yet: being recorded, or through clicked points.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Walk {
     pub arid: i32,
     /// Its first and last frame.
@@ -172,6 +174,7 @@ impl Studio {
             return false;
         };
         self.end_drag = None;
+        self.trimming = None;
         if to == last || to < first || (to < last && !self.may_trim()) {
             return false;
         }
@@ -388,7 +391,7 @@ impl Studio {
     }
 
     /// The view the current scene starts with.
-    fn first_camera(&self) -> i32 {
+    pub(crate) fn first_camera(&self) -> i32 {
         let scene = self
             .cursor()
             .scene
@@ -407,7 +410,7 @@ impl Studio {
     }
 
     /// The view of the current frame.
-    fn camera_here(&self) -> i32 {
+    pub(crate) fn camera_here(&self) -> i32 {
         let f = self.cursor().frame;
         self.camera_changes()
             .iter()
@@ -417,7 +420,7 @@ impl Studio {
     }
 
     /// Why there is no view to choose for the current scene, if there is none.
-    fn one_view(&self) -> Option<&'static str> {
+    pub(crate) fn one_view(&self) -> Option<&'static str> {
         let n = self
             .scene_background()
             .map_or(0, |bg| self.catalog.cameras_of(&bg).len());
@@ -450,11 +453,11 @@ impl Studio {
             },
         )
         .label(format!("Camera view: {name}"))
-        .help_side(Side::Top);
+        .help_side(Side::Bottom);
         if on { b } else { off(b) }
     }
 
-    /// The camera views, over their button.
+    /// The camera views, under their button.
     pub(crate) fn camera_menu(&self, theme: &Theme) -> El {
         const W: f32 = 412.0;
         let f = self.cursor().frame;
@@ -500,7 +503,7 @@ impl Studio {
             theme,
             "menu",
             "camera",
-            (Side::Top, Align::End),
+            (Side::Bottom, Align::End),
             W,
             items,
             |s: &mut Studio| s.menu = None,
@@ -573,4 +576,4 @@ fn off(e: El) -> El {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
