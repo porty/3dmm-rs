@@ -3,12 +3,12 @@
 //! one), sounds, text (text boxes and 3-D text), and the scene's camera views. The long lists
 //! have a filter. What is selected is edited in the inspector (right).
 
-use mm_gui::rune::{TextEdit, text_input};
+use mm_gui::rune::{TextEdit, memo, text_input};
 
 use super::*;
 
 /// The library's panels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LibTab {
     Actors,
     Backgrounds,
@@ -222,13 +222,14 @@ impl Studio {
         }
         let f = self.bg_filter.text.clone();
         let current = self.scene_background();
-        let tiles: Vec<_> = self
-            .catalog
-            .backgrounds
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| filter_keeps(&f, &b.name))
-            .map(|(i, b)| {
+        let shown = || {
+            (self.catalog.backgrounds.iter().enumerate()).filter(|(_, b)| filter_keeps(&f, &b.name))
+        };
+        let empty = shown().next().is_none();
+        // (Many pictures: kept for as long as they are the same.)
+        let version = (self.catalogs, &f, current, width.to_bits());
+        let grid = memo("sets", version, || {
+            let tiles = shown().map(|(i, b)| {
                 let tag = b.tag;
                 let pick: Pick = std::rc::Rc::new(move |s: &mut Studio| s.choose_background(tag));
                 (
@@ -238,9 +239,9 @@ impl Studio {
                     current == Some(tag),
                     pick,
                 )
-            })
-            .collect();
-        let empty = tiles.is_empty();
+            });
+            Self::grid(theme, width, TILE.1 / TILE.0, tiles.collect())
+        });
         let mut c = col()
             .w_full()
             .gap(8.0)
@@ -258,7 +259,7 @@ impl Studio {
                 )
                 .wrap(),
             )
-            .child(Self::grid(theme, width, TILE.1 / TILE.0, tiles));
+            .child(grid);
         if empty {
             c = c.child(caption(theme, "No set has that name."));
         }
@@ -313,13 +314,18 @@ impl Studio {
         let ratio = TILE.1 / TILE.0;
         let mut any = false;
         for (prop, title) in [(false, "Actors"), (true, "Props")] {
-            let tiles: Vec<_> = self
-                .catalog
-                .templates
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.prop == prop && filter_keeps(&f, &t.name))
-                .map(|(i, t)| {
+            let shown = || {
+                (self.catalog.templates.iter().enumerate())
+                    .filter(|(_, t)| t.prop == prop && filter_keeps(&f, &t.name))
+            };
+            if shown().next().is_none() {
+                continue;
+            }
+            any = true;
+            // (Many pictures: kept for as long as they are the same.)
+            let version = (self.catalogs, &f, chosen, width.to_bits());
+            let grid = memo(title, version, || {
+                let tiles = shown().map(|(i, t)| {
                     let tag = t.tag;
                     let pick: Pick = std::rc::Rc::new(move |s: &mut Studio| s.choose_template(tag));
                     (
@@ -329,14 +335,10 @@ impl Studio {
                         chosen == Some(tag),
                         pick,
                     )
-                })
-                .collect();
-            if !tiles.is_empty() {
-                any = true;
-                c = c
-                    .child(heading(theme, title))
-                    .child(Self::grid(theme, width, ratio, tiles));
-            }
+                });
+                Self::grid(theme, width, ratio, tiles.collect())
+            });
+            c = c.child(heading(theme, title)).child(grid);
         }
         // The cast: the movie's actors (roll call, `BRWR`) not in this scene.
         let here = self.scene_arids();

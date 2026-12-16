@@ -424,6 +424,8 @@ struct Studio {
     picker: Option<mm_gui::content::ContentPicker>,
     env: Option<ActorEnv<'static>>,
     catalog: Catalog,
+    /// How often that was made, for what is kept of its pictures in the library.
+    catalogs: u32,
     project: Project,
     preview: Option<Preview>,
     /// Why there is no preview.
@@ -580,6 +582,7 @@ impl Studio {
             picker: None,
             env,
             catalog,
+            catalogs: 0,
             project,
             preview: None,
             preview_error: String::new(),
@@ -954,6 +957,7 @@ impl Studio {
         self.env = ActorEnv::shared(lib.clone()).ok();
         // (With the sounds' lengths and the browsers' pictures.)
         self.catalog = Catalog::new(&lib);
+        self.catalogs += 1;
         self.lib = Some(lib);
         self.forget_made();
     }

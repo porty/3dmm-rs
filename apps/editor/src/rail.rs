@@ -1,7 +1,7 @@
 //! The rail at the window's left edge: a labelled button for each panel of the library,
 //! which opens beside it, or over the stage where the window is too narrow for both.
 
-use mm_gui::rune::{ScrollSpec, TextStyle, icon};
+use mm_gui::rune::{ScrollSpec, TextStyle, icon, memo};
 use mm_gui::text;
 
 use crate::look::{self, Fit};
@@ -53,6 +53,25 @@ impl Studio {
     pub(crate) fn rail(&self, theme: &Theme) -> El {
         let fit = self.fit();
         let w = fit.rail();
+        let open = self.library_open().then_some(self.lib_tab);
+        let items = memo("rail-items", (open, fit.small(), w.to_bits()), || {
+            self.rail_items(theme)
+        });
+        col()
+            .key("rail")
+            .role("toolbar")
+            .label("Library")
+            .w(w)
+            .min_w(w)
+            .h_full()
+            .fill(theme.panel)
+            .border_sides([0.0, 1.0, 0.0, 0.0], theme.panel_border)
+            .scroll(ScrollSpec::default())
+            .child(items)
+    }
+
+    fn rail_items(&self, theme: &Theme) -> El {
+        let fit = self.fit();
         let mut items = col()
             .w_full()
             .gap(4.0)
@@ -102,17 +121,7 @@ impl Studio {
                     ),
             );
         }
-        col()
-            .key("rail")
-            .role("toolbar")
-            .label("Library")
-            .w(w)
-            .min_w(w)
-            .h_full()
-            .fill(theme.panel)
-            .border_sides([0.0, 1.0, 0.0, 0.0], theme.panel_border)
-            .scroll(ScrollSpec::default())
-            .child(items)
+        items
     }
 
     /// The open panel of the library, `width` points wide.
