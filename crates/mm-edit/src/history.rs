@@ -327,6 +327,8 @@ pub struct Follow {
     pub to: Option<usize>,
     /// `(scene, from, to)`: an actor of scene `scene` (as numbered now) has arid `to`.
     pub arid: Option<(usize, i32, i32)>,
+    /// For each scene there was, its number now (`None`: it is gone).
+    pub scenes: Vec<Option<usize>>,
 }
 
 /// One undoable step.
@@ -476,11 +478,15 @@ impl Editor {
     pub fn run(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
         self.open = None;
         let from = self.cursor.scene;
+        let count = self.doc.scene_count();
         let (effect, entry) = self.apply(cmd)?;
         self.follow = Follow {
             from,
             to: entry.as_ref().map_or(from, |e| e.scene_made(from)),
             arid: entry.as_ref().and_then(|e| e.renamed),
+            scenes: (0..count)
+                .map(|i| entry.as_ref().map_or(Some(i), |e| e.scene_made(Some(i))))
+                .collect(),
         };
         if let Some(e) = entry {
             self.redo.clear();
@@ -504,12 +510,16 @@ impl Editor {
     pub fn amend(&mut self, cmd: &mut dyn Command) -> Result<Effect> {
         let cursor = self.cursor;
         let (mut at, mut named) = (cursor.scene, None);
+        let mut scenes: Vec<_> = (0..self.doc.scene_count()).map(Some).collect();
         let mut last = None;
         if let Some(o) = &mut self.open
             && let Some(mut e) = self.undo.pop()
         {
             self.undo.splice(0..0, o.trimmed.drain(..));
             at = e.scene_after(at);
+            for s in &mut scenes {
+                *s = e.scene_after(*s);
+            }
             named = e.renamed;
             e.flip(&mut self.doc);
             self.cursor = e.before;
@@ -525,7 +535,13 @@ impl Editor {
                 (Some((s, a, b)), Some((t, c, d))) if (s, a) == (t, c) => Some((s, b, d)),
                 (_, now) => now,
             };
+            if let Some(e) = e {
+                for s in &mut scenes {
+                    *s = e.scene_made(*s);
+                }
+            }
             self.follow = Follow {
+                scenes,
                 from: cursor.scene,
                 to: e.as_ref().map_or(at, |e| e.scene_made(at)),
                 arid: arid.filter(|(_, a, b)| a != b),
@@ -641,6 +657,28 @@ impl Editor {
         &self.follow
     }
 
+    /// Where applying `e` takes each scene.
+    fn scenes_after(&self, e: &Entry) -> Vec<Option<usize>> {
+        (0..self.doc.scene_count())
+            .map(|i| e.scene_after(Some(i)))
+            .collect()
+    }
+
+    /// What has become of actor `arid` of scene `scene`, as they were right after the step
+    /// that left the document in state `point` ([`Editor::save_point`]): the scene's number
+    /// and the actor's arid now. `None` if that step is undone, or too long ago to be in the
+    /// history, or the scene is gone. (The actor may be, too.)
+    pub fn since(&self, point: SavePoint, scene: usize, arid: i32) -> Option<(usize, i32)> {
+        let i = (self.undo.iter()).rposition(|e| e.state_after == point.0)?;
+        (self.undo[i + 1..].iter()).try_fold((scene, arid), |(s, a), e| {
+            let s = e.scene_made(Some(s))?;
+            Some(match e.renamed {
+                Some((of, from, to)) if (of, from) == (s, a) => (s, to),
+                _ => (s, a),
+            })
+        })
+    }
+
     /// The number of steps [`Editor::undo`] can revert.
     pub fn undo_count(&self) -> usize {
         self.undo.len()
@@ -674,6 +712,7 @@ impl Editor {
             from: self.cursor.scene,
             to: e.scene_after(self.cursor.scene),
             arid: e.renamed.map(|(s, a, b)| (s, b, a)),
+            scenes: self.scenes_after(&e),
         };
         e.flip(&mut self.doc);
         self.cursor = e.before;
@@ -692,6 +731,7 @@ impl Editor {
             from: self.cursor.scene,
             to: e.scene_after(self.cursor.scene),
             arid: e.renamed,
+            scenes: self.scenes_after(&e),
         };
         e.flip(&mut self.doc);
         self.cursor = e.after;
