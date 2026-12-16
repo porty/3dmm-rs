@@ -141,6 +141,11 @@ pub trait App: Sized + 'static {
         true
     }
 
+    /// The colours and text styles its view gets ([`Theme::new`] unless the app has its own).
+    fn theme(&self) -> Theme {
+        Theme::new(self.dark())
+    }
+
     /// The user asked to close the window (its close button; ignored on the web). Return
     /// true to close now, false to keep it open (to ask about unsaved changes first; close
     /// it later with [`Ticker::close_window`]).
@@ -178,7 +183,7 @@ pub fn fullscreen_available() -> bool {
 }
 
 fn view_tramp<A: App>(s: &A, cx: &mut Cx<A>) -> El {
-    let theme = Theme::new(s.dark());
+    let theme = s.theme();
     // Framebuffer views' overlays (web, CPU canvas) that this view no longer places hide.
     #[cfg(target_arch = "wasm32")]
     crate::web::overlays_begin();

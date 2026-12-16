@@ -207,3 +207,81 @@ icon!(
     "fit",
     r#"<path d="M3.5 12H20.5M7 8.5L3.5 12L7 15.5M17 8.5L20.5 12L17 15.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
+icon!(
+    /// Two people: actors.
+    PEOPLE,
+    "people",
+    r#"<circle cx="9" cy="8" r="3.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.8 19.5V18C2.8 15.4 4.9 13.6 7.4 13.6H10.6C13.1 13.6 15.2 15.4 15.2 18V19.5M15.6 4.7C17.2 5.1 18.2 6.4 18.2 8C18.2 9.6 17.2 10.9 15.6 11.3M18 13.9C19.9 14.4 21.2 16 21.2 18V19.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A framed landscape: a set (a background).
+    PICTURE,
+    "picture",
+    r#"<rect x="3.5" y="4.5" width="17" height="15" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="8.6" cy="9.4" r="1.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 17.5L9.5 13L12.5 15.5L16 11.5L20.3 15.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Two notes: sounds.
+    MUSIC,
+    "music",
+    r#"<path d="M9 17.5V6.5L19.5 4.5V15.5M9 10L19.5 8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6.4" cy="17.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="16.9" cy="15.5" r="2.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A film camera: the camera views.
+    CAMERA,
+    "camera",
+    r#"<rect x="3" y="6.5" width="12.5" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.5 10.5L21 7.5V16.5L15.5 13.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Sheets on a pile: the scenes.
+    LAYERS,
+    "layers",
+    r#"<path d="M12 3.5L21 8.2L12 13L3 8.2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M3 12.3L12 17L21 12.3M3 16.2L12 21L21 16.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A flag on its pole: the frame to finish at.
+    FLAG,
+    "flag",
+    r#"<path d="M5.5 21V4M5.5 4.5H18.5L15.5 9L18.5 13.5H5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Scissors: trim.
+    SCISSORS,
+    "scissors",
+    r#"<circle cx="6" cy="6.5" r="2.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="6" cy="17.5" r="2.7" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M8.2 8.1L20 18.5M8.2 15.9L20 5.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A clapperboard: the movie.
+    CLAPPER,
+    "clapper",
+    r#"<path d="M3.5 10.5H20.5V19C20.5 19.6 20.1 20 19.5 20H4.5C3.9 20 3.5 19.6 3.5 19Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.5 10.5L2.8 7L19.6 3.5L20.4 7L3.5 10.5M7.2 6.2L9.6 9.2M12 5.2L14.4 8.2M16.6 4.3L18.4 7.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Bars of different heights: a sound over time.
+    SOUND_BARS,
+    "sound-bars",
+    r#"<path d="M3.5 10.5V13.5M7 7.5V16.5M10.5 4.5V19.5M14 8.5V15.5M17.5 6V18M21 10.5V13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#
+);
+icon!(
+    /// A cross: close.
+    CLOSE,
+    "close",
+    r#"<path d="M6.5 6.5L17.5 17.5M17.5 6.5L6.5 17.5" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/>"#
+);
+icon!(
+    /// An arrow turning back to a line: back to where it began.
+    BACK_TO,
+    "back-to",
+    r#"<path d="M4.5 5V19M9 12H20M13 8L9 12L13 16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// An arrow down to a line: paths stay on the ground.
+    GROUND,
+    "ground",
+    r#"<path d="M3.5 19.5H20.5M12 4V14.5M8 10.8L12 14.8L16 10.8" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A frame with a plus: one more frame.
+    FRAME_ADD,
+    "frame-add",
+    r#"<rect x="3.5" y="6" width="9.5" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.5 9V15M15.5 12H21.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
