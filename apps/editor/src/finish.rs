@@ -244,6 +244,7 @@ impl Studio {
     /// A recording from `frame` is in the movie: the next actor's may begin there too.
     pub(crate) fn recorded_from(&mut self, scene: usize, frame: i32) {
         self.finish.back = Some((scene, frame));
+        self.guide = false;
     }
 
     /// The frame to go back to, if the cursor isn't there.
@@ -397,7 +398,13 @@ impl Studio {
             .py(if small { 6.0 } else { 10.0 })
             .gap(if small { 5.0 } else { 6.0 })
             .border_sides([1.0, 0.0, 0.0, 0.0], theme.panel_border);
-        if !small {
+        // (What to do next takes the place of the other words.)
+        let step = self.step_line(theme, guide::Place::Inspector);
+        let words = step.is_none() && !small;
+        if let Some(l) = step {
+            c = c.child(l.w_full());
+        }
+        if words {
             c = c.child(caption(theme, "Finish with"));
         }
         let mut line = row().w_full().gap(6.0).child(pick);
@@ -405,7 +412,7 @@ impl Studio {
             line = line.child(stop);
         }
         c = c.child(line).child(record);
-        if !small || armed {
+        if words || armed {
             let who = self
                 .selected
                 .map_or_else(String::new, |a| self.actor_name(a));

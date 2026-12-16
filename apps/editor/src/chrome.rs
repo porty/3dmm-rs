@@ -713,11 +713,11 @@ impl Studio {
                     toggle_button(
                         theme,
                         "empty-new-scene",
-                        "Choose a background",
+                        "Choose a set",
                         true,
                         |s: &mut Studio| s.ask_new_scene(),
                     ),
-                    "The library's Backgrounds tab: a background, then a camera view",
+                    "The Sets panel: a set, then a camera view",
                     &[],
                 ))
                 .child(with_tx("empty-open", "Open a movie…", |s, tx| {
@@ -737,10 +737,10 @@ impl Studio {
             #[cfg(not(target_arch = "wasm32"))]
             let _ = &mut buttons;
             card(
-                "Pick a background to start your first scene",
-                "A movie is a list of scenes; each scene has a background seen through one \
-                 of its camera views. Put actors and props on it from the library, then \
-                 record their walks, add sounds and text.",
+                "Choose a set to start your first scene",
+                "A movie is a list of scenes; each has a set seen through one of its camera \
+                 views. Put actors and props on it, then record their walks and add sounds and \
+                 text.",
             )
             .child(buttons)
         } else {

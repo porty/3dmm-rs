@@ -39,6 +39,7 @@ mod browse;
 mod chrome;
 mod clipboard;
 mod finish;
+mod guide;
 mod inspector;
 mod library;
 mod look;
@@ -454,6 +455,8 @@ struct Studio {
     /// The scene's end being dragged on the timeline, and the scene being trimmed.
     end_drag: Option<scene_time::EndDrag>,
     trimming: Option<timeline::Trimming>,
+    /// A movie just begun shows what to do next.
+    guide: bool,
     /// What a recording is to finish with, and where the last one began.
     finish: finish::Finish,
     /// The scenes' panel is open.
@@ -598,6 +601,7 @@ impl Studio {
             end_drag: None,
             trimming: None,
             finish: Default::default(),
+            guide: true,
             scenes_open: false,
             collapsed: Vec::new(),
             bg_choice: None,
@@ -1322,6 +1326,7 @@ impl Studio {
         self.end_drag = None;
         self.trimming = None;
         self.finish = Default::default();
+        self.guide = self.scene_count() == 0;
         self.scenes_open = false;
         if relib {
             self.use_library();
@@ -2842,11 +2847,26 @@ impl App for Studio {
         for e in self.stage_marks(cx, theme) {
             stage_box = stage_box.child(e);
         }
+        if let Some(l) = self.step_line(theme, guide::Place::Stage) {
+            stage_box = stage_box.child(
+                row()
+                    .key("next-step-row")
+                    .pin(Some(8.0), None, Some(8.0), Some(12.0))
+                    .center()
+                    .child(l.fill(theme.panel).min_w(0.0).max_w(560.0)),
+            );
+        }
         if let Some((msg, _)) = &self.toast {
             stage_box = stage_box.child(
                 row()
                     .key("toast-row")
-                    .pin(Some(0.0), None, Some(0.0), Some(16.0))
+                    .pin(
+                        Some(0.0),
+                        None,
+                        Some(0.0),
+                        // (Above what to do next.)
+                        Some(if self.guide { 60.0 } else { 16.0 }),
+                    )
                     .center()
                     .child(
                         row()

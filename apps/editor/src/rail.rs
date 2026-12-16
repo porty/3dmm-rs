@@ -162,6 +162,10 @@ impl Studio {
                         .help_side(Side::Bottom),
                     ),
             )
+            .children(
+                self.step_line(theme, guide::Place::Library(self.lib_tab))
+                    .map(|l| el().w_full().px(pad).pb(8.0).child(l.w_full())),
+            )
             .child(
                 col()
                     .key("library-scroll")
