@@ -8,27 +8,47 @@ may break things).
 
 ### Added
 
-- Movie editor: the camera view of the current frame is a button under the stage, there
+- Movie editor: a new layout around the timeline. A rail at the left opens the library's
+  panels (Actors, Sets, Sound, Text, Camera), over the stage in a narrow window. The stage
+  is larger, with the tools above it and a large play button and the scrubber below; the
+  selected actor has its name over it. *Preview* plays the whole movie. The scenes are in a
+  panel with their pictures (*Scenes*) and a list by the timeline. A new movie says what
+  to do next until its first walk is recorded.
+
+- Movie editor: the timeline says what happens. Each actor's row has its actions and rests
+  by name and frames ("Run · 1–36"), the camera's its views, and text boxes and sounds have
+  rows with their real length, waves with their loudness. `mm_movie::scene_tracks` works
+  that out from the movie as it plays.
+
+- Movie editor: *Finish with*. Choose another actor's stop, or the scene's end, and a line
+  on the timeline and the count while recording go by it ("15 frames left", "+2 past
+  Alexander's stop"). With *Stop there* the recording ends at that frame by itself. *Back
+  to 1* (B) returns to the frame the last recording began at, for the next actor.
+
+- Movie editor: *Trim scene* shows what is kept and what is cut over the whole timeline
+  before it is applied.
+
+- Movie editor: the camera view of the current frame is a button above the stage, there
   with an actor selected too. It opens the background's views; choosing one changes the
   view from that frame on, the actors staying where they are. The timeline marks each
   change: click a mark to go there, right-click it to change or remove it.
 
-- Movie editor: Trim, by the timeline and in the Edit menu: *End scene here* and *Start
-  scene here*. The scene's end is also a handle on the timeline: drag it left to cut, with
-  what goes dimmed, or right to add frames. Each is one step to undo.
+- Movie editor: in the arrow beside *Trim scene* and in the Edit menu: *End scene here* and
+  *Start scene here*. The scene's end is also a handle on the timeline: drag it left to cut, with
+  what goes hatched, or right to add frames. Each is one step to undo.
 
 - Movie editor: while you record a walk, the frame counter, the scrubber and the timeline
-  follow it, next to the other actors' lanes, and say how many frames are left until the
-  scene's end, or how far past it the recording is. Points shows where its walk ends. The scrubber and
-  the lanes have one scale, the scrubber's knob right above the playhead.
+  follow it, next to the other actors' rows, and say how many frames are left until the
+  scene's end, or how far past it the recording is. Points shows where its walk ends.
 
 - Movie editor: an action preview. Choosing an action in the inspector (which used to apply
   it at once) now plays it in a box, on the selected actor or prop in its costume or on the
   3-D text, and leaves the movie alone. Pause, step or scrub to choose the frame the action
   starts at; then Apply (or a double-click, or Enter) puts it on at the current frame, or
-  *Record with it* records a walk with it, each as one undoable step. The list marks the
+  *Record* (named for the action) records a walk with it, each as one undoable step. The list marks the
   action the actor has now. The Action section is now the inspector's first (after 3-D
-  text's), with as many actions as fit. The inspector's buttons wrap in a narrow panel
+  text's), with as many actions as fit; the actor's name stays above the sections and the
+  button that records below them. The inspector's buttons wrap in a narrow panel
   instead of being cut off. `mm_movie::action` makes the pictures.
 
 - v3DMM movies (`.vmm`): `mmmovie` (`info`, `render`, `video`, `audio`, `diff`, `dump`),
@@ -64,23 +84,22 @@ may break things).
   (volume), F, `<` and `>`; a held key repeats steps but not toggles. Tooltips with the
   keys on the controls, and a note on the stage saying what to do before a movie is open.
 
-- Movie editor (desktop and web): a new layout. A tabbed library on the left (Actors &
-  Props, Backgrounds, Sounds, Text, each with a filter), an inspector on the right with
-  the selection's properties in collapsible sections (Transform, Path, Action, Costume,
-  Material, Sounds), and the scene strip and actor lanes across the bottom. Both side
-  panels hide, show (`[`, `]`) and resize, and the editor remembers that (`editor.*` in
-  the settings file, the browser's storage; `--no-prefs` turns that off). File, Edit and
-  View menus, undo/redo/save buttons, the tools as a segmented control, a transport bar
-  under the stage (first, back, play, on, last, *Frame 37/120 · Scene 2/5*), tooltips
-  with the keys on every button, and a list of all the keys (? or H). Unsaved changes
+- Movie editor (desktop and web): filters in the library, and an inspector on the right
+  with the selection's properties in collapsible sections (Action, Transform, Path,
+  Costume, Material, Sounds). Both side panels hide, show (`[`, `]`) and resize, and the
+  editor remembers that (`editor.*` in the settings file, the browser's storage;
+  `--no-prefs` turns that off). File, Edit and View menus, undo/redo/save buttons, the
+  tools as a segmented control, a transport bar under the stage (first, back, play, on,
+  last, *37 / 120*), tooltips with the keys on every button, and a list of all the keys (?
+  or H). Unsaved changes
   show as • after the name (and in the window title); saving says *Saved*. Right-click
   menus on actors, the stage, scene thumbnails and sounds. The stage says what to do
-  first when there is no content, scene or movie. A playhead line across the lanes,
-  click or drag on them to seek, Ctrl+wheel to zoom them. Movies, sounds and content
+  first when there is no content, scene or movie. Click or drag on the timeline to seek,
+  Ctrl+wheel to zoom it. Movies, sounds and content
   pack zips dropped on the window or page open. More keys: J/K/L, Ctrl+N, Ctrl+O,
   Ctrl+Shift+S; a held key repeats steps but not toggles. Saved movies are unchanged.
 
-- Movie editor: sounds can be heard before they are added. Choosing one in the Sounds tab
+- Movie editor: sounds can be heard before they are added. Choosing one in the Sound panel
   (effects, music, speech or the movie's own) plays it, and every sound there and under
   *Sounds at this frame* has a play button, which stops it while it plays, and shows how
   long it is. Up and Down go through the list, Enter plays and stops. Playing a sound pauses the movie and changes nothing in it. `--null-audio`
@@ -88,9 +107,8 @@ may break things).
 
 ### Changed
 
-- Movie editor: *+ Frame* is by the timeline, next to Trim. The status line counts frames
-  from the scene's first, as the counter under the stage does (which now comes before the
-  scene's number, so that a narrow window doesn't cut it off).
+- Movie editor: *+ Frame* is by the timeline, next to Trim scene. The status line counts
+  frames from the scene's first, as the number under the stage does.
 
 - Movie editor (desktop and web): a selected 3-D text actor's text, font and shape show on
   the stage as you change them; the *Change text* and *Revert* buttons are gone. A run of
