@@ -2855,7 +2855,8 @@ impl App for Studio {
             stage_box = stage_box.child(
                 row()
                     .key("next-step-row")
-                    .pin(Some(8.0), None, Some(8.0), Some(12.0))
+                    // (At the top: the floor, to be clicked, is at the bottom.)
+                    .pin(Some(8.0), Some(12.0), Some(8.0), None)
                     .center()
                     .child(l.fill(theme.panel).min_w(0.0).max_w(560.0)),
             );
@@ -2864,13 +2865,7 @@ impl App for Studio {
             stage_box = stage_box.child(
                 row()
                     .key("toast-row")
-                    .pin(
-                        Some(0.0),
-                        None,
-                        Some(0.0),
-                        // (Above what to do next.)
-                        Some(if self.guide { 60.0 } else { 16.0 }),
-                    )
+                    .pin(Some(0.0), None, Some(0.0), Some(16.0))
                     .center()
                     .child(
                         row()

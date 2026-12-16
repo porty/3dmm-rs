@@ -19,7 +19,12 @@ pub enum Place {
 impl Studio {
     /// What to do next and where, in a movie just begun.
     pub(crate) fn next_step(&self) -> Option<(Place, String)> {
-        if !self.guide || self.lib.is_none() || self.playing || self.gesture_live() {
+        if !self.guide
+            || self.lib.is_none()
+            || self.playing
+            || self.gesture_live()
+            || self.editing.is_some()
+        {
             return None;
         }
         let sets = Place::Library(LibTab::Backgrounds);

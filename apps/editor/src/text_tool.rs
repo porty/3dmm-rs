@@ -701,6 +701,8 @@ impl Studio {
         );
         c = c.child(
             row()
+                .w_full()
+                .flex_wrap()
                 .gap(6.0)
                 .child(toggle_button(
                     theme,
@@ -723,28 +725,32 @@ impl Studio {
                     st & style::UNDERLINE != 0,
                     |s: &mut Studio| s.toggle_style(style::UNDERLINE),
                 ))
-                .child(el().w(8.0))
-                .child(toggle_button(
-                    theme,
-                    "align-left",
-                    "⇤",
-                    justify == Justify::Left,
-                    |s: &mut Studio| s.align_text(Justify::Left),
-                ))
-                .child(toggle_button(
-                    theme,
-                    "align-center",
-                    "↔",
-                    justify == Justify::Center,
-                    |s: &mut Studio| s.align_text(Justify::Center),
-                ))
-                .child(toggle_button(
-                    theme,
-                    "align-right",
-                    "⇥",
-                    justify == Justify::Right,
-                    |s: &mut Studio| s.align_text(Justify::Right),
-                )),
+                // (A narrow panel has these on a line of their own.)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .child(toggle_button(
+                            theme,
+                            "align-left",
+                            "⇤",
+                            justify == Justify::Left,
+                            |s: &mut Studio| s.align_text(Justify::Left),
+                        ))
+                        .child(toggle_button(
+                            theme,
+                            "align-center",
+                            "↔",
+                            justify == Justify::Center,
+                            |s: &mut Studio| s.align_text(Justify::Center),
+                        ))
+                        .child(toggle_button(
+                            theme,
+                            "align-right",
+                            "⇥",
+                            justify == Justify::Right,
+                            |s: &mut Studio| s.align_text(Justify::Right),
+                        )),
+                ),
         );
         // Colours.
         let swatch = |key: String, rgb: [u8; 3], f: Box<dyn Fn(&mut Studio)>| {
@@ -785,9 +791,9 @@ impl Studio {
         }
         c = c
             .child(heading(theme, "Colour"))
-            .child(fg.wrap())
+            .child(fg.w_full().flex_wrap())
             .child(heading(theme, "Background"))
-            .child(bg.wrap());
+            .child(bg.w_full().flex_wrap());
         c.child(heading(theme, "Box"))
             .child(
                 row()

@@ -399,6 +399,8 @@ impl Studio {
         let apply = look::big_button(theme, "trim-apply", "Apply trim", None, Kind::Main, h)
             .help("End the scene there: what comes after goes (Undo brings it back)")
             .help_side(Side::Top);
+        // (The slider stays where it is, whatever the numbers.)
+        let digits = format!("{}", last - first + 1).len() as f32;
         row()
             .key("trim-bar")
             .role("group")
@@ -412,6 +414,7 @@ impl Studio {
                     .key("trim-keep")
                     .role("status")
                     .label(format!("Keep frames 1 to {keep}"))
+                    .min_w(48.0 + 9.0 * digits)
                     .font(look::STRONG)
                     .color(theme.text)
                     .max_lines(1),
@@ -443,6 +446,7 @@ impl Studio {
                     .key("trim-cut")
                     .role("status")
                     .label(format!("Cut {}", frames_text(cut)))
+                    .min_w(74.0 + 9.0 * digits)
                     .font(look::STRONG)
                     .color(if cut > 0 { look::red() } else { theme.text_dim })
                     .max_lines(1),
@@ -608,8 +612,12 @@ impl Studio {
                     .child(text(no).font(look::STRONG).color(ink).max_lines(1)),
             );
         }
-        // The scene's end, just after its last frame.
-        let x = scale.left(to.unwrap_or(last).saturating_add(1));
+        // The scene's end, just after its last frame; a recording carries it along.
+        let end = match self.recording() {
+            Some(_) => last.max(frame),
+            None => to.unwrap_or(last),
+        };
+        let x = scale.left(end.saturating_add(1));
         if (-1.0..=w + END_PAD).contains(&x) {
             over.push(self.end_handle(
                 theme,
