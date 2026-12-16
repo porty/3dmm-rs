@@ -1,10 +1,10 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action time]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action time tracks]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
-// deployed site; `preview` needs its `--soundfont`); with no names every check runs (about seven minutes; `rescan` waits three). Needs
+// deployed site; `preview` needs its `--soundfont`); with no names every check runs (about eight minutes; `rescan` waits three). Needs
 // `playwright-core` (PLAYWRIGHT: its module path or name) and a Chromium (CHROMIUM: its
 // executable, default /usr/bin/chromium). Exits non-zero if a check fails.
 
@@ -96,7 +96,10 @@ const want = n => which.length === 0 || which.includes(n);
 const b = await launch();
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-async function loaded(p) { await waitText(p, /Opened JUNGLE/i, 120000); await p.mouse.click(700, 707); }
+// A press on the timeline's head, beside the scene's name, where there is nothing: the keys
+// are the editor's from there on.
+async function focus(p) { await p.mouse.click(700, 500); }
+async function loaded(p) { await waitText(p, /Opened JUNGLE/i, 120000); await focus(p); }
 async function edit(p) { await p.keyboard.press('+'); }
 const mine = recs => recs.filter(r => String(r.key).startsWith('editor-autosave'));
 // Put records into the store as a page that is gone left them: `[key, name, ageMs]`, the
@@ -226,7 +229,7 @@ if (want('tabs')) {
   check(!(await has(d, 'Restore')), 'tab D is not offered the record C has claimed');
   await d.close();
   // Restore with unsaved changes asks first.
-  await c.mouse.click(700, 707);
+  await focus(c);
   await edit(c);
   await sleep(300);
   await click(c, 'Restore');
@@ -325,7 +328,7 @@ if (want('open')) {
   await click(p, 'Samples…');
   await click(p, 'JUNGLE');
   await waitText(p, /Opened JUNGLE/, 20000);
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await sleep(300);
   check(await has(p, 'Save…'), 'no file to save in place after a failed open');
@@ -345,7 +348,7 @@ if (want('open')) {
   check(!(await text(p)).includes('unsaved'), 'a fresh sample');
   await click(p, /^Open/);
   await sleep(300);
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await sleep(300);
   console.log('  ', (await text(p)).split(' | ').slice(-3).join(' | '));
@@ -359,7 +362,7 @@ if (want('open')) {
   await waitText(p, /New movie/, 5000);
   check(await has(p, 'Save…'), 'the new movie has no file to save in place');
   await p.evaluate(() => { window.__writes = []; });
-  await p.mouse.click(700, 707);
+  await focus(p);
   await p.keyboard.press('Control+s');
   await sleep(2000);
   w = await p.evaluate(() => window.__writes);
@@ -420,7 +423,7 @@ if (want('saverace')) {
   await waitText(p, /Saved JUNGLE.3mm/, 10000);
   await sleep(1500);
   check(!(await unsaved()) && mine(await records(p)).length === 0, 'A is saved');
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await slow(true);
   await key(p, 'Control+s');
@@ -439,7 +442,7 @@ if (want('saverace')) {
   await sleep(3000);
   check(await unsaved(), 'B written: A is still unsaved');
   check(mine(await records(p)).length === 1, 'and its record stays');
-  await p.mouse.click(700, 707);
+  await focus(p);
   await key(p, 'Control+y');
   await sleep(2000);
   check(!(await unsaved()) && mine(await records(p)).length === 0, 'redone to B: saved, the record goes');
@@ -464,7 +467,7 @@ if (want('saverace')) {
   await click(p, 'New');
   await waitText(p, /Don't Save/, 3000);
   await slow(false);
-  check(await waitText(p, /New movie: add a scene/, 10000).then(() => true, () => false), 'New goes ahead once the write is done');
+  check(await waitText(p, /New movie: choose a set/, 10000).then(() => true, () => false), 'New goes ahead once the write is done');
   // A movie replaced during its save: the new one is not what was saved.
   await click(p, 'Samples…');
   await click(p, 'JUNGLE');
@@ -476,8 +479,8 @@ if (want('saverace')) {
   await click(p, 'New');
   await waitText(p, /before starting a new movie/, 5000);
   await click(p, "Don't Save");
-  await waitText(p, /New movie: add a scene/, 5000);
-  await p.mouse.click(700, 707);
+  await waitText(p, /New movie: choose a set/, 5000);
+  await focus(p);
   await slow(false);
   await waitText(p, /Saved JUNGLE.3mm/, 5000);
   await sleep(500);
@@ -540,7 +543,7 @@ if (want('replaced')) {
   await click(p, 'Save As…');
   await p.waitForFunction(() => !!window.__answer, null, { timeout: 5000 });
   await click(p, 'New');
-  await waitText(p, /New movie: add a scene/, 5000);
+  await waitText(p, /New movie: choose a set/, 5000);
   await p.evaluate(() => window.__answer());
   await isNew('New during the dialog');
   // New as the dialog is answered, before the file is made (that waits for "Saving…" to
@@ -600,7 +603,7 @@ if (want('reopen')) {
     });
     await click(p, /^Open/);
     await p.waitForFunction(() => !!window.__opened, null, { timeout: 5000 });
-    await p.mouse.click(700, 707);
+    await focus(p);
     await edit(p);
     await sleep(300);
     await p.evaluate(() => { window.__opened(); window.__opened = null; window.__restore(); });
@@ -634,7 +637,7 @@ if (want('reopen')) {
   await waitText(p, /Opened movie.3mm/, 10000);
   await sleep(500);
   check(await frames(p) === 1, `the file as it is now opens (${await frames(p)} frames)`);
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await key(p, 'Control+s');
   await waitText(p, /Saved movie.3mm/, 10000);
@@ -650,7 +653,7 @@ if (want('reopen')) {
   });
   await click(p, /^Open/);
   await p.waitForFunction(() => !!window.__opened, null, { timeout: 5000 });
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await sleep(300);
   await p.evaluate(() => window.__opened());
@@ -706,7 +709,7 @@ if (want('reading')) {
   check(await kept() === 1, 'and its handle kept');
   // Don't Save, Open…, and a change while the file is read.
   const discard = async () => {
-    await p.mouse.click(700, 707);
+    await focus(p);
     await edit(p);
     await sleep(300);
     await p.evaluate(() => { window.__readGate = true; window.__readOn = null; });
@@ -717,7 +720,7 @@ if (want('reading')) {
   };
   const on = () => p.evaluate(() => { window.__readGate = false; window.__readOn(); });
   await discard();
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await sleep(300);
   await on();
@@ -749,7 +752,7 @@ if (want('digest')) {
   const read = () => p.evaluate(() => window.__read('movie.3mm'));
   const save = async what => {
     const before = await read();
-    await p.mouse.click(700, 707);
+    await focus(p);
     await edit(p);
     await sleep(200);
     await key(p, 'Control+s');
@@ -785,7 +788,7 @@ if (want('conflict')) {
   await click(c, /^Open/);
   await waitText(c, /Opened movie.3mm/, 10000);
   const read = () => a.evaluate(() => window.__read('movie.3mm'));
-  const save = async p => { await p.bringToFront(); await p.mouse.click(700, 707); await edit(p); await sleep(200); await key(p, 'Control+s'); };
+  const save = async p => { await p.bringToFront(); await focus(p); await edit(p); await sleep(200); await key(p, 'Control+s'); };
   const saved = async (p, what) => {
     await sleep(1500);
     const t = await text(p);
@@ -823,7 +826,7 @@ if (want('conflict')) {
   await click(a, 'New');
   await sleep(300);
   if (await has(a, 'Replace it')) await click(a, 'Replace it');
-  check(await waitText(a, /New movie: add a scene/, 10000).then(() => true, () => false), 'New waiting for the save goes ahead once replaced');
+  check(await waitText(a, /New movie: choose a set/, 10000).then(() => true, () => false), 'New waiting for the save goes ahead once replaced');
   await ctx.close();
 }
 
@@ -845,7 +848,7 @@ if (want('download')) {
   let r = mine(await records(p));
   check(r.length === 1 && r[0].done, 'the record stays after a download, marked done');
   check(!(await leaveWarning(p)), 'no leave warning after the download');
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await sleep(500);
   r = mine(await records(p));
@@ -869,7 +872,7 @@ if (want('download')) {
   await click(q, 'Save…');
   await dl;
   await sleep(500);
-  await q.mouse.click(700, 707);
+  await focus(q);
   await edit(q);
   await sleep(3000);
   await q.close();
@@ -903,7 +906,7 @@ if (want('race')) {
   await sleep(500);
   check(await p.evaluate(() => !!window.__held), 'the record\'s read is held');
   check(await has(p, 'Restoring…'), 'the button says Restoring…');
-  await p.mouse.click(700, 707);
+  await focus(p);
   await edit(p);
   await sleep(300);
   await p.evaluate(() => { window.__hold = false; window.__held(); });
@@ -1143,7 +1146,7 @@ if (want('empty')) {
   await click(p, 'New');
   await waitText(p, /Open a sample movie…/, 10000);
   const boxes = [];
-  for (const n of ['Choose a background', 'Open a movie…', 'Open a sample movie…']) boxes.push(await roles(p, n).last().boundingBox());
+  for (const n of ['Choose a set', 'Open a movie…', 'Open a sample movie…']) boxes.push(await roles(p, n).last().boundingBox());
   const left = Math.min(...boxes.map(r => r.x));
   check(boxes.every(r => r.width > 60 && r.x + r.width <= left + 392.5), `the card holds its buttons (${boxes.map(r => Math.round(r.x - left) + '+' + Math.round(r.width))})`);
   await ctx.close();
@@ -1166,7 +1169,7 @@ if (want('preview')) {
   await waitText(p, /Opened JUNGLE/i, 120000);
   const heard = () => p.evaluate(() => { const h = window.__heard; window.__heard = 0; return h; });
   const before = await has(p, 'Stop “baby laugh”');
-  await p.mouse.click(700, 707);
+  await focus(p);
   await key(p, 'n');
   await waitText(p, /Play “baby laugh”/, 10000);
   check(!before && /baby laugh, 2\.5 s/.test(await text(p)), 'the rows have play buttons and lengths');
@@ -1344,6 +1347,9 @@ if (want('action')) {
   await sleep(500);
   check((await text(p)).includes(`Now: ${first}`) && !/unsaved/.test(await text(p)), 'undone');
   // Its text typed again while the preview plays: the choice stays, and goes on playing.
+  // (A window high enough for the action's picture and the text's field at once.)
+  await p.setViewportSize({ width: 1400, height: 1200 });
+  await sleep(500);
   await p.getByRole('option', { name: other, exact: true }).first().click({ force: true });
   await waitText(p, /Preview: /, 5000);
   await click(p, '3-D text');
@@ -1447,7 +1453,7 @@ if (want('time')) {
 
   // Trim's menu.
   await key(p, 'ArrowRight');
-  await click(p, /^(Trim|End or start the scene)/);
+  await click(p, 'End or start the scene at this frame');
   await sleep(400);
   await click(p, 'End scene here');
   check(await until(/Frame 6\/6 ·/), 'the scene ends at this frame');
@@ -1473,6 +1479,169 @@ if (want('time')) {
   check(seen.every(([, n, of, left]) => +of === 21 && (+n > 21 ? left === `+${n - 21} past the end` : +n === 21 ? left === 'Last frame' : left.startsWith(`${21 - n} frame`))), `with the frames left (${seen.map(m => m[3])})`);
   await p.mouse.up();
   check(await until(/Record Path: frames 1–(\d+).*/) && await until(/Frame (\d+)\/\d+ · Scene 1/), 'recorded');
+  await ctx.close();
+}
+
+// The layout (docs/edit.md): a new movie from its first hint to two actors that stop
+// together, the spans on the timeline, trimming, the scenes, and a narrow window.
+if (want('tracks')) {
+  console.log('== tracks');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE');
+  await loaded(p);
+  await p.setViewportSize({ width: 1400, height: 860 });
+  await sleep(700);
+  const until = (re, ms = 10000) => waitText(p, re, ms).then(() => true, () => false);
+  const span = name => p.getByRole('listitem', { name });
+  const panel = name => p.getByRole('region', { name, exact: true });
+  const gone = async l => { for (let i = 0; i < 25 && await l.count(); i++) await sleep(100); return !(await l.count()); };
+  const shown = async l => { for (let i = 0; i < 25 && !(await l.count()); i++) await sleep(100); return (await l.count()) > 0; };
+
+  // The rail: a panel opens, the open one closes.
+  await click(p, 'Sets');
+  check(await shown(panel('Sets')) && await gone(panel('Actors')), 'the rail opens another panel');
+  await click(p, 'Sets');
+  check(await gone(panel('Sets')), 'and closes the one that is open');
+
+  // A new movie, by its hints.
+  await click(p, 'New');
+  check(await until(/Choose a set to start your first scene/), 'a new movie says where to start');
+  await click(p, 'Choose a set');
+  check(await until(/Choose a set for your first scene\./), 'the first hint is in the panel');
+  await click(p, 'MY-Street');
+  check(await until(/Now choose the view/), 'then the view');
+  await click(p, 'Camera 1');
+  check(await until(/Choose an actor to put on the stage/) && await shown(panel('Actors')), 'then an actor');
+  const stage = [640, 440];
+  const place = async (name, x, y) => {
+    await click(p, name);
+    check(await until(/Placing: click the floor/), `${name} is to be placed`);
+    await p.mouse.click(x, y);
+    await waitText(p, new RegExp(`(^|\\| )${name} · `), 10000);
+    await sleep(400);
+  };
+  await place('Bella', ...stage);
+  check(await until(/Choose what Bella does, then press Record/), 'then what it does');
+  // Drags the actor about until `done`, the mouse held; returns the last text seen.
+  const walk = async (x, y, done, ms = 15000) => {
+    await p.mouse.move(x, y);
+    await p.mouse.down();
+    let t = '';
+    const t0 = Date.now();
+    for (let i = 1; Date.now() - t0 < ms; i++) {
+      await p.mouse.move(x + (i % 20) * 6, y + (i % 20));
+      await sleep(40);
+      t = await text(p);
+      if (done(t)) break;
+    }
+    return t;
+  };
+  const run = /^Run/;
+  await p.getByRole('option', { name: run }).first().click({ force: true });
+  await until(/Preview: Run/, 5000);
+  await click(p, 'Record run');
+  check(await until(/Hold the mouse on Bella and drag/), 'then the recording');
+  await walk(...stage, t => /Frame (1[2-9]|[2-9]\d)\/\d+ \|/.test(t));
+  await p.mouse.up();
+  let t = await waitText(p, /Record Path with Run[^|]*: frames 1–\d+/, 10000);
+  const stop = +t.match(/frames 1–(\d+)/)[1];
+  check(!/Hold the mouse on|Choose what/.test(t), 'recorded: no more hints');
+  await sleep(700);
+  check(await span(new RegExp(`^Run, frames 1 to ${stop}$`)).count() === 1, `the run is a span of frames 1 to ${stop}`);
+
+  // The next actor starts where this one did, and finishes with it.
+  check(await until(new RegExp(`Frame ${stop}/${stop} `)), 'the cursor is at the last frame');
+  await click(p, 'Back to 1');
+  check(await until(new RegExp(`Frame 1/${stop} `)), 'one press goes back to the start');
+  await click(p, '+ Frame');
+  for (let i = 0; i < 11; i++) { await edit(p); await sleep(50); }
+  const last = stop + 12;
+  await key(p, 'Home');
+  await until(new RegExp(`Frame 1/${last} `));
+  await key(p, 'v');
+  await place('Bongo', 800, 440);
+  t = await text(p);
+  check(t.includes(`Finish with: Bella · ${stop}`) && t.includes(`Bella stops at ${stop}`), 'Bella’s stop is what to finish with');
+  await click(p, `Finish with: Bella · ${stop}`);
+  await sleep(300);
+  check(await has(p, `Scene’s end · ${last}`) || /Scene’s end/.test(await text(p)), 'the scene’s end is another choice');
+  await p.keyboard.press('Escape');
+  await sleep(300);
+  await p.getByRole('switch', { name: 'Stop there' }).first().click({ force: true });
+  await p.getByRole('option', { name: run }).first().click({ force: true });
+  await until(/Preview: Run/, 5000);
+  await click(p, 'Record run');
+  await sleep(300);
+  const left = [];
+  t = await walk(800, 440, t => {
+    const m = t.match(/Recording Bongo \| (\d+) frames? left/);
+    if (m) left.push(+m[1]);
+    return /Record Path with Run/.test(t);
+  });
+  check(left.length > 3 && left.every((n, i) => !i || n <= left[i - 1]) && left.at(-1) < 4, `the count is to Bella’s stop (${[...new Set(left)]})`);
+  check(t.includes(`frames 1–${stop}. Bella stops at ${stop}`), `the recording stopped at frame ${stop} with the mouse held`);
+  await p.mouse.move(700, 450);
+  await sleep(600);
+  await p.mouse.up();
+  await sleep(600);
+  check(await until(new RegExp(`Frame ${stop}/${last} `)) && await span(new RegExp(`^Run, frames 1 to ${stop}$`)).count() === 2, 'both stop together, and nothing moved after');
+  await key(p, 'Control+z');
+  await sleep(700);
+  check(await span(new RegExp(`^Run, frames 1 to ${stop}$`)).count() === 1, 'one undo takes the recording back');
+  await key(p, 'Control+y');
+  await sleep(500);
+  // A press on a span goes there, and selects.
+  await key(p, 'v');
+  const r = await span(new RegExp(`^Run, frames 1 to ${stop}$`)).first().boundingBox();
+  await p.mouse.click(r.x + r.width / 2, r.y + r.height / 2);
+  check(await until(/(^|\| )Bella · /), 'a press on a span selects its actor');
+  const mid = +(await text(p)).match(/Frame (\d+)\//)[1];
+  check(Math.abs(mid - stop / 2) <= 2, `and goes to the frame there (${mid})`);
+
+  // Trim: the bar says what goes; Cancel and Apply.
+  await key(p, 'End');
+  await until(new RegExp(`Frame ${last}/${last} `));
+  await click(p, 'Trim scene');
+  check(await until(/Keep 1–\d+.*Cut 0 frames/), 'the bar for trimming');
+  const bar = await p.getByRole('slider', { name: 'The last frame to keep' }).first().boundingBox();
+  await p.mouse.click(bar.x + bar.width / 2, bar.y + bar.height / 2);
+  t = await waitText(p, /Cut [1-9]\d* frames/, 5000);
+  const keep = +t.match(/Keep 1–(\d+)/)[1];
+  check(keep + +t.match(/Cut (\d+) frames/)[1] === last && t.includes(`${last} `), `it keeps ${keep} of ${last}`);
+  await click(p, 'Cancel');
+  check(await until(new RegExp(`Frame \\d+/${last} `)), 'Cancel leaves the scene');
+  await key(p, 'End');
+  await click(p, 'Trim scene');
+  await sleep(300);
+  await p.mouse.click(bar.x + bar.width / 2, bar.y + bar.height / 2);
+  await sleep(300);
+  await click(p, 'Apply trim');
+  check(await until(new RegExp(`Frame \\d+/${keep} `)), 'Apply cuts it');
+  await key(p, 'Control+z');
+  check(await until(new RegExp(`Frame \\d+/${last} `)), 'one undo brings it back');
+
+  // The scenes.
+  await click(p, 'Scenes');
+  check(await shown(panel('Scenes')), 'the scenes’ panel');
+  await panel('Scenes').getByRole('button', { name: 'Duplicate' }).click({ force: true });
+  check(await until(/Scene 2\/2/), 'a copy of the scene');
+  await p.keyboard.press('Escape');
+  check(await gone(panel('Scenes')), 'Escape closes the panel');
+  await click(p, 'Scene 2 of 2: go to another');
+  await sleep(300);
+  await p.getByRole('menuitemradio', { name: /^1\. / }).first().click({ force: true });
+  check(await until(/Scene 1\/2/), 'the picker goes to a scene');
+
+  // A narrow window: the panel is over the stage, and all is inside.
+  await p.setViewportSize({ width: 900, height: 600 });
+  await sleep(900);
+  check(await gone(panel('Sets')) && await gone(panel('Actors')), 'a narrow window begins without a panel');
+  await click(p, 'Sets');
+  check(await shown(panel('Sets')), 'the rail opens it over the stage');
+  const inside = await p.evaluate(() => [...document.querySelectorAll('[data-rune-a11y] [role=button], [data-rune-a11y] button')].filter(e => /^(Scenes|Preview|Trim scene|Sets|Camera|Undo|Help|Play from here)$/.test(e.getAttribute('aria-label') || '')).map(e => e.getBoundingClientRect()).every(r => r.x >= 0 && r.y >= 0 && r.right <= 900 && r.bottom <= 600));
+  check(inside, 'the buttons are in the window');
+  await p.keyboard.press('Escape');
+  check(await gone(panel('Sets')), 'Escape puts it away');
   await ctx.close();
 }
 
