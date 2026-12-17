@@ -1337,6 +1337,8 @@ if (want('action')) {
   check(seen.size > 2 || /One frame/.test(await text(p)), `it plays (${[...seen]})`);
   check(!/unsaved/.test(await text(p)), 'the movie is unchanged');
   await click(p, 'Stop, one frame on');
+  // (Playing, it reads the same at the frame it starts at.)
+  await sleep(400);
   const at = (await waitText(p, /Frame (\d+) of \d+\. Starts at frame \1/, 5000)).match(/Starts at frame (\d+)/)[1];
   await sleep(600);
   check((await text(p)).includes(`Starts at frame ${at}`), `stopped at frame ${at}`);
@@ -1710,6 +1712,18 @@ if (want('transform')) {
   await key(p, 'Control+z');
   await sleep(700);
   check(before.equals(await shot()), 'one undo takes the turn back');
+
+  // Ctrl, pressed on the way: the turn goes on, and it says how long it holds.
+  const free = await pull(60, 0, /(?:^|\| )Spin (-?\d+)°/);
+  await p.keyboard.down('Control');
+  await p.mouse.move(x + 61, y - 50);
+  const held = +(await waitText(p, /(?:^|\| )Spin (-?\d+)° · until it next moves/, 5000)).match(/Spin (-?\d+)° · until/)[1];
+  check(Math.abs(held - free) <= 3, `Ctrl on the way keeps the turn (${free}°, ${held}°)`);
+  if (process.env.SHOT) await p.screenshot({ path: process.env.SHOT });
+  await p.keyboard.up('Control');
+  await p.keyboard.press('Escape');
+  await p.mouse.up();
+  await sleep(400);
 
   await key(p, '4');
   check(/Pull a corner out or in/.test(await waitText(p, /Pull a corner/, 5000)), 'its key chooses Size');
