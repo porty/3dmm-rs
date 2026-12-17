@@ -1116,7 +1116,7 @@ impl Studio {
             Tool::Text { story: true } => "Text: drag a rectangle for a story text box",
             Tool::Text { story: false } => "Text: drag a rectangle for a scrolling credits box",
             Tool::Transform(Kind::Spin | Kind::Tip | Kind::Roll) => {
-                "Drag the ring or the actor (Shift: by 15° · Ctrl: this frame only)"
+                "Drag the ring or the actor (Shift: by 15° · Ctrl: only until it next moves)"
             }
             Tool::Transform(Kind::Size) => "Pull a corner out or in (Shift: by 10%)",
             Tool::Transform(Kind::Stretch) => "Pull the knob out or in (Shift: by 10%)",

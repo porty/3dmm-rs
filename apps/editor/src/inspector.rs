@@ -489,7 +489,7 @@ impl Studio {
                             &[],
                         ))
                         .child(tip(
-                            button(theme, "tilt", "Tilt", |s: &mut Studio| s.rotate(30.0, 0.0)),
+                            button(theme, "tilt", "Tilt", |s: &mut Studio| s.tilt()),
                             "Tilt 30° forward",
                             &[],
                         )),

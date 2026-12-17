@@ -346,7 +346,7 @@ fn fixed(v: f64) -> i32 {
 type Track = ((u64, usize, i32), Vec<(i32, mm_math::Vec3)>);
 
 /// `(generation, scene, frame, overlay, selected actor, selected text box)`.
-type PresentKey = (u64, usize, i32, u64, Option<i32>, Option<usize>);
+type PresentKey = (u64, usize, i32, u64, Option<i32>, Option<usize>, bool);
 
 /// The keyboard shortcuts, by group, as the shortcuts dialog (? or H) lists them.
 const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
@@ -370,7 +370,7 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("T · C", "Story text · credits"),
             (
                 "1 · 2 · 3",
-                "Spin, tip, roll (Shift: by 15°; Ctrl: this frame only)",
+                "Spin, tip, roll (Shift: by 15°; Ctrl: only until it next moves)",
             ),
             ("4 · 5", "Size · stretch (Shift: by 10%)"),
             ("G", "Respect ground"),
@@ -1993,14 +1993,17 @@ impl Studio {
         });
     }
 
+    /// Turn the selected actor from here on.
     fn rotate(&mut self, x: f64, y: f64) {
-        self.selected_op(|arid| ActorOp::Rotate {
-            arid,
-            x: degrees(x),
-            y: degrees(y),
-            z: 0,
-            forward: true,
-        });
+        let by = [degrees(x), degrees(y), 0];
+        if let Some(op) = self.rotation(by) {
+            self.actor_op(op);
+        }
+    }
+
+    /// Lean the selected actor forward.
+    fn tilt(&mut self) {
+        self.rotate(30.0, 0.0);
     }
 
     fn resize(&mut self, factor: f64) {
@@ -2153,6 +2156,8 @@ impl Studio {
             self.overlay,
             self.selected,
             self.selected_text,
+            // (The transform tools' handles come back when it stops.)
+            self.playing && self.transform_kind().is_some(),
         );
         if self.presented == Some(key) {
             return changed;

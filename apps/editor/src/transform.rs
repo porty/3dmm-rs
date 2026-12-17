@@ -6,7 +6,7 @@
 //!   angle; where the ring is seen nearly edge on, with the pointer's way along it, so that
 //!   the point taken hold of stays under the pointer. A drag
 //!   that begins on the actor turns it as retail does, right and up one way, left and down
-//!   the other. Shift goes by steps of 15°. Ctrl turns it at this frame only (`aetRotH`),
+//!   the other. Shift goes by steps of 15°. Ctrl holds the turn until the actor next moves (`aetRotH`),
 //!   as in retail, rather than from this frame on (`aetRotF`).
 //! * Size: a corner of the frame pulled out or in, or a drag on the actor (right and up is
 //!   larger). Shift goes by steps of 10%.
@@ -25,6 +25,7 @@ use mm_edit::actor::{FACTOR_RANGE, SIZE_RANGE, STRETCH_RANGE};
 use mm_gui::ViewInput;
 use mm_gui::rune::canvas_with;
 use mm_math::{Mat34, Vec3};
+use mm_movie::ActorFrame;
 use mm_render::Camera;
 
 pub use crate::gizmo::{Gizmo, Grab, Kind, Pixel, Reach, Ring};
@@ -59,18 +60,25 @@ pub struct Drag {
     kind: Kind,
     at: At,
     trial: ActorTrial,
-    /// The camera, the handles and the actor's reach at the press.
+    /// The camera and the actor at the press.
     cam: Camera,
+    actor: ActorFrame,
+    /// The handles of what it does (`hold`), and the actor's reach along their axes.
     gizmo: Option<Gizmo>,
     reach: Reach,
     grab: Option<Grab>,
+    /// Where it was pressed.
+    start: Pixel,
+    /// Where `follow` measures from, and how much there was by then: the press and 0,
+    /// until Ctrl is pressed or let go.
     from: Pixel,
+    base: f32,
     follow: Follow,
     /// It went farther than a click's jitter.
     moved: bool,
     /// How much so far: radians turned, or part of the size added.
     raw: f32,
-    /// For this frame only (Ctrl).
+    /// Until it next moves (Ctrl).
     hold: bool,
     amount: Amount,
     /// The picture's state at the press, with the actor as the drag has it.
@@ -137,14 +145,9 @@ impl Drag {
             Amount::Nothing => None,
             Amount::Turn(d) if d % 360 == 0 => None,
             Amount::Turn(d) => {
-                let on = |k| if self.kind == k { degrees(d.into()) } else { 0 };
-                Some(ActorOp::Rotate {
-                    arid,
-                    x: on(Kind::Tip),
-                    y: on(Kind::Spin),
-                    z: on(Kind::Roll),
-                    forward: !self.hold,
-                })
+                let mut by = [0; 3];
+                by[self.kind.axis()?] = degrees(d.into());
+                Some(self.trial.rotation(arid, by, !self.hold))
             }
             Amount::Size(to, _) => {
                 let factor = fixed(f64::from(to) / 100.0 / f64::from(one(self.trial.size())));
@@ -197,12 +200,35 @@ impl Drag {
         }
     }
 
+    /// What it does is until the actor next moves (`hold`), or from here on: the handles
+    /// of the axes that one turns about, and the pointer followed on from where it is.
+    fn set_hold(&mut self, hold: bool) {
+        self.hold = hold;
+        let turn = self.trial.rotation_axes(!hold);
+        let body = self.trial.rotation_axes(false);
+        self.reach = Reach::of(&self.actor, &turn);
+        let (a, reach) = (&self.actor, Some(&self.reach));
+        self.gizmo = Gizmo::new(self.kind, a, &turn, &body, reach, &self.cam);
+        self.from = self.pointer;
+        self.base = self.raw;
+        self.follow = follow_from(self.gizmo.as_ref(), self.grab, self.from, &self.cam);
+        // What was turned so far ends at the pointer.
+        let (Follow::Round { from, .. } | Follow::Flat { from, .. } | Follow::Along { from, .. }) =
+            &mut self.follow;
+        if self.grab.is_some() {
+            *from -= self.base;
+        }
+    }
+
     /// The pointer went to `at`.
     fn follow(&mut self, at: Pixel, mods: mm_gui::Modifiers) {
+        let hold = mods.command && self.kind.axis().is_some();
+        if hold != self.hold {
+            self.set_hold(hold);
+        }
         self.pointer = at;
+        self.moved |= (at.0 - self.start.0).hypot(at.1 - self.start.1) > JITTER;
         let (dx, dy) = (at.0 - self.from.0, at.1 - self.from.1);
-        self.moved |= dx.hypot(dy) > JITTER;
-        self.hold = mods.command && self.kind.axis().is_some();
         match &mut self.follow {
             Follow::Round { last, .. } => {
                 let ring = self.gizmo.as_ref().and_then(|g| g.ring());
@@ -217,9 +243,11 @@ impl Drag {
             }
             Follow::Flat { flat, x0, .. } => {
                 let x = *x0 + dx * flat.way.0 + dy * flat.way.1;
-                self.raw = flat.angle(x) - flat.angle(*x0);
+                self.raw = self.base + flat.angle(x) - flat.angle(*x0);
             }
-            Follow::Along { way, rate, .. } => self.raw = (dx * way.0 + dy * way.1) * *rate,
+            Follow::Along { way, rate, .. } => {
+                self.raw = self.base + (dx * way.0 + dy * way.1) * *rate;
+            }
         }
         self.amount = self.measure(mods.shift);
     }
@@ -238,7 +266,11 @@ impl Drag {
     /// The amount in words.
     pub fn readout(&self) -> String {
         let name = self.kind.name();
-        let only = if self.hold { " · this frame only" } else { "" };
+        let only = if self.hold {
+            " · until it next moves"
+        } else {
+            ""
+        };
         match self.amount {
             Amount::Nothing => match self.kind {
                 Kind::Size => format!("{name} {:.0}%", one(self.trial.size()) * 100.0),
@@ -321,10 +353,31 @@ impl Studio {
         self.rig = made.map(|trial| Rig { at, trial });
     }
 
+    /// The turn of the selected actor by `by` about its x, y and z from this frame on,
+    /// beginning at what the stage shows ([`ActorTrial::rotation`]).
+    pub(crate) fn rotation(&mut self, by: [u16; 3]) -> Option<ActorOp> {
+        let arid = self.selected?;
+        self.refresh_rig();
+        let [x, y, z] = by;
+        Some(match &self.rig {
+            Some(r) => r.trial.rotation(arid, by, true),
+            // (Not on the stage: the operation says so.)
+            None => ActorOp::Rotate {
+                arid,
+                x,
+                y,
+                z,
+                forward: true,
+            },
+        })
+    }
+
     /// The handles over the selected actor as `state` shows it.
     pub(crate) fn refresh_gizmo(&mut self, cam: &Camera) {
         self.gizmo = None;
-        let Some(kind) = self.transform_kind() else {
+        // (While it plays they would only be in the way, and each frame's actor is worked
+        // out anew.)
+        let Some(kind) = self.transform_kind().filter(|_| !self.playing) else {
             return;
         };
         self.refresh_rig();
@@ -384,7 +437,7 @@ impl Studio {
         self.end_text_edit();
         self.refresh_shown();
         self.refresh_gizmo(&cam);
-        let mut grab = self.gizmo.as_ref().and_then(|g| g.hit(at, self.slack()));
+        let grab = self.gizmo.as_ref().and_then(|g| g.hit(at, self.slack()));
         let kind = match grab {
             // Another axis's ring: that tool then.
             Some(Grab::Ring(axis)) => Kind::of_axis(axis),
@@ -395,8 +448,11 @@ impl Studio {
                 (self.shown.as_ref()).and_then(|s| stage::pick(&s.state, &cam, depth, at.0, at.1));
             match picked {
                 Some(a) if self.selected != Some(a) => {
+                    // Only that: the hand may shake.
                     self.select_actor(a);
+                    self.hot = None;
                     self.status = format!("Selected {}. {}", self.actor_name(a), self.tool_help());
+                    return;
                 }
                 Some(_) => {}
                 None => {
@@ -418,21 +474,19 @@ impl Studio {
             return;
         };
         let hold = inp.mods.command && kind.axis().is_some();
-        let turn = rig.trial.rotation_axes(!hold);
-        let gizmo = self.gizmo.clone();
-        if gizmo.is_none() {
-            grab = None;
-        }
-        let d = Drag {
+        let mut d = Drag {
             kind,
             at: at_now,
-            follow: follow_from(gizmo.as_ref(), grab, at, &cam),
+            follow: follow_from(None, None, at, &cam),
             trial: rig.trial.clone(),
             cam,
-            gizmo,
-            reach: Reach::of(a, &turn),
-            grab,
+            gizmo: None,
+            reach: Reach::of(a, &rig.trial.rotation_axes(!hold)),
+            actor: a.clone(),
+            grab: grab.filter(|_| self.gizmo.is_some()),
+            start: at,
             from: at,
+            base: 0.0,
             moved: false,
             raw: 0.0,
             hold,
@@ -440,6 +494,7 @@ impl Studio {
             pose: None,
             pointer: at,
         };
+        d.set_hold(hold);
         self.gesture = Gesture::Transform(Box::new(d));
     }
 
@@ -451,8 +506,9 @@ impl Studio {
         };
         let was = (d.amount, d.hold);
         d.follow(at, inp.mods);
-        self.overlay += 1;
         if (d.amount, d.hold) != was {
+            // (Else the picture is as it was, and only the amount goes with the pointer.)
+            self.overlay += 1;
             let root = d.op().map(|op| d.trial.root_after(&op));
             d.pose = match (root, &self.shown) {
                 (Some(Ok(root)), Some(sh)) => {
@@ -463,6 +519,7 @@ impl Studio {
                 (Some(Err(e)), _) => {
                     self.status = format!("{}: {e}", d.kind.name());
                     d.amount = Amount::Nothing;
+                    d.pose = None;
                     return;
                 }
                 _ => None,
@@ -620,9 +677,12 @@ impl Studio {
         ];
         if let Some((text, at, kind)) = note {
             let (x, y) = (at.0 * k, at.1 * k);
+            // (About half as wide as its text.)
+            let half = 20.0 + text.chars().count() as f32 * 4.5;
             let (x, y) = if drag.is_some_and(|d| d.grab.is_none()) {
                 // Held by the actor itself: beside it, where there is room.
-                let side = if x + 190.0 < pw { 110.0 } else { -110.0 };
+                let side = half + 40.0;
+                let side = if x + side + half < pw { side } else { -side };
                 (x + side, y - H / 2.0)
             } else if y - H - 26.0 >= 4.0 {
                 // Over the pointer, clear of a finger; under it at the top of the picture.
@@ -630,7 +690,7 @@ impl Studio {
             } else {
                 (x, y + 26.0)
             };
-            let x = x.clamp(70.0, (pw - 70.0).max(70.0));
+            let x = x.clamp(half, (pw - half).max(half));
             let y = y.clamp(4.0, (ph - H - 4.0).max(4.0));
             v.push(
                 row()
@@ -734,7 +794,7 @@ impl Flat {
 fn scope_words(d: &Drag) -> &'static str {
     match (d.kind.axis().is_some(), d.hold) {
         (_, true) => "",
-        (true, false) => " from this frame on (Ctrl: this frame only)",
+        (true, false) => " from this frame on (Ctrl: only until it next moves)",
         (false, false) => " from this frame on",
     }
 }
