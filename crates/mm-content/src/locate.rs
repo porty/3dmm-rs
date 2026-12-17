@@ -156,44 +156,70 @@ pub struct Settings {
 const HEADER: &str = "# 3dmm-rs settings (https://github.com/porty/3dmm-rs). Paths may be \
                       folders or\n# ISO images; delete a line to forget it.\n";
 
-/// How a settings file is read: `std::fs::read`, but in tests.
-type Reader<'a> = &'a mut dyn FnMut(&Path) -> std::io::Result<Vec<u8>>;
+/// How settings files are read and locked: `std::fs::read` and some seconds, but in tests.
+struct Access<'a> {
+    read: &'a mut dyn FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    /// How long to wait for another program's lock.
+    lock_wait: std::time::Duration,
+}
 
-/// How often a file that isn't there is looked for again, and one Windows says is in use
-/// read again, 10 ms apart.
-const MISSING_TRIES: u32 = 5;
-const BLOCKED_TRIES: u32 = 20;
+/// How long a write waits for another program's lock. One is held for the milliseconds of
+/// a read and a write (half a second more where Windows blocks the rename): only a program
+/// that hangs while it writes makes another wait this long, once for each change.
+const WRITE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a read does, which can do without.
+const READ_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// A settings file's text: `None` when there is no such file, an error when there is one
-/// that can't be read or isn't UTF-8 text (which nothing must be written over).
-///
-/// On Windows a file another program has open for itself is tried again for a moment.
-/// `wait`: so is a file that isn't there (an editor may be replacing it), for a caller that
-/// would write a new one.
-fn read_settings_file(path: &Path, wait: bool, read: Reader) -> Result<Option<String>, String> {
+/// Runs `f`, on Windows again every 10 ms while another program has the file open in a way
+/// that blocks it (a virus scanner, an editor): up to `in_use` times after a sharing or lock
+/// violation, `denied` times after "access denied" (which may also be for good).
+fn retry_blocked<T>(
+    in_use: u32,
+    denied: u32,
+    mut f: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let mut tries = 0;
     loop {
-        let e = match read(path) {
-            Ok(bytes) => {
-                return String::from_utf8(bytes)
-                    .map(Some)
-                    .map_err(|_| format!("{}: not a text file (UTF-8)", path.display()));
-            }
-            Err(e) => e,
+        let r = f();
+        let limit = match r.as_ref().err().and_then(std::io::Error::raw_os_error) {
+            Some(32 | 33) if cfg!(windows) => in_use,
+            Some(5) if cfg!(windows) => denied,
+            _ => 0,
         };
-        let missing = e.kind() == std::io::ErrorKind::NotFound;
-        let again = (missing && wait && tries < MISSING_TRIES)
-            || (cfg!(windows) && blocked(&e) && tries < BLOCKED_TRIES);
-        if !again {
-            return if missing {
-                Ok(None)
-            } else {
-                Err(format!("{}: {e}", path.display()))
-            };
+        if tries >= limit {
+            return r;
         }
         tries += 1;
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+/// A settings file's text: `None` when there is no such file, an error when there is one
+/// that can't be read or isn't UTF-8 text (which nothing must be written over).
+fn read_settings_file(path: &Path, io: &mut Access) -> Result<Option<String>, String> {
+    match retry_blocked(20, 3, || (io.read)(path)) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|_| format!("{}: not a text file (UTF-8)", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// How often [`read_awaited`] looks again for a file that isn't there, 10 ms apart.
+const MISSING_TRIES: u32 = 5;
+
+/// [`read_settings_file`] where there are signs of a file: one that isn't there is looked
+/// for again for a moment (an editor may be replacing it).
+fn read_awaited(path: &Path, io: &mut Access) -> Result<Option<String>, String> {
+    for _ in 0..MISSING_TRIES {
+        let text = read_settings_file(path, io)?;
+        if text.is_some() {
+            return Ok(text);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    read_settings_file(path, io)
 }
 
 /// A key [`Settings::update_values`] takes: a plain word (letters, digits, `.`, `_`, `-`),
@@ -257,22 +283,31 @@ fn edit_values(text: &str, changes: &[(String, String)]) -> String {
 }
 
 /// The file a write to `path` changes: a symbolic link's target, so the link stays a link
-/// (also while there is no file there), else `path` itself.
+/// (also while there is no file there), else `path` itself. An error when that can't be
+/// told (writing to `path` might replace a link).
 ///
 /// Not `canonicalize(path)`: on Windows that opens the file and asks for its name, which is
 /// no longer this one once another program has replaced it.
-fn write_target(path: &Path) -> PathBuf {
+fn write_target(path: &Path) -> Result<PathBuf, String> {
+    use std::io::ErrorKind;
     let mut p = path.to_path_buf();
     for _ in 0..40 {
-        let Ok(link) = std::fs::read_link(&p) else {
-            return p;
-        };
+        let shown = |e| format!("{}: {e}", p.display());
+        match retry_blocked(20, 3, || std::fs::symlink_metadata(&p)) {
+            Ok(m) if m.is_symlink() => {}
+            Ok(_) => return Ok(p),
+            Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(p);
+            }
+            Err(e) => return Err(shown(e)),
+        }
+        let link = std::fs::read_link(&p).map_err(shown)?;
         let dir = folder_of(&p);
         p = std::fs::canonicalize(dir)
             .unwrap_or_else(|_| dir.to_path_buf())
             .join(link);
     }
-    path.to_path_buf() // links in a circle
+    Err(format!("{}: too many links", path.display()))
 }
 
 fn folder_of(path: &Path) -> &Path {
@@ -281,59 +316,69 @@ fn folder_of(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
-/// Held while a settings file is read, changed and written, so two programs saving at once
-/// don't lose one's change: an advisory lock on a `.NAME.lock` file beside it (never
-/// replaced itself, unlike the settings file). Waits up to two seconds for another holder,
-/// then goes on without; where no lock file can be made (a folder that can't be written
-/// to), or locks aren't supported, there is none.
-struct SettingsLock {
-    _file: Option<std::fs::File>,
-}
-
 /// The lock file for `target`. These programs make it before they first write there, so
 /// where there is none, none of them is replacing the settings file.
 fn lock_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map_or_else(|| "settings".into(), |n| n.to_string_lossy().into_owned());
-    folder_of(target).join(format!(".{name}.lock"))
+    folder_of(target).join(format!(".{}.lock", name_of(target)))
 }
 
-fn lock_settings(target: &Path) -> SettingsLock {
+fn name_of(target: &Path) -> String {
+    target
+        .file_name()
+        .map_or_else(|| "settings".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Held while a settings file is read, changed and written, so two programs saving at once
+/// don't lose one's change: an advisory lock on a `.NAME.lock` file beside it (never
+/// replaced itself, unlike the settings file). An error when another program still holds it
+/// after `wait`. Where no lock file can be made (a folder that can't be written to), or
+/// locks aren't supported, there is none.
+fn lock_settings(
+    target: &Path,
+    wait: std::time::Duration,
+) -> Result<Option<std::fs::File>, String> {
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(lock_path(target))
     else {
-        return SettingsLock { _file: None };
+        return Ok(None);
     };
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let until = std::time::Instant::now() + wait;
     loop {
         match file.try_lock() {
-            Ok(()) => return SettingsLock { _file: Some(file) },
-            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < until => {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::Error(_)) => return Ok(None),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() >= until => {
+                let shown = target.display();
+                return Err(format!(
+                    "{shown}: settings busy (another program is saving)"
+                ));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            Err(_) => return SettingsLock { _file: None },
         }
     }
 }
 
-/// Temporary files of [`write_atomic`] for `name` in `dir` left by a program that stopped
-/// mid-write, more than an hour ago: removed.
-fn remove_stale_temps(dir: &Path, name: &str) {
-    let prefix = format!(".{name}.");
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let hour = std::time::Duration::from_secs(3600);
-    for e in entries.flatten() {
+/// The temporary files of [`write_atomic`] for `target`: of a program writing now, or left
+/// by one that stopped mid-write.
+fn temps(target: &Path) -> impl Iterator<Item = std::fs::DirEntry> {
+    let prefix = format!(".{}.", name_of(target));
+    let entries = std::fs::read_dir(folder_of(target)).into_iter().flatten();
+    entries.flatten().filter(move |e| {
         let file = e.file_name();
         let file = file.to_string_lossy();
-        if !file.starts_with(&prefix) || !file.ends_with(".tmp") {
-            continue;
-        }
+        file.starts_with(&prefix) && file.ends_with(".tmp")
+    })
+}
+
+/// Removes the [`temps`] more than an hour old.
+fn remove_stale_temps(target: &Path) {
+    let hour = std::time::Duration::from_secs(3600);
+    for e in temps(target) {
         let old = e
             .metadata()
             .and_then(|m| m.modified())
@@ -346,51 +391,52 @@ fn remove_stale_temps(dir: &Path, name: &str) {
     }
 }
 
-/// `rename`, tried again for a moment on Windows while another program has the file open
-/// without letting it be replaced (a virus scanner, an editor).
-fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(e) if cfg!(windows) && tries < 10 && blocked(&e) => {
-                tries += 1;
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-            r => return r,
-        }
-    }
+/// A new file for writing, only its owner's; an error when there is one.
+fn create_new(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut open = std::fs::OpenOptions::new();
+    open.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
+    open.open(path)
 }
 
-/// Windows' sharing violation, lock violation and access denied (what a file open in
-/// another program gives a rename, and one being replaced can give a reader).
-fn blocked(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(5 | 32 | 33))
-}
-
-/// Writes `text` to `path` whole or not at all: into a new file beside it (only its owner
-/// can read it until it has the old file's permissions), then renamed over it (which
-/// replaces it, on Windows too), so a crash or a full disk never leaves half a file and a
-/// reader never sees one. A symbolic link's target is written, and the link kept. A
-/// read-only file is refused rather than replaced. Where the folder can't be written to
-/// but the file can (a single file mounted into a container), it is written in place.
-/// Take a [`SettingsLock`] around reading and writing.
-fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+/// `text` in a new file at `target`, where hard links aren't supported (not atomic, but
+/// never over a file that is there).
+fn write_new(target: &Path, text: &str) -> std::io::Result<()> {
     use std::io::Write;
+    let mut f = create_new(target)?;
+    let written = f.write_all(text.as_bytes()).and_then(|()| f.sync_all());
+    drop(f);
+    if written.is_err() {
+        let _ = std::fs::remove_file(target);
+    }
+    written
+}
+
+/// Writes `text` to `target` (from [`write_target`]) whole or not at all: into a new file
+/// beside it (only its owner can read it until it has the old file's permissions), then
+/// renamed over it (which replaces it, on Windows too), so a crash or a full disk never
+/// leaves half a file and a reader never sees one. A read-only file is refused rather than
+/// replaced. Where the folder can't be written to but the file can (a single file mounted
+/// into a container), it is written in place.
+///
+/// Without `replace`, for a file that isn't there: one that is after all is left as it is,
+/// and the result is `false`. Take [`lock_settings`] around reading and writing.
+fn write_atomic(target: &Path, text: &str, replace: bool) -> Result<bool, String> {
+    use std::io::{ErrorKind, Write};
     use std::sync::atomic::{AtomicU32, Ordering};
     static NEXT: AtomicU32 = AtomicU32::new(0);
-    let target = write_target(path);
     let shown = |e: &dyn std::fmt::Display| format!("{}: {e}", target.display());
-    let dir = folder_of(&target);
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let old = std::fs::metadata(&target).ok();
+    let old = match std::fs::metadata(target) {
+        Ok(_) if !replace => return Ok(false),
+        Err(e) if replace => return Err(shown(&e)),
+        m => m.ok(),
+    };
     // WASI has no permission bits: std reports every file there as read-only.
     if cfg!(not(target_os = "wasi")) && old.as_ref().is_some_and(|m| m.permissions().readonly()) {
         return Err(shown(&"the file is read-only"));
     }
-    let name = target
-        .file_name()
-        .map_or_else(|| "settings".into(), |n| n.to_string_lossy().into_owned());
-    remove_stale_temps(dir, &name);
+    remove_stale_temps(target);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -398,19 +444,18 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let mut tries = 0;
     let mut file = loop {
         // Unique among this program's writes (the counter) and others' (the time).
-        tmp = dir.join(format!(
-            ".{name}.{}-{stamp:08x}.tmp",
+        tmp = folder_of(target).join(format!(
+            ".{}.{}-{stamp:08x}.tmp",
+            name_of(target),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut open = std::fs::OpenOptions::new();
-        open.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut open, 0o600);
-        match open.open(&tmp) {
+        match create_new(&tmp) {
             Ok(f) => break f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tries < 16 => tries += 1,
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && old.is_some() => {
-                return write_in_place(&target, text).map_err(|e| shown(&e));
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && tries < 16 => tries += 1,
+            Err(e) if e.kind() == ErrorKind::PermissionDenied && replace => {
+                return write_in_place(target, text)
+                    .map(|()| true)
+                    .map_err(|e| shown(&e));
             }
             Err(e) => return Err(format!("{}: {e}", tmp.display())),
         }
@@ -423,17 +468,29 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
             _ => Ok(()),
         });
     drop(file);
-    let done = written.and_then(|()| rename_retrying(&tmp, &target));
-    if let Err(e) = done {
+    let done = written.and_then(|()| {
+        if replace {
+            return retry_blocked(50, 50, || std::fs::rename(&tmp, target));
+        }
+        // A rename would replace a file that is there; a link to the new one doesn't.
+        match std::fs::hard_link(&tmp, target) {
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => write_new(target, text),
+            r => r,
+        }
+    });
+    if !replace || done.is_err() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(shown(&e));
+    }
+    match done {
+        Err(e) if !replace && e.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        r => r.map_err(|e| shown(&e))?,
     }
     // The rename itself is safe on disk once the folder is.
     #[cfg(unix)]
-    if let Ok(d) = std::fs::File::open(dir) {
+    if let Ok(d) = std::fs::File::open(folder_of(target)) {
         let _ = d.sync_all();
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The file rewritten where it is (not atomic): for a file whose folder can't be written.
@@ -452,57 +509,79 @@ type Changes<'a> = &'a dyn Fn(&Path) -> Vec<(String, String)>;
 
 /// Sets `changes` in the file at `path`: `None` when there is no such file, else whether it
 /// changed.
-fn update_file(path: &Path, changes: Changes, read: Reader) -> Result<Option<bool>, String> {
-    let target = write_target(path);
-    // No lock file is made where there are no settings.
-    if !lock_path(&target).exists() && read_settings_file(&target, true, read)?.is_none() {
+fn update_file(path: &Path, changes: Changes, io: &mut Access) -> Result<Option<bool>, String> {
+    let target = write_target(path)?;
+    // No sign of these programs having written here: no waiting, and no lock file made.
+    if !lock_path(&target).exists()
+        && read_settings_file(&target, io)?.is_none()
+        && temps(&target).next().is_none()
+    {
         return Ok(None);
     }
-    let _lock = lock_settings(&target);
+    let _lock = lock_settings(&target, io.lock_wait)?;
     // Read holding the lock: what another program wrote meanwhile is kept.
-    match read_settings_file(&target, true, read)? {
+    match read_awaited(&target, io)? {
         Some(text) => write_changes(&target, &text, &changes(path)).map(Some),
         None => Ok(None),
     }
 }
 
-/// [`update_file`] where there was no file: writes a new one, or, when there is one after
-/// all (another program's first), changes that.
-fn create_file(path: &Path, changes: Changes, read: Reader) -> Result<bool, String> {
-    let target = write_target(path);
+/// [`update_file`] where there was no file: writes a new one. When there is one after all,
+/// changes that, or is an error if it still can't be read: it is never replaced by a new
+/// one. The inner error: no file can be made here, another place may do.
+fn create_file(
+    path: &Path,
+    changes: Changes,
+    io: &mut Access,
+) -> Result<Result<bool, String>, String> {
+    let target = write_target(path)?;
     let dir = folder_of(&target);
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let _lock = lock_settings(&target);
-    let text = read_settings_file(&target, false, read)?;
-    write_changes(&target, text.as_deref().unwrap_or(HEADER), &changes(path))
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        return Ok(Err(format!("{}: {e}", dir.display())));
+    }
+    let _lock = lock_settings(&target, io.lock_wait)?;
+    let changes = changes(path);
+    let mut text = read_settings_file(&target, io)?;
+    if text.is_none() {
+        match write_atomic(&target, &edit_values(HEADER, &changes), false) {
+            Ok(false) => text = read_awaited(&target, io)?,
+            written => return Ok(written),
+        }
+    }
+    let text = text.ok_or_else(|| format!("{}: there, but can't be read", target.display()))?;
+    write_changes(&target, &text, &changes).map(Ok)
 }
 
-/// Writes `text` with `changes` made to it, if they change it; returns whether.
+/// Writes `text`, the file's, with `changes` made to it, if they change it; returns whether.
 fn write_changes(target: &Path, text: &str, changes: &[(String, String)]) -> Result<bool, String> {
     let new = edit_values(text, changes);
     if new == text {
         return Ok(false);
     }
-    write_atomic(target, &new)?;
-    Ok(true)
+    write_atomic(target, &new, true)
 }
 
 /// Sets `changes` in the first of the files `paths` there is, else in a new one at the
 /// first of `new_paths` that can be written. Returns the file and whether it changed.
+///
+/// A file not found while holding its lock was deleted (none of these programs is replacing
+/// it), so the next of `paths` counts, as when reading: a lock file left behind doesn't
+/// hold the place. One that can't be told (the lock is busy, reading fails) is an error,
+/// not passed over: what went into a later file would be hidden by it.
 fn update_in(
     paths: &[PathBuf],
     new_paths: &[PathBuf],
     changes: Changes,
-    read: Reader,
+    io: &mut Access,
 ) -> Result<(PathBuf, bool), String> {
     for path in paths {
-        if let Some(changed) = update_file(path, changes, read)? {
+        if let Some(changed) = update_file(path, changes, io)? {
             return Ok((path.clone(), changed));
         }
     }
     let mut err = String::from("no folder for the settings file (no HOME or APPDATA)");
     for path in new_paths {
-        match create_file(path, changes, read) {
+        match create_file(path, changes, io)? {
             Ok(changed) => return Ok((path.clone(), changed)),
             Err(e) => err = e,
         }
@@ -568,9 +647,11 @@ impl Settings {
 
     fn update(changes: Changes) -> Result<(PathBuf, bool), String> {
         let new_paths = Settings::default().save_paths();
-        update_in(&Self::search_paths(), &new_paths, changes, &mut |p| {
-            std::fs::read(p)
-        })
+        let mut io = Access {
+            read: &mut |p| std::fs::read(p),
+            lock_wait: WRITE_LOCK_WAIT,
+        };
+        update_in(&Self::search_paths(), &new_paths, changes, &mut io)
     }
 
     /// Sets `key` to `path` as the settings file holds it ([`path_value`]).
@@ -597,17 +678,23 @@ impl Settings {
     /// A file that is there but can't be read (or isn't text) gives defaults with a
     /// [`problem`](Self::problems) saying so.
     pub fn load() -> Settings {
-        Self::load_from(Self::search_paths(), &mut |p| std::fs::read(p))
+        let mut io = Access {
+            read: &mut |p| std::fs::read(p),
+            lock_wait: READ_LOCK_WAIT,
+        };
+        Self::load_from(Self::search_paths(), &mut io)
     }
 
-    fn load_from(paths: Vec<PathBuf>, read: Reader) -> Settings {
+    fn load_from(paths: Vec<PathBuf>, io: &mut Access) -> Settings {
         for p in paths {
-            let mut text = read_settings_file(&p, false, read);
-            let target = write_target(&p);
-            if text == Ok(None) && lock_path(&target).exists() {
+            let mut text = read_settings_file(&p, io);
+            if text == Ok(None)
+                && let Ok(target) = write_target(&p)
+                && lock_path(&target).exists()
+            {
                 // Another program may be replacing it: look again when it is done.
-                let _lock = lock_settings(&target);
-                text = read_settings_file(&p, false, read);
+                let _lock = lock_settings(&target, io.lock_wait);
+                text = read_settings_file(&p, io);
             }
             match text {
                 Ok(Some(text)) => return Settings::parse(&text).resolved(&p),
@@ -1460,9 +1547,22 @@ mod tests {
             .collect()
     }
 
+    type Read<'a> = &'a mut dyn FnMut(&Path) -> std::io::Result<Vec<u8>>;
+
+    fn io(read: Read) -> Access {
+        Access {
+            read,
+            lock_wait: WRITE_LOCK_WAIT,
+        }
+    }
+
+    fn real(p: &Path) -> std::io::Result<Vec<u8>> {
+        std::fs::read(p)
+    }
+
     /// [`super::update_file`] with the real `read`.
     fn update_file(path: &Path, changes: &[(String, String)]) -> Result<Option<bool>, String> {
-        super::update_file(path, &|_| changes.to_vec(), &mut |p| std::fs::read(p))
+        super::update_file(path, &|_| changes.to_vec(), &mut io(&mut real))
     }
 
     /// A `read` that finds no file the first `times` times.
@@ -1497,23 +1597,86 @@ mod tests {
     fn a_file_missing_for_a_moment_is_changed_not_started_afresh() {
         let d = scratch("missing-moment");
         let f = [d.join("settings.txt")];
+        let other = d.join("other.txt");
+        let new = [f[0].clone(), other.clone()];
         let speed = |_: &Path| changes(&[("player.speed", "4")]);
-        // Missing for a moment; missing for all of `update_file`, and there when a new one
-        // would be written. With no lock file yet, then with one.
-        for times in [1, MISSING_TRIES, MISSING_TRIES + 1] {
-            for _ in 0..2 {
-                std::fs::write(&f[0], MINE).unwrap();
-                let got = update_in(&f, &f, &speed, &mut missing_at_first(times));
-                assert_eq!(got, Ok((f[0].clone(), true)));
-                assert_eq!(std::fs::read_to_string(&f[0]).unwrap(), MINE_AT_4);
+        let update = |times| update_in(&f, &new, &speed, &mut io(&mut missing_at_first(times)));
+        // For any number of reads, with no lock file yet (even) and with one: changed, or
+        // (missing for every read there is) an error and left alone.
+        let every = 2 * (MISSING_TRIES + 1) + 1;
+        for times in (0..2 * every).chain([u32::MAX - 1, u32::MAX]) {
+            let _ = std::fs::remove_file(lock_path(&f[0]));
+            if times % 2 == 1 {
+                std::fs::write(lock_path(&f[0]), "").unwrap();
             }
-            std::fs::remove_file(lock_path(&f[0])).unwrap();
+            std::fs::write(&f[0], MINE).unwrap();
+            let got = update(times);
+            let text = std::fs::read_to_string(&f[0]).unwrap();
+            if times <= MISSING_TRIES || got.is_ok() {
+                assert_eq!(got, Ok((f[0].clone(), true)), "{times}");
+                assert_eq!(text, MINE_AT_4, "{times}");
+            } else {
+                assert_eq!(text, MINE, "{times}");
+            }
+            assert!(times < every || got.is_err(), "{times}");
+            // Not text: always left alone.
+            std::fs::write(&f[0], [0xff]).unwrap();
+            assert!(update(times).is_err(), "{times}");
+            assert_eq!(std::fs::read(&f[0]).unwrap(), [0xff]);
+            // Nothing written elsewhere, which this file would hide; nothing left behind.
+            assert!(!other.exists());
+            assert_eq!(temps(&f[0]).count(), 0);
         }
-        // Not text when a new one would be written: left alone.
-        std::fs::write(&f[0], [0xff]).unwrap();
-        let mut read = missing_at_first(MISSING_TRIES + 1);
-        assert!(update_in(&f, &f, &speed, &mut read).is_err());
-        assert_eq!(std::fs::read(&f[0]).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn a_new_file_is_never_written_over_one() {
+        let d = scratch("never-over");
+        let f = d.join("settings.txt");
+        assert_eq!(write_atomic(&f, "a = 1\n", false), Ok(true));
+        assert_eq!(write_atomic(&f, "a = 2\n", false), Ok(false));
+        // Without hard links.
+        let e = write_new(&f, "a = 2\n").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a = 1\n");
+        write_new(&d.join("new.txt"), "a = 2\n").unwrap();
+        assert_eq!(std::fs::read(d.join("new.txt")).unwrap(), b"a = 2\n");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 2);
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "no locks")]
+    fn a_busy_lock_stops_a_write_not_a_read() {
+        let d = scratch("busy");
+        let f = [d.join("settings.txt"), d.join("config.txt")];
+        let hold = std::fs::File::create(lock_path(&f[0])).unwrap();
+        hold.lock().unwrap();
+        let speed = |_: &Path| changes(&[("player.speed", "4")]);
+        let update = || {
+            let mut read = real;
+            let mut io = io(&mut read);
+            io.lock_wait = std::time::Duration::from_millis(30);
+            let updated = update_in(&f, &f[1..], &speed, &mut io);
+            let created = create_file(&f[0], &speed, &mut io);
+            let loaded = Settings::load_from(f.to_vec(), &mut io);
+            (updated, created, loaded)
+        };
+        // Whether there is a file yet or not.
+        let (updated, created, loaded) = update();
+        assert!(updated.unwrap_err().contains("settings busy"));
+        assert!(created.unwrap_err().contains("settings busy"));
+        assert_eq!(loaded, Settings::default());
+        assert!(!f[0].exists() && !f[1].exists());
+        std::fs::write(&f[0], MINE).unwrap();
+        let (updated, created, loaded) = update();
+        assert!(updated.is_err() && created.is_err());
+        assert_eq!(loaded.get("player.speed"), Some("2"));
+        assert_eq!(std::fs::read_to_string(&f[0]).unwrap(), MINE);
+        hold.unlock().unwrap();
+        assert_eq!(update().0, Ok((f[0].clone(), true)));
+        // Deleted, its lock file left: the next place, not an error for ever.
+        std::fs::remove_file(&f[0]).unwrap();
+        assert_eq!(update().0, Ok((f[1].clone(), true)));
     }
 
     #[test]
@@ -1523,13 +1686,14 @@ mod tests {
         std::fs::write(&f, MINE).unwrap();
         for code in [5, 32, 33] {
             let mut reads = 0;
-            let got = read_settings_file(&f, false, &mut |p| {
+            let mut read = |p: &Path| {
                 reads += 1;
                 if reads == 1 {
                     return Err(std::io::Error::from_raw_os_error(code));
                 }
                 std::fs::read(p)
-            });
+            };
+            let got = read_settings_file(&f, &mut io(&mut read));
             // Elsewhere these numbers are other errors: said at once, never "no file".
             assert_eq!(got.is_ok(), cfg!(windows), "{got:?}");
         }
@@ -1540,7 +1704,8 @@ mod tests {
         let d = scratch("load-again");
         let f = d.join("settings.txt");
         std::fs::write(&f, MINE).unwrap();
-        let load = |times| Settings::load_from(vec![f.clone()], &mut missing_at_first(times));
+        let load =
+            |times| Settings::load_from(vec![f.clone()], &mut io(&mut missing_at_first(times)));
         // Nothing has written here: no file is no file, at once.
         assert_eq!(load(1), Settings::default());
         assert!(!lock_path(&f).exists());
@@ -1557,9 +1722,8 @@ mod tests {
         std::fs::create_dir_all(&beside).unwrap();
         let paths = [beside.join(SETTINGS_FILE), config.join("settings.txt")];
         let content = config.join("3DMOVIE.ISO");
-        let update = |changes: Changes| {
-            update_in(&paths, &paths[1..], changes, &mut |p| std::fs::read(p)).unwrap()
-        };
+        let update =
+            |changes: Changes| update_in(&paths, &paths[1..], changes, &mut io(&mut real)).unwrap();
         let set = |file: &Path| vec![("content".into(), path_value(&content, Some(file)))];
         assert_eq!(update(&set), (paths[1].clone(), true));
         let text = std::fs::read_to_string(&paths[1]).unwrap();
@@ -1570,7 +1734,7 @@ mod tests {
         // A folder that can't be made: the next one.
         std::fs::write(d.join("file"), "").unwrap();
         let new = [d.join("file/x/settings.txt"), d.join("b/settings.txt")];
-        let got = update_in(&[], &new, &set, &mut |p| std::fs::read(p));
+        let got = update_in(&[], &new, &set, &mut io(&mut real));
         assert_eq!(got, Ok((new[1].clone(), true)));
     }
 
@@ -1584,7 +1748,7 @@ mod tests {
                 let f = &f;
                 s.spawn(move || {
                     let set = |_: &Path| vec![(format!("k{i}"), i.to_string())];
-                    let got = update_in(f, f, &set, &mut |p| std::fs::read(p));
+                    let got = update_in(f, f, &set, &mut io(&mut real));
                     assert_eq!(got, Ok((f[0].clone(), true)));
                 });
             }
@@ -1622,12 +1786,12 @@ mod tests {
 
     #[test]
     fn settings_files_are_replaced_whole_and_never_over_an_unreadable_one() {
-        let read = |p: &Path| read_settings_file(p, false, &mut |p| std::fs::read(p));
+        let read = |p: &Path| read_settings_file(p, &mut io(&mut real));
         let d = scratch("atomic");
         let f = d.join("settings.txt");
         assert_eq!(read(&f), Ok(None));
-        write_atomic(&f, "a = 1\n").unwrap();
-        write_atomic(&f, "a = 2\n").unwrap();
+        write_atomic(&f, "a = 1\n", false).unwrap();
+        write_atomic(&f, "a = 2\n", true).unwrap();
         assert_eq!(read(&f), Ok(Some("a = 2\n".into())));
         // No temporary files left behind.
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
@@ -1640,7 +1804,7 @@ mod tests {
         assert!(read(&dir_file).is_err());
         assert!(update_file(&f, &changes(&[("a", "1")])).is_err());
         assert_eq!(std::fs::read(&f).unwrap(), [0xff, 0xfe, 0x00]);
-        let s = Settings::load_from(vec![f.clone()], &mut |p| std::fs::read(p));
+        let s = Settings::load_from(vec![f.clone()], &mut io(&mut real));
         assert_eq!((s.file(), s.problems().len()), (Some(&*f), 1));
         // Read-only: refused, left as it was. (WASI has no permission bits.)
         if cfg!(target_os = "wasi") {
@@ -1652,7 +1816,7 @@ mod tests {
         perm.set_readonly(true);
         std::fs::set_permissions(&ro, perm.clone()).unwrap();
         assert!(
-            write_atomic(&ro, "a = 2\n")
+            write_atomic(&ro, "a = 2\n", true)
                 .unwrap_err()
                 .contains("read-only")
         );
@@ -1745,8 +1909,8 @@ mod tests {
         std::os::unix::fs::symlink("real/settings.txt", &link).unwrap();
         let set = |_: &Path| changes(&[("a", "3")]);
         assert_eq!(
-            create_file(&link, &set, &mut |p| std::fs::read(p)),
-            Ok(true)
+            create_file(&link, &set, &mut io(&mut |p| std::fs::read(p))),
+            Ok(Ok(true))
         );
         assert!(std::fs::read_link(&link).is_ok());
         assert!(
@@ -1754,9 +1918,15 @@ mod tests {
                 .unwrap()
                 .ends_with("a = 3\n")
         );
+        // Links in a circle: an error, not a file in place of one.
+        let circle = d.join("circle.txt");
+        std::os::unix::fs::symlink("circle.txt", &circle).unwrap();
+        assert!(update_file(&circle, &set(&circle)).is_err());
+        assert!(create_file(&circle, &set, &mut io(&mut |p| std::fs::read(p))).is_err());
+        assert!(std::fs::read_link(&circle).is_ok());
         // A new file is its owner's alone.
         let new = d.join("new.txt");
-        write_atomic(&new, "b = 1\n").unwrap();
+        write_atomic(&new, "b = 1\n", false).unwrap();
         assert_eq!(mode(&new), 0o600);
     }
 
@@ -1917,7 +2087,9 @@ mod tests {
             let value = |p: &Path| path_value(p, Some(f));
             changes(&[("content", &value(&content)), ("soundfont", &value(&sf))])
         };
-        create_file(&file, &set, &mut |p| std::fs::read(p)).unwrap();
+        create_file(&file, &set, &mut io(&mut real))
+            .unwrap()
+            .unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         let rel = Path::new("content").join("3DMOVIE.ISO");
         assert!(

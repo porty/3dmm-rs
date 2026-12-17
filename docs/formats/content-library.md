@@ -216,10 +216,13 @@ edition's copy. See [editions.md](../editions.md).
   written; temporary files a crash left behind are removed after an hour. A symbolic link
   is followed: its target is written and the link stays. Reading, changing and writing
   happen under an advisory lock on a `.NAME.lock` file beside the settings file, so two
-  programs saving at once each keep their change (a program that can't get it within two
-  seconds, or can't make the lock file, goes on without). A file that isn't there is looked
-  for again for a moment before a new one is written, and once more holding the lock: one
-  found then is changed, not replaced. Where the folder can't be
+  programs saving at once each keep their change. A program that can't get it within ten
+  seconds says the settings are busy and writes nothing (reading goes on without it after
+  two); one that can't make the lock file, or where locks aren't supported, does without.
+  A file that isn't there is looked for again for a moment when its lock file is, and a new
+  one is never written over a file found there after all: that is changed, or left alone if
+  it can't be read. A settings file deleted with its lock file left is taken as deleted:
+  the next place in the order is used. Where the folder can't be
   written to but the file can (a single file mounted into a container), the file is
   rewritten in place instead. On Windows a rename that another program's open handle
   blocks is tried again for half a second. A file that is there but can't be read, or
