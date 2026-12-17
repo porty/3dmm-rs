@@ -1095,8 +1095,9 @@ impl ActorPlay {
 
     /// `ACTR::FRotate`: rotate by `xa`, `ya`, `za` (in that order, `br_angle`s). With
     /// `forward` the rotation lasts from here on (`aetRotF`, the path orientation backed
-    /// out of the current matrix); otherwise it holds for this frame's segment only
-    /// (`aetRotH`).
+    /// out of the current matrix); otherwise it holds (`aetRotH`) until the actor next moves
+    /// over the floor (its x or z changes): while it stands it stays turned, and one that
+    /// is walking is turned at this frame only.
     pub fn rotate(
         &mut self,
         xa: u16,
@@ -1138,30 +1139,35 @@ impl ActorPlay {
         Ok(())
     }
 
-    /// What [`ActorPlay::rotate`] turns the actor about: rows 0 to 2 are the directions of
-    /// its x, y and z in the world, row 3 the point that stays where it is. A turn of x
-    /// takes y's direction to z's (y: z to x; z: x to y).
+    /// What a rotation turns the actor about: rows 0 to 2 are the directions of its x, y
+    /// and z in the world, row 3 the point that stays where it is. A turn of x takes y's
+    /// direction to z's (y: z to x; z: x to y). One from here on is that of
+    /// [`ActorPlay::rotate`] with [`ActorPlay::pitch_again`] taken off its x.
     ///
     /// `rotate` puts the new rotation before the ones there are, so these are the actor's
     /// own axes as turned so far, and then by the path's direction. The pitch of a path
     /// that goes up or down comes before the rotation from here on (`_ApplyRotFromVec`),
-    /// so the axes of that one don't pitch; those of a rotation for this frame do.
+    /// so the axes of that one don't pitch; those of a rotation held here do.
     pub fn rotation_axes(&self, forward: bool) -> Mat34 {
-        let mut a = self.clone();
-        let m = if forward {
-            a.xfrm.fwd_fx = a.forward_rotation();
-            a.use_bmat34_cur = false;
-            // (Sets the angles of the path here.)
-            a.matrix_rot_update(a.xyz_cur);
-            let [x, y, z] = a.xfrm.path;
-            let m = bm::post_rotate_x(&a.xfrm.fwd_fx, x);
-            bm::post_rotate_z(&bm::post_rotate_y(&m, y), z)
-        } else {
-            a.xfrm.cur_fx
-        };
+        let mut m = self.xfrm.cur_fx;
+        if forward {
+            m = bm::pre_rotate_x(&m, self.route_pitch().wrapping_neg());
+        }
         fixed_of(&m)
             .to_mat34()
             .then(&Mat34::translation(self.root.translation_part()))
+    }
+
+    /// The turn of x a rotation from here on adds by itself: where an actor whose action
+    /// follows the slope of its path stands on one, `FRotate` starts from the matrix it
+    /// stands with, takes the path's direction out of it but not its pitch, and the pitch
+    /// is put on again. Everywhere else 0. ([`ActorPlay::rotate`] turns by x first, so a
+    /// rotation with its x less by this begins at what is seen.)
+    pub fn pitch_again(&self) -> u16 {
+        match self.use_bmat34_cur {
+            true => self.route_pitch(),
+            false => 0,
+        }
     }
 
     /// The size ([`ActorPlay::scale`]'s, 16.16) at this frame.

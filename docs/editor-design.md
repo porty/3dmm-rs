@@ -153,7 +153,7 @@ action or costume change lasts until the next explicit change.
 | Set action | `FSetActionCore` | `Actn{anid, celn}`, removes the old motion-matched sounds and adds the template's defaults (`_FRemoveAevMm`, `_FAddAevDefMm`), `Freeze 0/1`, `Step kdwrNil` when the action isn't static and the subroute isn't finished. |
 | Record path | `FBeginRecord`, `FRecordMove` ×n, `FEndRecord` | A node every time the input point is at least the recording step away: the cel's `dwr` × size (`_FGetDwrRecord`). The scene advances one frame per node (`FGotoFrm(+1)`). The input is smoothed (`(raw + 2·d)/3`). `fmafGround` clamps at y = 0. Ends with `Freeze 1` + `Step 0` (replace), or rejoins the old path. |
 | Move whole actor | `FMoveRoute` with `fmafEntireSubrte`/`fmafEntireScene` | Changes the `Add` offset (or `dxyzFullRte`), with no new events. |
-| Rotate | `FRotate` | `RotF` (from here on, path orientation backed out of `_xfrm.bmat34Cur`) or `RotH` (this stationary segment only). |
+| Rotate | `FRotate` | `RotF` (from here on, path orientation backed out of `_xfrm.bmat34Cur`) or `RotH` (until the actor next moves; while it walks, this frame). |
 | Size / squash | `FScale` (clamped 0.25–10, at most a factor of 10 per call), `FPull` | `Size` (also scales the step, so tweaks are dropped and the lifetime is recomputed) / `Pull`. |
 | Costume | `FSetCostumeCore` | `Cost{ibset, cmid, fCmtl, tag}`, filled forward. |
 | Freeze | `_FFreeze`/`_FUnfreeze` | `Freeze`. |

@@ -165,7 +165,7 @@ Events are sorted by route location (`RTEL` compares `irpt`, then `dwrOffset`, t
 | 9 | `aetTweak` | XYZ | display position for this route location (absolute) |
 | 10 | `aetStep` | BRS | step size per frame; `kdwrNil` (-1.0) = the template cels' own step, 0 = stand still |
 | 11 | `aetRem` | none | leave the stage |
-| 12 | `aetRotH` | `BMAT34` | rotation for this stationary segment only, no path orientation |
+| 12 | `aetRotH` | `BMAT34` | rotation held until the actor next moves over the floor (its x or z changes), no path orientation |
 
 Every subroute is created as `Add`, `Actn`, `Freeze`, `Step` at its first node and ends with
 `Step 0` and `Freeze 1` at its last.

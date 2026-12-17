@@ -18,19 +18,19 @@ use mm_movie::{Movie, Player, PlayerOptions};
 
 const ONE: i32 = 0x10000;
 
+fn by(axis: usize, degrees: f64) -> [u16; 3] {
+    let mut a = [0; 3];
+    a[axis] = (degrees.rem_euclid(360.0) / 360.0 * 65536.0).round() as i64 as u16;
+    a
+}
+
 fn turn(arid: i32, axis: usize, degrees: f64, forward: bool) -> ActorOp {
-    let a = |i| {
-        if i == axis {
-            (degrees.rem_euclid(360.0) / 360.0 * 65536.0).round() as i64 as u16
-        } else {
-            0
-        }
-    };
+    let [x, y, z] = by(axis, degrees);
     ActorOp::Rotate {
         arid,
-        x: a(0),
-        y: a(1),
-        z: a(2),
+        x,
+        y,
+        z,
         forward,
     }
 }
@@ -50,17 +50,17 @@ fn near(a: Vec3, b: Vec3, what: &str) {
     assert!((a - b).length() < 0.012, "{what}: {a:?}, not {b:?}");
 }
 
-/// At `frame`: each axis, from here on and for this frame, against the operation.
-/// Where an actor stands at the end of a slope its action pitches it along, retail's
-/// rotation from here on pitches it once more (`FRotate` takes only the turn of the path
-/// out of the matrix it stands with): then (`jumps`) only the rotation itself is checked.
+/// At `frame`: each axis, from here on and held, against the operation. Returns whether
+/// the plain operation would have jumped there: where an actor stands on a slope its
+/// action pitches it along, retail's rotation from here on pitches it once more
+/// (`ActorPlay::pitch_again`).
 fn check(
     (lib, env, ed): (&Library, &ActorEnv<'_>, &mut Editor),
     frame: i32,
     arid: i32,
-    jumps: bool,
     what: &str,
-) {
+) -> bool {
+    let mut jumps = false;
     let root = played(lib, ed, frame, arid);
     let trial = ed.doc().actor_trial(env, 0, frame, arid).unwrap();
     assert!(trial.on_stage());
@@ -76,19 +76,20 @@ fn check(
                 assert!((dir(i).length() - 1.0).abs() < 2e-3, "{what}: {axes:?}");
             }
             let (from, to) = (25.0f64, 62.0f64);
-            let op = turn(arid, axis, to, forward);
-            let a = trial.root_after(&turn(arid, axis, from, forward)).unwrap();
+            let op = trial.rotation(arid, by(axis, to), forward);
+            jumps |= op != turn(arid, axis, to, forward);
+            let a = trial.rotation(arid, by(axis, from), forward);
+            let a = trial.root_after(&a).unwrap();
             let b = trial.root_after(&op).unwrap();
             // The movie with the operation run shows the very same.
             let mut cmd = ActorCommand::new(env, 0, frame, op);
             ed.run(&mut cmd).unwrap();
             assert_eq!(played(lib, ed, frame, arid), b, "{what}: the operation");
             ed.undo();
-            let mut turns = vec![(a.inverse().unwrap().then(&b), to - from)];
-            if !(jumps && forward) {
-                turns.push((root.inverse().unwrap().then(&b), to));
-            }
-            for (m, angle) in turns {
+            for (m, angle) in [
+                (a.inverse().unwrap().then(&b), to - from),
+                (root.inverse().unwrap().then(&b), to),
+            ] {
                 let what = format!("{what}, {angle} degrees");
                 let (s, co) = (angle.to_radians() as f32).sin_cos();
                 for k in [-10.0, 0.0, 5.0, 20.0] {
@@ -101,6 +102,103 @@ fn check(
             }
         }
     }
+    jumps
+}
+
+/// A background, a scene of it, and an actor on it.
+fn scene(lib: &Library) -> Editor {
+    let bkgd = lib.entries_of(EntryKind::Background).next().unwrap().tag;
+    let mut ed = Editor::new(MovieDoc::new("").unwrap());
+    ed.run(&mut SceneCommand::Add {
+        at: 0,
+        background: BackgroundInfo::from_library(lib, bkgd).unwrap(),
+        camera: 0,
+    })
+    .unwrap();
+    ed
+}
+
+/// A rotation held at a frame (`forward` false) lasts until the actor next moves over the
+/// floor: a standing one's to the end of the scene, one's that waits on its way until it
+/// goes on, a walking one's for the frame. After that all is as without it.
+#[test]
+fn a_held_rotation_ends_when_the_actor_moves() {
+    let Some(dir) = common::env_dir("MM_CONTENT_DIR") else {
+        eprintln!("MM_CONTENT_DIR not set (absolute); skipping");
+        return;
+    };
+    let lib = Library::open_dir(dir).unwrap();
+    let env = ActorEnv::new(&lib).unwrap();
+    let mut ed = scene(&lib);
+    let template = lib.entries_of(EntryKind::Actor).next().unwrap().tag;
+    let place = Place::At { x: 0, z: -10 * ONE };
+    let mut cmd = ActorCommand::new(&env, 0, 1, ActorOp::Add { template, place });
+    ed.run(&mut cmd).unwrap();
+    let arid = cmd.arid.unwrap();
+    // Stands from 1 to 8.
+    ed.run(&mut SceneCommand::Extend { scene: 0, frame: 8 })
+        .unwrap();
+    let roots = |ed: &Editor| -> Vec<Mat34> {
+        let last = ed.doc().scene_info(0).unwrap().last_frame;
+        let b = ed.doc().to_bytes(&SaveOptions::default()).unwrap();
+        let movie = Arc::new(Movie::load_bytes(&lib, b).unwrap());
+        let mut p = Player::new(movie, PlayerOptions::default());
+        (1..=last)
+            .map(|f| {
+                let s = p.seek(0, f).unwrap();
+                s.actors.iter().find(|a| a.arid == arid).unwrap().root
+            })
+            .collect()
+    };
+    let held = |ed: &mut Editor, frame: i32| {
+        let before = roots(ed);
+        ed.run(&mut ActorCommand::new(
+            &env,
+            0,
+            frame,
+            turn(arid, 1, 70.0, false),
+        ))
+        .unwrap();
+        let after = roots(ed);
+        ed.undo();
+        assert_eq!(before.len(), after.len());
+        let at = frame as usize - 1;
+        let floor = |m: &Mat34| (m.translation_part().x, m.translation_part().z);
+        let stands = (before[at..].iter())
+            .take_while(|m| floor(m) == floor(&before[at]))
+            .count();
+        for (i, (a, b)) in before.iter().zip(&after).enumerate() {
+            let turned = (at..at + stands).contains(&i);
+            assert_eq!(a != b, turned, "held at {frame}, frame {}", i + 1);
+        }
+        (stands, before.len() - at)
+    };
+    assert_eq!(held(&mut ed, 1), (8, 8));
+    assert_eq!(held(&mut ed, 4), (5, 5));
+    // Walks, waits a while, and walks on.
+    let at = |x: i32, hold: u32| PathPoint {
+        at: Xyz::new(x * ONE, 0, 0),
+        hold,
+    };
+    let op = PathOp::Record {
+        arid,
+        input: PathInput::Points(vec![at(20, 5), at(45, 0)]),
+        freeze: false,
+        ground: false,
+        cycle: false,
+        rejoin: false,
+    };
+    ed.run(&mut PathCommand::new(&env, 0, 1, op)).unwrap();
+    let frames = roots(&ed).len() as i32;
+    let spans: Vec<_> = (1..=frames).map(|f| held(&mut ed, f)).collect();
+    assert!(
+        spans.iter().any(|s| s.0 == 1 && s.1 > 1),
+        "walking: {spans:?}"
+    );
+    assert!(
+        spans.iter().any(|s| s.0 > 3 && s.0 < s.1),
+        "waiting: {spans:?}"
+    );
 }
 
 #[test]
@@ -111,14 +209,7 @@ fn the_axis_is_the_one_it_turns_about() {
     };
     let lib = Library::open_dir(dir).unwrap();
     let env = ActorEnv::new(&lib).unwrap();
-    let bkgd = lib.entries_of(EntryKind::Background).next().unwrap().tag;
-    let mut ed = Editor::new(MovieDoc::new("").unwrap());
-    ed.run(&mut SceneCommand::Add {
-        at: 0,
-        background: BackgroundInfo::from_library(&lib, bkgd).unwrap(),
-        camera: 0,
-    })
-    .unwrap();
+    let mut ed = scene(&lib);
     // One whose walk follows the slope of its path (it pitches), and one that only turns.
     let pitches = |tag: &mm_core::Tag| {
         env.body(ed.doc(), tag).ok().and_then(|b| {
@@ -152,7 +243,7 @@ fn the_axis_is_the_one_it_turns_about() {
             z: -10 * ONE,
         };
         let arid = run(&mut ed, 1, ActorOp::Add { template, place });
-        check((&lib, &env, &mut ed), 1, arid, false, "as placed");
+        check((&lib, &env, &mut ed), 1, arid, "as placed");
         if let Some(anid) = anid {
             let op = ActorOp::Action {
                 arid,
@@ -185,7 +276,7 @@ fn the_axis_is_the_one_it_turns_about() {
         assert!(end > 8, "{end}");
         let frames = [1, 3, end / 2, end - 2];
         for f in frames {
-            check((&lib, &env, &mut ed), f, arid, false, "on a path");
+            check((&lib, &env, &mut ed), f, arid, "on a path");
         }
         // Turned about each axis, and sized.
         run(&mut ed, 2, turn(arid, 0, 40.0, true));
@@ -202,16 +293,13 @@ fn the_axis_is_the_one_it_turns_about() {
         let (x, y, z) = (ONE / 2, ONE * 2, ONE / 2);
         run(&mut ed, 1, ActorOp::Stretch { arid, x, y, z });
         let end = ed.doc().scene(0).unwrap().last_frame.min(end);
-        for f in [1, 2, 3, end / 2, end - 2] {
-            let stands = anid.is_some() && f > end / 2;
-            check(
-                (&lib, &env, &mut ed),
-                f,
-                arid,
-                stands,
-                "turned and sized on a path",
-            );
+        let mut jumps = 0;
+        for f in [1, 2, 3, end / 2, end - 2, end] {
+            let what = "turned and sized on a path";
+            jumps += i32::from(check((&lib, &env, &mut ed), f, arid, what));
         }
+        // (Larger, it is at the slope's end sooner.)
+        assert_eq!(jumps > 0, anid.is_some(), "{jumps}");
         run(&mut ed, 1, ActorOp::Delete { arid });
     }
 }

@@ -251,8 +251,8 @@ pub enum ActorArg {
         #[arg(long, allow_negative_numbers = true)]
         frame: Option<i32>,
     },
-    /// Rotate (degrees, about x, then y, then z), from here on or (--hold) for this
-    /// frame only
+    /// Rotate (degrees, about x, then y, then z), from here on or (--hold) until the
+    /// actor next moves
     Rotate {
         scene: usize,
         arid: i32,

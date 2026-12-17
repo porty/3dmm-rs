@@ -266,7 +266,7 @@ pub enum ActorOp {
     /// `ACTR::FSetCostume`.
     Costume { arid: i32, costume: Costume },
     /// `ACTR::FRotate` by `br_angle`s about x, then y, then z; `forward` from here on,
-    /// otherwise for this frame's segment.
+    /// otherwise held until the actor next moves.
     Rotate {
         arid: i32,
         x: u16,
@@ -456,7 +456,22 @@ impl ActorTrial {
         self.0.on_stage
     }
 
-    /// The axes and the centre of [`ActorOp::Rotate`] ([`ActorPlay::rotation_axes`]).
+    /// The rotation of `arid` by `x`, `y` or `z` (`br_angle`s, in that order) about the
+    /// axes of [`ActorTrial::rotation_axes`], beginning at what the frame shows: where a
+    /// plain [`ActorOp::Rotate`] would jump ([`ActorPlay::pitch_again`]) its x makes up
+    /// for that.
+    pub fn rotation(&self, arid: i32, [x, y, z]: [u16; 3], forward: bool) -> ActorOp {
+        let again = if forward { self.0.pitch_again() } else { 0 };
+        ActorOp::Rotate {
+            arid,
+            x: x.wrapping_sub(again),
+            y,
+            z,
+            forward,
+        }
+    }
+
+    /// The axes and the centre of [`ActorTrial::rotation`] ([`ActorPlay::rotation_axes`]).
     pub fn rotation_axes(&self, forward: bool) -> mm_math::Mat34 {
         self.0.rotation_axes(forward)
     }

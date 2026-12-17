@@ -978,6 +978,27 @@ impl ActorPlay {
     /// leaves in `_xfrm` (`xaPath` is always 0 and `zaPath` too: `_ApplyRotFromVec`
     /// writes the pitch to `*pxa` and then, because `pza` is given, zero to `*pxa`).
     fn calc_rte_orient_fx(&self, m: FxMat, irpt_add: i32) -> (FxMat, [u16; 3]) {
+        let Some(v) = self.rte_tangent_fx(irpt_add) else {
+            return (m, [0; 3]);
+        };
+        let (m, yaw) = apply_rot_from_vec_fx(self.grfactn, v, m);
+        (m, [0, yaw, 0])
+    }
+
+    /// The pitch the route gives the body here (`_ApplyRotFromVec`, put on before the
+    /// rotation): 0 but for an action that pitches, on a route that goes up or down.
+    pub(super) fn route_pitch(&self) -> u16 {
+        let Some(add) = self.iaev_add_cur.and_then(|i| self.events.get(i)) else {
+            return 0;
+        };
+        if self.is_text() || (self.rtel_cur.irpt == add.rtel.irpt && self.rtel_cur.offset == 0) {
+            return 0;
+        }
+        (self.rte_tangent_fx(add.rtel.irpt)).map_or(0, |v| pitch_from_vec_fx(self.grfactn, v))
+    }
+
+    /// The direction `_CalcRteOrient` orients along; none before the route's first step.
+    fn rte_tangent_fx(&self, irpt_add: i32) -> Option<Xyz> {
         let mut irpt_prev = if 0 < self.rtel_cur.offset || self.rtel_cur.irpt == irpt_add {
             self.rtel_cur.irpt
         } else {
@@ -987,7 +1008,7 @@ impl ActorPlay {
             irpt_prev = irpt_prev.saturating_sub(1);
         }
         if irpt_prev < irpt_add {
-            return (m, [0; 3]);
+            return None;
         }
         let mut v = Xyz::default();
         self.update_xyz_tan(&mut v, irpt_prev, 4 * ONE);
@@ -997,8 +1018,7 @@ impl ActorPlay {
                 self.update_xyz_tan(&mut v, irpt_prev.saturating_sub(2), ONE);
             }
         }
-        let (m, yaw) = apply_rot_from_vec_fx(self.grfactn, v, m);
-        (m, [0, yaw, 0])
+        Some(v)
     }
 
     /// `_UpdateXyzTan`.
@@ -1222,20 +1242,29 @@ impl ActorPlay {
 fn apply_rot_from_vec_fx(grfactn: u32, v: Xyz, mut m: FxMat) -> (FxMat, u16) {
     let dwr = fixed::abs_max3(v.x, v.y, v.z).wrapping_add(ONE);
     let rx = fixed::div(v.x, dwr);
-    let ry = fixed::div(v.y, dwr);
     let rz = fixed::div(v.z, dwr);
-    let (ex, ey, ez) = (to_fraction(rx), to_fraction(ry), to_fraction(rz));
+    let (ex, ez) = (to_fraction(rx), to_fraction(rz));
     let mut yaw = 0;
     if grfactn & FACTN_ROTATE_Y != 0 && (v.x != 0 || v.z != 0) {
         yaw = bm::atan2(i32::from(ex), i32::from(ez));
         m = bm::post_rotate_y(&m, yaw);
     }
-    if grfactn & FACTN_ROTATE_X != 0 && v.y != 0 {
-        let ew = to_fraction(rx.wrapping_abs().wrapping_add(rz.wrapping_abs()));
-        let pitch = bm::atan2(-i32::from(ey), i32::from(ew));
+    let pitch = pitch_from_vec_fx(grfactn, v);
+    if pitch != 0 {
         m = bm::pre_rotate_x(&m, pitch);
     }
     (m, yaw)
+}
+
+/// The pitch of [`apply_rot_from_vec_fx`].
+fn pitch_from_vec_fx(grfactn: u32, v: Xyz) -> u16 {
+    if grfactn & FACTN_ROTATE_X == 0 || v.y == 0 {
+        return 0;
+    }
+    let dwr = fixed::abs_max3(v.x, v.y, v.z).wrapping_add(ONE);
+    let [rx, ry, rz] = [v.x, v.y, v.z].map(|c| fixed::div(c, dwr));
+    let ew = to_fraction(rx.wrapping_abs().wrapping_add(rz.wrapping_abs()));
+    bm::atan2(-i32::from(to_fraction(ry)), i32::from(ew))
 }
 
 /// `LwBound`: `min..max`, the upper bound exclusive (`max - 1`).

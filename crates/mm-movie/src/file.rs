@@ -325,7 +325,8 @@ pub enum ActorEventKind {
     Step(Brs),
     /// `aetRem`: leave the stage.
     Remove,
-    /// `aetRotH`: rotation held for this (static) segment only, no path orientation.
+    /// `aetRotH`: rotation held until the actor next moves over the floor, no path
+    /// orientation.
     RotateHold(FixedMatrix),
     /// An event type this decoder does not know (`aet` >= `aetLim`).
     Unknown { aet: i32, data: Vec<u8> },
