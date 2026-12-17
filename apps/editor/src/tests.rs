@@ -702,7 +702,7 @@ fn selection_box_follows_the_actor() {
     s.set_frame(1);
     let before = fitted(&mut s);
     s.rotate(0.0, 45.0);
-    s.rotate(-30.0, 0.0);
+    s.rotate(30.0, 0.0);
     let after = fitted(&mut s);
     let d = (after.size() - before.size()).length();
     assert!(d < 0.01, "{:?} -> {:?}", before.size(), after.size());

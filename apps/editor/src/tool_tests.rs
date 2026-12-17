@@ -1046,7 +1046,7 @@ fn drags_near_the_horizon() {
 }
 
 /// A press of the actor shown at the current frame: its middle.
-fn actor_point(s: &mut Studio, arid: i32) -> (f32, f32) {
+pub(crate) fn actor_point(s: &mut Studio, arid: i32) -> (f32, f32) {
     s.present();
     let (cam, _) = s.shown_camera().unwrap();
     let r = stage::bounds(&s.shown.as_ref().unwrap().state, arid, &cam).unwrap();

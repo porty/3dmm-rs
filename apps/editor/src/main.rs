@@ -39,6 +39,7 @@ mod browse;
 mod chrome;
 mod clipboard;
 mod finish;
+mod gizmo;
 mod guide;
 mod inspector;
 mod library;
@@ -58,6 +59,7 @@ mod text_tool;
 mod timeline;
 mod tools;
 mod tracks;
+mod transform;
 #[cfg(target_arch = "wasm32")]
 mod web;
 
@@ -114,6 +116,8 @@ enum Tool {
     Points,
     /// Drag a rectangle for a new text box (story or credits).
     Text { story: bool },
+    /// Turn, size or stretch the selected actor (`transform`).
+    Transform(gizmo::Kind),
 }
 
 /// [`Studio::state`]: the movie's generation (no two movies share one) and the typing not
@@ -364,6 +368,11 @@ const SHORTCUTS: &[(&str, &[(&str, &str)])] = &[
             ("R", "Record a walk (↑ ↓ raise or lower it)"),
             ("P", "Points (Enter finishes)"),
             ("T · C", "Story text · credits"),
+            (
+                "1 · 2 · 3",
+                "Spin, tip, roll (Shift: by 15°; Ctrl: this frame only)",
+            ),
+            ("4 · 5", "Size · stretch (Shift: by 10%)"),
             ("G", "Respect ground"),
             ("Esc", "Cancel a gesture, typing, points or a tool"),
         ],
@@ -473,6 +482,13 @@ struct Studio {
     lib_over: bool,
     /// The window's size as last laid out.
     fit: std::cell::Cell<look::Fit>,
+    /// The transform tools' handles as of the picture on the stage, the actor they are of,
+    /// and the handle under the pointer.
+    gizmo: Option<gizmo::Gizmo>,
+    rig: Option<transform::Rig>,
+    hot: Option<gizmo::Grab>,
+    /// Where the picture last was in the stage's box ([`Studio::picture_at`]).
+    picture: std::cell::Cell<(f32, f32, f32)>,
     /// The names drawn over the actors on the stage.
     tags: Vec<stage_bar::Tag>,
     actor_filter: mm_gui::rune::TextEdit,
@@ -615,6 +631,10 @@ impl Studio {
                 w: <Studio as App>::SIZE.0,
                 h: <Studio as App>::SIZE.1,
             }),
+            gizmo: None,
+            rig: None,
+            hot: None,
+            picture: std::cell::Cell::new((0.0, 0.0, 1.0)),
             tags: Vec::new(),
             actor_filter: Default::default(),
             bg_filter: Default::default(),
@@ -1990,11 +2010,9 @@ impl Studio {
         });
     }
 
-    /// `MVIE::FSquashStretchActr`: `FPull(brs, 1 / brs, brs)` (more than 1 squashes).
+    /// `MVIE::FSquashStretchActr` (more than 1 squashes).
     fn squash(&mut self, brs: f64) {
-        let x = fixed(brs);
-        let y = mm_movie::fixed::div(mm_movie::fixed::ONE, x);
-        self.selected_op(|arid| ActorOp::Stretch { arid, x, y, z: x });
+        self.selected_op(|arid| transform::squash_op(arid, brs));
     }
 
     /// A generic material on the costume tools' body part set.
@@ -2124,6 +2142,7 @@ impl Studio {
     fn present(&mut self) -> bool {
         let mut changed = self.refresh_shown();
         changed |= self.follow_finish();
+        self.drop_stale_transform();
         let Some(sh) = self.shown.as_ref() else {
             return changed;
         };
@@ -2140,9 +2159,14 @@ impl Studio {
         }
         let (scene, base_key) = (sh.scene, (sh.generation, sh.scene, sh.frame));
         self.refresh_track();
-        let mut img = match self.scratch.as_mut() {
-            Some(sc) => sc.preview.render(&sc.state),
-            None => {
+        let posed = match (&self.gesture, self.preview.as_mut()) {
+            (tools::Gesture::Transform(d), Some(p)) => d.pose.as_ref().map(|s| p.render(s)),
+            _ => None,
+        };
+        let mut img = match (posed, self.scratch.as_mut()) {
+            (Some(img), _) => img,
+            (None, Some(sc)) => sc.preview.render(&sc.state),
+            (None, None) => {
                 let (Some(sh), Some(p)) = (self.shown.as_ref(), self.preview.as_mut()) else {
                     return changed;
                 };
@@ -2159,10 +2183,18 @@ impl Studio {
         if let Some(e) = self.preview.as_mut().and_then(|p| p.take_errors().pop()) {
             self.preview_error = e;
         }
-        let state = match (&self.scratch, &self.shown) {
-            (Some(sc), _) => &sc.state,
-            (None, Some(sh)) => &sh.state,
-            (None, None) => return changed,
+        self.gizmo = None;
+        if let Some(cam) = (self.preview.as_ref().zip(self.shown.as_ref()))
+            .and_then(|(p, sh)| p.camera(scene, sh.state.camera))
+        {
+            self.refresh_gizmo(&cam);
+        }
+        let posed = self.transform_pose();
+        let state = match (posed, &self.scratch, &self.shown) {
+            (Some(p), ..) => p,
+            (None, Some(sc), _) => &sc.state,
+            (None, None, Some(sh)) => &sh.state,
+            (None, None, None) => return changed,
         };
         let mut tags = Vec::new();
         if let Some(cam) = self
@@ -2171,6 +2203,8 @@ impl Studio {
             .and_then(|p| p.camera(scene, state.camera))
         {
             if let Some(arid) = self.selected
+                // (The transform tools' handles say which it is.)
+                && self.transform_kind().is_none()
                 && let Some(b) = SelectBox::of(state, arid)
             {
                 b.draw(&mut img, &cam);
@@ -2664,6 +2698,11 @@ impl App for Studio {
                 "c" => self.set_tool(Tool::Text { story: false }),
                 "a" => self.open_library(LibTab::Actors),
                 "n" => self.open_library(LibTab::Sounds),
+                "1" | "2" | "3" | "4" | "5" => {
+                    if let Some(k) = gizmo::Kind::ALL.iter().find(|k| k.key() == s) {
+                        self.set_tool(Tool::Transform(*k));
+                    }
+                }
                 "g" => {
                     self.ground = !self.ground;
                     self.status =
@@ -2840,6 +2879,19 @@ impl App for Studio {
             .grow(1.0)
             .min_h(0.0)
             .child(stage);
+        if self.gizmo.is_some() && matches!(self.gesture, tools::Gesture::None) {
+            stage_box = stage_box
+                .on_pointer_move_local(|s: &mut Studio, p, tx| {
+                    if !s.hover_stage(p.x, p.y) {
+                        tx.live_only();
+                    }
+                })
+                .on_hover_change(|s: &mut Studio, inside, _| {
+                    if !inside {
+                        s.hot = None;
+                    }
+                });
+        }
         // A context menu opened on the stage hangs from where it was right-clicked.
         if let Some(Menu::Stage(x, y)) = self.menu {
             let (ox, oy, k) = self.picture_at(cx);
@@ -2898,6 +2950,7 @@ impl App for Studio {
             .h_full()
             .fill(theme.stage)
             .child(self.tool_bar(theme, centre_w))
+            .children((!fit.small()).then(|| self.transform_bar(theme)))
             .child(col().w_full().grow(1.0).min_h(0.0).px(8.0).child(stage_box))
             .child(self.transport(cx, theme));
         let mut body = row()

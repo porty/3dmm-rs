@@ -14,6 +14,7 @@
 //!   records it.
 //! * Text: dragging a rectangle makes a text box there (`MVIE::FInsTbox`), then typing
 //!   goes into it.
+//! * Spin, Tip, Roll, Size and Stretch are in [`crate::transform`].
 //!
 //! Every gesture changes nothing until the mouse is released; then it is one undoable
 //! command, as retail's `AUND` records a whole drag.
@@ -26,6 +27,7 @@ use mm_movie::file::Xyz;
 use mm_movie::play::actor::MoveScope;
 use mm_render::Camera;
 
+use crate::gizmo::Kind;
 use crate::stage::{self, Preview};
 use crate::{Menu, Panel, Studio, Tool, fixed};
 
@@ -122,6 +124,8 @@ pub enum Gesture {
         rect: [i32; 4],
         grip: Grip,
     },
+    /// Turning, sizing or stretching an actor.
+    Transform(Box<crate::transform::Drag>),
 }
 
 /// The live picture of a gesture: the document with the gesture's command run on a copy.
@@ -387,6 +391,9 @@ impl Studio {
                     to: p,
                 };
             }
+            Tool::Transform(kind) => {
+                self.press_transform(kind, (x, y), cam, depth.as_deref(), inp);
+            }
             Tool::Select | Tool::Record | Tool::Points => {
                 if self.tool == Tool::Select
                     && let Some((tbox, grip)) = hit
@@ -528,6 +535,7 @@ impl Studio {
     fn drag_to(&mut self, x: f32, y: f32, inp: ViewInput) {
         match &mut self.gesture {
             Gesture::None => {}
+            Gesture::Transform(_) => self.drag_transform((x, y), inp),
             Gesture::Move {
                 cam,
                 plane_y,
@@ -652,6 +660,7 @@ impl Studio {
     /// frame; the live picture of a gesture is remade at most once a frame.
     pub(crate) fn gesture_tick(&mut self, now: f64) {
         self.clock = self.clock.max(now);
+        self.drop_stale_transform();
         if let Gesture::Record { t0, samples, .. } = &mut self.gesture
             && let Some(&last) = samples.last()
         {
@@ -668,7 +677,10 @@ impl Studio {
 
     /// Whether a gesture wants ticks (the resting mouse, the live picture).
     pub(crate) fn gesture_live(&self) -> bool {
-        matches!(self.gesture, Gesture::Record { .. } | Gesture::Move { .. })
+        matches!(
+            self.gesture,
+            Gesture::Record { .. } | Gesture::Move { .. } | Gesture::Transform(_)
+        )
     }
 
     /// The path operation a gesture would commit now, at `(scene, frame)`.
@@ -818,6 +830,7 @@ impl Studio {
         }
         match g {
             Gesture::None => {}
+            Gesture::Transform(d) => self.finish_transform(&d),
             Gesture::Record {
                 moved: false,
                 cycle,
@@ -1077,9 +1090,13 @@ impl Studio {
             self.lib_over = false;
         }
         self.tool = tool;
+        self.hot = None;
         self.action.disarm();
         self.overlay += 1;
-        self.status = self.tool_help().to_string();
+        self.status = match tool {
+            Tool::Transform(_) => self.transform_hint().0,
+            _ => self.tool_help().to_string(),
+        };
     }
 
     /// One line on what the current tool does.
@@ -1098,6 +1115,11 @@ impl Studio {
             Tool::Points => "Points: click the walk's points, then Finish (Enter); Esc cancels",
             Tool::Text { story: true } => "Text: drag a rectangle for a story text box",
             Tool::Text { story: false } => "Text: drag a rectangle for a scrolling credits box",
+            Tool::Transform(Kind::Spin | Kind::Tip | Kind::Roll) => {
+                "Drag the ring or the actor (Shift: by 15° · Ctrl: this frame only)"
+            }
+            Tool::Transform(Kind::Size) => "Pull a corner out or in (Shift: by 10%)",
+            Tool::Transform(Kind::Stretch) => "Pull the knob out or in (Shift: by 10%)",
         }
     }
 

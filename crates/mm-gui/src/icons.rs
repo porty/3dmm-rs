@@ -285,3 +285,33 @@ icon!(
     "frame-add",
     r#"<rect x="3.5" y="6" width="9.5" height="12" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M18.5 9V15M15.5 12H21.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
+icon!(
+    /// A turn round an upright line.
+    SPIN,
+    "spin",
+    r#"<path d="M12 3V8.5M12 16.5V21" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M7.5 9.2C5 9.9 3.5 11 3.5 12.3C3.5 14.6 7.3 16.4 12 16.4C16.7 16.4 20.5 14.6 20.5 12.3C20.5 11 19 9.9 16.5 9.2M16.2 12.4L16 9L19.4 8.4" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Something upright tipping over forwards.
+    TIP,
+    "tip",
+    r#"<path d="M3.5 20H20.5M6.5 20V6.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M6.5 20L16.5 11" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M9.5 4.5C13 4.8 16 6.2 17.8 8.4M18.3 4.9L18 8.7L14.2 8.6" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A turn in a circle, seen face on.
+    ROLL,
+    "roll",
+    r#"<path d="M18.9 8A8 8 0 1 0 20 12M19.6 3.8L19.2 8.3L14.8 7.9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="12" r="1.6" fill="currentColor"/>"#
+);
+icon!(
+    /// A square and arrows out of its corners: size.
+    SIZE,
+    "size",
+    r#"<rect x="4" y="11" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/><path d="M13.5 4H20V10.5M20 4L12.8 11.2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// Up and down arrows, and in from the sides: stretch.
+    STRETCH,
+    "stretch",
+    r#"<path d="M12 3V21M8.8 6L12 2.8L15.2 6M8.8 18L12 21.2L15.2 18M2.5 12H7M5.2 10L7.2 12L5.2 14M21.5 12H17M18.8 10L16.8 12L18.8 14" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#
+);

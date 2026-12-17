@@ -177,7 +177,7 @@ fn unit_axes(m: &Mat34) -> Option<(Mat34, Mat34)> {
 
 /// The points of an actor's posed triangles (vertices no face uses aren't drawn): each
 /// part's matrix to the world and its points.
-fn points(a: &ActorFrame) -> impl Iterator<Item = (Mat34, impl Iterator<Item = Vec3>)> {
+pub(crate) fn points(a: &ActorFrame) -> impl Iterator<Item = (Mat34, impl Iterator<Item = Vec3>)> {
     a.parts.iter().filter_map(|p| {
         let m = a.body.model(p.model)?;
         let pts = m

@@ -61,6 +61,9 @@ pub const H2: TextStyle = TextStyle::new(14.0, 650.0);
 pub const SMALL_CAPS: TextStyle = TextStyle::new(10.5, 700.0).tracking(0.08);
 pub const STRONG: TextStyle = TextStyle::new(13.0, 600.0);
 
+/// The row of the transform tools, in a window that isn't small.
+pub const TRANSFORM_BAR: f32 = 38.0;
+
 /// How big the window's parts are, from the window's size.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
@@ -232,6 +235,7 @@ mod tests {
         ] {
             let f = Fit { w, h };
             let parts = f.header() + f.stage_head() + f.transport() + f.timeline() + f.status();
+            let parts = parts + if f.small() { 0.0 } else { TRANSFORM_BAR };
             assert!(h - parts >= 230.0, "{w}×{h}: {}", h - parts);
         }
     }

@@ -24,7 +24,11 @@ impl Studio {
     pub(crate) fn tool_bar(&self, theme: &Theme, width: f32) -> El {
         let fit = self.fit();
         let busy = self.points.is_some() || matches!(self.tool, Tool::Place(_));
-        let icon_only = width < if busy { 960.0 } else { 740.0 };
+        let icon_only = match (busy, fit.small()) {
+            (true, _) => width < 960.0,
+            (false, true) => width < 1120.0,
+            (false, false) => width < 740.0,
+        };
         let tools: [(&str, &'static mm_gui::rune::Icon, &str, Tool, &str, &str); 5] = [
             (
                 "tool-select",
@@ -83,8 +87,8 @@ impl Studio {
             .key("tools")
             .w_full()
             .h(fit.stage_head())
-            .px(12.0)
-            .gap(8.0)
+            .px(if fit.small() { 8.0 } else { 12.0 })
+            .gap(if fit.small() { 6.0 } else { 8.0 })
             .center_y()
             .child(segmented(
                 theme,
@@ -93,6 +97,16 @@ impl Studio {
                 selected,
                 move |s: &mut Studio, i| s.set_tool(tools[i].3),
             ));
+        if fit.small() && !busy {
+            // (In a window with the height for it they have a row of their own.)
+            r = r
+                .child(self.transform_tools(
+                    theme,
+                    !(580.0..800.0).contains(&width),
+                    width >= 580.0,
+                ))
+                .children(self.transform_reset(theme).filter(|_| width >= 660.0));
+        }
         if let Tool::Place(_) = self.tool {
             r = r.child(
                 caption(theme, "Placing: click the floor (Esc cancels)")
@@ -327,7 +341,9 @@ impl Studio {
             .map_or((0.0, 0.0), |[w, h]| (w, h));
         let (fw, fh) = stage::stage_size();
         let k = (bw / fw as f32).min(bh / fh as f32).max(0.0);
-        ((bw - fw as f32 * k) / 2.0, (bh - fh as f32 * k) / 2.0, k)
+        let at = ((bw - fw as f32 * k) / 2.0, (bh - fh as f32 * k) / 2.0, k);
+        self.picture.set(at);
+        at
     }
 
     /// The names over the actors, as of the picture on the stage: the selected one's, and
@@ -339,7 +355,9 @@ impl Studio {
         };
         let with = (self.recording().and(self.finish_target()))
             .and_then(|t| one(t.arid?, self.finish_name(Some(t)), false));
-        let own = self.selected.and_then(|a| one(a, self.actor_name(a), true));
+        // (The transform tools' handles and their amounts go there instead.)
+        let own = (self.selected.filter(|_| self.transform_kind().is_none()))
+            .and_then(|a| one(a, self.actor_name(a), true));
         with.into_iter().chain(own).collect()
     }
 
@@ -357,7 +375,7 @@ impl Studio {
             let (w, h) = stage::stage_size();
             (w as f32 * k, h as f32 * k)
         };
-        let mut v = Vec::new();
+        let mut v = self.transform_marks((ox, oy, k));
         for (i, t) in self.tags.iter().enumerate() {
             let x = (t.at.0 * k).clamp(30.0, (pw - 30.0).max(30.0));
             let y = (t.at.1 * k - H - 4.0).clamp(2.0, (ph - H - 2.0).max(2.0));

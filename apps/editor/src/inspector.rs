@@ -446,9 +446,31 @@ impl Studio {
                     )),
             );
         c = c.child(self.section(theme, Section::Transform, "Transform", || {
+            let tool = self.transform_kind();
+            let tools = gizmo::Kind::ALL.map(|k| {
+                tip(
+                    toggle_button(
+                        theme,
+                        &format!("with-{}", k.name().to_lowercase()),
+                        k.name(),
+                        tool == Some(k),
+                        move |s: &mut Studio| {
+                            s.set_tool(match s.transform_kind() == Some(k) {
+                                true => Tool::Select,
+                                false => Tool::Transform(k),
+                            })
+                        },
+                    ),
+                    k.tip(),
+                    &[k.key()],
+                )
+            });
             col()
                 .w_full()
                 .gap(6.0)
+                .child(caption(theme, "With the mouse, on the stage:"))
+                .child(buttons().children(tools))
+                .child(caption(theme, "By one step:"))
                 .child(
                     buttons()
                         // Words, not ⟲ ⟳: the web build's fonts lack those.
@@ -467,7 +489,7 @@ impl Studio {
                             &[],
                         ))
                         .child(tip(
-                            button(theme, "tilt", "Tilt", |s: &mut Studio| s.rotate(-30.0, 0.0)),
+                            button(theme, "tilt", "Tilt", |s: &mut Studio| s.rotate(30.0, 0.0)),
                             "Tilt 30° forward",
                             &[],
                         )),

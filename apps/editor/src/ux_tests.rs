@@ -190,3 +190,19 @@ fn dropped_reads_are_bounded() {
         assert!(read_bounded(&l, 16).unwrap_err().contains("regular"));
     }
 }
+
+#[test]
+fn keys_choose_the_transform_tools() {
+    let mut s = bare();
+    for kind in gizmo::Kind::ALL {
+        assert!(s.key(&text(kind.key())));
+        assert_eq!(s.tool, Tool::Transform(kind));
+        // With no movie there is nothing to turn, and no harm done.
+        s.present();
+        assert!(s.gizmo.is_none());
+        s.click_stage(272.0, 200.0);
+        assert!(s.transform_hint().0.starts_with("Click an actor"));
+        assert!(s.key(&key(Key::Escape)));
+        assert_eq!(s.tool, Tool::Select);
+    }
+}
