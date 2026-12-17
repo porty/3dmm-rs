@@ -425,7 +425,96 @@ pub(crate) fn store(ap: &mut ActorPlay, a: &mut ActorDoc, sink: &mut EditSink) {
     };
 }
 
+/// Run one of the operations that turn, size and stretch an actor.
+fn transform(ap: &mut ActorPlay, op: &ActorOp, sink: &mut EditSink) -> Result<()> {
+    match op {
+        ActorOp::Rotate {
+            x, y, z, forward, ..
+        } => ap.rotate(*x, *y, *z, *forward, sink),
+        ActorOp::Size { factor, .. } => ap.scale(*factor, sink),
+        ActorOp::Stretch { x, y, z, .. } => ap.pull(*x, *y, *z, sink),
+        ActorOp::Normalize { size, rotate, .. } => ap.normalize(
+            Normalize {
+                size: *size,
+                rotate: *rotate,
+            },
+            sink,
+        ),
+        _ => Err(Error::invalid(format!("{} is no transform", op.label()))),
+    }
+}
+
+/// An actor as it is at a frame, to see what turning, sizing or stretching it there would
+/// make of it, as often as a drag needs: nothing is written to the movie. Made by
+/// [`MovieDoc::actor_trial`].
+#[derive(Debug, Clone)]
+pub struct ActorTrial(ActorPlay);
+
+impl ActorTrial {
+    /// Whether it is on stage at the frame (if not, every operation fails).
+    pub fn on_stage(&self) -> bool {
+        self.0.on_stage
+    }
+
+    /// The axes and the centre of [`ActorOp::Rotate`] ([`ActorPlay::rotation_axes`]).
+    pub fn rotation_axes(&self, forward: bool) -> mm_math::Mat34 {
+        self.0.rotation_axes(forward)
+    }
+
+    /// Its size now (16.16, 1 as it came; see [`SIZE_RANGE`]).
+    pub fn size(&self) -> Brs {
+        self.0.size()
+    }
+
+    /// Its squash and stretch now along its x, y and z (16.16; see [`STRETCH_RANGE`]).
+    pub fn stretch(&self) -> [Brs; 3] {
+        self.0.stretch()
+    }
+
+    /// The root matrix ([`mm_movie::ActorFrame::root`]) `op` gives it at the frame: a
+    /// [`ActorOp::Rotate`], [`ActorOp::Size`], [`ActorOp::Stretch`] or
+    /// [`ActorOp::Normalize`] (whichever actor it names).
+    pub fn root_after(&self, op: &ActorOp) -> Result<mm_math::Mat34> {
+        let mut ap = self.0.clone();
+        transform(&mut ap, op, &mut EditSink::default())?;
+        Ok(ap.root)
+    }
+
+    /// The root matrix now.
+    pub fn root(&self) -> mm_math::Mat34 {
+        self.0.root
+    }
+}
+
+/// The least and the greatest size an actor can have (`krScaleMin`, `krScaleMax`).
+pub const SIZE_RANGE: (f32, f32) = (0.25, 10.0);
+/// The same for the squash and stretch along each axis (`krPullMin`, `krPullMax`).
+pub const STRETCH_RANGE: (f32, f32) = (0.25, 4.0);
+/// The least and the greatest factor of one [`ActorOp::Size`] or [`ActorOp::Stretch`].
+pub const FACTOR_RANGE: (f32, f32) = (0.1, 10.0);
+
 impl MovieDoc {
+    /// Actor `arid` of scene `scene` as it is at `frame`, to try operations on.
+    pub fn actor_trial(
+        &self,
+        env: &ActorEnv<'_>,
+        scene: usize,
+        frame: i32,
+        arid: i32,
+    ) -> Result<ActorTrial> {
+        let mut opened;
+        let s = match self.scene(scene) {
+            Some(s) => s,
+            None => {
+                opened = self.clone();
+                &*opened.open_scene(scene)?
+            }
+        };
+        let i = s.actor_index(arid).ok_or_else(|| no_actor(scene, arid))?;
+        let mut sink = EditSink::default();
+        play_at(env, self, &s.actors[i], i, frame, &mut sink).map(ActorTrial)
+    }
+
     /// The roll-call entry of `arid`.
     pub fn roll_call_entry(&self, arid: i32) -> Option<&RollCallEntry> {
         self.roll_call.iter().find(|e| e.arid == arid)
@@ -630,18 +719,10 @@ impl MovieDoc {
                             ap.set_costume(set, material, 0, false, &mut sink)?
                         }
                     },
-                    ActorOp::Rotate {
-                        x, y, z, forward, ..
-                    } => ap.rotate(*x, *y, *z, *forward, &mut sink)?,
-                    ActorOp::Size { factor, .. } => ap.scale(*factor, &mut sink)?,
-                    ActorOp::Stretch { x, y, z, .. } => ap.pull(*x, *y, *z, &mut sink)?,
-                    ActorOp::Normalize { size, rotate, .. } => ap.normalize(
-                        Normalize {
-                            size: *size,
-                            rotate: *rotate,
-                        },
-                        &mut sink,
-                    )?,
+                    ActorOp::Rotate { .. }
+                    | ActorOp::Size { .. }
+                    | ActorOp::Stretch { .. }
+                    | ActorOp::Normalize { .. } => transform(&mut ap, op, &mut sink)?,
                     ActorOp::Freeze { frozen, .. } => ap.set_frozen(*frozen, &mut sink)?,
                     ActorOp::RemoveFromStage { .. } => ap.remove_from_stage(&mut sink)?,
                     ActorOp::DeleteForward { all, .. } => {

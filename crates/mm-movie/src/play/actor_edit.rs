@@ -21,8 +21,9 @@
 
 use mm_content::Tag;
 use mm_core::{Error, Result, SID_USE_CRF};
+use mm_math::Mat34;
 use mm_math::brfixed;
-use mm_math::brmatrix as bm;
+use mm_math::brmatrix::{self as bm, Mat as FxMat};
 use mm_model::tmpl::{FACTN_ROTATE_X, FACTN_ROTATE_Y, FACTN_ROTATE_Z, FACTN_STATIC};
 
 use super::{ActorPlay, ActorSink, Ev, Wear, fixed_of, fx_of};
@@ -1105,25 +1106,10 @@ impl ActorPlay {
         sink: &mut dyn ActorSink,
     ) -> Result<()> {
         self.check_on_stage()?;
-        let mut m;
-        if forward {
-            m = self.xfrm.fwd_fx;
-            if self.use_bmat34_cur {
-                m = self.xfrm.cur_fx;
-                let [px, py, pz] = self.xfrm.path;
-                if pz != 0 {
-                    m = bm::post_rotate_z(&m, pz.wrapping_neg());
-                }
-                if py != 0 {
-                    m = bm::post_rotate_y(&m, py.wrapping_neg());
-                }
-                if px != 0 {
-                    m = bm::post_rotate_x(&m, px.wrapping_neg());
-                }
-            }
-        } else {
-            m = self.xfrm.cur_fx;
-        }
+        let mut m = match forward {
+            true => self.forward_rotation(),
+            false => self.xfrm.cur_fx,
+        };
         if xa != 0 {
             m = bm::pre_rotate_x(&m, xa);
         }
@@ -1150,6 +1136,61 @@ impl ActorPlay {
         }
         self.position_body(self.xyz_cur);
         Ok(())
+    }
+
+    /// What [`ActorPlay::rotate`] turns the actor about: rows 0 to 2 are the directions of
+    /// its x, y and z in the world, row 3 the point that stays where it is. A turn of x
+    /// takes y's direction to z's (y: z to x; z: x to y).
+    ///
+    /// `rotate` puts the new rotation before the ones there are, so these are the actor's
+    /// own axes as turned so far, and then by the path's direction. The pitch of a path
+    /// that goes up or down comes before the rotation from here on (`_ApplyRotFromVec`),
+    /// so the axes of that one don't pitch; those of a rotation for this frame do.
+    pub fn rotation_axes(&self, forward: bool) -> Mat34 {
+        let mut a = self.clone();
+        let m = if forward {
+            a.xfrm.fwd_fx = a.forward_rotation();
+            a.use_bmat34_cur = false;
+            // (Sets the angles of the path here.)
+            a.matrix_rot_update(a.xyz_cur);
+            let [x, y, z] = a.xfrm.path;
+            let m = bm::post_rotate_x(&a.xfrm.fwd_fx, x);
+            bm::post_rotate_z(&bm::post_rotate_y(&m, y), z)
+        } else {
+            a.xfrm.cur_fx
+        };
+        fixed_of(&m)
+            .to_mat34()
+            .then(&Mat34::translation(self.root.translation_part()))
+    }
+
+    /// The size ([`ActorPlay::scale`]'s, 16.16) at this frame.
+    pub fn size(&self) -> Brs {
+        self.xfrm.scale_step
+    }
+
+    /// The squash and stretch ([`ActorPlay::pull`]'s, 16.16) at this frame.
+    pub fn stretch(&self) -> [Brs; 3] {
+        self.xfrm.pull
+    }
+
+    /// The rotation a new one from here on is put before.
+    fn forward_rotation(&self) -> FxMat {
+        let mut m = self.xfrm.fwd_fx;
+        if self.use_bmat34_cur {
+            m = self.xfrm.cur_fx;
+            let [px, py, pz] = self.xfrm.path;
+            if pz != 0 {
+                m = bm::post_rotate_z(&m, pz.wrapping_neg());
+            }
+            if py != 0 {
+                m = bm::post_rotate_y(&m, py.wrapping_neg());
+            }
+            if px != 0 {
+                m = bm::post_rotate_x(&m, px.wrapping_neg());
+            }
+        }
+        m
     }
 
     /// `ACTR::FNormalizeCore`: undo rotations and/or sizes from here on.

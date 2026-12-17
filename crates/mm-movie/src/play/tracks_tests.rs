@@ -308,3 +308,49 @@ fn short_pauses_belong_to_the_motion() {
         "a scene of one frame"
     );
 }
+
+/// The axes of a rotation ([`ActorPlay::rotation_axes`]) are those it turns about: their
+/// points stay, and a turn of x takes y's direction to z's. Here the actor is off the
+/// origin, turned already and squashed; `tests/turning.rs` of mm-edit has the paths.
+#[test]
+fn rotation_axes_stay_put() {
+    let file = ActorFile {
+        chid: 0,
+        cno: mm_core::ChunkNumber(1),
+        arid: 1,
+        origin: Xyz::new(3 * ONE, ONE, -7 * ONE),
+        first_frame: 1,
+        last_frame: Some(5),
+        template: mm_core::Tag::default(),
+        route: vec![RoutePoint::default()],
+        events: vec![event(
+            1,
+            at(0, 0),
+            ActorEventKind::Add {
+                offset: Xyz::default(),
+                rotation: [0, 0x2800, 0],
+            },
+        )],
+    };
+    let mut a = ActorPlay::new(body(), 0, &file);
+    a.goto_frame(3, &mut Quiet);
+    a.rotate(0x1300, 0, 0x2100, true, &mut Quiet).unwrap();
+    a.pull(ONE / 2, 2 * ONE, ONE / 2, &mut Quiet).unwrap();
+    let near = |p: mm_math::Vec3, q: mm_math::Vec3| (p - q).length() < 2e-3;
+    for forward in [true, false] {
+        let axes = a.rotation_axes(forward);
+        let c = axes.translation_part();
+        assert!(near(c, a.root.translation_part()) && c.length() > 7.0);
+        for axis in 0..3 {
+            let mut t = [0u16; 3];
+            t[axis] = 0x4000;
+            let mut b = a.clone();
+            b.rotate(t[0], t[1], t[2], forward, &mut Quiet).unwrap();
+            let m = a.root.inverse().unwrap().then(&b.root);
+            let dir = |i: usize| axes.row(i % 3);
+            assert!(near(m.transform_point(c), c));
+            assert!(near(m.transform_vector(dir(axis)), dir(axis)));
+            assert!(near(m.transform_vector(dir(axis + 1)), dir(axis + 2)));
+        }
+    }
+}

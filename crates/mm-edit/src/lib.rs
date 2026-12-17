@@ -48,7 +48,7 @@ pub mod text3d;
 #[cfg(feature = "render")]
 pub mod thumb;
 
-pub use actor::{ActorCommand, ActorEnv, ActorOp, Costume, Place};
+pub use actor::{ActorCommand, ActorEnv, ActorOp, ActorTrial, Costume, Place};
 pub use clip::{Clip, CutCommand, CutWhat, PasteCommand, Pasted};
 pub use diff::{Difference, playback_diff, semantic_diff};
 pub use doc::{
