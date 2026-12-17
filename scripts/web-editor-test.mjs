@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action time tracks]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action time tracks transform]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site; `preview` needs its `--soundfont`); with no names every check runs (about eight minutes; `rescan` waits three). Needs
@@ -1642,6 +1642,90 @@ if (want('tracks')) {
   check(inside, 'the buttons are in the window');
   await p.keyboard.press('Escape');
   check(await gone(panel('Sets')), 'Escape puts it away');
+  await ctx.close();
+}
+
+if (want('transform')) {
+  console.log('== transform');
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE');
+  await loaded(p);
+  await p.setViewportSize({ width: 1400, height: 860 });
+  await sleep(700);
+  await click(p, 'New');
+  await waitText(p, /Choose a set to start your first scene/, 10000);
+  await click(p, 'Choose a set');
+  await waitText(p, /Choose a set for your first scene\./, 10000);
+  await click(p, 'MY-Street');
+  await waitText(p, /Now choose the view/, 10000);
+  await click(p, 'Camera 1');
+  await waitText(p, /Choose an actor to put on the stage/, 10000);
+  const tool = async name => {
+    const t = p.getByRole('radio', { name, exact: true }).or(p.getByRole('tab', { name, exact: true })).or(p.getByRole('button', { name, exact: true }));
+    await t.first().click({ force: true });
+    await sleep(300);
+  };
+  await tool('Spin');
+  check(/Click an actor on the stage to spin it/.test(await text(p)), 'with no actor it says what to do');
+  await click(p, 'Bella');
+  await waitText(p, /Placing: click the floor/, 10000);
+  const [x, y] = [640, 440];
+  await p.mouse.click(x, y);
+  await waitText(p, /(^|\| )Bella · /, 10000);
+  await sleep(600);
+  // The stage's pixels round the actor.
+  const clip = { x: x - 90, y: y - 190, width: 180, height: 180 };
+  const shot = () => p.screenshot({ clip });
+  // Drags from the actor; returns the last amount read beside the pointer.
+  const pull = async (dx, dy, re) => {
+    await p.mouse.move(x, y - 50);
+    await p.mouse.down();
+    for (let i = 1; i <= 12; i++) { await p.mouse.move(x + dx * i / 12, y - 50 + dy * i / 12); await sleep(30); }
+    return +(await waitText(p, re, 5000)).match(re)[1];
+  };
+
+  await tool('Spin');
+  // (Not over a handle: it would be lit up.)
+  await p.mouse.move(x, 100);
+  await sleep(400);
+  const before = await shot();
+  const a = await pull(90, 0, /(?:^|\| )Spin (-?\d+)°/);
+  check(a > 20, `a drag to the right spins the actor, with the amount beside it (${a}°)`);
+  check(!before.equals(await shot()), 'the actor turns while the mouse is held');
+  await p.keyboard.press('Escape');
+  await sleep(200);
+  await p.mouse.up();
+  await sleep(400);
+  await p.mouse.move(x, 100);
+  await sleep(400);
+  check(before.equals(await shot()), 'Escape puts it back');
+  const a2 = await pull(90, 0, /(?:^|\| )Spin (-?\d+)°/);
+  await p.mouse.up();
+  check(a2 === a, 'the same drag is the same turn');
+  await waitText(p, new RegExp(`Spin ${a}° from this frame on`), 5000);
+  await p.mouse.move(x, 100);
+  await sleep(400);
+  const turned = await shot();
+  check(!before.equals(turned), 'let go, it stays turned');
+  await key(p, 'Control+z');
+  await sleep(700);
+  check(before.equals(await shot()), 'one undo takes the turn back');
+
+  await key(p, '4');
+  check(/Pull a corner out or in/.test(await waitText(p, /Pull a corner/, 5000)), 'its key chooses Size');
+  await sleep(400);
+  const small = await shot();
+  const s1 = await pull(40, -30, /(?:^|\| )Size (\d+)%/);
+  check(s1 > 120, `a drag out makes it bigger (${s1}%)`);
+  check(!small.equals(await shot()), 'while the mouse is held');
+  await p.mouse.up();
+  await waitText(p, new RegExp(`Size ${s1}% from this frame on`), 5000);
+  await p.mouse.move(x, 100);
+  await sleep(400);
+  const big = await shot();
+  await key(p, 'Control+z');
+  await sleep(700);
+  check(small.equals(await shot()) && !small.equals(big), 'one undo makes it the old size');
   await ctx.close();
 }
 
