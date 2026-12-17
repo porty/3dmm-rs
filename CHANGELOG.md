@@ -8,6 +8,12 @@ may break things).
 
 ### Added
 
+- Movie editor: turn, size and stretch an actor with the mouse. *Spin*, *Tip*, *Roll*, *Size*
+  and *Stretch* above the stage (keys 1 to 5) draw over the selected actor the line it
+  turns about and a ring to pull round, or the corners and the knob to pull. The actor
+  follows the mouse, with the amount beside it ("45°", "120%"); Shift goes by 15° or 10%,
+  Ctrl turns it at this frame only, and Esc gives up. One drag is one undo.
+
 - Movie editor: a new layout around the timeline. A rail at the left opens the library's
   panels (Actors, Sets, Sound, Text, Camera), over the stage in a narrow window. The stage
   is larger, with the tools above it and a large play button and the scrubber below; the
@@ -143,6 +149,9 @@ may break things).
   about 1 MB larger (gzip) for WebGL.
 
 ### Fixed
+
+- Movie editor: *Tilt* in the actor panel tilts the actor forward, as its tip says; it
+  tilted it back.
 
 - Movie editor and `mmedit`: content of a pack whose number the movie already uses for
   another pack is refused, naming both (add it, paste it, or choose it as a costume, font
