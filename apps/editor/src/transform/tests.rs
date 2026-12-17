@@ -96,7 +96,7 @@ fn handle(s: &Studio, i: usize) -> Handle {
 
 fn walk(s: &mut Studio, ed: &mut mm_edit::Editor, lib: &'static Library, arid: i32) {
     let root = s.selected_frame().unwrap().root.translation_part();
-    let env: &ActorEnv = Box::leak(Box::new(ActorEnv::new(lib).unwrap()));
+    let env = &ActorEnv::new(lib).unwrap();
     let points: Vec<MouseSample> = (0..=12)
         .map(|i| {
             let t = i as f32 / 12.0;
@@ -433,54 +433,103 @@ fn a_drag_never_lands_elsewhere() {
         ("play", Studio::toggle_play),
         ("tool", |s| s.set_tool(Tool::Select)),
     ];
+    let Some((mut s, mut ed, lib, bg, arid)) = setup() else {
+        return;
+    };
+    walk(&mut s, &mut ed, lib, arid);
+    s.add_scene(bg, 1);
+    // (Without the pictures of the scenes, which a save draws anew each time.)
+    let stored = |s: &Studio| {
+        let options = mm_edit::SaveOptions::default();
+        s.project.doc().to_bytes(&options).unwrap()
+    };
+    let movie = stored(&s);
     for (what, event) in events {
         for kind in [Kind::Spin, Kind::Size, Kind::Stretch] {
-            let Some((mut s, mut ed, lib, bg, arid)) = setup() else {
-                return;
-            };
-            walk(&mut s, &mut ed, lib, arid);
-            s.add_scene(bg, 1);
-            s.goto_scene(0);
-            s.set_frame(1);
-            s.selected = Some(arid);
-            tool(&mut s, kind);
-            let p = actor_point(&mut s, arid);
-            pull(&mut s, p, (40.0, -10.0), Modifiers::default());
-            assert_ne!(amount(&s), Amount::Nothing);
-            assert!(s.gesture_live(), "an autosave waits for it");
-            event(&mut s);
-            let after = bytes(&s);
-            s.gesture_tick(2.0);
-            s.present();
-            assert!(s.transform_drag().is_none(), "{what} {kind:?}");
-            // The mouse goes on, and is let go.
-            drag(&mut s, p.0 + 60.0, p.1, at(2.0));
-            s.present();
-            up(&mut s, at(2.0));
-            s.present();
-            assert_eq!(bytes(&s), after, "{what} {kind:?}");
-
-            // Also when nothing is drawn between it and the release.
-            let Some((mut s, mut ed, lib, bg, arid)) = setup() else {
-                return;
-            };
-            walk(&mut s, &mut ed, lib, arid);
-            s.add_scene(bg, 1);
-            s.goto_scene(0);
-            s.set_frame(1);
-            s.selected = Some(arid);
-            tool(&mut s, kind);
-            let p = actor_point(&mut s, arid);
-            pull(&mut s, p, (40.0, -10.0), Modifiers::default());
-            event(&mut s);
-            let after = bytes(&s);
-            if what == "frame and back" {
-                continue; // (It is where it was pressed again.)
+            // With something drawn between it and the release, and without.
+            for drawn in [true, false] {
+                if what == "frame and back" && !drawn {
+                    continue; // (It is where it was pressed again.)
+                }
+                // The movie opened anew, with a step to undo that leaves the actor there.
+                s.playing = false;
+                let p = Project::open("a.3mm".into(), None, movie.clone()).unwrap();
+                s.replace_project(p);
+                s.goto_scene(0);
+                s.set_frame(1);
+                s.selected = Some(arid);
+                s.rotate(0.0, 10.0);
+                let opened = stored(&s);
+                tool(&mut s, kind);
+                let p = actor_point(&mut s, arid);
+                pull(&mut s, p, (40.0, -10.0), Modifiers::default());
+                assert_ne!(amount(&s), Amount::Nothing);
+                assert!(s.gesture_live(), "an autosave waits for it");
+                assert_eq!(stored(&s), opened, "nothing is written yet");
+                event(&mut s);
+                let after = stored(&s);
+                if drawn {
+                    s.gesture_tick(2.0);
+                    s.present();
+                    assert!(s.transform_drag().is_none(), "{what} {kind:?}");
+                    // The mouse goes on, and is let go.
+                    drag(&mut s, p.0 + 60.0, p.1, at(2.0));
+                    s.present();
+                }
+                up(&mut s, at(2.0));
+                s.present();
+                assert_eq!(stored(&s), after, "{what} {kind:?} {drawn}");
             }
-            up(&mut s, at(2.0));
-            assert_eq!(bytes(&s), after, "{what} {kind:?}");
         }
     }
+}
+
+/// What is made for one state of the movie goes with it: however often an actor is
+/// dragged, that undone, the movie opened again and another scene gone to, only the movie
+/// shown is in memory, and a window that is gone keeps nothing of the library.
+#[test]
+fn nothing_of_the_states_before_is_kept() {
+    let Some((mut s, _, _, bg, arid)) = setup() else {
+        return;
+    };
+    s.add_scene(bg, 1);
+    let movie = bytes(&s);
+    let mut made = Vec::new();
+    for i in 0..12 {
+        let before = s.project.generation;
+        if i % 4 == 3 {
+            let p = Project::open("a.3mm".into(), None, movie.clone()).unwrap();
+            s.replace_project(p);
+        }
+        s.goto_scene(1);
+        s.present();
+        s.goto_scene(0);
+        s.selected = Some(arid);
+        tool(&mut s, Kind::Size);
+        let p = actor_point(&mut s, arid);
+        pull(&mut s, p, (30.0, 0.0), Modifiers::default());
+        made.push(std::sync::Arc::downgrade(
+            &s.preview.as_ref().unwrap().movie,
+        ));
+        up(&mut s, at(1.0));
+        s.present();
+        made.push(std::sync::Arc::downgrade(
+            &s.preview.as_ref().unwrap().movie,
+        ));
+        if i % 2 == 0 {
+            s.undo();
+            s.present();
+        }
+        assert_ne!(s.project.generation, before);
+        let last = std::sync::Arc::downgrade(&s.preview.as_ref().unwrap().movie);
+        let kept = (made.iter())
+            .filter(|m| m.upgrade().is_some() && !m.ptr_eq(&last))
+            .count();
+        assert_eq!(kept, 0, "drag {i}");
+    }
+    let lib = std::sync::Arc::downgrade(s.lib.as_ref().unwrap());
+    drop(s);
+    assert!(lib.upgrade().is_none());
 }
 
 /// A ring seen from the side: what is held stays under the pointer on both halves, and a
@@ -739,8 +788,10 @@ fn body_point(s: &mut Studio, arid: i32) -> Pixel {
     let (cam, depth) = s.shown_camera().unwrap();
     let state = &s.shown.as_ref().unwrap().state;
     let g = s.gizmo.as_ref().unwrap();
-    (0..544 / 4)
-        .flat_map(|x| (0..306 / 4).map(move |y| (x as f32 * 4.0, y as f32 * 4.0)))
+    let [l, t, r, b] = stage::bounds(state, arid, &cam).unwrap();
+    let across = |i: i32, (from, to): (f32, f32)| from + (to - from) * i as f32 / 16.0;
+    (1..16)
+        .flat_map(|y| (1..16).map(move |x| (across(x, (l, r)), across(y, (t, b)))))
         .find(|&(x, y)| {
             stage::pick(state, &cam, depth.as_deref(), x, y) == Some(arid)
                 && g.hit((x, y), s.slack()).is_none()

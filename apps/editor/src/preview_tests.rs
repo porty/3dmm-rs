@@ -1027,7 +1027,9 @@ fn the_reason_is_not_repeated_at_every_row() {
 /// of the whole library agree with the decoder.
 #[test]
 fn every_class_of_the_content() {
-    let Ok(lib) = Library::from_env() else { return };
+    let Some(lib) = crate::tests::library().cloned() else {
+        return;
+    };
     let mut s = Studio::new(Some(lib), String::new());
     let (audio, feed) = EditorAudio::opening();
     s.audio = audio;

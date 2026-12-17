@@ -15,9 +15,8 @@ use mm_movie::{Movie, Player, PlayerOptions};
 /// A new movie with one scene (background 0, camera 1) and one actor placed by a click
 /// on the floor, and the same through mm-edit.
 pub(crate) fn setup() -> Option<(Studio, Editor, &'static Library, Tag, i32)> {
-    let lib = Library::from_env().ok()?;
-    let mut s = Studio::new(Some(lib), String::new());
-    let lib: &'static Library = Box::leak(Box::new(s.lib.clone().unwrap()));
+    let lib = crate::tests::library()?;
+    let mut s = Studio::new(Some(lib.clone()), String::new());
     let bg = s.catalog.backgrounds[0].tag;
     s.add_scene(bg, 1);
     s.present();
@@ -27,7 +26,7 @@ pub(crate) fn setup() -> Option<(Studio, Editor, &'static Library, Tag, i32)> {
     let arid = s.selected.unwrap();
     s.present();
 
-    let env = Box::leak(Box::new(ActorEnv::new(lib).unwrap()));
+    let env = &ActorEnv::new(lib).unwrap();
     let mut ed = Editor::new(MovieDoc::new("").unwrap());
     ed.run(&mut SceneCommand::Add {
         at: 0,

@@ -5,9 +5,16 @@ use super::*;
 use mm_edit::{Editor, MovieDoc};
 use mm_movie::{Movie, Player, PlayerOptions};
 
+/// The library of `MM_CONTENT_DIR`, opened once for all the tests (`None` without it). It
+/// keeps what is read from it, some 80 MB: a test that opened one of its own, or leaked it
+/// for a `'static`, would add that to the others'. Its clones share all of that.
+pub(crate) fn library() -> Option<&'static Library> {
+    static LIB: std::sync::OnceLock<Option<Library>> = std::sync::OnceLock::new();
+    LIB.get_or_init(|| Library::from_env().ok()).as_ref()
+}
+
 fn studio() -> Option<Studio> {
-    let lib = Library::from_env().ok()?;
-    let mut s = Studio::new(Some(lib), String::new());
+    let mut s = Studio::new(Some(library()?.clone()), String::new());
     s.present();
     Some(s)
 }
@@ -96,7 +103,7 @@ fn changes_made_while_a_file_is_read_are_asked_about() {
 #[test]
 fn make_a_movie() {
     let Some(mut s) = studio() else { return };
-    let lib: &'static Library = Box::leak(Box::new(s.lib.clone().unwrap()));
+    let lib = library().unwrap();
     let bg = s.catalog.backgrounds[0].tag;
     let ncam = s.camera_count(&bg);
     assert!(ncam > 1);
@@ -510,7 +517,7 @@ fn vmm_save_paths() {
 #[test]
 fn vmm_expansions_join_an_installed_v3dmm_folder() {
     use mm_movie::vmm;
-    let Ok(mut lib) = Library::from_env() else {
+    let Some(mut lib) = library().cloned() else {
         return;
     };
     let empty = mm_chunky::writer::ChunkyWriter::new(mm_core::ChunkTag::new(b"CHMP"))

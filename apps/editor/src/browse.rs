@@ -362,18 +362,18 @@ mod tests {
     /// Needs MM_CONTENT_DIR; skipped otherwise.
     #[test]
     fn catalog_of_the_content() {
-        let Ok(lib) = Library::from_env() else {
+        let Some(lib) = crate::tests::library() else {
             return;
         };
-        let mut c = Catalog::new(&lib);
+        let mut c = Catalog::new(lib);
         assert!(!c.backgrounds.is_empty() && !c.templates.is_empty());
         assert!(c.backgrounds.iter().all(|b| b.image.is_some()));
         assert!(c.templates.iter().any(|t| t.prop) && c.templates.iter().any(|t| !t.prop));
         let b = c.backgrounds[0].tag;
-        let n = mm_edit::BackgroundInfo::from_library(&lib, b)
+        let n = mm_edit::BackgroundInfo::from_library(lib, b)
             .unwrap()
             .cameras;
-        let cams = c.cameras(&lib, &b, n);
+        let cams = c.cameras(lib, &b, n);
         assert_eq!(cams.len(), n);
         assert!(cams.iter().enumerate().all(|(i, c)| c.index == i));
         assert!(cams.iter().any(|c| c.image.is_some()));
@@ -388,7 +388,7 @@ mod tests {
     /// thumbnail and a thumbnail per camera view. Needs MM_CONTENT_DIR; skipped otherwise.
     #[test]
     fn imported_room_in_the_browser() {
-        let Ok(mut lib) = Library::from_env() else {
+        let Some(mut lib) = crate::tests::library().cloned() else {
             return;
         };
         let dir = tempfile::tempdir().unwrap();

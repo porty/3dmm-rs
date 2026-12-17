@@ -669,7 +669,6 @@ mod tests {
 
     use super::*;
     use crate::project::Project;
-    use mm_content::Library;
     use mm_edit::{
         ActorCommand, ActorEnv, BackgroundInfo, Costume, Editor, MovieDoc, Place, SceneCommand,
     };
@@ -734,7 +733,7 @@ mod tests {
 
     /// A movie with "Hello" selected, saved (no unsaved changes).
     fn hello() -> Option<(Studio, i32)> {
-        let Ok(lib) = Library::from_env() else {
+        let Some(lib) = crate::tests::library().cloned() else {
             eprintln!("MM_CONTENT_DIR not set; skipping");
             return None;
         };
@@ -757,7 +756,7 @@ mod tests {
 
     #[test]
     fn text3d_session_equals_commands() {
-        let Ok(lib) = Library::from_env() else {
+        let Some(lib) = crate::tests::library().cloned() else {
             eprintln!("MM_CONTENT_DIR not set; skipping");
             return;
         };
@@ -1366,7 +1365,7 @@ mod tests {
         let Some(movies) = std::env::var_os("MM_LIVE_MOVIES") else {
             return;
         };
-        let lib = Library::from_env().unwrap();
+        let lib = crate::tests::library().unwrap();
         for path in std::env::split_paths(&movies) {
             let mut s = Studio::new(Some(lib.clone()), String::new());
             let bytes = std::fs::read(&path).unwrap();
