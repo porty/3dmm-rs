@@ -146,28 +146,58 @@ pub struct Settings {
     pub soundfont: Option<PathBuf>,
     /// Other lines, kept as they were.
     other: Vec<String>,
-    /// The file these came from (and are saved to), if any.
+    /// The file these came from, if any.
     file: Option<PathBuf>,
     /// Values left out when read, and why.
     problems: Vec<String>,
-    /// The file is there but couldn't be read (or isn't text): nothing is written over it.
-    unreadable: Option<String>,
 }
 
+/// The first lines of a new settings file.
+const HEADER: &str = "# 3dmm-rs settings (https://github.com/porty/3dmm-rs). Paths may be \
+                      folders or\n# ISO images; delete a line to forget it.\n";
+
+/// How a settings file is read: `std::fs::read`, but in tests.
+type Reader<'a> = &'a mut dyn FnMut(&Path) -> std::io::Result<Vec<u8>>;
+
+/// How often a file that isn't there is looked for again, and one Windows says is in use
+/// read again, 10 ms apart.
+const MISSING_TRIES: u32 = 5;
+const BLOCKED_TRIES: u32 = 20;
+
 /// A settings file's text: `None` when there is no such file, an error when there is one
-/// that can't be read or isn't UTF-8 text (which saving must not write over).
-fn read_settings_file(path: &Path) -> Result<Option<String>, String> {
-    match std::fs::read(path) {
-        Ok(bytes) => String::from_utf8(bytes)
-            .map(Some)
-            .map_err(|_| format!("{}: not a text file (UTF-8)", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+/// that can't be read or isn't UTF-8 text (which nothing must be written over).
+///
+/// On Windows a file another program has open for itself is tried again for a moment.
+/// `wait`: so is a file that isn't there (an editor may be replacing it), for a caller that
+/// would write a new one.
+fn read_settings_file(path: &Path, wait: bool, read: Reader) -> Result<Option<String>, String> {
+    let mut tries = 0;
+    loop {
+        let e = match read(path) {
+            Ok(bytes) => {
+                return String::from_utf8(bytes)
+                    .map(Some)
+                    .map_err(|_| format!("{}: not a text file (UTF-8)", path.display()));
+            }
+            Err(e) => e,
+        };
+        let missing = e.kind() == std::io::ErrorKind::NotFound;
+        let again = (missing && wait && tries < MISSING_TRIES)
+            || (cfg!(windows) && blocked(&e) && tries < BLOCKED_TRIES);
+        if !again {
+            return if missing {
+                Ok(None)
+            } else {
+                Err(format!("{}: {e}", path.display()))
+            };
+        }
+        tries += 1;
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
 
-/// A key [`Settings::set`] and [`Settings::update_values`] take: a plain word (letters,
-/// digits, `.`, `_`, `-`), not one of the three paths.
+/// A key [`Settings::update_values`] takes: a plain word (letters, digits, `.`, `_`, `-`),
+/// not one of the three paths.
 fn plain_key(key: &str) -> bool {
     let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
     !key.is_empty() && key.chars().all(plain) && !matches!(key, "content" | "movies" | "soundfont")
@@ -227,9 +257,22 @@ fn edit_values(text: &str, changes: &[(String, String)]) -> String {
 }
 
 /// The file a write to `path` changes: a symbolic link's target, so the link stays a link
-/// (`path` itself when it doesn't exist yet or can't be resolved).
+/// (also while there is no file there), else `path` itself.
+///
+/// Not `canonicalize(path)`: on Windows that opens the file and asks for its name, which is
+/// no longer this one once another program has replaced it.
 fn write_target(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    let mut p = path.to_path_buf();
+    for _ in 0..40 {
+        let Ok(link) = std::fs::read_link(&p) else {
+            return p;
+        };
+        let dir = folder_of(&p);
+        p = std::fs::canonicalize(dir)
+            .unwrap_or_else(|_| dir.to_path_buf())
+            .join(link);
+    }
+    path.to_path_buf() // links in a circle
 }
 
 fn folder_of(path: &Path) -> &Path {
@@ -247,16 +290,21 @@ struct SettingsLock {
     _file: Option<std::fs::File>,
 }
 
-fn lock_settings(target: &Path) -> SettingsLock {
+/// The lock file for `target`. These programs make it before they first write there, so
+/// where there is none, none of them is replacing the settings file.
+fn lock_path(target: &Path) -> PathBuf {
     let name = target
         .file_name()
         .map_or_else(|| "settings".into(), |n| n.to_string_lossy().into_owned());
-    let lock = folder_of(target).join(format!(".{name}.lock"));
+    folder_of(target).join(format!(".{name}.lock"))
+}
+
+fn lock_settings(target: &Path) -> SettingsLock {
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&lock)
+        .open(lock_path(target))
     else {
         return SettingsLock { _file: None };
     };
@@ -304,7 +352,7 @@ fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut tries = 0;
     loop {
         match std::fs::rename(from, to) {
-            Err(e) if cfg!(windows) && tries < 10 && rename_blocked(&e) => {
+            Err(e) if cfg!(windows) && tries < 10 && blocked(&e) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -314,8 +362,8 @@ fn rename_retrying(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Windows' sharing violation, lock violation and access denied (what a file open in
-/// another program gives a rename).
-fn rename_blocked(e: &std::io::Error) -> bool {
+/// another program gives a rename, and one being replaced can give a reader).
+fn blocked(e: &std::io::Error) -> bool {
     matches!(e.raw_os_error(), Some(5 | 32 | 33))
 }
 
@@ -399,24 +447,67 @@ fn write_in_place(target: &Path, text: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// [`Settings::update_values`] on the file at `path`: `None` when there is no such file,
-/// else whether it changed.
-fn update_file(path: &Path, changes: &[(String, String)]) -> Result<Option<bool>, String> {
+/// The lines a write sets, as `(key, value)`, for the settings file they go into.
+type Changes<'a> = &'a dyn Fn(&Path) -> Vec<(String, String)>;
+
+/// Sets `changes` in the file at `path`: `None` when there is no such file, else whether it
+/// changed.
+fn update_file(path: &Path, changes: Changes, read: Reader) -> Result<Option<bool>, String> {
     let target = write_target(path);
-    if read_settings_file(&target)?.is_none() {
+    // No lock file is made where there are no settings.
+    if !lock_path(&target).exists() && read_settings_file(&target, true, read)?.is_none() {
         return Ok(None);
     }
     let _lock = lock_settings(&target);
-    // Read again, holding the lock: what another program wrote meanwhile is kept.
-    let Some(text) = read_settings_file(&target)? else {
-        return Ok(None);
-    };
-    let new = edit_values(&text, changes);
-    if new == text {
-        return Ok(Some(false));
+    // Read holding the lock: what another program wrote meanwhile is kept.
+    match read_settings_file(&target, true, read)? {
+        Some(text) => write_changes(&target, &text, &changes(path)).map(Some),
+        None => Ok(None),
     }
-    write_atomic(&target, &new)?;
-    Ok(Some(true))
+}
+
+/// [`update_file`] where there was no file: writes a new one, or, when there is one after
+/// all (another program's first), changes that.
+fn create_file(path: &Path, changes: Changes, read: Reader) -> Result<bool, String> {
+    let target = write_target(path);
+    let dir = folder_of(&target);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let _lock = lock_settings(&target);
+    let text = read_settings_file(&target, false, read)?;
+    write_changes(&target, text.as_deref().unwrap_or(HEADER), &changes(path))
+}
+
+/// Writes `text` with `changes` made to it, if they change it; returns whether.
+fn write_changes(target: &Path, text: &str, changes: &[(String, String)]) -> Result<bool, String> {
+    let new = edit_values(text, changes);
+    if new == text {
+        return Ok(false);
+    }
+    write_atomic(target, &new)?;
+    Ok(true)
+}
+
+/// Sets `changes` in the first of the files `paths` there is, else in a new one at the
+/// first of `new_paths` that can be written. Returns the file and whether it changed.
+fn update_in(
+    paths: &[PathBuf],
+    new_paths: &[PathBuf],
+    changes: Changes,
+    read: Reader,
+) -> Result<(PathBuf, bool), String> {
+    for path in paths {
+        if let Some(changed) = update_file(path, changes, read)? {
+            return Ok((path.clone(), changed));
+        }
+    }
+    let mut err = String::from("no folder for the settings file (no HOME or APPDATA)");
+    for path in new_paths {
+        match create_file(path, changes, read) {
+            Ok(changed) => return Ok((path.clone(), changed)),
+            Err(e) => err = e,
+        }
+    }
+    Err(err)
 }
 
 impl Settings {
@@ -452,27 +543,16 @@ impl Settings {
         })
     }
 
-    /// Sets a value [`get`](Self::get) reads (replacing every earlier line of that key),
-    /// for [`save`](Self::save) to write. `key` must not be one of the three paths, and
-    /// both are kept to one line; a key that isn't a plain word (letters, digits, `.`, `_`,
-    /// `-`) is ignored.
-    pub fn set(&mut self, key: &str, value: &str) {
-        if !plain_key(key) {
-            return;
-        }
-        self.other.retain(|l| line_key(l) != Some(key));
-        self.other.push(format!("{key} = {}", one_line(value)));
-    }
-
-    /// Sets app preferences (`key = value` lines, as [`set`](Self::set) takes them) in the
-    /// settings file itself, changing nothing else in it: each key's line is rewritten where
-    /// it is (or added at the end), every other line stays byte for byte. The file is read
-    /// afresh, so values another program saved since are kept; only `changes` are written.
-    /// Returns the file written (`None`: nothing to change).
+    /// Sets app preferences (`key = value` lines) in the settings file, changing nothing else
+    /// in it: each key's line is rewritten where it is (or added at the end), every other
+    /// line stays byte for byte. The file is read afresh, so values another program saved
+    /// since are kept; only `changes` are written. A key must be a plain word (letters,
+    /// digits, `.`, `_`, `-`) and not one of the three paths, else it is ignored; values are
+    /// kept to one line. Returns the file written (`None`: nothing to change).
     ///
     /// Refuses (an error, nothing written) a file that is there but can't be read or isn't
-    /// text, and a read-only file. With no file yet, writes a new one where
-    /// [`save`](Self::save) would.
+    /// text, and a read-only file. With no file yet, writes a new one at
+    /// [`save_path`](Self::save_path).
     pub fn update_values(changes: &[(&str, &str)]) -> Result<Option<PathBuf>, String> {
         let changes: Vec<(String, String)> = changes
             .iter()
@@ -482,49 +562,20 @@ impl Settings {
         if changes.is_empty() {
             return Ok(None);
         }
-        for path in Self::search_paths() {
-            match update_file(&path, &changes)? {
-                None => {}
-                Some(false) => return Ok(None),
-                Some(true) => return Ok(Some(path)),
-            }
-        }
-        let mut fresh = Settings::default();
-        for (k, v) in &changes {
-            fresh.set(k, v);
-        }
-        fresh.save().map(Some)
+        let (file, changed) = Self::update(&|_| changes.clone())?;
+        Ok(changed.then_some(file))
     }
 
-    /// The file's text, with paths as given.
-    pub fn to_text(&self) -> String {
-        self.text_in(None)
+    fn update(changes: Changes) -> Result<(PathBuf, bool), String> {
+        let new_paths = Settings::default().save_paths();
+        update_in(&Self::search_paths(), &new_paths, changes, &mut |p| {
+            std::fs::read(p)
+        })
     }
 
-    /// The file's text for a file in folder `base`: paths inside it relative.
-    fn text_in(&self, base: Option<&Path>) -> String {
-        let mut out = String::from(
-            "# 3dmm-rs settings (https://github.com/porty/3dmm-rs). Paths may be folders or\n\
-             # ISO images; delete a line to forget it.\n",
-        );
-        for l in &self.other {
-            if !l.trim_start().starts_with("# 3dmm-rs settings")
-                && !l.trim_start().starts_with("# ISO images;")
-            {
-                out += l;
-                out.push('\n');
-            }
-        }
-        for (k, v) in [
-            ("content", &self.content),
-            ("movies", &self.movies),
-            ("soundfont", &self.soundfont),
-        ] {
-            if let Some(v) = v {
-                out += &format!("{k} = {}\n", relative_to(v, base).display());
-            }
-        }
-        out
+    /// Sets `key` to `path` as the settings file holds it ([`path_value`]).
+    fn update_path(key: &str, path: &Path) -> Result<(PathBuf, bool), String> {
+        Self::update(&|file| vec![(key.to_string(), one_line(&path_value(path, Some(file))))])
     }
 
     /// Where settings are read from, in order: `$MM_SETTINGS`, the portable file, the
@@ -544,18 +595,27 @@ impl Settings {
     /// ([`resolved`](Self::resolved)).
     ///
     /// A file that is there but can't be read (or isn't text) gives defaults with a
-    /// [`problem`](Self::problems) saying so, and [`save`](Self::save) then refuses to
-    /// write over it.
+    /// [`problem`](Self::problems) saying so.
     pub fn load() -> Settings {
-        for p in Self::search_paths() {
-            match read_settings_file(&p) {
+        Self::load_from(Self::search_paths(), &mut |p| std::fs::read(p))
+    }
+
+    fn load_from(paths: Vec<PathBuf>, read: Reader) -> Settings {
+        for p in paths {
+            let mut text = read_settings_file(&p, false, read);
+            let target = write_target(&p);
+            if text == Ok(None) && lock_path(&target).exists() {
+                // Another program may be replacing it: look again when it is done.
+                let _lock = lock_settings(&target);
+                text = read_settings_file(&p, false, read);
+            }
+            match text {
                 Ok(Some(text)) => return Settings::parse(&text).resolved(&p),
                 Ok(None) => {}
                 Err(e) => {
                     return Settings {
                         file: Some(p),
                         problems: vec![format!("settings not read: {e}")],
-                        unreadable: Some(e),
                         ..Settings::default()
                     };
                 }
@@ -638,7 +698,7 @@ impl Settings {
         self.file.as_deref()
     }
 
-    /// Where [`save`](Self::save) writes: the file they came from, else `$MM_SETTINGS`,
+    /// Where settings are written: the file they came from, else `$MM_SETTINGS`,
     /// else next to the programs when that folder is a portable install, else the config
     /// folder. Nothing is written to find out.
     pub fn save_path(&self) -> Option<PathBuf> {
@@ -664,40 +724,16 @@ impl Settings {
         v
     }
 
-    /// Write the settings (the whole file, at once: see [`update_values`](Self::update_values)
-    /// to change app preferences only); returns the file. Refuses to write over a file
-    /// [`load`](Self::load) couldn't read.
-    pub fn save(&mut self) -> Result<PathBuf, String> {
-        if let Some(e) = &self.unreadable {
-            return Err(format!("not saved over a file that couldn't be read ({e})"));
-        }
-        let mut err = String::from("no folder for the settings file (no HOME or APPDATA)");
-        for path in self.save_paths() {
-            match self.write_to(&path) {
-                Ok(()) => {
-                    self.file = Some(path.clone());
-                    return Ok(path);
-                }
-                Err(e) => err = e,
-            }
-        }
-        Err(err)
-    }
-
-    fn write_to(&self, path: &Path) -> Result<(), String> {
-        let base = path.parent().map(absolute);
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        }
-        let _lock = lock_settings(&write_target(path));
-        write_atomic(path, &self.text_in(base.as_deref()))
-    }
-
-    /// Remember `content` (and save). Returns the settings file.
+    /// Remember `content`, changing only that line of the settings file (as
+    /// [`update_values`](Self::update_values)). A path inside the settings file's folder is
+    /// written relative to it (a portable folder can be moved). Returns the settings file.
     pub fn remember_content(path: &Path) -> Result<PathBuf, String> {
-        let mut s = Settings::load();
-        s.content = Some(absolute(path));
-        s.save()
+        Self::update_path("content", path).map(|(file, _)| file)
+    }
+
+    /// Remember `soundfont`, as [`remember_content`](Self::remember_content).
+    pub fn remember_soundfont(path: &Path) -> Result<PathBuf, String> {
+        Self::update_path("soundfont", path).map(|(file, _)| file)
     }
 
     /// Which edition's sounds and 3-D fonts to use (`edition = us|uk`, `voices = us|uk`;
@@ -742,19 +778,12 @@ impl Settings {
         }
     }
 
-    /// Remember where edition `e`'s content is (`content.us` or `content.uk`), changing
-    /// only that line of the settings file ([`update_values`](Self::update_values)). As
-    /// `content`, a path inside the settings file's folder is written relative to it (a
-    /// portable folder can be moved).
+    /// Remember where edition `e`'s content is (`content.us` or `content.uk`), as
+    /// [`remember_content`](Self::remember_content). Returns the file written (`None`:
+    /// nothing to change).
     pub fn remember_edition_content(e: Edition, path: &Path) -> Result<Option<PathBuf>, String> {
-        let key = Self::edition_content_key(e);
-        // The file `update_values` writes: the first there is, else where `save` would.
-        let file = Self::search_paths()
-            .into_iter()
-            .find(|p| p.is_file())
-            .or_else(|| Settings::default().save_path());
-        let value = path_value(path, file.as_deref());
-        Self::update_values(&[(&key, &value)])
+        let (file, changed) = Self::update_path(&Self::edition_content_key(e), path)?;
+        Ok(changed.then_some(file))
     }
 
     /// Remember the edition choice (`edition`, `voices`; a `None` is written as `auto`, which
@@ -1425,51 +1454,155 @@ pub fn sample_movies(content: &Path) -> Vec<MovieEntry> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn settings_round_trip_and_keep_other_lines() {
-        let s = Settings::parse("# mine\ncontent = D:\\\nfoo = bar\nmovies=\n");
-        assert_eq!(s.content.as_deref(), Some(Path::new("D:\\")));
-        assert_eq!(s.movies, None);
-        let text = s.to_text();
-        assert!(text.contains("content = D:\\\n") && text.contains("foo = bar"));
-        assert_eq!(Settings::parse(&text).content, s.content);
-        assert_eq!(
-            Settings::parse(&Settings::parse(&text).to_text()).to_text(),
-            text
-        );
+    fn changes(v: &[(&str, &str)]) -> Vec<(String, String)> {
+        v.iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// [`super::update_file`] with the real `read`.
+    fn update_file(path: &Path, changes: &[(String, String)]) -> Result<Option<bool>, String> {
+        super::update_file(path, &|_| changes.to_vec(), &mut |p| std::fs::read(p))
+    }
+
+    /// A `read` that finds no file the first `times` times.
+    fn missing_at_first(times: u32) -> impl FnMut(&Path) -> std::io::Result<Vec<u8>> {
+        let mut reads = 0;
+        move |p| {
+            reads += 1;
+            if reads <= times {
+                return Err(std::io::ErrorKind::NotFound.into());
+            }
+            std::fs::read(p)
+        }
     }
 
     #[test]
-    fn settings_hold_app_preferences() {
-        let mut s = Settings::parse("# mine\ncontent = /c\nplayer.speed = 2\nfoo = bar\n");
-        assert_eq!(s.get("player.speed"), Some("2"));
+    fn settings_are_key_value_lines() {
+        let s = Settings::parse(
+            "# mine\ncontent = D:\\\nfoo = bar\nmovies=\nplayer.speed = 2\nplayer.speed = 4\n",
+        );
+        assert_eq!(s.content.as_deref(), Some(Path::new("D:\\")));
+        assert_eq!(s.movies, None);
+        assert_eq!(s.get("player.speed"), Some("4"));
+        assert_eq!(s.get("foo"), Some("bar"));
         assert_eq!(s.get("content"), None);
-        s.set("player.speed", "0.5");
-        s.set("player.volume", " 0.8\n");
-        s.set("content", "/elsewhere");
-        s.set("bad key", "x");
-        let text = s.to_text();
-        assert_eq!(text.matches("player.speed").count(), 1);
-        let t = Settings::parse(&text);
-        assert_eq!(t.get("player.speed"), Some("0.5"));
-        assert_eq!(t.get("player.volume"), Some("0.8"));
-        assert_eq!(t.get("foo"), Some("bar"));
-        assert_eq!(t.content.as_deref(), Some(Path::new("/c")));
-        assert!(text.contains("# mine") && !text.contains("bad key"));
+        assert_eq!(one_line(" 0.8\n"), "0.8");
+    }
+
+    const MINE: &str = "# mine\ncontent = /c\nmovies = ~/films\nplayer.speed = 2\n";
+    const MINE_AT_4: &str = "# mine\ncontent = /c\nmovies = ~/films\nplayer.speed = 4\n";
+
+    #[test]
+    fn a_file_missing_for_a_moment_is_changed_not_started_afresh() {
+        let d = scratch("missing-moment");
+        let f = [d.join("settings.txt")];
+        let speed = |_: &Path| changes(&[("player.speed", "4")]);
+        // Missing for a moment; missing for all of `update_file`, and there when a new one
+        // would be written. With no lock file yet, then with one.
+        for times in [1, MISSING_TRIES, MISSING_TRIES + 1] {
+            for _ in 0..2 {
+                std::fs::write(&f[0], MINE).unwrap();
+                let got = update_in(&f, &f, &speed, &mut missing_at_first(times));
+                assert_eq!(got, Ok((f[0].clone(), true)));
+                assert_eq!(std::fs::read_to_string(&f[0]).unwrap(), MINE_AT_4);
+            }
+            std::fs::remove_file(lock_path(&f[0])).unwrap();
+        }
+        // Not text when a new one would be written: left alone.
+        std::fs::write(&f[0], [0xff]).unwrap();
+        let mut read = missing_at_first(MISSING_TRIES + 1);
+        assert!(update_in(&f, &f, &speed, &mut read).is_err());
+        assert_eq!(std::fs::read(&f[0]).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn a_file_in_use_for_a_moment_is_read_again_on_windows() {
+        let d = scratch("in-use");
+        let f = d.join("settings.txt");
+        std::fs::write(&f, MINE).unwrap();
+        for code in [5, 32, 33] {
+            let mut reads = 0;
+            let got = read_settings_file(&f, false, &mut |p| {
+                reads += 1;
+                if reads == 1 {
+                    return Err(std::io::Error::from_raw_os_error(code));
+                }
+                std::fs::read(p)
+            });
+            // Elsewhere these numbers are other errors: said at once, never "no file".
+            assert_eq!(got.is_ok(), cfg!(windows), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn loading_looks_again_where_another_program_may_be_writing() {
+        let d = scratch("load-again");
+        let f = d.join("settings.txt");
+        std::fs::write(&f, MINE).unwrap();
+        let load = |times| Settings::load_from(vec![f.clone()], &mut missing_at_first(times));
+        // Nothing has written here: no file is no file, at once.
+        assert_eq!(load(1), Settings::default());
+        assert!(!lock_path(&f).exists());
+        std::fs::write(lock_path(&f), "").unwrap();
+        assert_eq!(load(1).get("player.speed"), Some("2"));
+        assert_eq!(load(1).file(), Some(&*f));
+        assert_eq!(load(2), Settings::default());
+    }
+
+    #[test]
+    fn a_first_run_writes_one_new_file() {
+        let d = scratch("first-run");
+        let (beside, config) = (d.join("app"), d.join("config/3dmm-rs"));
+        std::fs::create_dir_all(&beside).unwrap();
+        let paths = [beside.join(SETTINGS_FILE), config.join("settings.txt")];
+        let content = config.join("3DMOVIE.ISO");
+        let update = |changes: Changes| {
+            update_in(&paths, &paths[1..], changes, &mut |p| std::fs::read(p)).unwrap()
+        };
+        let set = |file: &Path| vec![("content".into(), path_value(&content, Some(file)))];
+        assert_eq!(update(&set), (paths[1].clone(), true));
+        let text = std::fs::read_to_string(&paths[1]).unwrap();
+        assert_eq!(text, format!("{HEADER}content = 3DMOVIE.ISO\n"));
+        assert_eq!(update(&set), (paths[1].clone(), false));
+        // Nothing, not even a lock file, in the programs' folder.
+        assert_eq!(std::fs::read_dir(&beside).unwrap().count(), 0);
+        // A folder that can't be made: the next one.
+        std::fs::write(d.join("file"), "").unwrap();
+        let new = [d.join("file/x/settings.txt"), d.join("b/settings.txt")];
+        let got = update_in(&[], &new, &set, &mut |p| std::fs::read(p));
+        assert_eq!(got, Ok((new[1].clone(), true)));
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "wasi", ignore = "no threads to write at once")]
+    fn programs_first_run_at_once_share_the_new_file() {
+        let d = scratch("first-at-once");
+        let f = [d.join("settings.txt")];
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let f = &f;
+                s.spawn(move || {
+                    let set = |_: &Path| vec![(format!("k{i}"), i.to_string())];
+                    let got = update_in(f, f, &set, &mut |p| std::fs::read(p));
+                    assert_eq!(got, Ok((f[0].clone(), true)));
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&f[0]).unwrap();
+        assert!(text.starts_with(HEADER));
+        for i in 0..8 {
+            assert!(text.contains(&format!("k{i} = {i}\n")), "{text}");
+        }
     }
 
     #[test]
     fn preferences_change_only_their_own_lines() {
-        let ch = |v: &[(&str, &str)]| -> Vec<(String, String)> {
-            v.iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect()
-        };
         let text = "# mine\r\ncontent = ~/3dmm\r\n\r\nmovies = C:rel\r\nplayer.speed = 2\r\n\
                     foo = bar\r\nplayer.speed = 4\r\nlast line, no ending";
         let new = edit_values(
             text,
-            &ch(&[("player.speed", "0.5"), ("player.muted", "yes")]),
+            &changes(&[("player.speed", "0.5"), ("player.muted", "yes")]),
         );
         assert_eq!(
             new,
@@ -1477,11 +1610,11 @@ mod tests {
              foo = bar\r\nlast line, no ending\r\nplayer.muted = yes\r\n"
         );
         // Unchanged values change nothing; an empty file gets the lines.
-        assert_eq!(edit_values(&new, &ch(&[("player.speed", "0.5")])), new);
-        assert_eq!(edit_values("", &ch(&[("a.b", "1")])), "a.b = 1\n");
+        assert_eq!(edit_values(&new, &changes(&[("player.speed", "0.5")])), new);
+        assert_eq!(edit_values("", &changes(&[("a.b", "1")])), "a.b = 1\n");
         // A comment that looks like the key is left alone.
         assert_eq!(
-            edit_values("#player.speed = 1\n", &ch(&[("player.speed", "2")])),
+            edit_values("#player.speed = 1\n", &changes(&[("player.speed", "2")])),
             "#player.speed = 1\nplayer.speed = 2\n"
         );
         assert!(plain_key("player.speed") && !plain_key("content") && !plain_key("a b"));
@@ -1489,26 +1622,26 @@ mod tests {
 
     #[test]
     fn settings_files_are_replaced_whole_and_never_over_an_unreadable_one() {
+        let read = |p: &Path| read_settings_file(p, false, &mut |p| std::fs::read(p));
         let d = scratch("atomic");
         let f = d.join("settings.txt");
-        assert_eq!(read_settings_file(&f), Ok(None));
+        assert_eq!(read(&f), Ok(None));
         write_atomic(&f, "a = 1\n").unwrap();
         write_atomic(&f, "a = 2\n").unwrap();
-        assert_eq!(read_settings_file(&f), Ok(Some("a = 2\n".into())));
+        assert_eq!(read(&f), Ok(Some("a = 2\n".into())));
         // No temporary files left behind.
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
         // Not text: an error, not "no file".
         std::fs::write(&f, [0xff, 0xfe, 0x00]).unwrap();
-        assert!(read_settings_file(&f).is_err());
+        assert!(read(&f).is_err());
         // A folder where the file should be can't be read either.
         let dir_file = d.join("dir.txt");
         std::fs::create_dir_all(&dir_file).unwrap();
-        assert!(read_settings_file(&dir_file).is_err());
-        let unreadable = Settings {
-            unreadable: Some("x".into()),
-            ..Settings::default()
-        };
-        assert!(unreadable.clone().save().is_err());
+        assert!(read(&dir_file).is_err());
+        assert!(update_file(&f, &changes(&[("a", "1")])).is_err());
+        assert_eq!(std::fs::read(&f).unwrap(), [0xff, 0xfe, 0x00]);
+        let s = Settings::load_from(vec![f.clone()], &mut |p| std::fs::read(p));
+        assert_eq!((s.file(), s.problems().len()), (Some(&*f), 1));
         // Read-only: refused, left as it was. (WASI has no permission bits.)
         if cfg!(target_os = "wasi") {
             return;
@@ -1606,6 +1739,21 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "a = 2\n");
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&target), 0o640);
+        // Also while there is no file at its end.
+        std::fs::remove_file(&target).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("real/settings.txt", &link).unwrap();
+        let set = |_: &Path| changes(&[("a", "3")]);
+        assert_eq!(
+            create_file(&link, &set, &mut |p| std::fs::read(p)),
+            Ok(true)
+        );
+        assert!(std::fs::read_link(&link).is_ok());
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .ends_with("a = 3\n")
+        );
         // A new file is its owner's alone.
         let new = d.join("new.txt");
         write_atomic(&new, "b = 1\n").unwrap();
@@ -1764,9 +1912,12 @@ mod tests {
         assert_eq!(s.movies, Some(base.join("../films")));
         assert_eq!(s.soundfont, Some(sf.clone()));
         // Saved again, paths inside the folder stay relative: the folder can move.
-        let mut s = s;
-        s.content = Some(base.join("content").join("3DMOVIE.ISO"));
-        s.write_to(&file).unwrap();
+        let set = |f: &Path| {
+            let content = base.join("content").join("3DMOVIE.ISO");
+            let value = |p: &Path| path_value(p, Some(f));
+            changes(&[("content", &value(&content)), ("soundfont", &value(&sf))])
+        };
+        create_file(&file, &set, &mut |p| std::fs::read(p)).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         let rel = Path::new("content").join("3DMOVIE.ISO");
         assert!(

@@ -150,6 +150,11 @@ may break things).
 
 ### Fixed
 
+- The settings file can no longer be replaced by a nearly empty one, losing the remembered
+  content, movies and SoundFont, when a program looks for it just as another is saving it
+  (seen once on Windows, in a test). Remembering the content or a SoundFont now changes only
+  that line of the file, so it can't undo what another program saved meanwhile.
+
 - Movie editor: *Tilt* in the actor panel tilts the actor forward, as its tip says; it
   tilted it back.
 

@@ -1240,12 +1240,10 @@ impl Player {
             (Ok(Some(f)), Some(a)) => {
                 // Remembered for next time (desktop: the settings file).
                 #[cfg(not(target_arch = "wasm32"))]
-                if let Some(p) = &f.path {
-                    let mut st = mm_content::locate::Settings::load();
-                    st.soundfont = Some(p.clone());
-                    if let Err(e) = st.save() {
-                        self.status = format!("SoundFont not remembered: {e}");
-                    }
+                if let Some(p) = &f.path
+                    && let Err(e) = mm_content::locate::Settings::remember_soundfont(p)
+                {
+                    self.status = format!("SoundFont not remembered: {e}");
                 }
                 a.choose_font(f.name, f.bytes)
             }

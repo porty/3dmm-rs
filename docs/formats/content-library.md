@@ -201,11 +201,10 @@ edition's copy. See [editions.md](../editions.md).
   drive's root, and a drive-relative path (`C:foo`, which Windows takes from the current
   folder on that drive) is left out, with the reason in the not-found message.
 * The apps write the settings file themselves: `content =` when the content is chosen in
-  the picker, `soundfont =` when the player is given one (`Settings::save`, which writes
-  the whole file again, paths relative as above, keeping lines it doesn't know), and the
-  movie player's preferences as it runs (`Settings::update_values`, which changes only
-  those keys' lines in place and leaves every other line byte for byte: comments, blank
-  lines, `~` paths, lines left out as errors, their order and line endings). The player's
+  the picker, `soundfont =` when the player is given one (paths relative as above), and the
+  movie player's preferences as it runs (`Settings::update_values`). Each write changes only
+  its own keys' lines in place and leaves every other line byte for byte: comments, blank
+  lines, `~` paths, lines left out as errors, their order and line endings. The player's
   keys are `player.sidebar` (`shown`/`hidden`, the movie list on wide windows),
   `player.speed` (`0.5`, `1`, `2` or `4`), `player.volume` (`0.00`–`1.00`) and
   `player.muted` (`yes`/`no`); an unknown or out-of-range value is ignored. The player
@@ -218,7 +217,9 @@ edition's copy. See [editions.md](../editions.md).
   is followed: its target is written and the link stays. Reading, changing and writing
   happen under an advisory lock on a `.NAME.lock` file beside the settings file, so two
   programs saving at once each keep their change (a program that can't get it within two
-  seconds, or can't make the lock file, goes on without). Where the folder can't be
+  seconds, or can't make the lock file, goes on without). A file that isn't there is looked
+  for again for a moment before a new one is written, and once more holding the lock: one
+  found then is changed, not replaced. Where the folder can't be
   written to but the file can (a single file mounted into a container), the file is
   rewritten in place instead. On Windows a rename that another program's open handle
   blocks is tried again for half a second. A file that is there but can't be read, or
