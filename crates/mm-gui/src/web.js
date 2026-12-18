@@ -76,6 +76,18 @@ export function globalString(name) {
     return typeof v === "string" ? v : undefined;
 }
 
+// Put `name=value` in the page's address (or take it out: `value` undefined), without
+// loading anything or adding to the browser's history.
+export function setQueryParam(name, value) {
+    try {
+        const url = new URL(globalThis.location.href);
+        if ((url.searchParams.get(name) ?? undefined) === value) return;
+        if (value === undefined) url.searchParams.delete(name);
+        else url.searchParams.set(name, value);
+        globalThis.history.replaceState(globalThis.history.state, "", url);
+    } catch {}
+}
+
 export function resolveUrl(rel) {
     return new URL(rel, globalThis.document?.baseURI ?? globalThis.location?.href).href;
 }
@@ -88,7 +100,7 @@ export function hasCacheStorage() {
 
 // Read a response's body into one buffer: `expected` bytes long when given (> 0), so the
 // body is not held twice (chunks and their concatenation); a body longer than that is an
-// error as soon as it gets there.
+// error as soon as it gets there. `onProgress` returning false gives the download up.
 async function readBody(response, onProgress, expected) {
     const header = Number(response.headers.get("content-length")) || 0;
     const total = expected > 0 ? expected : header;
@@ -114,7 +126,10 @@ async function readBody(response, onProgress, expected) {
         }
         buf.set(value, loaded);
         loaded += value.length;
-        onProgress?.(loaded, total);
+        if (onProgress?.(loaded, total) === false) {
+            reader.cancel().catch(() => {});
+            throw new Error(`${response.url}: cancelled`);
+        }
     }
     return loaded === buf.length ? buf : buf.slice(0, loaded);
 }

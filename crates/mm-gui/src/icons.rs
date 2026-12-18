@@ -202,6 +202,18 @@ icon!(
     r#"<path d="M10 7L15 12L10 17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
 );
 icon!(
+    /// A folder.
+    FOLDER,
+    "folder",
+    r#"<path d="M3.5 7C3.5 6.2 4.2 5.5 5 5.5H9.3L11.5 8H19C19.8 8 20.5 8.7 20.5 9.5V17C20.5 17.8 19.8 18.5 19 18.5H5C4.2 18.5 3.5 17.8 3.5 17Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#
+);
+icon!(
+    /// A left arrow: back, to the folder around this one.
+    BACK,
+    "back",
+    r#"<path d="M19 12H5.5M11 6L5 12L11 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#
+);
+icon!(
     /// Two arrows apart: fit to the width.
     FIT,
     "fit",

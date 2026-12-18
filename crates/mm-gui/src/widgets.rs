@@ -519,6 +519,8 @@ pub enum RowAct {
 #[derive(Default)]
 pub struct ListRow {
     pub label: String,
+    /// A second, smaller line under the label ([`list_rows_high`] with room for it).
+    pub below: Option<String>,
     /// The row's accessible name, if not `label`.
     pub name: Option<String>,
     pub leading: Option<El>,
@@ -539,6 +541,30 @@ pub fn list_rows<S: 'static>(
     make_row: impl Fn(&S, usize, bool) -> ListRow + 'static,
     on_row: impl Fn(&mut S, usize, RowAct) -> bool + 'static,
 ) -> El {
+    list_rows_high(
+        theme,
+        key,
+        count,
+        selected,
+        click_lets_go,
+        ROW_HEIGHT,
+        make_row,
+        on_row,
+    )
+}
+
+/// [`list_rows`] with rows `row_height` points high (taller ones for fingers).
+#[allow(clippy::too_many_arguments)]
+pub fn list_rows_high<S: 'static>(
+    theme: &Theme,
+    key: &'static str,
+    count: usize,
+    selected: Option<usize>,
+    click_lets_go: bool,
+    row_height: f32,
+    make_row: impl Fn(&S, usize, bool) -> ListRow + 'static,
+    on_row: impl Fn(&mut S, usize, RowAct) -> bool + 'static,
+) -> El {
     let theme = *theme;
     let on_row = Rc::new(on_row);
     let press_row = on_row.clone();
@@ -548,24 +574,40 @@ pub fn list_rows<S: 'static>(
         .growth(GrowthSpec::default())
         .virtual_rows(
             count,
-            ROW_HEIGHT,
+            row_height,
             move |_: &S, i| Cow::Owned(row_key(key, i)),
             move |s: &S, i| {
                 let picked = selected == Some(i);
                 let (on_row, double) = (press_row.clone(), press_row.clone());
                 let ListRow {
                     label,
+                    below,
                     name,
                     leading,
                     trailing,
                 } = make_row(s, i, picked);
+                let whole = label.clone();
                 let mut line = text(label)
                     .font(theme.body)
                     .color(if picked { theme.on_accent } else { theme.text })
                     .max_lines(1);
                 let mut r = el();
-                if leading.is_some() || trailing.is_some() {
-                    line = line.truncate().grow(1.0).min_w(0.0);
+                if leading.is_some() || trailing.is_some() || below.is_some() {
+                    line = line.truncate().help_when_truncated(whole);
+                    line = match below {
+                        None => line.grow(1.0).min_w(0.0),
+                        Some(b) => col().w(0.0).grow(1.0).min_w(0.0).child(line).child(
+                            text(b)
+                                .font(theme.label)
+                                .color(if picked {
+                                    theme.on_accent.alpha(0.88)
+                                } else {
+                                    theme.text_dim
+                                })
+                                .max_lines(1)
+                                .truncate(),
+                        ),
+                    };
                     r = row().gap(6.0);
                 }
                 if let Some(n) = name {
@@ -574,7 +616,7 @@ pub fn list_rows<S: 'static>(
                 let (pl, pr) = (if leading.is_some() { 4.0 } else { 10.0 }, 10.0);
                 r = r
                     .w_full()
-                    .h(ROW_HEIGHT)
+                    .h(row_height)
                     .pl(pl)
                     .pr(pr)
                     .radius(5.0)
@@ -647,7 +689,9 @@ pub fn list_rows<S: 'static>(
         .child(rows)
 }
 
-fn row_key(list: &str, i: usize) -> String {
+/// The element key of row `i` of the list `list` (to scroll to it); the list's scrolling box
+/// is `{list}-scroll`.
+pub fn row_key(list: &str, i: usize) -> String {
     format!("{list}-row-{i}")
 }
 

@@ -26,6 +26,8 @@ extern "C" {
     fn js_audio_state() -> String;
     #[wasm_bindgen(js_name = queryParam)]
     fn js_query_param(name: &str) -> Option<String>;
+    #[wasm_bindgen(js_name = setQueryParam)]
+    fn js_set_query_param(name: &str, value: Option<&str>);
     #[wasm_bindgen(js_name = globalString)]
     fn js_global_string(name: &str) -> Option<String>;
     #[wasm_bindgen(js_name = resolveUrl, catch)]
@@ -219,6 +221,12 @@ pub fn query(name: &str) -> Option<String> {
     js_query_param(name)
 }
 
+/// Put `name=value` in the page's address (`None`: take `name` out), so that reloading or
+/// sharing the address comes back to it. Nothing is loaded.
+pub fn set_query(name: &str, value: Option<&str>) {
+    js_set_query_param(name, value);
+}
+
 /// A string the page set on `globalThis` (configuration from the HTML).
 pub fn global_string(name: &str) -> Option<String> {
     js_global_string(name)
@@ -234,9 +242,10 @@ pub fn has_cache_storage() -> bool {
     js_has_cache_storage()
 }
 
-/// Bytes done and total (0 when unknown) of a running job; shared with the app's state.
+/// Bytes done and total (0 when unknown) of a running job, and whether it is still wanted;
+/// shared with the app's state.
 #[derive(Clone, Default, Debug)]
-pub struct Progress(Rc<Cell<(f64, f64)>>);
+pub struct Progress(Rc<Cell<(f64, f64)>>, Rc<Cell<bool>>);
 
 impl Progress {
     pub fn new() -> Self {
@@ -248,6 +257,13 @@ impl Progress {
     /// `(done, total)`.
     pub fn get(&self) -> (f64, f64) {
         self.0.get()
+    }
+    /// The job's result is no longer wanted: a download that looks stops ([`fetch_while`]).
+    pub fn cancel(&self) {
+        self.1.set(true);
+    }
+    pub fn cancelled(&self) -> bool {
+        self.1.get()
     }
 }
 
@@ -283,9 +299,23 @@ pub async fn fetch(
     url: &str,
     cache: Option<&str>,
     expect: &Expect,
-    on_progress: impl FnMut(f64, f64) + 'static,
+    mut on_progress: impl FnMut(f64, f64) + 'static,
 ) -> Result<Fetched, String> {
-    let on_progress = Closure::<dyn FnMut(f64, f64)>::new(on_progress);
+    fetch_while(url, cache, expect, move |done, total| {
+        on_progress(done, total);
+        true
+    })
+    .await
+}
+
+/// [`fetch`], given up (an error) once `on_progress` returns false.
+pub async fn fetch_while(
+    url: &str,
+    cache: Option<&str>,
+    expect: &Expect,
+    on_progress: impl FnMut(f64, f64) -> bool + 'static,
+) -> Result<Fetched, String> {
+    let on_progress = Closure::<dyn FnMut(f64, f64) -> bool>::new(on_progress);
     let promise = js_fetch_bytes(
         url,
         cache.map(str::to_string),

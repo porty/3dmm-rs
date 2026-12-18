@@ -685,6 +685,7 @@ impl Studio {
                     .tab_index(-1);
                 ListRow {
                     label: name.clone(),
+                    below: None,
                     name: Some(match &length {
                         Some(l) => format!("{name}, {l}"),
                         None => name.clone(),

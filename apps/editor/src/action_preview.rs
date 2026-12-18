@@ -989,6 +989,7 @@ fn action_list(
                     caption(&th, "now").color(if picked { th.on_accent } else { th.accent })
                 }),
                 label: name,
+                below: None,
                 leading: None,
             }
         },
