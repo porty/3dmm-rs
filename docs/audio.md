@@ -89,8 +89,8 @@ difference is below −106 dB in all but one, which starts in the middle of a st
 the two begin differently (−41 dB).
 
 Both are decoded whole when a movie is opened, as the others are. The most GSM in one movie
-(85 minutes) takes 1.3 s on a desktop computer, 1.7 s as wasm, and 430 MB as samples; the
-most MP3 (52 minutes) 0.4 s, 0.75 s and 263 MB. A usual movie takes a few hundredths of a
+(85 minutes) takes 1.3 to 1.7 s on a desktop computer, 1.7 to 2.2 s as wasm, and 430 MB as
+samples; the most MP3 (52 minutes) about 0.5 s, 0.75 to 1 s and 263 MB. A usual movie takes a few hundredths of a
 second.
 
 ## Encoding: the sound import
