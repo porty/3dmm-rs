@@ -71,6 +71,9 @@ impl Player {
                     .child(self.sidebar_content(theme)),
             );
         } else {
+            if let Some(failed) = &self.failed {
+                main = main.child(self.failed_row(theme, failed));
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if self.export.open && self.session.is_some() {
                 main = main.child(self.export_panel(theme, main_w));
@@ -156,6 +159,24 @@ impl Player {
                 .content
                 .view::<Player>(theme, |s: &mut Player| &mut s.web.content),
         );
+        if self.folders.worthwhile() {
+            let sidebar = sidebar.child(self.movie_folders(theme));
+            // The movies need the room more than an empty list.
+            return if n_scenes == 0 {
+                sidebar
+            } else {
+                sidebar.child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .h(0.0)
+                        .min_h(0.0)
+                        .gap(8.0)
+                        .child(heading(theme, "Scenes"))
+                        .child(self.scene_list(theme, n_scenes, cur_scene)),
+                )
+            };
+        }
         sidebar
             .child(heading(theme, "Movies"))
             .child(list_with(
@@ -167,9 +188,9 @@ impl Player {
                 // the next movie to load.
                 true,
                 |s: &Player, i| {
-                    s.movies
-                        .get(i)
-                        .map_or_else(String::new, |m| format!("{}  · {}", m.name, m.folder))
+                    s.movies.get(i).map_or_else(String::new, |m| {
+                        format!("{}  · {}", m.name, m.last_folder())
+                    })
                 },
                 |s: &mut Player, i| s.select_movie(i),
             ))
@@ -186,31 +207,285 @@ impl Player {
                 },
             ))
             .child(heading(theme, "Scenes"))
-            .child(list_with(
+            .child(self.scene_list(theme, n_scenes, cur_scene))
+    }
+
+    fn scene_list(&self, theme: &Theme, n_scenes: usize, cur_scene: Option<usize>) -> El {
+        list_with(
+            theme,
+            "scenes",
+            n_scenes,
+            cur_scene,
+            true,
+            |s: &Player, i| {
+                s.session
+                    .as_ref()
+                    .and_then(|ses| ses.scenes.get(i))
+                    .map_or_else(String::new, |r| {
+                        format!(
+                            "{}. {}  · {} fr · {}",
+                            i + 1,
+                            r.name,
+                            r.frames,
+                            fmt_time(r.start_ms)
+                        )
+                    })
+            },
+            |s: &mut Player, i| {
+                s.goto_scene(i);
+                if s.narrow.get() {
+                    s.drawer = false;
+                }
+            },
+        )
+    }
+
+    /// The movies, a folder at a time: a search over all of them, the way back up, and the
+    /// open folder's folders and movies (or what the search found).
+    fn movie_folders(&self, theme: &Theme) -> El {
+        let f = &self.folders;
+        let searching = f.searching();
+        let n = f.count();
+        let mut field = row()
+            .key("movie-search-box")
+            .w_full()
+            .h(30.0)
+            .pl(8.0)
+            .pr(4.0)
+            .gap(6.0)
+            .radius(6.0)
+            .fill(theme.bg)
+            .border(1.0, theme.panel_border)
+            .center_y()
+            .child(mm_gui::rune::icon(&icons::SEARCH, 15.0).color(theme.text_dim))
+            .child(
+                text_input(&self.search, theme.body)
+                    .key("movie-search")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .label("Search all movies")
+                    .single_line()
+                    .placeholder("Search all movies", theme.text_dim)
+                    .color(theme.text)
+                    .on_edit(|s: &mut Player| &mut s.search)
+                    .on_input_change(|s: &mut Player, _| s.on_search())
+                    .on_input_key(|s: &mut Player, e, tx| match e.key {
+                        mm_gui::Key::Escape => {
+                            if s.search.text.is_empty() {
+                                tx.blur();
+                            } else {
+                                s.clear_search();
+                            }
+                            true
+                        }
+                        // Down to the list.
+                        mm_gui::Key::Down if s.folders.count() > 0 => {
+                            s.folders.cursor = Some(0);
+                            s.list_scroll = Some(ListScroll::Top);
+                            tx.focus("movies-scroll", true);
+                            true
+                        }
+                        _ => false,
+                    })
+                    // Enter opens the first hit.
+                    .on_submit(|s: &mut Player, _| {
+                        if s.folders.searching() {
+                            s.on_list_row(0, RowAct::Enter { repeat: false });
+                        }
+                    }),
+            );
+        if !self.search.text.is_empty() {
+            field = field.child(small_icon_button(
+                "movie-search-clear",
+                &icons::CLOSE,
+                "Clear the search",
+                theme.text_dim,
+                |s: &mut Player| s.clear_search(),
+            ));
+        }
+        let crumbs = f.crumbs();
+        let mut out = col()
+            .key("movie-folders")
+            .w_full()
+            .grow(2.0)
+            .h(0.0)
+            .min_h(0.0)
+            .gap(8.0)
+            // Backspace in the list: up a folder.
+            .on_key(|s: &mut Player, e, _| e.key == mm_gui::Key::Backspace && s.folder_up())
+            .child(heading(theme, "Movies"))
+            .child(field);
+        if !searching && !crumbs.is_empty() {
+            let mut trail = row().grow(1.0).min_w(0.0).gap(2.0).center_y().child(crumb(
                 theme,
-                "scenes",
-                n_scenes,
-                cur_scene,
-                true,
-                |s: &Player, i| {
-                    s.session
-                        .as_ref()
-                        .and_then(|ses| ses.scenes.get(i))
-                        .map_or_else(String::new, |r| {
-                            format!(
-                                "{}. {}  · {} fr · {}",
-                                i + 1,
-                                r.name,
-                                r.frames,
-                                fmt_time(r.start_ms)
-                            )
-                        })
+                "crumb-top",
+                "All",
+                false,
+                |s: &mut Player| {
+                    s.open_folder(0, false);
                 },
-                |s: &mut Player, i| {
-                    s.goto_scene(i);
-                    if s.narrow.get() {
-                        s.drawer = false;
-                    }
+            ));
+            let last = crumbs.len() - 1;
+            for (i, &n) in crumbs.iter().enumerate() {
+                let name = f.folder(n).map_or("", |n| n.label.as_str());
+                trail = trail.child(caption(theme, "›").a11y_hidden()).child(crumb(
+                    theme,
+                    &format!("crumb-{i}"),
+                    name,
+                    i == last,
+                    move |s: &mut Player| s.open_folder(n, false),
+                ));
+            }
+            out = out.child(
+                row()
+                    .key("crumbs")
+                    .w_full()
+                    .gap(4.0)
+                    .center_y()
+                    .role("navigation")
+                    .label("Folders")
+                    .child(icon_button(
+                        theme,
+                        "folder-up",
+                        &icons::BACK,
+                        "Up a folder",
+                        &["⌫"],
+                        false,
+                        |s: &mut Player| {
+                            s.folder_up();
+                        },
+                    ))
+                    .child(trail),
+            );
+        }
+        let th = *theme;
+        let here = f.here();
+        out.child(list_rows_high(
+            theme,
+            "movies",
+            n,
+            f.cursor,
+            true,
+            // Fingers need more than a mouse.
+            match (searching, self.hover_none.get()) {
+                (false, false) => 26.0,
+                (false, true) => 38.0,
+                // (Two lines: the name, and where it is.)
+                (true, false) => 40.0,
+                (true, true) => 46.0,
+            },
+            move |s: &Player, i, picked| s.folder_row(&th, i, picked),
+            |s: &mut Player, i, act| s.on_list_row(i, act),
+        ))
+        .child(caption(
+            theme,
+            match (searching, n) {
+                (true, 0) => "No movie found".to_string(),
+                (true, 1) => "1 movie found".to_string(),
+                (true, n) => format!("{n} movies found"),
+                _ => movies(here.total),
+            },
+        ))
+    }
+
+    /// A folder or movie of the list.
+    fn folder_row(&self, theme: &Theme, i: usize, picked: bool) -> ListRow {
+        let (ink, dim) = if picked {
+            (theme.on_accent, theme.on_accent.alpha(0.88))
+        } else {
+            (theme.text, theme.text_dim)
+        };
+        // The same room before every name.
+        let mark = |icon: Option<&'static mm_gui::rune::Icon>, ink| {
+            let slot = el().w(18.0).min_w(18.0).center().a11y_hidden();
+            match icon {
+                Some(i) => slot.child(mm_gui::rune::icon(i, 16.0).color(ink)),
+                None => slot,
+            }
+        };
+        let side = |s: String| caption(theme, s).color(dim).max_lines(1).truncate();
+        match self.folders.item(i) {
+            Some(Item::Folder(n)) => {
+                let Some(f) = self.folders.folder(n) else {
+                    return ListRow::default();
+                };
+                ListRow {
+                    label: f.label.clone(),
+                    name: Some(format!("{}, folder, {}", f.label, movies(f.total))),
+                    leading: Some(mark(Some(&icons::FOLDER), dim)),
+                    trailing: Some(side(f.total.to_string())),
+                    below: None,
+                }
+            }
+            Some(Item::Movie(m)) => {
+                let Some(e) = self.movies.get(m) else {
+                    return ListRow::default();
+                };
+                let open = self.selected_movie == Some(m) && self.failed.is_none();
+                let from = self.folders.from(m);
+                let place = self.folders.searching().then(|| match from {
+                    Some(f) => self.folders.place(m) + " › " + f,
+                    None => self.folders.place(m),
+                });
+                let from = from.filter(|_| place.is_none());
+                let mut name = e.name.clone();
+                if let Some(p) = place.as_deref().or(from).filter(|p| !p.is_empty()) {
+                    name += &format!(", in {p}");
+                }
+                if open {
+                    name += ", open";
+                }
+                let mut after = row().gap(6.0).center_y();
+                if let Some(from) = from {
+                    after = after.child(side(from.to_string()).max_w(110.0));
+                }
+                if !e.note.is_empty() {
+                    name += &format!(", {}", e.note);
+                    after = after.child(side(e.note.clone()).max_w(90.0));
+                }
+                ListRow {
+                    label: e.name.clone(),
+                    below: place,
+                    name: Some(name),
+                    leading: Some(mark(open.then_some(&icons::PLAY), ink)),
+                    trailing: Some(after),
+                }
+            }
+            None => ListRow::default(),
+        }
+    }
+
+    /// Why the last movie didn't open.
+    fn failed_row(&self, theme: &Theme, (name, why): &(String, String)) -> El {
+        let text_ = format!("{name} didn't open: {why}");
+        row()
+            .key("failed")
+            .w_full()
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .fill(theme.track)
+            .role("alert")
+            .label(text_.clone())
+            .child(
+                text(text_)
+                    .font(theme.body)
+                    .color(theme.text)
+                    .wrap()
+                    .max_lines(4)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(small_icon_button(
+                "failed-close",
+                &icons::CLOSE,
+                "Dismiss",
+                theme.text,
+                |s: &mut Player| {
+                    s.failed = None;
+                    // (It is not the open movie.)
+                    s.selected_movie = None;
                 },
             ))
     }
@@ -218,7 +493,9 @@ impl Player {
     /// Sidebar toggle, the movie's title, the options menu, Export… and Open….
     fn top_bar(&self, theme: &Theme, narrow: bool, main_w: f32) -> El {
         let shown = if narrow { self.drawer } else { self.sidebar };
+        let downloading = self.downloading();
         let title = match (&self.session, &self.loading) {
+            _ if downloading.is_some() => downloading.unwrap_or_default(),
             (_, Some(l)) => format!("Loading {}…", l.name),
             (Some(s), None) => s.title().to_string(),
             (None, None) => "3D Movie Maker player".to_string(),
@@ -336,7 +613,9 @@ impl Player {
 
     /// Before a movie is open: what to do next.
     fn empty_stage(&self, theme: &Theme, narrow: bool) -> El {
-        let (title, hint) = if let Some(l) = &self.loading {
+        let (title, hint) = if let Some(d) = self.downloading() {
+            (d, String::new())
+        } else if let Some(l) = &self.loading {
             (format!("Loading {}…", l.name), String::new())
         } else if self.lib.is_none() {
             (
@@ -794,11 +1073,56 @@ impl Player {
     }
 }
 
+/// `1 movie`, `12 movies`.
+fn movies(n: usize) -> String {
+    if n == 1 {
+        "1 movie".to_string()
+    } else {
+        format!("{n} movies")
+    }
+}
+
+/// A folder of the way to the open one, to go back to (`here`: the open one itself).
+fn crumb(
+    theme: &Theme,
+    key: &str,
+    name: &str,
+    here: bool,
+    on_press: impl Fn(&mut Player) + 'static,
+) -> El {
+    let c = el()
+        .key(key)
+        .h(26.0)
+        .px(5.0)
+        .min_w(0.0)
+        .radius(5.0)
+        .center()
+        .child(
+            text(name.to_string())
+                .font(theme.label)
+                .color(if here { theme.text } else { theme.text_dim })
+                .max_lines(1)
+                .truncate(),
+        );
+    if here {
+        return c;
+    }
+    c.role("button")
+        .label(name)
+        .hover_fill(theme.hover)
+        .press_fill(theme.press)
+        .cursor(mm_gui::rune::Cursor::Pointer)
+        .on_press(on_press)
+        .focusable(true)
+        .keyboard_focus_only()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl Player {
     /// A file dropped on the window (only `.3mm` and `.vmm` files are accepted).
     fn open_dropped_path(&mut self, p: &std::path::Path) {
         self.selected_movie = self.movies.iter().position(|m| m.path() == Some(p));
+        self.reveal_selected();
         self.begin_user_open();
         if self.narrow.get() {
             self.drawer = false;

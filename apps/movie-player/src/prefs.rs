@@ -24,6 +24,11 @@ const SPEED: &str = "player.speed";
 const VOLUME: &str = "player.volume";
 const MUTED: &str = "player.muted";
 
+/// The folder of the movie list that was open (a browser only: the folders are those of the
+/// site). A path, so not one of [`Prefs`]' values.
+#[cfg(target_arch = "wasm32")]
+pub const FOLDER: &str = "3dmm-rs.player.folder";
+
 impl Prefs {
     /// From stored `key → value` text, keeping only values that make sense.
     fn from_values(get: impl Fn(&str) -> Option<String>) -> Prefs {

@@ -14,6 +14,10 @@
 //! it), one folder per data set with a `files.tsv` manifest: `content/`, `samples/`,
 //! `soundfont/`. See `docs/web.md`.
 //!
+//! The player can list more sets of movies than the samples: a page that sets
+//! `globalThis.MM_MOVIES_URL` to a list of movies ([`parse_movie_list`]) gets them as folders
+//! (`fetch_movie_list`). The public site has none; `scripts/serve-local.py` makes one.
+//!
 //! The parts below this line are plain logic and build everywhere (tested natively).
 
 #![forbid(unsafe_code)]
@@ -23,7 +27,7 @@ mod content;
 #[cfg(target_arch = "wasm32")]
 pub use content::{
     Content, MovieItem, MovieSrc, content_file_cached, data_url, fetch_content_file, fetch_data,
-    fetch_soundfont,
+    fetch_movie_list, fetch_soundfont,
 };
 
 use mm_content::memory::is_content_file;
@@ -94,6 +98,83 @@ impl Manifest {
     pub fn total(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
+}
+
+/// A movie of a movie list ([`parse_movie_list`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedMovie {
+    /// Its folders and file name, `/` between them.
+    pub path: String,
+    pub size: u64,
+    /// A word on it for the list, such as why it won't open; mostly empty.
+    pub note: String,
+    /// Where it is, relative to the list, percent-encoded.
+    pub url: String,
+}
+
+impl ListedMovie {
+    /// Its folders (`Holidays/1998`; empty when it is in none).
+    pub fn folder(&self) -> &str {
+        self.path.rsplit_once('/').map_or("", |(f, _)| f)
+    }
+
+    /// The file's name without the extension.
+    pub fn name(&self) -> &str {
+        let file = self.path.rsplit_once('/').map_or(&*self.path, |(_, f)| f);
+        file.rsplit_once('.').map_or(file, |(n, _)| n)
+    }
+}
+
+/// A list of movies in folders, one `path<TAB>size[<TAB>note[<TAB>url]]` per line (UTF-8; `#`
+/// comments and blank lines ignored). The path's folders are shown as folders, the first one
+/// naming the set. Without a URL the movie is at its path beside the list. Files that aren't
+/// movies are left out.
+pub fn parse_movie_list(text: &str) -> Result<Vec<ListedMovie>, String> {
+    let mut out = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let bad = |what: &str| format!("line {}: {what}", i + 1);
+        let cols: Vec<&str> = line.split('\t').collect();
+        let (path, size, note, url) = match cols[..] {
+            [p, s] => (p, s, "", ""),
+            [p, s, n] => (p, s, n, ""),
+            [p, s, n, u] => (p, s, n, u),
+            _ => return Err(bad("not path<TAB>size[<TAB>note[<TAB>url]]")),
+        };
+        if path.split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return Err(bad("bad path"));
+        }
+        let size = size.trim().parse().map_err(|_| bad("bad size"))?;
+        if is_movie(path) {
+            out.push(ListedMovie {
+                path: path.to_string(),
+                size,
+                note: note.trim().to_string(),
+                url: match url.trim() {
+                    "" => encode_path(path),
+                    u => u.to_string(),
+                },
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A path as part of a URL: everything but `/` and the characters URLs leave alone is
+/// percent-encoded, so that `#`, `%` and `?` in a file's name stay part of it.
+pub fn encode_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for b in path.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~/".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn fnv1a(bytes: &[u8]) -> u64 {
@@ -293,6 +374,33 @@ mod tests {
         assert_ne!(m.version, other.version);
         assert!(Manifest::parse("a\t1\tnothex").is_err());
         assert!(Manifest::parse(&format!("a\t1\t{h}\tx")).is_err());
+    }
+
+    #[test]
+    fn movie_lists() {
+        let l = parse_movie_list(
+            "# movies\nClub/A/50% off #1?.3mm\t12\r\n\nClub/notes.txt\t1\n\
+             Top.VMM\t7\twon't open\nClub/B/?.3mm\t3\t\tClub/B/%FF.3mm\n",
+        )
+        .unwrap();
+        assert_eq!(l.len(), 3);
+        assert_eq!((l[0].folder(), l[0].name()), ("Club/A", "50% off #1?"));
+        assert_eq!(l[0].url, "Club/A/50%25%20off%20%231%3F.3mm");
+        assert_eq!((l[1].folder(), l[1].name()), ("", "Top"));
+        assert_eq!((l[1].size, &*l[1].note), (7, "won't open"));
+        assert_eq!((&*l[2].url, &*l[2].note), ("Club/B/%FF.3mm", ""));
+        assert!(parse_movie_list("").unwrap().is_empty());
+        for bad in [
+            "a.3mm",
+            "a.3mm\tx",
+            "../a.3mm\t1",
+            "a//b.3mm\t1",
+            "a.3mm\t1\t\t\tx",
+        ] {
+            assert!(parse_movie_list(bad).is_err(), "{bad}");
+        }
+        assert_eq!(encode_path("a/É 'x'"), "a/%C3%89%20%27x%27");
+        assert_eq!(encode_path("samples/VENUS31.3MM"), "samples/VENUS31.3MM");
     }
 
     #[test]

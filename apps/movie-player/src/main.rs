@@ -9,9 +9,14 @@
 //! Content comes from `MM_CONTENT_DIR` or `--content DIR`; movies from the Open button, the
 //! command line, or a list of the `*.3mm` and `*.vmm` files under `MM_MOVIES_DIR`. In a browser
 //! (`mm-web`) the content is the site's bundled original content, a zip or a picked folder;
-//! the list holds the site's sample movies and those found in the zip or folder. The page's
-//! query string can ask for a movie: `?movie=VENUS31&play` (loads the original content
+//! the list holds the site's sample movies, those found in the zip or folder, and those of
+//! the page's movie list if it has one (`scripts/serve-local.py`). The page's
+//! query string can ask for a movie: `?movie=VENUS31&play`, or by its folders,
+//! `?movie=Holidays/1998/Beach` (loads the original content
 //! first if nothing is loaded). Sound starts with the first click or key press.
+//!
+//! Movies in several folders are listed folder by folder, with a search over all of them
+//! (`folders.rs`): Enter opens a folder or movie, Backspace goes up a folder.
 //!
 //! Smooth motion blends the actors' motion between 3DMM's 6 frames a second at the
 //! display's rate (`mm_movie::smooth`). Export… (native only) writes a video with
@@ -57,6 +62,7 @@ mod controls;
 mod edition;
 #[cfg(not(target_arch = "wasm32"))]
 mod export;
+mod folders;
 mod prefs;
 mod ui;
 
@@ -66,15 +72,16 @@ use std::sync::Arc;
 
 use audio::Audio;
 use controls::{Action, HideState, controls_hiding, key_action};
+use folders::{Folders, Item};
 use mm_content::Library;
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button_tagged};
 use mm_gui::icons;
-use mm_gui::rune::{Align, Side};
+use mm_gui::rune::{Align, Side, TextEdit, text_input};
 #[cfg(not(target_arch = "wasm32"))]
 use mm_gui::widgets::toggle_button;
 use mm_gui::widgets::{
-    button, caption, heading, icon_button, label, list_with, menu, menu_button, menu_choice,
-    menu_heading, menu_item, slider_with, spacer,
+    ListRow, RowAct, button, caption, heading, icon_button, label, list_rows_high, list_with, menu,
+    menu_button, menu_choice, menu_heading, menu_item, slider_with, small_icon_button, spacer,
 };
 use mm_gui::{
     App, Cx, El, Filter, Framebuffer, FramebufferView, KeyEvent, KeyInfo, MouseButton, Scaling,
@@ -126,11 +133,22 @@ enum MovieSrc {
 
 struct MovieEntry {
     name: String,
+    /// The folders it is in, `/` between them.
     folder: String,
+    /// A word on it for the list (it is known not to open), mostly empty.
+    note: String,
+    /// Its folders and file name, for links to it.
+    #[cfg(target_arch = "wasm32")]
+    link: String,
     src: MovieSrc,
 }
 
 impl MovieEntry {
+    /// The innermost folder it is in.
+    fn last_folder(&self) -> &str {
+        self.folder.rsplit('/').next().unwrap_or_default()
+    }
+
     fn path(&self) -> Option<&std::path::Path> {
         match &self.src {
             MovieSrc::Path(p) => Some(p),
@@ -161,6 +179,13 @@ fn read_movie(path: &std::path::Path) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(bytes)
+}
+
+/// Where the movie list is to scroll.
+#[derive(Clone, Copy, Debug)]
+enum ListScroll {
+    Top,
+    Row(usize),
 }
 
 /// Where a movie to load comes from.
@@ -238,6 +263,18 @@ struct Player {
     pending: Option<(String, u64, LoadSource)>,
     loads: u64,
     movies: Vec<MovieEntry>,
+    /// `movies` as folders, and what the list shows of them.
+    folders: Folders,
+    /// The text of the search over the movies.
+    search: TextEdit,
+    /// The open movie was picked from a search: clearing the search shows its folder.
+    from_search: bool,
+    list_scroll: Option<ListScroll>,
+    /// A folder was just opened with the pointer: a second click (of a double-click) is not
+    /// for the row now under it. Until then (clock seconds; not known yet before the tick).
+    folder_click: Option<f64>,
+    /// The movie that didn't open, and why, until another is opened.
+    failed: Option<(String, String)>,
     selected_movie: Option<usize>,
     /// Bumped by every open that finishes later (a movie picked in the list, a file chosen
     /// with Open…, a drop, the page's `?movie=`): a download or read for an earlier one that
@@ -331,6 +368,13 @@ struct Player {
 #[derive(Default)]
 struct Web {
     content: mm_web::Content,
+    /// The movies of the page's movie list, and whether it is still on its way.
+    listed: Vec<mm_web::MovieItem>,
+    list_loading: bool,
+    /// The list came (or an error): the player's is made again.
+    list_new: bool,
+    /// The picked movie's download: its name, size and progress.
+    download: Option<(String, f64, mm_gui::web::Progress)>,
     /// `content.generation` last taken over.
     generation: u64,
     /// Sound is opened at the first user gesture (browsers refuse it before); tried once.
@@ -364,8 +408,8 @@ fn fmt_time(ms: f64) -> String {
 }
 
 /// The movies to list: every `*.3mm` and `*.vmm` under `MM_MOVIES_DIR` (a path list) or the
-/// settings file's `movies` folder, then the sample movies that come with the content
-/// (`SAMPLES` on the CD or in its ISO image).
+/// settings file's `movies` folder, in that folder's own folders, then the sample movies
+/// that come with the content (`SAMPLES` on the CD or in its ISO image).
 #[cfg(not(target_arch = "wasm32"))]
 fn find_movies(content: Option<&std::path::Path>) -> Vec<MovieEntry> {
     use mm_content::locate::{self, MovieRef};
@@ -377,8 +421,26 @@ fn find_movies(content: Option<&std::path::Path>) -> Vec<MovieEntry> {
     {
         dirs.push(m);
     }
-    let mut found: Vec<locate::MovieEntry> =
-        dirs.iter().flat_map(|d| locate::movies_in_dir(d)).collect();
+    let mut found: Vec<locate::MovieEntry> = Vec::new();
+    for d in &dirs {
+        // A folder is named as the disk has it (`.` is the folder it stands for).
+        let top = d.canonicalize().unwrap_or_else(|_| d.clone());
+        let top = top
+            .file_name()
+            .map_or_else(|| "Movies".into(), |n| n.to_string_lossy().into_owned());
+        for mut m in locate::movies_in_dir(d) {
+            if let Some(p) = m.source.path().and_then(|p| p.strip_prefix(d).ok()) {
+                m.folder = p
+                    .parent()
+                    .into_iter()
+                    .flat_map(|p| p.components())
+                    .fold(top.clone(), |path, c| {
+                        path + "/" + &c.as_os_str().to_string_lossy()
+                    });
+            }
+            found.push(m);
+        }
+    }
     if let Some(c) = content {
         found.extend(locate::sample_movies(c));
     }
@@ -387,6 +449,7 @@ fn find_movies(content: Option<&std::path::Path>) -> Vec<MovieEntry> {
         .map(|m| MovieEntry {
             name: m.name,
             folder: m.folder,
+            note: String::new(),
             src: match m.source {
                 MovieRef::File(p) => MovieSrc::Path(p),
                 r => MovieSrc::Iso(r),
@@ -734,6 +797,7 @@ impl Player {
                         s.movie.warnings.len() + s.movie.data.warnings.len()
                     );
                 }
+                self.failed = None;
                 self.session = Some(s);
                 self.pos_ms = 0.0;
                 self.playing = false;
@@ -746,10 +810,141 @@ impl Player {
                 true
             }
             Err(e) => {
-                self.status = e;
+                self.fail(name, e);
                 false
             }
         }
+    }
+
+    /// `name` didn't open: said above the stage, where it isn't missed.
+    fn fail(&mut self, name: &str, e: String) {
+        let why = e
+            .strip_prefix(name)
+            .map_or(e.as_str(), |e| e.trim_start_matches(": "));
+        // (What to do about missing content, in this program.)
+        let why = why.replace(
+            "add the content pack (--content DIR or MM_EXTRA_CONTENT)",
+            if cfg!(target_arch = "wasm32") {
+                "add its content pack with Pack… in the movie list"
+            } else {
+                "add its content pack with --content DIR or MM_EXTRA_CONTENT"
+            },
+        );
+        self.failed = Some((name.to_string(), why));
+        self.status = e;
+    }
+
+    /// The movies to list, sorted into folders.
+    fn set_movies(&mut self, movies: Vec<MovieEntry>) {
+        // (In a browser, the open movie stays marked when others join the list.)
+        #[cfg(target_arch = "wasm32")]
+        let url = |m: &MovieEntry| match &m.src {
+            MovieSrc::Web(mm_web::MovieSrc::Url { url, .. }) => Some(url.clone()),
+            _ => None,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let selected = self
+            .selected_movie
+            .and_then(|i| url(self.movies.get(i)?))
+            .and_then(|u| movies.iter().position(|m| url(m).as_ref() == Some(&u)));
+        #[cfg(not(target_arch = "wasm32"))]
+        let selected = None;
+        self.movies = movies;
+        self.selected_movie = selected;
+        self.folders.set(
+            self.movies
+                .iter()
+                .map(|m| (m.name.as_str(), m.folder.as_str())),
+        );
+        self.list_scroll = Some(ListScroll::Top);
+    }
+
+    /// Show the open movie in its folder.
+    fn reveal_selected(&mut self) {
+        if let Some(i) = self.selected_movie {
+            self.folders.reveal(i);
+            self.show_cursor();
+        }
+    }
+
+    /// Scroll the list to the row the keyboard is on, or to its top.
+    fn show_cursor(&mut self) {
+        self.list_scroll = Some(self.folders.cursor.map_or(ListScroll::Top, ListScroll::Row));
+    }
+
+    /// Open folder `n` of the list (`keyboard`: from there).
+    fn open_folder(&mut self, n: usize, keyboard: bool) {
+        self.folders.open(n, keyboard);
+        self.folder_opened();
+    }
+
+    /// Up to the folder around the open one; whether there is one.
+    fn folder_up(&mut self) -> bool {
+        let up = self.folders.up();
+        if up {
+            self.folder_opened();
+        }
+        up
+    }
+
+    fn folder_opened(&mut self) {
+        self.show_cursor();
+        self.remember_folder();
+    }
+
+    /// The folder on screen is there on the next visit (in a browser).
+    fn remember_folder(&self) {
+        #[cfg(target_arch = "wasm32")]
+        if self.prefs_on {
+            mm_gui::web::set_pref(prefs::FOLDER, &self.folders.here().path);
+        }
+    }
+
+    /// Something was done to row `row` of the folder list ([`list_rows_high`]).
+    fn on_list_row(&mut self, row: usize, act: RowAct) -> bool {
+        let keyboard = match act {
+            RowAct::Double => return false,
+            RowAct::Step { .. } => {
+                self.folders.cursor = Some(row);
+                return true;
+            }
+            RowAct::Enter { repeat: true } => return true,
+            RowAct::Enter { .. } => true,
+            RowAct::Press if self.folder_click.is_some() => return true,
+            RowAct::Press => false,
+        };
+        match self.folders.item(row) {
+            Some(Item::Folder(n)) => {
+                self.open_folder(n, keyboard);
+                if !keyboard {
+                    self.folder_click = Some(f64::INFINITY);
+                }
+            }
+            Some(Item::Movie(m)) => {
+                self.folders.cursor = Some(row);
+                self.from_search = self.folders.searching();
+                self.select_movie(m);
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// The search's text changed.
+    fn on_search(&mut self) {
+        if !self.folders.search(&self.search.text) {
+            return;
+        }
+        self.list_scroll = Some(ListScroll::Top);
+        if !self.folders.searching() && std::mem::take(&mut self.from_search) {
+            self.reveal_selected();
+            self.remember_folder();
+        }
+    }
+
+    fn clear_search(&mut self) {
+        self.search = TextEdit::default();
+        self.on_search();
     }
 
     fn open_path(&mut self, path: &std::path::Path, now: bool) {
@@ -773,7 +968,11 @@ impl Player {
         if self.narrow.get() {
             self.drawer = false;
         }
-        if self.selected_movie == Some(i) && (self.session.is_some() || self.loading.is_some()) {
+        // (One that didn't open is tried again.)
+        if self.selected_movie == Some(i)
+            && self.failed.is_none()
+            && (self.session.is_some() || self.loading.is_some())
+        {
             return;
         }
         self.selected_movie = Some(i);
@@ -793,19 +992,44 @@ impl Player {
             }
             #[cfg(target_arch = "wasm32")]
             MovieSrc::Web(src) => {
-                let name = format!("{}.3mm", m.name);
-                match src.clone() {
+                let (src, link) = (src.clone(), m.link.clone());
+                let name = match link.rsplit_once('/') {
+                    Some((_, file)) => file.to_string(),
+                    None => link.clone(),
+                };
+                if !self.web.listed.is_empty() {
+                    mm_gui::web::set_query("movie", Some(&link));
+                }
+                if self.lib.is_none() && self.web.content.busy() {
+                    self.status = format!("{name} opens once the content is loaded");
+                    self.web.want_movie = Some(link);
+                    return;
+                }
+                match src {
                     mm_web::MovieSrc::Bytes(b) => self.open_bytes(name, (*b).clone()),
                     mm_web::MovieSrc::Url { url, cache, expect } => {
+                        let size = expect.size.unwrap_or(0);
+                        if size > MAX_MOVIE_BYTES {
+                            let why = format!("larger than {} MB", MAX_MOVIE_BYTES >> 20);
+                            self.fail(&name, why);
+                            return;
+                        }
                         self.status = format!("Downloading {name}…");
                         let pick = self.picks;
-                        mm_web::fetch_data::<Player>(url, cache, expect, move |s, r| {
+                        let progress = mm_gui::web::Progress::new();
+                        self.web.download = Some((name.clone(), size as f64, progress.clone()));
+                        let from = format!("{url}: ");
+                        mm_web::fetch_data::<Player>(url, cache, expect, progress, move |s, r| {
                             if s.picks != pick {
                                 return; // a later pick superseded this one
                             }
+                            s.web.download = None;
                             match r {
                                 Ok(bytes) => s.open_bytes(name, bytes),
-                                Err(e) => s.status = e,
+                                Err(e) => {
+                                    let why = e.replace(&from, "");
+                                    s.fail(&name, format!("the download failed: {why}"));
+                                }
                             }
                         });
                     }
@@ -818,8 +1042,16 @@ impl Player {
     /// on their way are stale from now. Returns its number, for [`Self::picks`].
     fn begin_open(&mut self) -> u64 {
         self.picks += 1;
+        self.failed = None;
         #[cfg(target_arch = "wasm32")]
         {
+            // The download of an earlier pick stops.
+            if let Some((_, _, p)) = self.web.download.take() {
+                p.cancel();
+            }
+            if !self.web.listed.is_empty() {
+                mm_gui::web::set_query("movie", None);
+            }
             self.dropping = None;
             // A `?movie=` waiting for the content gives way too.
             self.web.want_movie = None;
@@ -1133,7 +1365,30 @@ impl Player {
         }
     }
 
+    /// The picked movie's download, while it runs.
+    fn downloading(&self) -> Option<String> {
+        #[cfg(target_arch = "wasm32")]
+        {
+            let (name, size, progress) = self.web.download.as_ref()?;
+            let done = progress.get().0;
+            Some(match (done > 0.0, *size > 0.0) {
+                (true, true) => format!(
+                    "Downloading {name}: {:.1} of {} ({:.0} %)",
+                    done / 1e6,
+                    mm_web::mb(*size),
+                    100.0 * done / size
+                ),
+                _ => format!("Downloading {name}…"),
+            })
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        None
+    }
+
     fn info(&self) -> String {
+        if let Some(d) = self.downloading() {
+            return d;
+        }
         if let Some(l) = &self.loading {
             return format!("Loading {}…", l.name);
         }
@@ -1269,7 +1524,9 @@ impl Player {
     #[cfg(target_arch = "wasm32")]
     fn web_tick(&mut self) -> bool {
         let mut changed = false;
-        if self.web.content.generation != self.web.generation {
+        if std::mem::take(&mut self.web.list_new)
+            || self.web.content.generation != self.web.generation
+        {
             self.web.generation = self.web.content.generation;
             let had = self.lib.is_some();
             let edition_was = (
@@ -1278,18 +1535,21 @@ impl Player {
             );
             self.web.edition_seen = self.web.content.edition.clone();
             self.lib = self.web.content.lib.clone();
-            self.movies = self
+            let movies = self
                 .web
                 .content
                 .movies
                 .iter()
+                .chain(&self.web.listed)
                 .map(|m| MovieEntry {
                     name: m.name.clone(),
                     folder: m.folder.clone(),
+                    note: m.note.clone(),
+                    link: m.path.clone(),
                     src: MovieSrc::Web(m.src.clone()),
                 })
                 .collect();
-            self.selected_movie = None;
+            self.set_movies(movies);
             if self.lib.is_some() && !had && self.session.is_none() {
                 self.status = "Choose a movie (left), or Open… one of your own".into();
             }
@@ -1311,13 +1571,15 @@ impl Player {
         if self.lib.is_some()
             && let Some(want) = self.web.want_movie.take()
         {
-            match self
-                .movies
-                .iter()
-                .position(|m| m.name.eq_ignore_ascii_case(&want))
-            {
-                Some(i) => self.select_movie(i),
-                None if self.movies.is_empty() => self.web.want_movie = Some(want),
+            let movies = self.movies.iter().map(|m| (&*m.name, &*m.link));
+            match folders::named(movies, &want) {
+                Some(i) => {
+                    self.select_movie(i);
+                    self.reveal_selected();
+                }
+                None if self.web.list_loading || !self.web.content.listed => {
+                    self.web.want_movie = Some(want);
+                }
                 None => self.status = format!("?movie={want}: no such movie"),
             }
             changed = true;
@@ -1572,7 +1834,13 @@ impl App for Player {
             loading: None,
             pending: None,
             loads: 0,
-            movies: find_movies(content_path.as_deref()),
+            movies: Vec::new(),
+            folders: Folders::default(),
+            search: TextEdit::default(),
+            from_search: false,
+            list_scroll: None,
+            folder_click: None,
+            failed: None,
             #[cfg(not(target_arch = "wasm32"))]
             picker,
             selected_movie: None,
@@ -1630,8 +1898,24 @@ impl App for Player {
                 ..Web::default()
             },
         };
+        p.set_movies(find_movies(content_path.as_deref()));
         #[cfg(target_arch = "wasm32")]
         {
+            if let Some(f) = prefs_on
+                .then(|| mm_gui::web::pref(prefs::FOLDER))
+                .flatten()
+                .filter(|f| !f.is_empty())
+            {
+                p.folders.want(f);
+            }
+            p.web.list_loading = mm_web::fetch_movie_list::<Player>(|s, r| {
+                s.web.list_loading = false;
+                s.web.list_new = true;
+                match r {
+                    Ok(l) => s.web.listed = l,
+                    Err(e) => s.status = format!("Movie list: {e}"),
+                }
+            });
             // A movie dropped anywhere on the page opens.
             mm_gui::web::on_drop_file::<Player>(
                 MAX_MOVIE_BYTES,
@@ -1652,6 +1936,7 @@ impl App for Player {
         }
         if let Some(m) = &args.movie {
             p.selected_movie = p.movies.iter().position(|e| e.path() == Some(m));
+            p.reveal_selected();
             p.open_path(m, true);
         }
         if p.session.is_some() {
@@ -1699,6 +1984,25 @@ impl App for Player {
             self.activity(now);
             changed = true;
         }
+        if let Some(to) = self.list_scroll.take() {
+            let tx = t.rune();
+            match to {
+                ListScroll::Top => tx.scroll_to_instant("movies-scroll", 0.0, 0.0),
+                ListScroll::Row(r) => tx.scroll_center_in_instant(
+                    "movies-scroll",
+                    mm_gui::widgets::row_key("movies", r),
+                ),
+            }
+        }
+        match self.folder_click {
+            Some(until) if until.is_infinite() => {
+                self.folder_click = Some(now + DOUBLE_CLICK_S);
+                t.wake_at(now + DOUBLE_CLICK_S);
+            }
+            Some(until) if now >= until => self.folder_click = None,
+            Some(until) => t.wake_at(until),
+            None => {}
+        }
         // A menu whose layout is gone (into or out of full screen, narrow or wide) closes.
         if self.menu.is_some() && self.menu_layout != self.layout_seen.get() {
             self.menu = None;
@@ -1734,7 +2038,7 @@ impl App for Player {
         #[cfg(target_arch = "wasm32")]
         {
             changed |= self.web_tick();
-            if self.web.content.busy() || self.web.font.is_some() {
+            if self.web.content.busy() || self.web.font.is_some() || self.web.download.is_some() {
                 t.wake_after(std::time::Duration::from_millis(100));
             }
         }
@@ -1808,6 +2112,14 @@ impl App for Player {
             changed = true;
         }
         changed
+    }
+
+    fn key_tx(&mut self, e: &KeyEvent, info: KeyInfo, tx: &mut mm_gui::rune::Tx) -> bool {
+        // Typing in the search: no shortcuts.
+        if tx.focused() == Some("movie-search") {
+            return false;
+        }
+        self.key_input(e, info)
     }
 
     fn key_input(&mut self, e: &KeyEvent, info: KeyInfo) -> bool {
@@ -1894,8 +2206,7 @@ impl Player {
                 self.alternates = mm_content::locate::settings_alternates(&path);
                 self.take_library(lib);
                 self.picker = None;
-                self.movies = find_movies(Some(&path));
-                self.selected_movie = None;
+                self.set_movies(find_movies(Some(&path)));
                 self.status = match mm_content::locate::Settings::remember_content(&path) {
                     Ok(f) => format!(
                         "Content: {} (remembered in {}) · choose a movie",

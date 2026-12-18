@@ -464,7 +464,8 @@ impl Studio {
             mm_web::MovieSrc::Bytes(b) => self.sample_ready(name, Ok((*b).clone())),
             mm_web::MovieSrc::Url { url, cache, expect } => {
                 self.status = format!("Downloading {name}…");
-                mm_web::fetch_data::<Studio>(url, cache, expect, move |s, r| {
+                let progress = mm_gui::web::Progress::new();
+                mm_web::fetch_data::<Studio>(url, cache, expect, progress, move |s, r| {
                     s.sample_ready(name, r)
                 });
             }
@@ -723,7 +724,7 @@ impl Studio {
             );
         }
         for (i, m) in movies.iter().enumerate() {
-            let text = if m.folder.is_empty() || m.folder == "samples" {
+            let text = if m.folder.is_empty() || m.folder == "Samples" {
                 m.name.clone()
             } else {
                 format!("{}  ({})", m.name, m.folder)

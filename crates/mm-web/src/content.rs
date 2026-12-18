@@ -10,18 +10,18 @@ use mm_gui::widgets::{button, caption, heading};
 use mm_gui::{El, Theme, col, row};
 
 use crate::{
-    MAX_PACK_BYTES, Manifest, ManifestFile, PACK_KEY_PREFIX, decode_pack, encode_pack, mb,
-    pack_files, split_movies, wanted,
+    MAX_PACK_BYTES, Manifest, ManifestFile, PACK_KEY_PREFIX, decode_pack, encode_pack, encode_path,
+    mb, pack_files, parse_movie_list, split_movies, wanted,
 };
 
 /// Where the site's data sets are: `globalThis.MM_DATA_URL` (the page can set it), else
-/// `../data/` beside the app's folder.
+/// `../data/` beside the app's folder. `rel`: a path, not encoded.
 pub fn data_url(rel: &str) -> String {
     let mut base = web::global_string("MM_DATA_URL").unwrap_or_else(|| "../data/".into());
     if !base.ends_with('/') {
         base.push('/');
     }
-    web::resolve_url(&format!("{base}{rel}"))
+    web::resolve_url(&format!("{base}{}", encode_path(rel)))
 }
 
 async fn manifest(set: &str) -> Result<Manifest, String> {
@@ -44,19 +44,65 @@ fn expect(f: &ManifestFile) -> Expect {
 
 /// Download a file of the site's data (`url` from [`data_url`]), through Cache Storage
 /// `cache` if given, checked against `expect`, and hand the bytes to `on` on the UI
-/// thread. `S` is the app type.
+/// thread. `progress` follows it, and stops it when cancelled. `S` is the app type.
 pub fn fetch_data<S: 'static>(
     url: String,
     cache: Option<String>,
     expect: Expect,
+    progress: Progress,
     on: impl FnOnce(&mut S, Result<Vec<u8>, String>) + 'static,
 ) {
     web::spawn::<S, _, _>(async move {
-        let r = web::fetch(&url, cache.as_deref(), &expect, |_, _| {})
-            .await
-            .map(|f| f.bytes);
+        let r = web::fetch_while(&url, cache.as_deref(), &expect, move |done, total| {
+            progress.set(done, total);
+            !progress.cancelled()
+        })
+        .await
+        .map(|f| f.bytes);
         move |s: &mut S| on(s, r)
     });
+}
+
+/// Get the page's list of more movies ([`parse_movie_list`], at `globalThis.MM_MOVIES_URL`)
+/// and hand them to `on`. Whether the page has one: without it nothing is asked for.
+pub fn fetch_movie_list<S: 'static>(
+    on: impl FnOnce(&mut S, Result<Vec<MovieItem>, String>) + 'static,
+) -> bool {
+    let Some(url) = web::global_string("MM_MOVIES_URL").filter(|u| !u.is_empty()) else {
+        return false;
+    };
+    let url = web::resolve_url(&url);
+    web::spawn::<S, _, _>(async move {
+        let r = async {
+            let f = web::fetch(&url, None, &Expect::default(), |_, _| {}).await?;
+            let list = parse_movie_list(&String::from_utf8_lossy(&f.bytes))
+                .map_err(|e| format!("{url}: {e}"))?;
+            let path = url.split(['?', '#']).next().unwrap_or_default();
+            let base = path.rsplit_once('/').map_or("", |(b, _)| b);
+            Ok(list
+                .into_iter()
+                .map(|m| MovieItem {
+                    name: m.name().to_string(),
+                    folder: m.folder().to_string(),
+                    src: MovieSrc::Url {
+                        url: format!("{base}/{}", m.url),
+                        // Any number of movies of any size: the browser's HTTP cache is
+                        // enough, and keeps to its own limits.
+                        cache: None,
+                        expect: Expect {
+                            size: Some(m.size),
+                            sha256: None,
+                        },
+                    },
+                    path: m.path,
+                    note: m.note,
+                })
+                .collect())
+        }
+        .await;
+        move |s: &mut S| on(s, r)
+    });
+    true
 }
 
 /// Download the site's General MIDI SoundFont (`data/soundfont/`, cached) and hand its
@@ -129,7 +175,7 @@ fn fetch_set_file<S: 'static>(
 /// Where a listed movie's bytes are.
 #[derive(Clone, Debug)]
 pub enum MovieSrc {
-    /// A sample on the site: downloaded (and cached) when opened.
+    /// On the site: downloaded (samples: and cached) when opened.
     Url {
         url: String,
         cache: Option<String>,
@@ -143,7 +189,12 @@ pub enum MovieSrc {
 #[derive(Clone, Debug)]
 pub struct MovieItem {
     pub name: String,
+    /// The folders it is in, `/` between them.
     pub folder: String,
+    /// Its folders and file name, to link to it.
+    pub path: String,
+    /// A word on it for the list (it is known not to open), mostly empty.
+    pub note: String,
     pub src: MovieSrc,
 }
 
@@ -188,6 +239,8 @@ pub struct Content {
     pub movies: Vec<MovieItem>,
     /// Bumped whenever `lib` or `movies` change: the app compares it to refresh.
     pub generation: u64,
+    /// The site's samples are listed, or could not be.
+    pub listed: bool,
     /// The last load's error.
     pub error: String,
     found: Vec<MovieItem>,
@@ -411,7 +464,8 @@ impl Content {
     }
 
     /// Start up: list the site's sample movies, and load the original content right away
-    /// when it is already cached or the page asks for it (`?content=original`).
+    /// when it is already cached or the page asks for it (`?content=original`, or
+    /// `globalThis.MM_CONTENT = "original"` in its HTML).
     pub fn start<S: 'static>(&mut self, get: Get<S>) {
         web::spawn::<S, _, _>(async move {
             let samples = async {
@@ -424,7 +478,9 @@ impl Content {
                         .filter(|f| crate::is_movie(&f.name))
                         .map(|f| MovieItem {
                             name: f.name.rsplit_once('.').map_or(&*f.name, |(n, _)| n).into(),
-                            folder: "samples".into(),
+                            folder: "Samples".into(),
+                            path: format!("Samples/{}", f.name),
+                            note: String::new(),
                             src: MovieSrc::Url {
                                 url: data_url(&format!("samples/{}", f.name)),
                                 cache: Some(cache.clone()),
@@ -447,7 +503,9 @@ impl Content {
             }
             .await
             .unwrap_or(false);
-            let asked = web::query("content").is_some_and(|v| v == "original");
+            let asked = web::query("content")
+                .or_else(|| web::global_string("MM_CONTENT"))
+                .is_some_and(|v| v == "original");
             let mut stored = Vec::new();
             if let Ok(list) = web::store_list(PACK_KEY_PREFIX).await {
                 for info in list {
@@ -475,6 +533,7 @@ impl Content {
                     Ok(v) => c.samples = v,
                     Err(e) => c.error = format!("Sample movies: {e}"),
                 }
+                c.listed = true;
                 c.relist();
                 if cached || asked {
                     c.load_original(get);
@@ -534,8 +593,10 @@ impl Content {
                     .movies
                     .into_iter()
                     .map(|m| MovieItem {
+                        path: format!("{}/{}.3mm", m.folder, m.name),
                         name: m.name,
                         folder: m.folder,
+                        note: String::new(),
                         src: MovieSrc::Bytes(Arc::new(m.bytes)),
                     })
                     .collect();
