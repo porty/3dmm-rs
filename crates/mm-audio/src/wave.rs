@@ -6,7 +6,8 @@
 //! (22050 Hz mono, in movies), and on the UK disc 16-bit PCM (22050 Hz mono: most of its
 //! re-recorded speech in `snds.3cn`); see `docs/audio.md` and `docs/editions.md`. Also
 //! decoded, for sounds users imported: PCM 8/16/24/32-bit, IEEE float, IMA ADPCM
-//! (`0x11`), mono or stereo.
+//! (`0x11`), mono or stereo; and GSM 6.10 (`0x31`) and MP3 (`0x55`), which many movies of
+//! the 3DMM community have.
 //!
 //! AudioMan's mixer ran at 22050 Hz *mono* (`APPB::_FInitSound(kwav22M16)`), so stereo
 //! sounds are mixed down to mono here too.
@@ -15,6 +16,10 @@
 //! at the end of the data (a truncated last block is decoded as far as it goes).
 
 use std::fmt;
+
+use mm_movie::sound::{GSM_FRAME, gsm_samples};
+
+use crate::mp3;
 
 /// A decoded sound: mono samples in `[-1, 1]` at `rate`.
 #[derive(Clone, PartialEq)]
@@ -215,6 +220,10 @@ pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
         format::IEEE_FLOAT => float(w.data, ch, f.bits)?,
         format::MS_ADPCM => ms_adpcm(w.data, f)?,
         format::IMA_ADPCM => ima_adpcm(w.data, f)?,
+        format::GSM610 => gsm(w.data)?,
+        // `fact` counts the samples given to the encoder, not its delay before them and
+        // the padding after: cutting there would lose the end of the sound.
+        format::MPEG_LAYER3 => return mp3::decode(w.data),
         t => return Err(WaveError::Unsupported(t)),
     };
     // A fact chunk gives the exact length of compressed data (the last block is padded).
@@ -245,6 +254,7 @@ fn samples_per_block(f: &WaveFormat) -> usize {
             }
         }
         format::IMA_ADPCM => 1 + align.saturating_sub(4 * ch) / (4 * ch) * 8,
+        format::GSM610 => 2 * GSM_FRAME,
         _ => 1,
     }
 }
@@ -309,6 +319,23 @@ fn float(d: &[u8], ch: usize, bits: u16) -> Result<Vec<f32>, WaveError> {
         out.push(down(s, ch));
     }
     Ok(out)
+}
+
+fn gsm(d: &[u8]) -> Result<Vec<f32>, WaveError> {
+    if gsm_samples(d.len()) > MAX_SAMPLES as u64 {
+        return Err(WaveError::BadFmt("GSM 6.10 too long"));
+    }
+    Ok(crate::gsm::decode(d))
+}
+
+/// Rate and samples of what `w` decodes to, for the formats whose size tells little about
+/// that (GSM 6.10 and MP3), without decoding.
+pub fn packed_length(w: &WaveFile<'_>) -> Option<(u32, u64)> {
+    match w.format.effective_tag() {
+        format::GSM610 => Some((w.format.rate, gsm_samples(w.data.len()))),
+        format::MPEG_LAYER3 => mm_movie::mp3::length(w.data).map(|(r, n)| (r, n as u64)),
+        _ => None,
+    }
 }
 
 /// The standard MS ADPCM coefficients (used when the fmt chunk has none).
@@ -655,8 +682,8 @@ pub(crate) mod tests {
     #[test]
     fn unsupported_and_broken() {
         assert_eq!(
-            decode(&riff(0x31, 1, 8000, 65, 0, &[], &[0; 65])).unwrap_err(),
-            WaveError::Unsupported(0x31)
+            decode(&riff(0x32, 1, 8000, 65, 0, &[], &[0; 65])).unwrap_err(),
+            WaveError::Unsupported(0x32)
         );
         assert_eq!(decode(b"RIFF\0\0\0\0WAVE").unwrap_err(), WaveError::NoFmt);
         assert_eq!(decode(b"nope").unwrap_err(), WaveError::NotRiff);
@@ -666,7 +693,7 @@ pub(crate) mod tests {
     proptest! {
         #[test]
         fn never_panics(
-            tag in prop_oneof![Just(1u16), Just(2), Just(3), Just(0x11), Just(0xFFFE), any::<u16>()],
+            tag in prop_oneof![Just(1u16), Just(2), Just(3), Just(0x11), Just(0x31), Just(0x55), Just(0xFFFE), any::<u16>()],
             ch in 0u16..4, rate in 0u32..100_000, align in 0u16..600, bits in 0u16..70,
             extra in proptest::collection::vec(any::<u8>(), 0..80),
             data in proptest::collection::vec(any::<u8>(), 0..2000),

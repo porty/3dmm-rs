@@ -1,6 +1,6 @@
 //! Sound for 3D Movie Maker movies, in pure Rust.
 //!
-//! - [`wave`]: RIFF WAVE decoding (PCM, MS ADPCM, IMA ADPCM) to mono samples.
+//! - [`wave`]: RIFF WAVE decoding (PCM, MS and IMA ADPCM, GSM 6.10, MP3) to mono samples.
 //! - [`adpcm`]: MS ADPCM encoding, as the Studio's sound import stores sounds.
 //! - [`mids`]: Kauai midi streams (`MIDS`): timed events, standard MIDI files both
 //!   ways.
@@ -18,8 +18,10 @@
 //! engine's sound rules and how they are reproduced are in `docs/audio.md`.
 
 pub mod adpcm;
+mod gsm;
 pub mod mids;
 pub mod mixer;
+mod mp3;
 pub mod realtime;
 pub mod resample;
 pub mod soundfont;

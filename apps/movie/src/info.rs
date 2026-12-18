@@ -41,7 +41,12 @@ fn sound_desc(info: &SoundInfo) -> String {
                 "wave {} Hz {}{}",
                 rate,
                 if channels == 1 { "mono" } else { "stereo" },
-                if format == 2 { " adpcm" } else { "" }
+                match format {
+                    2 => " adpcm",
+                    0x31 => " gsm",
+                    0x55 => " mp3",
+                    _ => "",
+                }
             )
         }
         Some(mm_movie::sound::SoundKind::Midi) => "midi".into(),

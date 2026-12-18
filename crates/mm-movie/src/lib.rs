@@ -44,6 +44,7 @@ pub mod file;
 pub mod fixed;
 pub mod layout;
 pub mod load;
+pub mod mp3;
 pub mod play;
 #[cfg(feature = "render")]
 pub mod render;

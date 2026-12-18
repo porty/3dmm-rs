@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! MSND   MSNDF {bo, osk, sty, vlmDefault, fInvalid}; the chunk name is the sound's name
-//!  +--WAVE chid 0   a RIFF WAVE file (PCM or MS ADPCM)
+//!  +--WAVE chid 0   a RIFF WAVE file (PCM or MS ADPCM; others from newer Windows)
 //!  +--MIDS chid 0   a Kauai midi stream (see below)
 //! ```
 //!
@@ -19,13 +19,14 @@ use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ByteOrder, ByteReader, ChildId, Error, Result};
 
 use crate::file::{SoundType, tags};
+use crate::mp3;
 
 /// The sound data an MSND plays.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum SoundKind {
     /// A RIFF WAVE.
     Wave {
-        /// `wFormatTag` (1 = PCM, 2 = MS ADPCM).
+        /// `wFormatTag` (1 = PCM, 2 = MS ADPCM, 0x31 = GSM 6.10, 0x55 = MP3).
         format: u16,
         channels: u16,
         rate: u32,
@@ -112,7 +113,21 @@ impl SoundInfo {
     }
 }
 
-/// Format and length (ms) of a RIFF WAVE file.
+/// Bytes of a block of Microsoft's GSM 6.10 (`wFormatTag` 0x31): two frames.
+pub const GSM_BLOCK: usize = 65;
+/// Samples a GSM 6.10 frame decodes to.
+pub const GSM_FRAME: usize = 160;
+
+/// Samples `bytes` bytes of GSM 6.10 data decode to: 320 a block, and 160 for the first
+/// frame (32½ bytes) of a block cut short.
+pub fn gsm_samples(bytes: usize) -> u64 {
+    let half = bytes % GSM_BLOCK > GSM_BLOCK / 2;
+    (bytes / GSM_BLOCK * 2 + usize::from(half)) as u64 * GSM_FRAME as u64
+}
+
+/// Format and length (ms) of a RIFF WAVE file. The length is the one `mm_audio::wave`
+/// decodes: for GSM 6.10 that of the blocks, cut to a `fact` within the last one; for MP3
+/// that of the frames ([`mp3`]), as neither `fact` nor the byte rate tells it.
 pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err(Error::invalid("not a RIFF WAVE"));
@@ -120,7 +135,7 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
     let mut pos = 12usize;
     let mut fmt: Option<(u16, u16, u32, u32, u16)> = None;
     let mut fact: Option<u32> = None;
-    let mut data_len: Option<usize> = None;
+    let mut body_data: Option<&[u8]> = None;
     // Chunk lengths are untrusted 32-bit values: on 32-bit targets (wasm) they can wrap
     // a usize, so every step is checked.
     while let Some(body_start) = pos.checked_add(8).filter(|&e| e <= data.len()) {
@@ -133,7 +148,7 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
         let body = &data[body_start..body_end];
         let mut r = ByteReader::new(body, ByteOrder::Little);
         match id {
-            b"fmt " => {
+            b"fmt " if fmt.is_none() => {
                 let format = r.u16()?;
                 let channels = r.u16()?;
                 let rate = r.u32()?;
@@ -141,8 +156,8 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
                 let align = r.u16()?;
                 fmt = Some((format, channels, rate, avg, align));
             }
-            b"fact" => fact = r.u32().ok(),
-            b"data" => data_len = Some(body.len()),
+            b"fact" => fact = r.u32().ok().or(fact),
+            b"data" if body_data.is_none() => body_data = Some(body),
             _ => {}
         }
         match body_start
@@ -155,7 +170,31 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
     }
     let (format, channels, rate, avg, align) =
         fmt.ok_or_else(|| Error::invalid("WAVE without fmt"))?;
-    let bytes = data_len.ok_or_else(|| Error::invalid("WAVE without data"))?;
+    let body = body_data.ok_or_else(|| Error::invalid("WAVE without data"))?;
+    let bytes = body.len();
+    let exact = match format {
+        0x31 if rate > 0 => {
+            let n = gsm_samples(bytes);
+            let fact = fact.map_or(0, u64::from);
+            let last_block = n.saturating_sub(2 * GSM_FRAME as u64)..n;
+            let n = if fact > 0 && last_block.contains(&(fact - 1)) {
+                fact
+            } else {
+                n
+            };
+            Some((rate, n))
+        }
+        0x55 => mp3::length(body).map(|(rate, n)| (rate, n as u64)),
+        _ => None,
+    };
+    if let Some((r, n)) = exact {
+        let kind = SoundKind::Wave {
+            format,
+            channels,
+            rate,
+        };
+        return Ok((kind, n as f64 * 1000.0 / f64::from(r)));
+    }
     // A `fact` of 0, or one ending more than a block before the data does, is a writer's
     // mistake: the length then comes from the data (as `mm_audio::wave` decodes it).
     let fact = fact.filter(|&n| {

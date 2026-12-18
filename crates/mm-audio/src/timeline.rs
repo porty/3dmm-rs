@@ -95,6 +95,10 @@ pub struct Fade {
 /// `kdtimVlmFade`: a fade step every quarter second.
 pub const FADE_STEP_MS: f64 = 250.0;
 
+/// Samples of waves decoded for one movie before the rest are left out (1 GB; twice the
+/// most any movie known to us needs): a small file can hold hours of MP3.
+const MAX_MOVIE_SAMPLES: usize = 1 << 28;
+
 /// How long [`Timeline::once`] lets the last MIDI notes ring.
 pub const RING_OUT_MS: f64 = 400.0;
 
@@ -210,6 +214,8 @@ pub struct TimelineBuilder {
     fade: Option<Fade>,
     end_ms: f64,
     decoded: HashMap<(usize, mm_chunky::ChunkId), Option<Clip>>,
+    /// Samples in `decoded`.
+    samples: usize,
     notes: Vec<String>,
 }
 
@@ -239,11 +245,17 @@ impl TimelineBuilder {
             return c.clone();
         }
         let clip = match s.data() {
+            _ if self.samples > MAX_MOVIE_SAMPLES => {
+                Err("left out: the movie's sounds are too long to hold".into())
+            }
             Some(d) => Clip::decode(s.info.kind, &d),
             None => Err("not a WAVE or MIDS".into()),
         }
         .map_err(|e| self.notes.push(format!("sound \"{}\": {e}", s.info.name)))
         .ok();
+        if let Some(Clip::Wave(p)) = &clip {
+            self.samples = self.samples.saturating_add(p.samples.len());
+        }
         self.decoded.insert(key, clip.clone());
         clip
     }

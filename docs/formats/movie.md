@@ -255,7 +255,7 @@ height in pixels, and a line is `tmHeight + tmExternalLeading` tall.
 | 12 | bool | fInvalid | deleted; has no child |
 
 The chunk name is the sound's name. The child with chid 0 is the data: `WAVE`, a RIFF WAVE
-file (PCM, or MS ADPCM at 11 or 22 kHz in the library), or `MIDS`, a Kauai MIDI stream. An
+file (PCM, or MS ADPCM at 11 or 22 kHz in the library; GSM 6.10 or MP3 in some users' movies), or `MIDS`, a Kauai MIDI stream. An
 `MSND` without a child is "no sound" (silence that stops the channel). Library sounds are in
 `snds.3cn`; user sounds are stored in the movie, as children of `MVIE` and of every scene
 that uses them.

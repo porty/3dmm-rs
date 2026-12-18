@@ -28,10 +28,10 @@ Every sound of the content library and of the 24 distinct sample movies (McZee's
 | movies (user sounds, 41 distinct) | 39, 120 s | MS ADPCM, 11025 Hz mono, 256-byte blocks of 500 samples |
 | | 2, 6 s | PCM 8-bit, 22050 Hz mono |
 
-No IMA ADPCM, GSM 6.10 or stereo sound occurs. `mm_audio::wave` decodes PCM 8/16/24/32-bit,
-IEEE float, MS ADPCM and IMA ADPCM, mono or stereo (anything a user could have imported
-through Windows' common codecs except GSM, MP3 and the like, which are reported and
-skipped). MS ADPCM is decoded as the Windows codec does it (the prediction is *divided* by
+No IMA ADPCM, GSM 6.10 or stereo sound occurs there. Movies of the 3DMM community, made on
+many versions of Windows, have [GSM 6.10 and MP3](#gsm-610-and-mp3) too. `mm_audio::wave`
+decodes PCM 8/16/24/32-bit, IEEE float, MS ADPCM, IMA ADPCM, GSM 6.10 and MP3, mono or
+stereo; any other format is reported and the sound skipped. MS ADPCM is decoded as the Windows codec does it (the prediction is *divided* by
 256, truncating toward zero, not shifted): on all 447 waves of the content and samples the
 output is bit-identical to ffmpeg's decoder (one sound differs by its last sample, which
 ffmpeg plays past the `fact` length). Decoded lengths agree with the lengths the timing
@@ -43,6 +43,53 @@ status; tempo was applied when it was compiled. `mm_audio::mids::parse` reads it
 event or malformed data ends the stream, and the stream's length, which is also its loop
 period, is the time of its last event (`MDWS::_FInit`). `mids::to_smf` writes a standard
 MIDI file (one tick = 1 ms) for other synthesizers.
+
+## GSM 6.10 and MP3
+
+Of about 1,400 community movies, 255 have GSM 6.10 sounds (`wFormatTag` 0x31; 3,408, nearly
+all at 22 050 Hz) and 90 have MP3 sounds (0x55; 602, 8 to 48 kHz, mostly 32 kbit/s mono).
+Two sounds in format 0x22 and one in 0x32 are the only ones left unsupported.
+
+**GSM 6.10** (`mm_audio::gsm`) is our own decoder, written from ETSI GSM 06.10. The Windows
+packing puts two 260-bit frames in a 65-byte block, 320 samples. The decoder is defined
+exactly, in saturating 16-bit integers, and the output is bit-identical to libgsm, the
+reference implementation, on all 3,050 distinct sounds. It is also identical to
+ffmpeg's own `gsm_ms` decoder except in 106 of them, the loudest: ffmpeg's synthesis filter
+wraps round where the standard saturates, which is heard as a loud click. `fact` is
+believed when it ends within the last block, as for ADPCM. Of a block cut short, the first
+frame is decoded if it is whole. The blocks are always 65 bytes and mono, whatever the
+header says.
+
+**MP3** is decoded by [`symphonia-bundle-mp3`](https://github.com/pdeljanov/Symphonia)
+(pure Rust, no `unsafe`, MPL-2.0 like the symphonia crates Rune uses), only its frame
+decoder; it adds 83 KB to the web player (33 KB compressed). `nanomp3`, a port of minimp3,
+was the other candidate, but in 30 of the 536 distinct sounds it differs from ffmpeg by
+more than −90 dB (−15 dB at worst), where symphonia agrees with ffmpeg. Finding the frames is ours
+(`mm_movie::mp3`), because the movie's timing needs the same length as the decoder:
+
+- ID3 tags and junk are skipped; a frame counts when another follows it or the data ends.
+- The sound is as long as its frames, at the frames' own rate. `fact` is not used: it counts
+  the samples put into the encoder, whose delay comes before them, so cutting there would
+  lose the end of the sound; it is also plainly wrong in some movies. The delay (about
+  1,100 samples, 50 ms at 22 050 Hz) is kept: what the Windows codec did with it isn't known.
+- Two thirds of the sounds end in a frame cut short. What is missing is padding: its side
+  information says that the sound is all there. It is decoded then, and left out
+  otherwise.
+- A frame that can't be decoded is silent for its length, and the rest of the sound plays.
+- Free-format streams (no bit rate in the headers; none found) are not known, and frames of
+  another sample rate than the first's are left out.
+- MP3 can be a hundredth of the size of what it holds, so no more than 2²⁷ samples are taken
+  from one sound (46 minutes at 48 kHz), and no more waves are decoded for a movie after
+  2²⁸ samples (1 GB) in all; the rest are reported and left out.
+
+Against ffmpeg, all 536 distinct MP3 sounds have the same length to the sample; the
+difference is below −106 dB in all but one, which starts in the middle of a stream, where
+the two begin differently (−41 dB).
+
+Both are decoded whole when a movie is opened, as the others are. The most GSM in one movie
+(85 minutes) takes 1.3 s on a desktop computer, 1.7 s as wasm, and 430 MB as samples; the
+most MP3 (52 minutes) 0.4 s, 0.75 s and 263 MB. A usual movie takes a few hundredths of a
+second.
 
 ## Encoding: the sound import
 
@@ -305,6 +352,9 @@ that would add to it wait for a later callback.
 - Headless player (`movie-player Venus31.3mm --audio-capture out.wav --snap x.png --at 30`):
   the 30 s captured are bit-identical to `mmmovie audio` (waves and MIDI, offset 0). After
   `--seek-time 100`, the waves are bit-identical to the offline mix at 100 s.
+- GSM 6.10 and MP3: `tests/packed.rs`, with a synthetic tone and noise; the GSM output's hash
+  is that of libgsm's. The `wave_decode` fuzz target also checks that the length is the one
+  the timing uses.
 - Against `mmmovie video --audio-engine ffmpeg` (ffmpeg's resampler and mixer), waves only:
   same length to the sample, envelope lag 0 ms, same level; on Venus31, Hospital, The Book,
   Space and Jungle the sample correlation is 0.9997–0.99997 and the difference −32 dB
