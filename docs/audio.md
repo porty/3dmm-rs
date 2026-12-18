@@ -59,7 +59,7 @@ round, from one end of the range to the other, where the standard saturates. (Wi
 `--audio-engine ffmpeg`, `mmmovie video` leaves these sounds to ffmpeg's decoder.) `fact` is
 believed when it ends within the last block, as for ADPCM. Of a block cut short, the first
 frame is decoded if it is whole. The blocks are always 65 bytes and mono, whatever the
-header says.
+header says; only its sample rate is used.
 
 **MP3** is decoded by [`symphonia-bundle-mp3`](https://github.com/pdeljanov/Symphonia)
 (pure Rust, MPL-2.0 like the symphonia crates Rune uses), only its frame decoder; it and the
@@ -76,13 +76,20 @@ decoder:
   1,100 samples, 50 ms at 22 050 Hz) is kept: what the Windows codec did with it isn't known.
 - Two thirds of the sounds end in a frame cut short. What is missing is padding: its side
   information says that the sound is all there. It is decoded then, and left out
-  otherwise.
+  otherwise. The same goes for a sound of one frame.
+- A frame goes on from the data of those before it. After a gap (junk between two frames;
+  none found) the decoder starts afresh, so that it doesn't take the wrong data.
+- The rate and channels in the WAVE header are not used, and not checked either.
 - A frame that can't be decoded is silent for its length, and the rest of the sound plays.
 - Free-format streams (no bit rate in the headers; none found) are not known, and frames of
   another sample rate than the first's are left out.
 - MP3 can be a hundredth of the size of what it holds, so no more than 2²⁷ samples are taken
-  from one sound (46 minutes at 48 kHz), and no more waves are decoded for a movie after
-  2²⁸ samples (1 GB) in all; the rest are reported and left out.
+  from one sound (46 minutes at 48 kHz), and the waves of a movie may have 3·2²⁶ samples
+  (768 MB) in all. A wave that would go past that, which is known before decoding it, is
+  reported and left out; shorter ones after it may still fit, and music doesn't count.
+
+Both are also known in a `WAVE_FORMAT_EXTENSIBLE` header. One that can't be decoded has no
+length, so nothing waits for it.
 
 Against ffmpeg, all 536 distinct MP3 sounds have the same length to the sample; the
 difference is below −106 dB in all but one, which starts in the middle of a stream, where

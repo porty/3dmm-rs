@@ -95,9 +95,10 @@ pub struct Fade {
 /// `kdtimVlmFade`: a fade step every quarter second.
 pub const FADE_STEP_MS: f64 = 250.0;
 
-/// Samples of waves decoded for one movie before the rest are left out (1 GB; twice the
-/// most any movie known to us needs): a small file can hold hours of MP3.
-const MAX_MOVIE_SAMPLES: usize = 1 << 28;
+/// Most samples of waves decoded for one movie (768 MB, so that it fits a 32-bit address
+/// space; the most any movie known to us needs is 470 MB): a small file can hold hours of
+/// MP3. A wave that would go past it is left out.
+const MAX_MOVIE_SAMPLES: u64 = 3 << 26;
 
 /// How long [`Timeline::once`] lets the last MIDI notes ring.
 pub const RING_OUT_MS: f64 = 400.0;
@@ -207,16 +208,31 @@ impl Timeline {
 }
 
 /// Collects cues from `FrameState`s one at a time (so a whole movie need not be kept).
-#[derive(Default)]
 pub struct TimelineBuilder {
     started: Vec<SoundCue>,
     stops: HashMap<u64, f64>,
     fade: Option<Fade>,
     end_ms: f64,
     decoded: HashMap<(usize, mm_chunky::ChunkId), Option<Clip>>,
-    /// Samples in `decoded`.
-    samples: usize,
+    /// Samples in `decoded`, and the most there may be.
+    samples: u64,
+    max_samples: u64,
     notes: Vec<String>,
+}
+
+impl Default for TimelineBuilder {
+    fn default() -> Self {
+        TimelineBuilder {
+            started: Vec::new(),
+            stops: HashMap::new(),
+            fade: None,
+            end_ms: 0.0,
+            decoded: HashMap::new(),
+            samples: 0,
+            max_samples: MAX_MOVIE_SAMPLES,
+            notes: Vec::new(),
+        }
+    }
 }
 
 impl TimelineBuilder {
@@ -245,7 +261,7 @@ impl TimelineBuilder {
             return c.clone();
         }
         let clip = match s.data() {
-            _ if self.samples > MAX_MOVIE_SAMPLES => {
+            Some(d) if !self.fits(s.info.kind, &d) => {
                 Err("left out: the movie's sounds are too long to hold".into())
             }
             Some(d) => Clip::decode(s.info.kind, &d),
@@ -254,10 +270,20 @@ impl TimelineBuilder {
         .map_err(|e| self.notes.push(format!("sound \"{}\": {e}", s.info.name)))
         .ok();
         if let Some(Clip::Wave(p)) = &clip {
-            self.samples = self.samples.saturating_add(p.samples.len());
+            self.samples = self.samples.saturating_add(p.samples.len() as u64);
         }
         self.decoded.insert(key, clip.clone());
         clip
+    }
+
+    /// Whether a sound can be decoded within `max_samples`. Only waves count.
+    fn fits(&self, kind: Option<SoundKind>, data: &[u8]) -> bool {
+        match (kind, wave::parse(data)) {
+            (Some(SoundKind::Wave { .. }), Ok(w)) => {
+                self.samples.saturating_add(wave::most_samples(&w)) <= self.max_samples
+            }
+            _ => true,
+        }
     }
 
     pub fn finish(mut self) -> Timeline {
@@ -331,6 +357,8 @@ pub fn midi_segments(cues: &[Cue]) -> Vec<MidiSegment> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mm_movie::file::tags;
+    use mm_movie::play::sound::{SoundChannel, SoundClass};
 
     fn midi_cue(id: u64, start: f64, end: f64) -> Cue {
         Cue {
@@ -393,6 +421,99 @@ mod tests {
         assert_eq!(Timeline::once(&[wave], 0.0).end_ms, 500.0);
         assert!(Timeline::once(&[empty], 100.0).cues.is_empty());
         assert!(Clip::decode(None, b"").is_err());
+    }
+
+    #[test]
+    fn waves_past_the_cap_are_left_out() {
+        use mm_movie::{SoundInfo, SoundType, Source};
+        let wave = |tag: u16, data: &[u8]| {
+            let mut w = b"RIFF\0\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+            w.extend(tag.to_le_bytes());
+            w.extend(*b"\x01\0\xe8\x03\0\0\xe8\x03\0\0\x01\0\x08\0data");
+            w.extend((data.len() as u32).to_le_bytes());
+            w.extend(data);
+            w
+        };
+        // An MP3 of 5760 samples in 240 bytes, as most of these are far smaller than what
+        // they hold.
+        let mut frame = vec![0xFF, 0xF3, 0x14, 0xC0];
+        frame.resize(24, 0);
+        let mp3 = wave(0x55, &frame.repeat(10));
+        let sounds = [
+            ("a", tags::WAVE, wave(1, &[128; 3000])),
+            ("too long", tags::WAVE, mp3.clone()),
+            ("b", tags::WAVE, wave(1, &[128; 1000])),
+            ("full", tags::WAVE, wave(1, &[128; 1])),
+            (
+                "music",
+                tags::MIDS,
+                vec![0, 0x90, 60, 100, 100, 0x80, 60, 0],
+            ),
+        ];
+        let build = |sounds: &[(&str, mm_core::ChunkTag, Vec<u8>)], max| {
+            let mut b = TimelineBuilder {
+                end_ms: 1e6,
+                ..Default::default()
+            };
+            if let Some(max) = max {
+                b.max_samples = max;
+            }
+            let mut w = mm_chunky::ChunkyWriter::new(mm_core::ChunkTag::new(b"TEST"));
+            for (i, (_, tag, d)) in sounds.iter().enumerate() {
+                w.add(*tag, i as u32, mm_chunky::ChunkData::Raw(d.clone()))
+                    .unwrap();
+            }
+            let file = mm_chunky::ChunkyFile::from_bytes(w.finish().unwrap()).unwrap();
+            let file = Arc::new(file);
+            for (i, (name, tag, d)) in sounds.iter().enumerate() {
+                let kind = if *tag == tags::WAVE {
+                    mm_movie::sound::wave_info(d).unwrap().0
+                } else {
+                    SoundKind::Midi
+                };
+                let sty = SoundType::Effect;
+                b.started.push(SoundCue {
+                    id: i as u64,
+                    start_ms: 0.0,
+                    sound: Arc::new(ResolvedSound {
+                        tag: mm_core::Tag::new(0, tags::MSND, i as u32),
+                        source: Source::Movie,
+                        file: file.clone(),
+                        info: SoundInfo {
+                            name: name.to_string(),
+                            sty,
+                            default_volume: 0x10000,
+                            invalid: false,
+                            data: Some(mm_chunky::ChunkId::new(*tag, i as u32)),
+                            kind: Some(kind),
+                            duration_ms: None,
+                        },
+                    }),
+                    volume: 1.0,
+                    looping: false,
+                    offset_ms: 0.0,
+                    channel: SoundChannel {
+                        actor: false,
+                        object: 0,
+                        sty,
+                    },
+                    class: SoundClass::NonLoop,
+                    end_ms: None,
+                });
+            }
+            b.finish()
+        };
+        let heard = |t: &Timeline| t.cues.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        // Exactly 4000 samples fit: a shorter wave after one too long, and the music.
+        let t = build(&sounds, Some(4000));
+        assert_eq!(heard(&t), ["a", "b", "music"]);
+        assert_eq!(t.notes.len(), 2, "{:?}", t.notes);
+        assert!(t.notes[0].contains("too long") && t.notes[1].contains("full"));
+        // Not one wave past the cap, even the first.
+        assert!(build(&[("x", tags::WAVE, mp3)], Some(5759)).cues.is_empty());
+        // The real cap leaves them all.
+        let t = build(&sounds, None);
+        assert_eq!((t.cues.len(), t.notes.len()), (5, 0));
     }
 
     #[test]

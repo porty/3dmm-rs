@@ -90,7 +90,9 @@ other crashes, leaks, timeouts or oversized allocations.
 synthetic and real sounds of both: 14.0 million executions, and 7.5 million more after the
 last change to the MP3 frame search. No decoder panics, timeouts or oversized allocations; it
 found one file whose length `wave_info` gave differently from the decoder (two `fact`
-chunks, the second empty), now fixed.
+chunks, the second empty), now fixed. The target then also took both formats in
+`WAVE_FORMAT_EXTENSIBLE` headers, and checked `most_samples` and that what can't be decoded
+has no length: 2.4 million executions, nothing found.
 
 The slow targets do real work on every input: `background_file` decodes 3 MB backgrounds,
 and `movie` plays and renders frames. CI runs every target for 60 s, weekly or on demand
