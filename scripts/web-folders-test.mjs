@@ -45,6 +45,12 @@ for (let i = 1; i < MANY; i++) {
   fs.mkdirSync(path.join(club, `boxC/C/m${i}`));
   fs.linkSync(path.join(club, 'boxC/C/m0/Meadow 0.3mm'), path.join(club, `boxC/C/m${i}/Meadow ${i}.3mm`));
 }
+// Paths alike but for case, and alike once shown (bytes that are no UTF-8).
+put('boxD/D/Tour.3mm', 'SPACE.3MM');
+put('boxD/D/tour.3mm', 'SPROG.3MM');
+for (const byte of [0xfe, 0xff]) {
+  fs.copyFileSync(path.join(samples, 'SPACE.3MM'), Buffer.concat([Buffer.from(path.join(club, 'boxD/D/')), Buffer.from([byte]), Buffer.from('.3mm')]));
+}
 fs.writeFileSync(path.join(club, 'index.json'),
   JSON.stringify([{ key: 'boxB/B/broken.zip/Broken.3mm', decode: 'invalid' }]));
 
@@ -131,13 +137,13 @@ try {
   let p = await open(own.base);
   await waitText(p, CONTENT);
   await until(p, 'two sets', async () => (await rows(p)).length === 2);
-  check((await rows(p)).join() === `Club, folder, ${MANY + 9} movies,Samples, folder, 16 movies`, `the sets and their counts: ${await rows(p)}`);
+  check((await rows(p)).join() === `Club, folder, ${MANY + 13} movies,Samples, folder, 16 movies`, `the sets and their counts: ${await rows(p)}`);
   const secure = BIND.startsWith('127.') || BIND === 'localhost';
   check(await p.evaluate(() => isSecureContext) === secure, `isSecureContext is ${secure} on ${BIND}`);
   check(!p.asked.some(u => /3mm$/i.test(u)), 'no movie is fetched before one is chosen');
   await shot(p, 'sets');
   await folder(p, 'Club');
-  check((await rows(p)).map(r => r.split(',')[0]).join() === 'A,B,C', 'folders that only hold a folder are left out');
+  check((await rows(p)).map(r => r.split(',')[0]).join() === 'A,B,C,D', 'folders that only hold a folder are left out');
   await folder(p, 'A');
   check((await rows(p)).join() === 'pack, folder, 2 movies,Robot 2,robot 10', `archives of one movie are the movie, in natural order: ${await rows(p)}`);
   await shot(p, 'folder');
@@ -162,7 +168,7 @@ try {
   check(!(await names(p)).some(t => /no sound \(/.test(t)), 'the sound opened');
   await p.keyboard.press('Space');
   await press(p, 'button', 'Club');
-  await until(p, 'back at Club', async () => (await rows(p)).length === 3);
+  await until(p, 'back at Club', async () => (await rows(p)).length === 4);
   check(true, 'the way back up works');
 
   // --- A name with everything in it, two of one name, and movies that don't open.
@@ -194,6 +200,12 @@ try {
   await p.keyboard.press('Escape');
   await waitRow(p, 'Meadow 77, open');
   check((await rows(p)).length < 120, `only the rows in view are made (${(await rows(p)).length} of ${MANY})`);
+
+  await press(p, 'textbox', 'Search all movies');
+  await p.keyboard.type('pack');
+  await waitText(p, /2 movies found/);
+  check((await rows(p)).map(r => r.split(',')[0]).join() === 'Apple,Pear', 'the search finds movies by their folder');
+  await p.keyboard.press('Escape');
 
   // --- Keyboard.
   await press(p, 'textbox', 'Search all movies');
@@ -238,6 +250,68 @@ try {
   await waitText(sample, /HOSPITAL\.3MM: \d+ scenes/);
   check(true, '?movie= finds a sample by its name');
   await sample.context().close();
+
+  for (const [want, of] of [['Club/boxD/D/Tour.3mm', 'Tour.3mm'], ['Club/boxD/D/tour.3mm', 'tour.3mm'], ['Club/boxD/D/\ufffd.3mm', '%FE.3mm'], ['Club/boxD/D/\ufffd (2).3mm', '%FF.3mm']]) {
+    const c = await open(own.base, `?movie=${encodeURIComponent(want)}`);
+    await waitText(c, /\.3mm: \d+ scenes/);
+    const got = c.asked.filter(u => /\/data\/.*3mm$/i.test(u)).map(u => u.split('/').pop());
+    check(got.join() === of && new URL(c.url()).searchParams.get('movie') === want, `?movie=${want} is that one: ${got}`);
+    await c.context().close();
+  }
+
+  // --- Slow answers, held until let go.
+  const hold = async (page, what) => {
+    let go;
+    const gate = new Promise(f => { go = f; });
+    await page.route(what, async r => { await gate; await r.continue(); });
+    return go;
+  };
+  const w = await (await browser.newContext({ viewport: { width: 1440, height: 900 } })).newPage();
+  w.asked = [];
+  w.on('request', r => w.asked.push(r.url()));
+  const goSamples = await hold(w, '**/data/samples/files.tsv');
+  const goMovie = await hold(w, /\/data\/.*\.3mm$/);
+  await w.goto(`${own.base}player/`);
+  // (The samples are not listed yet: Club is all there is.)
+  await folder(w, 'A');
+  await press(w, 'option', 'Robot 2');
+  await waitText(w, /Robot 2\.3mm opens once the content is loaded/);
+  check(!w.asked.some(u => /data\/content\/.*3cn/i.test(u)), 'a movie chosen before the content is asked for waits for it');
+  const fetched = () => w.asked.filter(u => /\/data\/.*3mm$/i.test(u)).length;
+  const click = async () => press(w, 'option', (await rows(w)).find(r => r.startsWith('Robot 2')));
+  await click();
+  goSamples();
+  await until(w, 'the download', async () => fetched() > 0);
+  for (let i = 0; i < 3; i++) {
+    await click();
+    await w.waitForTimeout(300);
+  }
+  goMovie();
+  await waitText(w, /Robot 2\.3mm: \d+ scenes/);
+  const times = fetched();
+  check(times === 1, `and opens then; clicking it again while it downloads does not start over (${times} requests)`);
+  await w.context().close();
+
+  // --- A cached read given up leaves the cache as it was.
+  if (secure) {
+    const g = await open(own.base);
+    const js = g.asked.find(u => /\/snippets\/.*web\.js/.test(u));
+    const r = await g.evaluate(async ([js, url]) => {
+      const { fetchBytes } = await import(js);
+      const asked = () => performance.getEntriesByName(url).length;
+      const out = [];
+      const get = on => fetchBytes(url, 'cancel-test', -1, '', on).then(r => r.cached, e => String(e));
+      out.push(await get(() => true), asked(), await get(() => false), asked(), await get(() => true), asked());
+      const cache = await caches.open('cancel-test');
+      await cache.put(url, new Response(new Uint8Array(3)));
+      out.push(await fetchBytes(url, 'cancel-test', 4, '', () => true).then(r => r.cached, e => /4 bytes expected/.test(e)), !!await cache.match(url));
+      await caches.delete('cancel-test');
+      return out;
+    }, [js, `${own.base}data/samples/files.tsv`]);
+    check(r[0] === false && r[1] === r[3] && /cancelled/.test(r[2]) && r[4] === true && r[5] === r[1], `a cached read given up: no new download, still cached: ${r}`);
+    check(r[6] === true && r[7] === false, 'a wrong cached answer is still dropped and fetched again');
+    await g.context().close();
+  }
 
   // --- Scrolling a long folder: frames keep coming.
   const s = await open(own.base);

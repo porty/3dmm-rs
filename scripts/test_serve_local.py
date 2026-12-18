@@ -11,7 +11,9 @@ import pathlib
 import socket
 import tempfile
 import threading
+import time
 import unittest
+import unittest.mock
 
 spec = importlib.util.spec_from_file_location(
     "serve_local", pathlib.Path(__file__).with_name("serve-local.py")
@@ -67,7 +69,7 @@ class ServeTest(unittest.TestCase):
         write(top / "store/index.json", json.dumps(index).encode())
         cls.movies, cls.top = movies, top
         cls.site = serve_local.Site(site, [("My Club", movies)])
-        cls.server = serve_local.Server(("127.0.0.1", 0), cls.site, private_only=True)
+        cls.server = serve_local.Server(("127.0.0.1", 0), cls.site, private_only=True, names=["films.lan"])
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
 
     @classmethod
@@ -183,10 +185,22 @@ class ServeTest(unittest.TestCase):
 
     def test_hosts(self):
         own = socket.gethostname().split(".")[0]
-        for host in ("localhost:8080", "192.168.1.5:8080", "[::1]:80", own, own + ".lan:80"):
+        for host in (
+            *("localhost:8080", "LocalHost.", "192.168.1.5:8080", "[::1]:80", own, own.upper()),
+            *(own + ".local:80", "films.lan:8080"),
+        ):
             self.assertEqual(self.ask("/player/", host=host)[0], 200, host)
-        for host in ("movies.example.com", "", "127.0.0.1.example.com", "[", "localhost.example"):
+        for host in (
+            *("movies.example.com", "", "127.0.0.1.example.com", "[", "localhost.example", "lan"),
+            *(own + ".attacker.example", own + ".local.example", "x." + own, "films.lan.example"),
+            *("films", "a@localhost", "localhost/", "localhost:x", "evil localhost"),
+        ):
             self.assertEqual(self.ask("/player/", host=host)[0], 403, host)
+        with unittest.mock.patch("socket.gethostname", return_value="box"):
+            for full, names in [("box.home.lan", {"box.home.lan"}), ("other.example", set())]:
+                with unittest.mock.patch("socket.getfqdn", return_value=full):
+                    self.assertEqual(serve_local.full_name(), names)
+            self.assertEqual(serve_local.own_names(), {"localhost", "box", "box.local"})
 
     def test_only_the_private_network(self):
         for address, ok in [("192.168.1.9", True), ("127.0.0.1", True), ("8.8.8.8", False)]:
@@ -208,11 +222,140 @@ class ServeTest(unittest.TestCase):
         write(path, b"later")
         self.assertEqual(self.ask(url)[0], 200)
 
+    @unittest.skipUnless(hasattr(os, "symlink"), "links")
+    def test_folders_changed_to_links(self):
+        # A folder on the way swapped for a link to the same files elsewhere: whether looked
+        # at step by step or, as on Windows, by its path before and after.
+        root = self.top / "swap"
+        write(root / "in/deep/a.3mm", b"a")
+        write(self.top / "elsewhere/deep/a.3mm", b"secret")
+        file = serve_local.File(root, "in/deep/a.3mm")
+        for steps in {serve_local.STEPS, False}:
+            with unittest.mock.patch.object(serve_local, "STEPS", steps):
+                f, st = file.open()
+                with f:
+                    self.assertEqual((f.read(), st.st_size), (b"a", 1))
+                (root / "in").rename(root / "was")
+                os.symlink(self.top / "elsewhere", root / "in")
+                with self.assertRaises(OSError):
+                    file.open()
+                (root / "in").unlink()
+                (root / "was").rename(root / "in")
+        if serve_local.STEPS:
+            # Even if the path looked right a moment before.
+            (root / "in").rename(root / "was")
+            os.symlink(self.top / "elsewhere", root / "in")
+            with unittest.mock.patch("os.path.realpath", lambda p: p):
+                with self.assertRaises(OSError):
+                    file.open()
+            with self.assertRaises(OSError):
+                serve_local.File(root, "was/../was/deep/a.3mm").open()
+
+    def test_slow_and_many(self):
+        def connect():
+            s = socket.create_connection(self.server.server_address[:2], timeout=10)
+            self.addCleanup(s.close)
+            return s
+
+        def ended(s):
+            try:
+                return s.recv(1) == b""
+            except ConnectionError:
+                return True
+
+        ask = b"GET /data/movies/My%20Club/A/one.zip/First.3mm HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        with unittest.mock.patch.multiple(serve_local, IDLE=0.5, ARRIVING=0.5, MOST_EACH=3):
+            # A request a byte at a time, each in time, is given up as a whole.
+            s = connect()
+            begun = time.monotonic()
+            with self.assertRaises(OSError):
+                for byte in ask * 9:
+                    s.sendall(bytes([byte]))
+                    time.sleep(0.05)
+            self.assertLess(time.monotonic() - begun, 5)
+            # So is one that stops, and a connection not used (any more).
+            s = connect()
+            s.sendall(ask[:20])
+            self.assertTrue(ended(s))
+            self.assertTrue(ended(connect()))
+            # One in use stays, with requests spread over longer than any of these.
+            s = connect()
+            for _ in range(4):
+                s.sendall(ask)
+                data = b""
+                while not data.endswith(b"first"):
+                    data += s.recv(4096)
+                time.sleep(0.25)
+            self.assertTrue(ended(s))
+        with unittest.mock.patch.multiple(serve_local, MOST_EACH=3):
+            # No more than so many at a time; the next once one has ended.
+            for _ in range(100):
+                if not self.server.open:
+                    break
+                time.sleep(0.05)
+            held = [connect() for _ in range(3)]
+            for s in held:
+                s.sendall(ask)
+                self.assertTrue(s.recv(4096).startswith(b"HTTP/1.1 200"))
+            self.assertTrue(ended(connect()))
+            held[0].close()
+            for _ in range(100):
+                if sum(self.server.open.values()) < 3:
+                    break
+                time.sleep(0.05)
+            self.assertEqual(self.ask("/player/")[0], 200)
+
+    def test_shown_paths_differ(self):
+        with unittest.mock.patch.object(serve_local, "shown", lambda p: p.replace("*", "?")):
+            got = serve_local.told_apart(["c/*.3mm", "c/**.3mm", "c/? (2).3mm", "c/?.3mm", "C/*.3mm"])
+        self.assertEqual(
+            got,
+            {
+                "c/*.3mm": "c/? (3).3mm",
+                "c/**.3mm": "c/??.3mm",
+                "c/? (2).3mm": "c/? (2).3mm",
+                "c/?.3mm": "c/?.3mm",
+                "C/*.3mm": "C/?.3mm",
+            },
+        )
+
+    def test_notes_by_whole_paths(self):
+        # An index beside the folder, with paths from there or from the folder; never the
+        # name alone, or with some first folder left out.
+        bad, good = {"decode": "bad"}, {"decode": "ok"}
+        root = self.top / "notes/set"
+        root.mkdir(parents=True, exist_ok=True)
+        movies = ["a.3mm", "x/a.3mm", "set/a.3mm"]
+        wont = serve_local.WONT_OPEN
+        for keys, want in [
+            ({"a.3mm": bad, "x/a.3mm": good}, {"a.3mm"}),
+            ({"set/a.3mm": bad, "set/x/a.3mm": good, "set/set/a.3mm": good}, {"a.3mm"}),
+            ({"a.3mm": good, "x/a.3mm": good, "set/a.3mm": bad}, {"set/a.3mm"}),
+            ({"y/x/a.3mm": bad}, set()),
+        ]:
+            write(
+                self.top / "notes/index.json",
+                json.dumps([{"key": k, **v} for k, v in keys.items()]).encode(),
+            )
+            notes = serve_local.known_notes(root, movies)
+            self.assertEqual({m for m, n in notes.items() if n == wont}, want, keys)
+        # In the folder, its paths are from the folder only.
+        write(root / "index.json", json.dumps([{"key": "x/a.3mm", **bad}]).encode())
+        notes = serve_local.known_notes(root, movies)
+        self.assertEqual({m for m, n in notes.items() if n}, {"x/a.3mm"})
+
     def test_arguments(self):
         self.assertEqual(serve_local.movie_set(f"A b={self.top}"), ("A b", str(self.top)))
         for bad in ("x", f"={self.top}", f"a/b={self.top}", f"..={self.top}", "x=/no/such/folder"):
             with self.assertRaises(Exception):
                 serve_local.movie_set(bad)
+        for bad in (f"#x={self.top}", f" #x={self.top}"):
+            with self.assertRaisesRegex(Exception, "start with #"):
+                serve_local.movie_set(bad)
+        self.assertEqual(serve_local.host_name("Films.LAN."), "films.lan")
+        for bad in ("", "films.lan:80", "http://films.lan", "a b", "*.lan", "a..b"):
+            with self.assertRaises(Exception):
+                serve_local.host_name(bad)
         with self.assertRaises(SystemExit):
             serve_local.Site(self.top / "store", [])
 
