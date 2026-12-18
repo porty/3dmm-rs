@@ -180,3 +180,67 @@ fn mp3_around_junk() {
         assert!(matches!(decode(&w), Err(WaveError::BadFmt(_))));
     }
 }
+
+#[test]
+fn mp3_after_a_gap_starts_afresh() {
+    let good = mp3(MP3_MONO);
+    // The sixth frame's header is gone, and its sound with it, which the next one's goes on
+    // from: that is decoded as at the start of a stream, not from what came before the gap.
+    let mut d = MP3_MONO.to_vec();
+    d[522] = 0;
+    let p = mp3(&d).samples;
+    assert_eq!(p[..5 * 576], good.samples[..5 * 576]);
+    assert_eq!(p[5 * 576..], mp3(&MP3_MONO[627..]).samples);
+}
+
+#[test]
+fn mp3_of_one_cut_frame() {
+    let one = mp3(&MP3_MONO[..104]);
+    assert_eq!(one.samples.len(), 576);
+    // Silence, all of it there without the padding.
+    let mut d = vec![0xFF, 0xF3, 0x40, 0xC0];
+    d.resize(60, 0);
+    assert_eq!(mp3(&d).samples, vec![0.0; 576]);
+}
+
+/// `w`, with its `fmt ` chunk as `WAVE_FORMAT_EXTENSIBLE`.
+fn extensible(w: &[u8]) -> Vec<u8> {
+    let mut v = w[..36].to_vec();
+    v[16..20].copy_from_slice(&40u32.to_le_bytes());
+    v[20..22].copy_from_slice(&0xFFFEu16.to_le_bytes());
+    v.extend([22, 0, 0, 0, 0, 0, 0, 0]);
+    v.extend(&w[20..22]); // the subformat's GUID: the tag, then the same for all
+    v.extend(*b"\0\0\0\0\x10\0\x80\0\0\xaa\0\x38\x9b\x71");
+    v.extend(&w[40..]);
+    v
+}
+
+#[test]
+fn extensible_headers_are_resolved() {
+    for w in [
+        wave(0x31, 1, 22050, 65, Some(700), &[0x5A; 195]),
+        wave(0x55, 1, 22050, 1, Some(700), MP3_MONO),
+        wave(0x55, 0, 0, 1, None, MP3_LEFT),
+    ] {
+        assert_eq!(dec(&extensible(&w)), dec(&w));
+        assert_eq!(wave_info(&extensible(&w)).unwrap(), wave_info(&w).unwrap());
+    }
+}
+
+#[test]
+fn what_is_refused_has_no_length() {
+    let gsm = |ch, rate| wave(0x31, ch, rate, 65, Some(700), &[0x5A; 195]);
+    for w in [
+        gsm(1, 0),
+        gsm(1, 1_000_001),
+        wave(0x55, 1, 22050, 1, Some(700), b"no frames in here"),
+    ] {
+        assert!(matches!(decode(&w), Err(WaveError::BadFmt(_))));
+        assert_eq!(wave_info(&w).unwrap().1, 0.0);
+    }
+    // Both are mono or say themselves what they are: these don't matter.
+    assert_eq!(dec(&gsm(0, 22050)), dec(&gsm(1, 22050)));
+    for (ch, rate) in [(0, 22050), (1, 0), (1, u32::MAX)] {
+        assert_eq!(dec(&wave(0x55, ch, rate, 1, None, MP3_MONO)), mp3(MP3_MONO));
+    }
+}

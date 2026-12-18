@@ -287,9 +287,10 @@ impl MovieDoc {
             })
             .collect();
         let mut sounds = Vec::new();
+        let mut measured = mm_movie::sound::Measured::default();
         for (c, chid) in file.children(mvie_id) {
             if c.id.tag == tags::MSND
-                && let Ok(info) = SoundInfo::from_chunk(&file, c)
+                && let Ok(info) = SoundInfo::from_chunk_with(&file, c, &mut measured)
             {
                 sounds.push(UserSound {
                     chid: chid.0,

@@ -4,9 +4,10 @@
 //!
 //! The data is untrusted. ID3 tags and junk are skipped; a frame is only taken to start
 //! where another one follows it, or the data ends. A last frame that is cut short counts if
-//! only padding is missing, as the Windows encoder's data usually ends. All frames of a stream have the MPEG
-//! version and sample rate of the first. Free-format frames (no bit rate in the header) are
-//! not known. The search takes linear time.
+//! only padding is missing, as the Windows encoder's data usually ends; so does the only
+//! one, at the very start. All frames of a stream have the MPEG version and sample rate of
+//! the first. Free-format frames (no bit rate in the header) are not known. The search
+//! takes linear time.
 
 /// A frame in the data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,9 +87,11 @@ fn complete(data: &[u8], f: &Frame) -> bool {
 
 /// The frames of `data`, in order.
 pub fn frames(data: &[u8]) -> Frames<'_> {
+    let first = id3_len(data);
     Frames {
         data,
-        pos: id3_len(data),
+        first,
+        pos: first,
         rate: None,
         synced: false,
     }
@@ -109,6 +112,8 @@ fn id3_len(data: &[u8]) -> usize {
 #[derive(Debug, Clone)]
 pub struct Frames<'a> {
     data: &'a [u8],
+    /// Where the data begins, after a tag.
+    first: usize,
     pos: usize,
     /// The stream's sample rate (which tells the MPEG version too).
     rate: Option<u32>,
@@ -135,7 +140,7 @@ impl Frames<'_> {
     fn accept(&self, f: &Frame) -> bool {
         let end = f.start + f.len;
         if end > self.data.len() {
-            return self.synced && complete(self.data, f);
+            return (self.synced || f.start == self.first) && complete(self.data, f);
         }
         let better = |p| self.same(p).is_some_and(|f| self.followed(&f));
         self.followed(f) || self.synced && !(f.start + 1..end).any(better)
@@ -256,8 +261,11 @@ mod tests {
         d[104 + 4] = 4;
         assert_eq!(count(&d[..104 + 18]), 1);
         assert_eq!(count(&d[..104 + 19]), 2);
-        // Not if no frame comes before it.
-        assert_eq!(count(&f[..100]), 0);
+        // The only frame, at the start or after a tag, but not after junk.
+        assert_eq!(count(&f[..100]), 1);
+        assert_eq!(count(&f[..12]), 0);
+        assert_eq!(count(&[b"ID3\x03\0\0\0\0\0\x01*", &f[..100]].concat()), 1);
+        assert_eq!(count(&[b"*", &f[..100]].concat()), 0);
     }
 
     proptest! {

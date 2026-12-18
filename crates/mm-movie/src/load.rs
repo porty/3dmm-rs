@@ -22,7 +22,7 @@ use mm_core::{Error, Result};
 use mm_model::{ActorTemplate, Model};
 
 use crate::file::{ActorEventKind, MovieFile, SceneEventKind, tags};
-use crate::sound::SoundInfo;
+use crate::sound::{Measured, SoundInfo};
 use crate::tdt::{self, TdtInfo};
 
 /// Where a resolved chunk lives.
@@ -461,6 +461,8 @@ struct Known<'a> {
     sounds: HashMap<Tag, Arc<ResolvedSound>>,
     materials: Option<&'a HashMap<Tag, Arc<LoadedMaterial>>>,
     texts: Option<&'a TextTemplates>,
+    /// The sound data in the movie's own file, which every scene using it resolves.
+    measured: Measured,
 }
 
 impl<'a> Known<'a> {
@@ -481,6 +483,7 @@ impl<'a> Known<'a> {
                 .collect(),
             materials: Some(&m.materials),
             texts: Some(&m.texts),
+            measured: Measured::default(),
         }
     }
 
@@ -558,7 +561,11 @@ fn resolve_sound(
         Ok(ResolvedSound {
             tag,
             source: source_of(&r),
-            info: SoundInfo::from_chunk(&r.file, &c)?,
+            info: if tag.sid == SID_USE_CRF {
+                SoundInfo::from_chunk_with(&r.file, &c, &mut known.measured)?
+            } else {
+                SoundInfo::from_chunk(&r.file, &c)?
+            },
             file: r.file,
         })
     });

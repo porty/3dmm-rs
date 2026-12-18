@@ -17,7 +17,7 @@
 
 use std::fmt;
 
-use mm_movie::sound::{GSM_FRAME, gsm_samples};
+use mm_movie::sound::{GSM_FRAME, gsm_samples, playable_rate};
 
 use crate::mp3;
 
@@ -54,8 +54,8 @@ pub mod format {
     pub const MS_ADPCM: u16 = 2;
     pub const IEEE_FLOAT: u16 = 3;
     pub const IMA_ADPCM: u16 = 0x11;
-    pub const GSM610: u16 = 0x31;
-    pub const MPEG_LAYER3: u16 = 0x55;
+    pub const GSM610: u16 = mm_movie::sound::WAVE_GSM610;
+    pub const MPEG_LAYER3: u16 = mm_movie::sound::WAVE_MPEG_LAYER3;
     pub const EXTENSIBLE: u16 = 0xFFFE;
 }
 
@@ -100,13 +100,7 @@ pub struct WaveFormat {
 impl WaveFormat {
     /// The format tag, with `WAVE_FORMAT_EXTENSIBLE` resolved to its subformat.
     pub fn effective_tag(&self) -> u16 {
-        if self.tag == format::EXTENSIBLE && self.extra.len() >= 2 + 22 {
-            // cbSize, wValidBitsPerSample, dwChannelMask, then the GUID whose first
-            // two bytes are the format tag.
-            u16::from_le_bytes([self.extra[8], self.extra[9]])
-        } else {
-            self.tag
-        }
+        mm_movie::sound::effective_tag(self.tag, &self.extra)
     }
 
     /// A short description ("MS ADPCM 22050 Hz mono").
@@ -208,11 +202,17 @@ pub fn decode(data: &[u8]) -> Result<Pcm, WaveError> {
 /// Decode a parsed WAVE to mono samples.
 pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
     let f = &w.format;
-    if f.channels == 0 {
-        return Err(WaveError::BadFmt("no channels"));
+    // `fact` counts the samples given to the encoder, not its delay before them and the
+    // padding after: cutting there would lose the end of the sound. The frames have their
+    // own rate and channels.
+    if f.effective_tag() == format::MPEG_LAYER3 {
+        return mp3::decode(w.data);
     }
-    if f.rate == 0 || f.rate > 1_000_000 {
+    if !playable_rate(f.rate) {
         return Err(WaveError::BadFmt("sample rate"));
+    }
+    if f.channels == 0 && f.effective_tag() != format::GSM610 {
+        return Err(WaveError::BadFmt("no channels"));
     }
     let ch = usize::from(f.channels);
     let mut samples = match f.effective_tag() {
@@ -221,9 +221,6 @@ pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
         format::MS_ADPCM => ms_adpcm(w.data, f)?,
         format::IMA_ADPCM => ima_adpcm(w.data, f)?,
         format::GSM610 => gsm(w.data)?,
-        // `fact` counts the samples given to the encoder, not its delay before them and
-        // the padding after: cutting there would lose the end of the sound.
-        format::MPEG_LAYER3 => return mp3::decode(w.data),
         t => return Err(WaveError::Unsupported(t)),
     };
     // A fact chunk gives the exact length of compressed data (the last block is padded).
@@ -336,6 +333,22 @@ pub fn packed_length(w: &WaveFile<'_>) -> Option<(u32, u64)> {
         format::GSM610 => Some((w.format.rate, gsm_samples(w.data.len()))),
         format::MPEG_LAYER3 => mm_movie::mp3::length(w.data).map(|(r, n)| (r, n as u64)),
         _ => None,
+    }
+}
+
+/// The most samples `w` can decode to, without decoding: exact for GSM 6.10 (but for a
+/// `fact`) and MP3, and for the others what its bytes can hold.
+pub fn most_samples(w: &WaveFile<'_>) -> u64 {
+    let f = &w.format;
+    let per_channel = |n: u64| n / u64::from(f.channels.max(1));
+    let bytes = w.data.len() as u64;
+    match f.effective_tag() {
+        format::PCM | format::IEEE_FLOAT => {
+            per_channel(bytes / u64::from(f.bits.div_ceil(8).max(1)))
+        }
+        // 4 bits a sample, which the blocks' headers never go under.
+        format::MS_ADPCM | format::IMA_ADPCM => per_channel(2 * bytes),
+        _ => packed_length(w).map_or(0, |(_, n)| n),
     }
 }
 

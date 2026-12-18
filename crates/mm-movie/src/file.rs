@@ -30,7 +30,7 @@ use mm_content::Tag;
 use mm_core::{ByteOrder, ByteReader, ChildId, ChunkNumber, Error, Result};
 
 use crate::fixed::Brs;
-use crate::sound::SoundInfo;
+use crate::sound::{Measured, SoundInfo};
 use crate::text::RichText;
 
 /// Chunk tags used by movies (`INC/SOC.H`).
@@ -711,8 +711,9 @@ impl MovieFile {
             );
         }
         let mut sounds = Vec::new();
+        let mut measured = Measured::default();
         for c in file.chunks_with_tag(tags::MSND) {
-            match SoundInfo::from_chunk(file, c) {
+            match SoundInfo::from_chunk_with(file, c, &mut measured) {
                 Ok(info) => sounds.push(MovieSound {
                     cno: c.id.number,
                     info,

@@ -14,6 +14,7 @@
 //! status; tempo was already applied when it was compiled from a standard MIDI file.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use mm_chunky::{Chunk, ChunkId, ChunkyFile};
 use mm_core::{ByteOrder, ByteReader, ChildId, Error, Result};
@@ -54,15 +55,49 @@ pub struct SoundInfo {
     pub duration_ms: Option<f64>,
 }
 
+/// The formats and lengths of one file's sound data, so that data many `MSND`s or scenes
+/// share is measured once (that of an MP3 takes going through all of it).
+#[derive(Debug, Default)]
+pub struct Measured(HashMap<ChunkId, (Option<SoundKind>, Option<f64>)>);
+
 impl SoundInfo {
     /// Decode the MSND chunk `c` of `file` (and measure its data).
     pub fn from_chunk(file: &ChunkyFile, c: &Chunk) -> Result<SoundInfo> {
         Ok(Self::read(file, c)?.0)
     }
 
+    /// [`from_chunk`](Self::from_chunk) for several of the same `file`.
+    pub fn from_chunk_with(
+        file: &ChunkyFile,
+        c: &Chunk,
+        measured: &mut Measured,
+    ) -> Result<SoundInfo> {
+        let mut info = Self::header(file, c)?;
+        if let Some(id) = info.data {
+            (info.kind, info.duration_ms) = *measured.0.entry(id).or_insert_with(|| {
+                file.data_of(id.tag, id.number)
+                    .map_or((None, None), |d| measure(id, &d))
+            });
+        }
+        Ok(info)
+    }
+
     /// [`from_chunk`](Self::from_chunk) and the data itself, for one that goes on to play
     /// it: `None` if there is none (`data` is `None`) or it can't be read.
     pub fn read<'a>(file: &'a ChunkyFile, c: &Chunk) -> Result<(SoundInfo, Option<Cow<'a, [u8]>>)> {
+        let mut info = Self::header(file, c)?;
+        let sound = info
+            .data
+            .and_then(|id| Some((id, file.data_of(id.tag, id.number).ok()?)));
+        let Some((id, d)) = sound else {
+            return Ok((info, None));
+        };
+        (info.kind, info.duration_ms) = measure(id, &d);
+        Ok((info, Some(d)))
+    }
+
+    /// The MSND chunk itself, and which chunk its data is.
+    fn header(file: &ChunkyFile, c: &Chunk) -> Result<SoundInfo> {
         let data = file.data(c)?;
         if data.len() > 16 || data.len() < 12 {
             return Err(Error::invalid(format!("MSNDF is {} bytes", data.len())));
@@ -80,37 +115,51 @@ impl SoundInfo {
             kind: None,
             duration_ms: None,
         };
-        if invalid {
-            return Ok((info, None));
-        }
-        let mut sound = None;
         // MSND::_FInit: the child with chid kchidSnd (0), whatever its tag.
-        if let Some(k) = c.kids.iter().find(|k| k.chid == ChildId(0)) {
-            info.data = Some(k.id);
-            if let Ok(d) = file.data_of(k.id.tag, k.id.number) {
-                if k.id.tag == tags::WAVE {
-                    if let Ok((kind, dur)) = wave_info(&d) {
-                        info.kind = Some(kind);
-                        info.duration_ms = Some(dur);
-                    } else {
-                        info.kind = Some(SoundKind::Other);
-                    }
-                } else if k.id.tag == tags::MIDS {
-                    info.kind = Some(SoundKind::Midi);
-                    info.duration_ms = midi_stream_duration(&d).ok();
-                } else {
-                    info.kind = Some(SoundKind::Other);
-                }
-                sound = Some(d);
-            }
+        if !invalid {
+            info.data = c.kids.iter().find(|k| k.chid == ChildId(0)).map(|k| k.id);
         }
-        Ok((info, sound))
+        Ok(info)
     }
 
     /// Whether playing it makes no sound.
     pub fn is_silent(&self) -> bool {
         self.invalid || self.data.is_none()
     }
+}
+
+/// Kind and length of the sound data `d` of chunk `id`.
+fn measure(id: ChunkId, d: &[u8]) -> (Option<SoundKind>, Option<f64>) {
+    match id.tag {
+        tags::WAVE => match wave_info(d) {
+            Ok((kind, ms)) => (Some(kind), Some(ms)),
+            Err(_) => (Some(SoundKind::Other), None),
+        },
+        tags::MIDS => (Some(SoundKind::Midi), midi_stream_duration(d).ok()),
+        _ => (Some(SoundKind::Other), None),
+    }
+}
+
+/// `wFormatTag` values whose sounds are measured here as `mm_audio::wave` decodes them.
+pub const WAVE_GSM610: u16 = 0x31;
+pub const WAVE_MPEG_LAYER3: u16 = 0x55;
+
+/// The format tag of a `fmt ` chunk, with `WAVE_FORMAT_EXTENSIBLE` (0xFFFE) resolved to
+/// its subformat. `extra` is what follows the 16 standard bytes.
+pub fn effective_tag(tag: u16, extra: &[u8]) -> u16 {
+    // cbSize, wValidBitsPerSample, dwChannelMask, then the GUID whose first two bytes are
+    // the format tag.
+    match extra {
+        [_, _, _, _, _, _, _, _, a, b, ..] if tag == 0xFFFE && extra.len() >= 2 + 22 => {
+            u16::from_le_bytes([*a, *b])
+        }
+        _ => tag,
+    }
+}
+
+/// Whether a WAVE can be played at this sample rate.
+pub fn playable_rate(rate: u32) -> bool {
+    (1..=1_000_000).contains(&rate)
 }
 
 /// Bytes of a block of Microsoft's GSM 6.10 (`wFormatTag` 0x31): two frames.
@@ -127,7 +176,8 @@ pub fn gsm_samples(bytes: usize) -> u64 {
 
 /// Format and length (ms) of a RIFF WAVE file. The length is the one `mm_audio::wave`
 /// decodes: for GSM 6.10 that of the blocks, cut to a `fact` within the last one; for MP3
-/// that of the frames ([`mp3`]), as neither `fact` nor the byte rate tells it.
+/// that of the frames ([`mp3`]), as neither `fact` nor the byte rate tells it. One of these
+/// that can't be decoded has no length.
 pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
     if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
         return Err(Error::invalid("not a RIFF WAVE"));
@@ -149,11 +199,12 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
         let mut r = ByteReader::new(body, ByteOrder::Little);
         match id {
             b"fmt " if fmt.is_none() => {
-                let format = r.u16()?;
+                let tag = r.u16()?;
                 let channels = r.u16()?;
                 let rate = r.u32()?;
                 let avg = r.u32()?;
                 let align = r.u16()?;
+                let format = effective_tag(tag, body.get(16..).unwrap_or_default());
                 fmt = Some((format, channels, rate, avg, align));
             }
             b"fact" => fact = r.u32().ok().or(fact),
@@ -173,7 +224,8 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
     let body = body_data.ok_or_else(|| Error::invalid("WAVE without data"))?;
     let bytes = body.len();
     let exact = match format {
-        0x31 if rate > 0 => {
+        WAVE_GSM610 if !playable_rate(rate) => Some((1, 0)),
+        WAVE_GSM610 => {
             let n = gsm_samples(bytes);
             let fact = fact.map_or(0, u64::from);
             let last_block = n.saturating_sub(2 * GSM_FRAME as u64)..n;
@@ -184,7 +236,7 @@ pub fn wave_info(data: &[u8]) -> Result<(SoundKind, f64)> {
             };
             Some((rate, n))
         }
-        0x55 => mp3::length(body).map(|(rate, n)| (rate, n as u64)),
+        WAVE_MPEG_LAYER3 => Some(mp3::length(body).map_or((1, 0), |(r, n)| (r, n as u64))),
         _ => None,
     };
     if let Some((r, n)) = exact {
@@ -305,6 +357,30 @@ mod tests {
             0x00, 0xC0, 0x05, 0x87, 0x68, 0x90, 60, 100, 0x83, 0x74, 60, 0,
         ];
         assert_eq!(midi_stream_duration(&s).unwrap(), 1500.0);
+    }
+
+    #[test]
+    fn shared_data_is_measured_once() {
+        let stream = [0x87, 0x68, 0x90, 60, 100];
+        let msnd: Vec<u8> = [1, 0, 3, 3, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0].to_vec();
+        let mut w = mm_chunky::ChunkyWriter::new(mm_core::ChunkTag::new(b"TEST"));
+        w.add(tags::MIDS, 7, mm_chunky::ChunkData::Raw(stream.to_vec()))
+            .unwrap();
+        for cno in 0..2 {
+            w.add(tags::MSND, cno, mm_chunky::ChunkData::Raw(msnd.clone()))
+                .unwrap();
+            w.add_child((tags::MSND, cno), (tags::MIDS, 7), 0).unwrap();
+        }
+        let file = ChunkyFile::from_bytes(w.finish().unwrap()).unwrap();
+        let mut measured = Measured::default();
+        for c in file.chunks_with_tag(tags::MSND) {
+            let info = SoundInfo::from_chunk_with(&file, c, &mut measured).unwrap();
+            assert_eq!(info, SoundInfo::from_chunk(&file, c).unwrap());
+            assert_eq!(info.duration_ms, Some(1000.0));
+            assert_eq!(measured.0.len(), 1);
+            // The second is taken from here.
+            assert!(measured.0.contains_key(&info.data.unwrap()));
+        }
     }
 
     #[test]

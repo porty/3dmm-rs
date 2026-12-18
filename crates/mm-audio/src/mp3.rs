@@ -31,19 +31,19 @@ pub fn decode(data: &[u8]) -> Result<Pcm, WaveError> {
         .try_reserve_exact(n + 1152)
         .map_err(|_| WaveError::BadFmt("MP3 too long"))?;
     let mut dec = decoder()?;
-    let mut channels = None;
+    let mut before = None;
     let mut last = Vec::new();
     for f in frames(data) {
         if samples.len() >= MAX_SAMPLES {
             break;
         }
-        // The decoder keeps to the number of channels it started with.
-        if channels
-            .replace(f.channels)
-            .is_some_and(|c| c != f.channels)
-        {
+        // The decoder keeps to the number of channels it started with; and after a gap, what
+        // it holds of the frames before isn't what the next one goes on from.
+        let now = (f.channels, f.start);
+        if before.is_some_and(|b| b != now) {
             dec = decoder()?;
         }
+        before = Some((f.channels, f.start + f.len));
         let bytes = data.get(f.start..f.start + f.len).unwrap_or_else(|| {
             last.extend_from_slice(&data[f.start..]);
             last.resize(f.len, 0);
