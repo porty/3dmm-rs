@@ -171,9 +171,11 @@ fn reflection(larp: i16) -> i16 {
 }
 
 /// Decode a WAVE's data to samples in `[-1, 1]`: every whole frame in it. Of a block cut
-/// short, the first frame counts if its bytes are there.
-pub fn decode(data: &[u8]) -> Vec<f32> {
-    let mut out = Vec::with_capacity(gsm_samples(data.len()) as usize);
+/// short, the first frame counts if its bytes are there. `None` without the memory for it.
+pub fn decode(data: &[u8]) -> Option<Vec<f32>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(usize::try_from(gsm_samples(data.len())).ok()?)
+        .ok()?;
     let mut dec = Decoder::new();
     for block in data.chunks(GSM_BLOCK) {
         let mut bits = Bits {
@@ -184,5 +186,5 @@ pub fn decode(data: &[u8]) -> Vec<f32> {
             out.extend(dec.frame(&mut bits).map(|s| f32::from(s) / 32768.0));
         }
     }
-    out
+    Some(out)
 }

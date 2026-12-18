@@ -54,18 +54,20 @@ Two sounds in format 0x22 and one in 0x32 are the only ones left unsupported.
 packing puts two 260-bit frames in a 65-byte block, 320 samples. The decoder is defined
 exactly, in saturating 16-bit integers, and the output is bit-identical to libgsm, the
 reference implementation, on all 3,050 distinct sounds. It is also identical to
-ffmpeg's own `gsm_ms` decoder except in 106 of them, the loudest: ffmpeg's synthesis filter
-wraps round where the standard saturates, which is heard as a loud click. `fact` is
+ffmpeg's own `gsm_ms` decoder except in 106 of them, where the filter overflows: ffmpeg wraps
+round, from one end of the range to the other, where the standard saturates. (With
+`--audio-engine ffmpeg`, `mmmovie video` leaves these sounds to ffmpeg's decoder.) `fact` is
 believed when it ends within the last block, as for ADPCM. Of a block cut short, the first
 frame is decoded if it is whole. The blocks are always 65 bytes and mono, whatever the
 header says.
 
 **MP3** is decoded by [`symphonia-bundle-mp3`](https://github.com/pdeljanov/Symphonia)
-(pure Rust, no `unsafe`, MPL-2.0 like the symphonia crates Rune uses), only its frame
-decoder; it adds 83 KB to the web player (33 KB compressed). `nanomp3`, a port of minimp3,
-was the other candidate, but in 30 of the 536 distinct sounds it differs from ffmpeg by
-more than −90 dB (−15 dB at worst), where symphonia agrees with ffmpeg. Finding the frames is ours
-(`mm_movie::mp3`), because the movie's timing needs the same length as the decoder:
+(pure Rust, MPL-2.0 like the symphonia crates Rune uses), only its frame decoder; it and the
+GSM decoder add 84 KB to the web player (32 KB compressed). `nanomp3`, a port of minimp3,
+was the other candidate, but in about 30 of the 536 distinct sounds it differs from ffmpeg
+by more than −90 dB (−15 dB at worst), where symphonia agrees with ffmpeg. Finding the
+frames is ours (`mm_movie::mp3`), because the movie's timing needs the same length as the
+decoder:
 
 - ID3 tags and junk are skipped; a frame counts when another follows it or the data ends.
 - The sound is as long as its frames, at the frames' own rate. `fact` is not used: it counts

@@ -322,10 +322,11 @@ fn float(d: &[u8], ch: usize, bits: u16) -> Result<Vec<f32>, WaveError> {
 }
 
 fn gsm(d: &[u8]) -> Result<Vec<f32>, WaveError> {
+    let too_long = WaveError::BadFmt("GSM 6.10 too long");
     if gsm_samples(d.len()) > MAX_SAMPLES as u64 {
-        return Err(WaveError::BadFmt("GSM 6.10 too long"));
+        return Err(too_long);
     }
-    Ok(crate::gsm::decode(d))
+    crate::gsm::decode(d).ok_or(too_long)
 }
 
 /// Rate and samples of what `w` decodes to, for the formats whose size tells little about
