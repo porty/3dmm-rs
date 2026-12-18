@@ -89,7 +89,7 @@ pub const MAX_MIDI_IMPORT_SECONDS: u32 = 1800;
 /// is the `mm-audio` decoder and its band-limited resampler, stereo mixed down,
 /// rounded. The 8-bit samples are encoded by [`mm_audio::adpcm`] (msadpcm.acm's block
 /// rules, nibbles rounded to the nearest step). Anything the decoder reads can be
-/// imported: PCM 8/16/24/32-bit, IEEE float, MS and IMA ADPCM, at
+/// imported: PCM 8/16/24/32-bit, IEEE float, MS and IMA ADPCM, GSM 6.10 and MP3, at
 /// [`MIN_IMPORT_RATE`]..=[`MAX_IMPORT_RATE`] Hz, mono or stereo (mixed down), up to
 /// [`MAX_IMPORT_SECONDS`] long. Fails with a message for anything else; the limits are
 /// checked before anything the size of the sound is allocated.
@@ -109,16 +109,21 @@ fn convert(file: &[u8], adpcm: bool) -> Result<Vec<u8>> {
     let bad = |e: WaveError| match e {
         WaveError::Unsupported(t) => Error::unsupported(format!(
             "can't import a WAVE in format 0x{t:04x}: 3D Movie Maker imports PCM, \
-             IEEE float and MS or IMA ADPCM sounds"
+             IEEE float, MS or IMA ADPCM, GSM 6.10 and MP3 sounds"
         )),
         e => Error::invalid(format!("not a sound file that can be imported: {e}")),
     };
     let w = wave::parse(file).map_err(bad)?;
     let f = &w.format;
-    if !(MIN_IMPORT_RATE..=MAX_IMPORT_RATE).contains(&f.rate) {
+    // An MP3 has a rate of its own, and GSM 6.10 and MP3 tell their length.
+    let (rate, packed) = match wave::packed_length(&w) {
+        Some((rate, n)) => (rate, Some(n)),
+        None => (f.rate, None),
+    };
+    if !(MIN_IMPORT_RATE..=MAX_IMPORT_RATE).contains(&rate) {
         return Err(Error::invalid(format!(
-            "the sound's sample rate ({} Hz) is outside {MIN_IMPORT_RATE}..={MAX_IMPORT_RATE} Hz",
-            f.rate
+            "the sound's sample rate ({rate} Hz) is outside \
+             {MIN_IMPORT_RATE}..={MAX_IMPORT_RATE} Hz"
         )));
     }
     let too_long = || {
@@ -131,8 +136,8 @@ fn convert(file: &[u8], adpcm: bool) -> Result<Vec<u8>> {
     // ADPCM; headers make this a slight overestimate, hence the slack).
     let ch = u64::from(f.channels.max(1));
     let bits = u64::from(f.bits.max(4));
-    let est = w.data.len() as u64 * 8 / bits / ch;
-    let max_frames = u64::from(MAX_IMPORT_SECONDS) * u64::from(f.rate);
+    let est = packed.unwrap_or(w.data.len() as u64 * 8 / bits / ch);
+    let max_frames = u64::from(MAX_IMPORT_SECONDS) * u64::from(rate);
     if est > max_frames + max_frames / 8 + 4096 {
         return Err(too_long());
     }

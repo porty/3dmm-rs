@@ -241,9 +241,9 @@ fn import_converts_to_11k_8bit_mono() {
     assert_eq!(mm_audio::wave::parse(&out).unwrap().format.tag, 1);
 
     // Refused, with a reason.
-    let gsm = wave(0x31, 1, 8000, 0, &[0; 65]);
-    let e = convert_wave(&gsm).unwrap_err().to_string();
-    assert!(e.contains("0x0031"), "{e}");
+    let msn = wave(0x32, 1, 8000, 0, &[0; 65]);
+    let e = convert_wave(&msn).unwrap_err().to_string();
+    assert!(e.contains("0x0032"), "{e}");
     assert!(convert_wave(b"not a wave").is_err());
     assert!(convert_wave(&wave(1, 1, 8000, 8, &[])).is_err());
     let mut doc = MovieDoc::new("t").unwrap();
@@ -707,4 +707,38 @@ fn sound_operations_undo_save_and_play() {
         assert!(ed.undo());
     }
     assert!(ed.doc().sounds().is_empty());
+}
+
+#[test]
+fn gsm_and_mp3_sounds_are_converted() {
+    let body = |w: &[u8]| mm_audio::wave::parse(w).unwrap().data.to_vec();
+    let gsm = include_bytes!("../../mm-audio/tests/fixtures/tone-gsm.wav");
+    let mp3 = include_bytes!("../../mm-audio/tests/fixtures/tone-left.mp3");
+    // The MP3 is at 44100 Hz, whatever its header says.
+    let mp3 = wave(0x55, 1, 8000, 0, mp3);
+    for file in [&gsm[..], &mp3] {
+        let want = mm_audio::wave::decode(file).unwrap();
+        let out = convert_wave(file).unwrap();
+        let w = mm_audio::wave::parse(&out).unwrap();
+        assert_eq!((w.format.tag, w.format.rate), (2, IMPORT_RATE));
+        let got = mm_audio::wave::decode(&out).unwrap();
+        assert!((got.duration_ms() - want.duration_ms()).abs() < 1.0);
+        let peak = |p: &mm_audio::wave::Pcm| p.samples.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert!((peak(&got) - peak(&want)).abs() < 0.05);
+    }
+    // Too long is refused by the length in the data: 601 s in 600 KB.
+    let long = wave(
+        0x55,
+        1,
+        8000,
+        0,
+        &[&[0xFF, 0xE3, 0x18, 0xC0][..], &[0; 68]]
+            .concat()
+            .repeat(8348),
+    );
+    let e = convert_wave(&long).unwrap_err().to_string();
+    assert!(e.contains("longer than"), "{e}");
+    let gsm = wave(0x31, 1, 8000, 0, &body(gsm).repeat(1700));
+    let e = convert_wave(&gsm).unwrap_err().to_string();
+    assert!(e.contains("longer than"), "{e}");
 }

@@ -473,9 +473,9 @@ no pad; see [audio.md](audio.md#encoding-the-sound-import)), keeping the origina
 in a format retail plays (PCM 8 or 16-bit or MS ADPCM, mono or stereo). `pcm` (`--pcm`,
 `convert_wave_pcm`) stores 8-bit PCM instead, as M5 did.
 Anything the decoder reads can be imported (PCM 8 to 32-bit, IEEE float, MS and IMA
-ADPCM, 1 000 to 192 000 Hz, up to 10 minutes; the rate and length are checked, and
-whether the original is kept is decided, before anything the size of the sound is
-allocated); other formats (GSM, MP3, ...) are refused with a message. A standard MIDI
+ADPCM, GSM 6.10 and MP3 in a WAVE file, 1 000 to 192 000 Hz, up to 10 minutes; the rate and
+length are checked, and whether the original is kept is decided, before anything the size of
+the sound is allocated); other formats, and `.mp3` files, are refused with a message. A standard MIDI
 file (`MThd`; retail goes by the `.mid` extension) is converted as `MSND::FCopyMidi` does
 (`MIDS::PmidsReadNative`, `mm_audio::mids::from_smf`: tracks merged, tempo applied, system
 exclusive and meta events dropped) into a `MIDS` and stored as music whatever type was

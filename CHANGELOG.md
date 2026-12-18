@@ -8,6 +8,13 @@ may break things).
 
 ### Added
 
+- Sounds in GSM 6.10 and MP3, which many movies made by 3D Movie Maker users have, play:
+  in the movie player and editor, on the desktop and in a browser, and in `mmmovie audio`
+  and `video`. They were silent, with a message. Their lengths are exact, so sounds waiting
+  for them, and pauses until they end, come at the right time. WAVE files in both formats
+  can be imported in the movie editor and with `mmedit`. See docs/audio.md, "GSM 6.10 and
+  MP3".
+
 - Movie player: movies in several folders are listed folder by folder, with counts, the way
   back up, and a search over all of them; on the desktop too, for the folders under
   `MM_MOVIES_DIR`. The search looks at the folders' names too. A single folder, as on the web site, stays a plain list. A movie that
