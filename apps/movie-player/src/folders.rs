@@ -323,8 +323,9 @@ impl Folders {
         !self.query.is_empty()
     }
 
-    /// The movies with every word of the query in their name, then those with words in the
-    /// names of their folders, each by name.
+    /// The movies with every word of the query in their name, then those with some in their
+    /// name and the others in those of their folders, then those with all in their folders'
+    /// names only, each by name.
     fn find(&mut self) {
         self.hits.clear();
         if self.query.is_empty() {
@@ -338,20 +339,24 @@ impl Folders {
                 l.join("\n").to_lowercase()
             })
             .collect();
-        let mut rest = Vec::new();
+        let (mut rest, mut inside) = (Vec::new(), Vec::new());
         for &m in &self.order {
             let l = &self.movies[m];
             if words.iter().all(|w| l.low.contains(w)) {
                 self.hits.push(m);
-            } else if words.iter().any(|w| l.low.contains(w))
-                && words
-                    .iter()
-                    .all(|w| l.low.contains(w) || places[l.folder].contains(w))
+            } else if words
+                .iter()
+                .all(|w| l.low.contains(w) || places[l.folder].contains(w))
             {
-                rest.push(m);
+                if words.iter().any(|w| l.low.contains(w)) {
+                    rest.push(m);
+                } else {
+                    inside.push(m);
+                }
             }
         }
         self.hits.append(&mut rest);
+        self.hits.append(&mut inside);
     }
 
     /// Rows on screen.
@@ -417,25 +422,34 @@ pub fn natural(a: &str, b: &str) -> Ordering {
     }
 }
 
-/// The movie a link names (`?movie=`): the first of that name, else the one at that path
-/// (`Holidays/1998/Beach.3mm`, with or without the extension), case ignored. `movies`: name
-/// and path of each.
+/// The movie a link names (`?movie=`): the one at that path (`Holidays/1998/Beach.3mm`,
+/// with or without the extension), else at it but for case, else the first of that name,
+/// case ignored. `movies`: name and path of each.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub fn named<'a>(movies: impl Iterator<Item = (&'a str, &'a str)>, want: &str) -> Option<usize> {
-    let want = want.to_lowercase();
-    let mut at_path = None;
-    for (i, (name, path)) in movies.enumerate() {
-        if name.to_lowercase() == want {
-            return Some(i);
-        }
-        if at_path.is_none() {
-            let path = path.to_lowercase();
-            if path == want || path.rsplit_once('.').is_some_and(|(p, _)| p == want) {
-                at_path = Some(i);
-            }
-        }
-    }
-    at_path
+    let low = want.to_lowercase();
+    let stem = |path: &str| path.rsplit_once('.').map(|(p, _)| p.to_string());
+    let rank = |name: &str, path: &str| {
+        let path_low = path.to_lowercase();
+        Some(if path == want {
+            0
+        } else if stem(path).as_deref() == Some(want) {
+            1
+        } else if path_low == low {
+            2
+        } else if stem(&path_low).as_ref() == Some(&low) {
+            3
+        } else if name.to_lowercase() == low {
+            4
+        } else {
+            return None;
+        })
+    };
+    movies
+        .enumerate()
+        .filter_map(|(i, (name, path))| Some((rank(name, path)?, i)))
+        .min()
+        .map(|(_, i)| i)
 }
 
 #[cfg(test)]
@@ -545,13 +559,22 @@ mod tests {
         assert!(f.search(" Robot "));
         assert!(!f.search("robot"));
         assert_eq!(rows(&f), ["robot 2", "Robot 10"]);
-        // Words of the folder narrow it, but don't find movies by themselves.
+        // Words of the folders too: after the hits by name, and those by some of the name.
         f.search("bee club");
         assert_eq!(rows(&f).len(), 2);
-        f.search("club");
-        assert_eq!(f.count(), 0);
+        f.search("pack");
+        assert_eq!(rows(&f), ["Apple", "Pear"]);
+        f.search("b");
+        assert_eq!(
+            rows(&f),
+            ["Bee", "Bee", "Boat", "robot 2", "Robot 10", "Apple", "Pear"]
+        );
         f.search("e a");
-        assert_eq!(rows(&f), ["Apple", "Pear", "Desert"]);
+        assert_eq!(rows(&f)[..3], ["Apple", "Pear", "Desert"]);
+        f.search("samples moon");
+        assert_eq!(rows(&f), ["Moon"]);
+        f.search("samples bee");
+        assert_eq!(f.count(), 0);
         // A hit opened, then the search cleared: its folder shows.
         f.search("pear");
         f.reveal(5);
@@ -606,5 +629,22 @@ mod tests {
         assert_eq!(find("club/moon"), Some(2));
         assert_eq!(find("Club/b#1/bee.3MM"), Some(1));
         assert_eq!(find("Club/Bee"), None);
+        // A movie whose path is exactly that, however many are like it but for case, and
+        // whatever else has that name.
+        let l = [
+            ("tour", "Samples/tour.3mm"),
+            ("Tour", "Club/Tour.3mm"),
+            ("tour", "Club/tour.3mm"),
+            ("tour", "Club/tour.vmm"),
+            ("Club/tour", "x/Club/tour.3mm"),
+        ];
+        let find = |w| named(l.iter().copied(), w);
+        assert_eq!(find("Club/tour.3mm"), Some(2));
+        assert_eq!(find("Club/Tour.3mm"), Some(1));
+        assert_eq!(find("Club/tour.vmm"), Some(3));
+        assert_eq!(find("Club/tour"), Some(2));
+        assert_eq!(find("CLUB/TOUR.VMM"), Some(3));
+        assert_eq!(find("club/tour"), Some(1));
+        assert_eq!(find("Tour"), Some(0));
     }
 }

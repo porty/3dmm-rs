@@ -119,22 +119,24 @@ A page can give the player more movies than the samples:
 
 A listed movie is downloaded when it is picked, checked against its size, and not put in
 Cache Storage (the browser's own HTTP cache may keep it). The title and status line show the
-progress; picking another movie stops the download.
+progress; picking another movie stops the download (the same one again doesn't). One picked
+before the content is there opens once it is.
 
 ### The movie list's folders
 
 `apps/movie-player/src/folders.rs`, the same on the desktop (the folders under
 `MM_MOVIES_DIR` or the settings file's `movies`). With one folder of movies, as on the public
 site, the list is plain. With more (or 100 movies) it shows a folder at a time, with the way
-back up above it and a search over every movie: words in the name, narrowed by words of the
-folders. A folder holding one movie is listed as that movie, and one holding only a folder is
+back up above it and a search over every movie: each word in the movie's name or those of its
+folders, with the hits by name first. A folder holding one movie is listed as that movie, and one holding only a folder is
 left out, so `archive/A/one.zip/One.3mm` is *One* in *A*. Names sort with numbers by value.
 
 Up and Down move in the list without opening anything; Enter opens a folder or movie,
 Backspace goes up. In the search, Enter opens the first hit, Down goes to the list, Esc
 clears. The open folder is remembered (`3dmm-rs.player.folder` in `localStorage`). On a page
 with a movie list the address follows the open movie, `player/?movie=Club/A/one.zip/One.3mm`,
-so it can be reloaded or sent to someone; a bare name still finds a sample first.
+so it can be reloaded or sent to someone. `?movie=` is a path first, exactly, then but for
+case; then a name, the samples' first.
 
 ### Content packs
 
@@ -411,11 +413,17 @@ What it answers: GET and HEAD for the site's files and for the `.3mm` and `.vmm`
 under each DIR when it started. Links, hidden files, other files, folder listings and
 anything else on the disk are a 404. `--lan` refuses addresses outside private networks, and
 requests for another host's name are refused, so that a web page can't reach it through the
-browser. There is no password: anyone on the network can watch. A firewall must let the port
-in.
+browser: it answers to its addresses, `localhost`, and this computer's own names
+(`box`, `box.local`, and its full name if the system knows one). Add others, such as one the
+router gives it, with `--host box.lan` (repeatable). There is no password: anyone on the
+network can watch. A firewall must let the port in.
+
+It keeps at most 128 connections at a time, 32 from one address (a browser opens up to 6),
+and ends those that are idle for 20 s, take over 10 s to send a request, or accept less than
+256 KB of an answer in a minute.
 
 If DIR, or the folder around it, has the `index.json` of the
-[community corpus](community-corpus.md), movies that didn't load there are marked *won't
+[community corpus](community-corpus.md) (paths from DIR, or from the folder it is in), movies that didn't load there are marked *won't
 open*, and those that need another product's content *needs add-on*. The player refuses the
 latter until their content pack is added.
 

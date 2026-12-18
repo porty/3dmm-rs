@@ -391,6 +391,8 @@ struct Web {
     font_shown: bool,
     /// `?movie=NAME`: open it once the content is there.
     want_movie: Option<String>,
+    /// It was picked in the list (not `?movie=`).
+    want_picked: bool,
     /// `?play`: start playing what opens.
     autoplay: bool,
     /// The editions `content.edition` had when its library was last taken over.
@@ -971,7 +973,7 @@ impl Player {
         // (One that didn't open is tried again.)
         if self.selected_movie == Some(i)
             && self.failed.is_none()
-            && (self.session.is_some() || self.loading.is_some())
+            && (self.session.is_some() || self.loading.is_some() || self.on_its_way())
         {
             return;
         }
@@ -1000,9 +1002,10 @@ impl Player {
                 if !self.web.listed.is_empty() {
                     mm_gui::web::set_query("movie", Some(&link));
                 }
-                if self.lib.is_none() && self.web.content.busy() {
+                if self.lib.is_none() && self.web.content.loading() {
                     self.status = format!("{name} opens once the content is loaded");
                     self.web.want_movie = Some(link);
+                    self.web.want_picked = true;
                     return;
                 }
                 match src {
@@ -1038,6 +1041,14 @@ impl Player {
         }
     }
 
+    /// Whether the chosen movie is being downloaded, or waits for the content.
+    fn on_its_way(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        return self.web.download.is_some() || self.web.want_movie.is_some();
+        #[cfg(not(target_arch = "wasm32"))]
+        false
+    }
+
     /// An open that lands later starts (a pick, a file chosen, a drop): earlier ones still
     /// on their way are stale from now. Returns its number, for [`Self::picks`].
     fn begin_open(&mut self) -> u64 {
@@ -1055,6 +1066,7 @@ impl Player {
             self.dropping = None;
             // A `?movie=` waiting for the content gives way too.
             self.web.want_movie = None;
+            self.web.want_picked = false;
         }
         self.picks
     }
@@ -1568,7 +1580,12 @@ impl Player {
             }
             changed = true;
         }
-        if self.lib.is_some()
+        // (One picked while it was not known whether content would load by itself, and it
+        // didn't: opened as any other, which says what is missing.)
+        let settled = self.web.want_picked
+            && !self.web.content.loading()
+            && self.web.content.error.is_empty();
+        if (self.lib.is_some() || settled)
             && let Some(want) = self.web.want_movie.take()
         {
             let movies = self.movies.iter().map(|m| (&*m.name, &*m.link));

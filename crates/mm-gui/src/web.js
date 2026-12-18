@@ -100,13 +100,14 @@ export function hasCacheStorage() {
 
 // Read a response's body into one buffer: `expected` bytes long when given (> 0), so the
 // body is not held twice (chunks and their concatenation); a body longer than that is an
-// error as soon as it gets there. `onProgress` returning false gives the download up.
-async function readBody(response, onProgress, expected) {
+// error as soon as it gets there. `stop` (an `AbortSignal`) gives it up.
+async function readBody(response, onProgress, expected, stop) {
     const header = Number(response.headers.get("content-length")) || 0;
     const total = expected > 0 ? expected : header;
     if (!response.body?.getReader) {
         const bytes = new Uint8Array(await response.arrayBuffer());
-        onProgress?.(bytes.length, total || bytes.length);
+        onProgress(bytes.length, total || bytes.length);
+        stop.throwIfAborted();
         return bytes;
     }
     const reader = response.body.getReader();
@@ -126,9 +127,10 @@ async function readBody(response, onProgress, expected) {
         }
         buf.set(value, loaded);
         loaded += value.length;
-        if (onProgress?.(loaded, total) === false) {
+        onProgress(loaded, total);
+        if (stop.aborted) {
             reader.cancel().catch(() => {});
-            throw new Error(`${response.url}: cancelled`);
+            stop.throwIfAborted();
         }
     }
     return loaded === buf.length ? buf : buf.slice(0, loaded);
@@ -154,25 +156,32 @@ async function mismatch(bytes, size, sha256) {
 // or cached. With a cache name, a valid answer kept in that Cache Storage cache is used
 // instead (an invalid one is deleted and fetched again), and a fresh one is kept there.
 // Requests revalidate with the server (`cache: "no-cache"`), so a redeployed file is never
-// taken from a stale HTTP cache. Resolves to `{ bytes, cached }`.
+// taken from a stale HTTP cache. Resolves to `{ bytes, cached }`. `onProgress` returning
+// false gives it up, whether it comes from the server or the cache (which keeps what it has).
 export async function fetchBytes(url, cacheName, size, sha256, onProgress) {
+    const giveUp = new AbortController();
+    const stop = giveUp.signal;
+    const progress = (loaded, total) => {
+        if (onProgress?.(loaded, total) === false) giveUp.abort(new Error(`${url}: cancelled`));
+    };
     let cache = null;
     if (cacheName && hasCacheStorage()) {
         try {
             cache = await caches.open(cacheName);
             const hit = await cache.match(url);
             if (hit) {
-                const bytes = await readBody(hit, onProgress, size);
+                const bytes = await readBody(hit, progress, size, stop);
                 if (!(await mismatch(bytes, size, sha256))) return { bytes, cached: true };
                 await cache.delete(url);
             }
         } catch {
+            stop.throwIfAborted(); // (nothing is wrong with what is cached)
             if (cache) await cache.delete(url).catch(() => {});
         }
     }
-    const response = await fetch(url, { cache: "no-cache" });
+    const response = await fetch(url, { cache: "no-cache", signal: stop });
     if (!response.ok) throw new Error(`${url}: HTTP ${response.status} ${response.statusText}`);
-    const bytes = await readBody(response, onProgress, size);
+    const bytes = await readBody(response, progress, size, stop);
     const bad = await mismatch(bytes, size, sha256);
     if (bad) throw new Error(`${url}: ${bad} (try reloading the page)`);
     if (cache) {

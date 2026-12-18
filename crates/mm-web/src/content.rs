@@ -241,6 +241,8 @@ pub struct Content {
     pub generation: u64,
     /// The site's samples are listed, or could not be.
     pub listed: bool,
+    /// [`Self::start`] was called.
+    starting: bool,
     /// The last load's error.
     pub error: String,
     found: Vec<MovieItem>,
@@ -267,6 +269,12 @@ impl Content {
     /// Whether a download or unpacking is running (keep ticking to show its progress).
     pub fn busy(&self) -> bool {
         self.busy.is_some()
+    }
+
+    /// Whether content is loading, or may be about to by itself: [`Self::start`] has not
+    /// yet found out whether to load it.
+    pub fn loading(&self) -> bool {
+        self.busy() || (self.starting && !self.listed)
     }
 
     /// One line about the content: what is loading, the error, or what is loaded.
@@ -467,6 +475,7 @@ impl Content {
     /// when it is already cached or the page asks for it (`?content=original`, or
     /// `globalThis.MM_CONTENT = "original"` in its HTML).
     pub fn start<S: 'static>(&mut self, get: Get<S>) {
+        self.starting = true;
         web::spawn::<S, _, _>(async move {
             let samples = async {
                 let m = manifest("samples").await?;

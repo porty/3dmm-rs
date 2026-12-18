@@ -10,7 +10,7 @@ may break things).
 
 - Movie player: movies in several folders are listed folder by folder, with counts, the way
   back up, and a search over all of them; on the desktop too, for the folders under
-  `MM_MOVIES_DIR`. A single folder, as on the web site, stays a plain list. A movie that
+  `MM_MOVIES_DIR`. The search looks at the folders' names too. A single folder, as on the web site, stays a plain list. A movie that
   doesn't open says why above the stage.
 
 - `scripts/serve-local.py`: the movie player with your own folders of movies, for this
@@ -158,6 +158,13 @@ may break things).
   about 1 MB larger (gzip) for WebGL.
 
 ### Fixed
+
+- Movies whose MIDI music sets an extreme pitch bend range or tuning play with all of their
+  music, where a SoundFont (GeneralUser GS too) was refused as unusable for them. Only a note
+  that would really take the synthesizer out of its samples is left out, and that is said.
+
+- Web player: a sample given up while it was read from the browser's cache is no longer
+  dropped from it and downloaded again.
 
 - The settings file can no longer be replaced by a nearly empty one, losing the remembered
   content, movies and SoundFont, when a program looks for it just as another is saving it
