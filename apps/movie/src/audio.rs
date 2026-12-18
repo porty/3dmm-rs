@@ -141,6 +141,12 @@ pub fn report(mix: &NativeMix, what: &str) {
     for n in &mix.notes {
         eprintln!("mmmovie: {n}");
     }
+    if let (n @ 1.., all) = mix.mixer.midi_left_out {
+        eprintln!(
+            "mmmovie: {n} of {all} notes of the MIDI music are left out: pitched too high for \
+             the SoundFont"
+        );
+    }
     if let Some(why) = &mix.midi_missing {
         eprintln!(
             "mmmovie: MIDI music is not in the {what} ({why}); {} MIDI cue(s) left out",

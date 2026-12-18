@@ -162,7 +162,14 @@ impl Audio {
 
     /// Play `mixer` (a movie was opened).
     pub fn load(&mut self, mixer: Mixer) {
-        self.notice = mixer.midi_notice.clone().unwrap_or_default();
+        self.notice = match (&mixer.midi_notice, mixer.midi_left_out) {
+            (Some(n), _) => n.clone(),
+            (None, (n, all)) if n > 0 => format!(
+                "{n} of {all} notes of the MIDI music are left out: pitched too high for the \
+                 SoundFont"
+            ),
+            _ => String::new(),
+        };
         self.timeline = Some(mixer.timeline().clone());
         self.ctl.load(mixer);
     }

@@ -1,11 +1,11 @@
 //! Arbitrary bytes as a SoundFont. `soundfont::parse` must never panic, and whatever it
 //! accepts must read without allocating more than its budget (libFuzzer's
 //! `-malloc_limit_mb` turns a huge allocation into a crash, as a failed one aborts the
-//! player). A font the mixer then agrees to play (`soundfont::check_playable`, at
-//! rustysynth's lowest rate, where notes step furthest) must render two seconds of
-//! extreme MIDI without panicking, and only finite samples: nothing here catches
-//! rustysynth's panics (libfuzzer-sys's panic hook aborts even on a caught one), as
-//! nothing can on wasm.
+//! player). What the mixer then plays (notes that could step out of the samples are left
+//! out, `soundfont::NoteGuard`), at rustysynth's lowest rate, where notes step
+//! furthest, must render two seconds of extreme MIDI without panicking, and only finite
+//! samples: nothing here catches rustysynth's panics (libfuzzer-sys's panic hook aborts
+//! even on a caught one), as nothing can on wasm.
 #![no_main]
 use std::sync::Arc;
 
@@ -64,7 +64,7 @@ fuzz_target!(|data: &[u8]| {
     };
     let mut m = mm_audio::Mixer::new(music(), RATE, Some(&font));
     if m.midi_notice.is_some() {
-        return; // refused before playing
+        return; // no synthesizer for it
     }
     let mut out = vec![0f32; 2 * 4000];
     for k in 0..8 {

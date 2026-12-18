@@ -511,18 +511,101 @@ impl MidiReach {
     }
 }
 
+/// What bounds a region's pitch: `rustysynth` must not read outside the sample data.
+///
+/// A looping voice steps `sample rate / rate × 2^(pitch change / 12)` samples per
+/// output sample and wraps back by the loop's length once per sample: a step longer
+/// than the loop walks the position out of the sample data, an index panic (or, on
+/// wasm, an abort: such a note must not be played). The pitch change is
+/// `scale tuning × (key + MIDI pitch change + LFO and envelope modulation − root key) +
+/// tuning`. A voice without a loop stops at its end, but its step must not overflow the
+/// 40.24 fixed-point position.
+struct Pitching {
+    /// Semitones per key.
+    scale: f64,
+    /// Semitones on top.
+    tune: f64,
+    root: f64,
+    /// Furthest the LFOs and the modulation envelope move the pitch, either way.
+    modulation: f64,
+    /// Samples stepped per output sample at no pitch change, with 1 % for
+    /// `rustysynth`'s `f32` arithmetic and rounding.
+    step: f64,
+    looping: bool,
+    /// The longest step that stays in the samples.
+    room: f64,
+}
+
+impl Pitching {
+    /// Of a preset's region and its instrument's, playing the sample `s` at `rate` Hz.
+    fn of(
+        pr: &rustysynth::PresetRegion,
+        ir: &rustysynth::InstrumentRegion,
+        s: &rustysynth::SampleHeader,
+        rate: u32,
+    ) -> Pitching {
+        let cents = |x: i32| 0.01 * f64::from(x);
+        let looping = ir.get_sample_modes() != rustysynth::LoopMode::NoLoop
+            && ir.get_sample_start_loop() < ir.get_sample_end_loop();
+        Pitching {
+            scale: cents(pr.get_scale_tuning() + ir.get_scale_tuning()),
+            tune: f64::from(pr.get_coarse_tune() + ir.get_coarse_tune())
+                + cents(pr.get_fine_tune() + ir.get_fine_tune()),
+            root: f64::from(ir.get_root_key()),
+            // LFOs swing within ±1, the modulation envelope within 0..1; the modulation
+            // wheel adds up to 50 cents of vibrato.
+            modulation: 0.5
+                + cents(pr.get_vibrato_lfo_to_pitch() + ir.get_vibrato_lfo_to_pitch()).abs()
+                + cents(pr.get_modulation_lfo_to_pitch() + ir.get_modulation_lfo_to_pitch()).abs()
+                + cents(
+                    pr.get_modulation_envelope_to_pitch() + ir.get_modulation_envelope_to_pitch(),
+                )
+                .abs(),
+            step: f64::from(s.get_sample_rate()) / f64::from(rate.max(1)) * 1.01,
+            looping,
+            room: if looping {
+                f64::from(ir.get_sample_end_loop() - ir.get_sample_start_loop())
+            } else {
+                f64::from(1 << 20)
+            },
+        }
+    }
+
+    /// The longest step of keys `lo..=hi` moved by up to `shift` semitones.
+    fn longest_step(&self, lo: i32, hi: i32, shift: f64) -> f64 {
+        let swing = shift + self.modulation;
+        let change = |pitch: f64| self.scale * (pitch - self.root) + self.tune;
+        let top = change(f64::from(hi) + swing).max(change(f64::from(lo) - swing));
+        self.step * (top / 12.0).exp2()
+    }
+
+    /// The pitch changes of its channel (lowest, highest, in semitones) at which `key`
+    /// steps no further than it may: all, none, or on one side of a limit.
+    fn shifts(&self, key: i32) -> (f64, f64) {
+        // scale × (key + shift − root) + |scale| × modulation + tune <= most
+        let most = 12.0 * (self.room / self.step).log2();
+        let left = most - self.tune - self.scale.abs() * self.modulation;
+        let limit = left / self.scale + self.root - f64::from(key);
+        if self.scale > 0.0 && limit.is_finite() {
+            (f64::NEG_INFINITY, limit)
+        } else if self.scale < 0.0 && limit.is_finite() {
+            (limit, f64::INFINITY)
+        } else if self.scale == 0.0 && left >= 0.0 {
+            ANY_SHIFT
+        } else {
+            (f64::INFINITY, f64::NEG_INFINITY) // none (not numbers, too)
+        }
+    }
+}
+
+/// Every pitch change: [`Pitching::shifts`] of nothing.
+const ANY_SHIFT: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
+
 /// Check that no note `reach` can play makes `rustysynth` read outside the sample data
-/// when rendering at `rate` Hz, mirroring its oscillator. A looping voice steps
-/// `sample rate / rate × 2^(pitch change / 12)` samples per output sample and wraps
-/// back by the loop's length once per sample: a step longer than the loop walks the
-/// position out of the sample data, an index panic (or, on wasm, an abort: such a font
-/// must not be played). The pitch change is `scale tuning × (key + MIDI pitch change +
-/// LFO and envelope modulation − root key) + tuning`, at its extremes over the keys of
-/// the region and of `reach`. A voice without a loop stops at its end, but its step
-/// must not overflow the 40.24 fixed-point position.
+/// when rendering at `rate` Hz ([`Pitching`]), whatever preset it is struck on: at the
+/// extremes of the pitch change over the keys of each region and of `reach`. Music that
+/// fails as a whole can still be played with a [`NoteGuard`].
 pub fn check_playable(sf: &SoundFont, rate: u32, reach: &MidiReach) -> Result<(), String> {
-    use rustysynth::LoopMode;
-    let rate = f64::from(rate.max(1));
     for (preset, pr, ir, s) in playable_regions(sf) {
         let lo = pr
             .get_key_range_start()
@@ -543,38 +626,16 @@ pub fn check_playable(sf: &SoundFont, rate: u32, reach: &MidiReach) -> Result<()
         if lo > hi || vel_lo > vel_hi {
             continue; // never struck
         }
-        let cents = |x: i32| 0.01 * f64::from(x);
-        let scale = cents(pr.get_scale_tuning() + ir.get_scale_tuning());
-        let tune = f64::from(pr.get_coarse_tune() + ir.get_coarse_tune())
-            + cents(pr.get_fine_tune() + ir.get_fine_tune());
-        // LFOs swing within ±1, the modulation envelope within 0..1; the modulation
-        // wheel adds up to 50 cents of vibrato.
-        let modulation = 0.5
-            + cents(pr.get_vibrato_lfo_to_pitch() + ir.get_vibrato_lfo_to_pitch()).abs()
-            + cents(pr.get_modulation_lfo_to_pitch() + ir.get_modulation_lfo_to_pitch()).abs()
-            + cents(pr.get_modulation_envelope_to_pitch() + ir.get_modulation_envelope_to_pitch())
-                .abs();
-        let swing = reach.shift + modulation;
-        let root = f64::from(ir.get_root_key());
-        let change = |pitch: f64| scale * (pitch - root) + tune;
-        let top = change(f64::from(hi) + swing).max(change(f64::from(lo) - swing));
-        // 1 % for rustysynth's f32 arithmetic and rounding.
-        let step = f64::from(s.get_sample_rate()) / rate * (top / 12.0).exp2() * 1.01;
-        let looping = ir.get_sample_modes() != LoopMode::NoLoop
-            && ir.get_sample_start_loop() < ir.get_sample_end_loop();
-        let room = if looping {
-            f64::from(ir.get_sample_end_loop() - ir.get_sample_start_loop())
-        } else {
-            f64::from(1 << 20)
-        };
+        let p = Pitching::of(pr, ir, s, rate);
+        let step = p.longest_step(lo, hi, reach.shift);
         // (NaN fails too.)
-        if step.is_nan() || step > room {
+        if step.is_nan() || step > p.room {
             return Err(format!(
                 "sample {:?} (preset {preset:?}) would step {step:.0} samples at a time, \
                  past its {}",
                 s.get_name(),
-                if looping {
-                    format!("{room:.0}-sample loop")
+                if p.looping {
+                    format!("{:.0}-sample loop", p.room)
                 } else {
                     "end".into()
                 }
@@ -582,6 +643,196 @@ pub fn check_playable(sf: &SoundFont, rate: u32, reach: &MidiReach) -> Result<()
         }
     }
     Ok(())
+}
+
+/// What a [`NoteGuard`] says of a message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Guarded {
+    /// Send it.
+    Send,
+    /// A note that could not be played safely: leave it out.
+    Drop,
+    /// Send it after silencing its channel's notes at once (All Sound Off, controller
+    /// 120): it moves the pitch further than one of them can go.
+    Silence,
+}
+
+/// A channel of the synthesizer, as far as its notes' pitch and preset go: the same
+/// arithmetic as `rustysynth`'s `Channel`.
+#[derive(Debug, Clone, Copy)]
+struct GuardedChannel {
+    bank: i32,
+    patch: i32,
+    /// The selected registered parameter (-1: none), and whether data entries are its.
+    rpn: i16,
+    rpn_last: bool,
+    /// Semitones << 7 | cents.
+    bend_range: i16,
+    coarse: i16,
+    /// 8192 is none.
+    fine: i16,
+    /// The wheel, within -1..1.
+    wheel: f64,
+    /// Pitch changes every note that may be sounding can take.
+    safe: (f64, f64),
+}
+
+impl GuardedChannel {
+    const NEW: GuardedChannel = GuardedChannel {
+        bank: 0,
+        patch: 0,
+        rpn: -1,
+        rpn_last: false,
+        bend_range: 2 << 7,
+        coarse: 0,
+        fine: 8192,
+        wheel: 0.0,
+        safe: ANY_SHIFT,
+    };
+
+    /// How far the channel moves the pitch of its notes, in semitones.
+    fn shift(&self) -> f64 {
+        let range = f64::from(self.bend_range >> 7) + 0.01 * f64::from(self.bend_range & 0x7F);
+        f64::from(self.coarse) + f64::from(self.fine - 8192) / 8192.0 + range * self.wheel
+    }
+
+    /// Follow a controller, program or pitch wheel message.
+    fn follow(&mut self, cmd: i32, d1: i32, d2: i32) {
+        let coarse = |old: i16| (old & 0x7F) | (d2 << 7) as i16;
+        let fine = |old: i16| ((i32::from(old) & 0xFF80) | d2) as i16;
+        match (cmd, d1) {
+            (0xB0, 0) => self.bank = d2,
+            (0xB0, 101) => (self.rpn, self.rpn_last) = (coarse(self.rpn), true),
+            (0xB0, 100) => (self.rpn, self.rpn_last) = (fine(self.rpn), true),
+            (0xB0, 98 | 99) => self.rpn_last = false,
+            (0xB0, 6) if self.rpn_last => match self.rpn {
+                0 => self.bend_range = coarse(self.bend_range),
+                1 => self.fine = coarse(self.fine),
+                2 => self.coarse = (d2 - 64) as i16,
+                _ => {}
+            },
+            (0xB0, 38) if self.rpn_last => match self.rpn {
+                0 => self.bend_range = fine(self.bend_range),
+                1 => self.fine = fine(self.fine),
+                _ => {}
+            },
+            (0xB0, 121) => (self.rpn, self.wheel) = (-1, 0.0),
+            (0xC0, _) => self.patch = d1,
+            (0xE0, _) => self.wheel = f64::from((d1 | (d2 << 7)) - 8192) / 8192.0,
+            _ => {}
+        }
+    }
+}
+
+/// Keeps what could make `rustysynth` read outside the sample data from it, for music
+/// [`check_playable`] does not pass whole (some movies' songs select a bend range or a
+/// tuning of 100 semitones and more): it follows the messages as the synthesizer does,
+/// leaves out a note that steps too far at its channel's present pitch, and silences a
+/// channel before a message moves the pitch further than a note struck on it can go.
+/// So no voice ever renders with a step it can't take. Everything else is untouched.
+/// Never allocates once made.
+pub struct NoteGuard {
+    font: Arc<SoundFont>,
+    rate: u32,
+    /// Preset index by bank << 16 | program, and the one played when none matches.
+    presets: std::collections::HashMap<i32, usize>,
+    default: usize,
+    channels: [GuardedChannel; 16],
+}
+
+impl NoteGuard {
+    pub fn new(font: &Arc<SoundFont>, rate: u32) -> NoteGuard {
+        // As `Synthesizer::new` looks presets up.
+        let mut presets = std::collections::HashMap::new();
+        let (mut default, mut least) = (0, i32::MAX);
+        for (i, p) in font.get_presets().iter().enumerate() {
+            let id = (p.get_bank_number() << 16) | p.get_patch_number();
+            presets.insert(id, i);
+            if id < least {
+                (default, least) = (i, id);
+            }
+        }
+        NoteGuard {
+            font: font.clone(),
+            rate,
+            presets,
+            default,
+            channels: [GuardedChannel::NEW; 16],
+        }
+    }
+
+    /// The synthesizer was made anew or reset.
+    pub fn reset(&mut self) {
+        self.channels = [GuardedChannel::NEW; 16];
+    }
+
+    /// What to do with a message about to be sent (data bytes 7-bit), following it.
+    pub fn check(&mut self, ch: i32, cmd: i32, d1: i32, d2: i32) -> Guarded {
+        let Some(c) = usize::try_from(ch).ok().filter(|&c| c < 16) else {
+            return Guarded::Drop;
+        };
+        if cmd == 0x90 && d2 > 0 {
+            let can = self.shifts(c, d1, d2);
+            let c = &mut self.channels[c];
+            let at = c.shift();
+            if !(can.0 <= at && at <= can.1) {
+                return Guarded::Drop;
+            }
+            c.safe = (c.safe.0.max(can.0), c.safe.1.min(can.1));
+            return Guarded::Send;
+        }
+        let c = &mut self.channels[c];
+        c.follow(cmd, d1, d2);
+        let at = c.shift();
+        if c.safe.0 <= at && at <= c.safe.1 {
+            Guarded::Send
+        } else {
+            c.safe = ANY_SHIFT;
+            Guarded::Silence
+        }
+    }
+
+    /// The pitch changes of channel `ch` every region the note strikes can take.
+    fn shifts(&self, ch: usize, key: i32, vel: i32) -> (f64, f64) {
+        // `rustysynth`'s choice: the preset, else General MIDI's (or the standard
+        // drums), else the default one. The drum channel's banks start at 128.
+        let c = &self.channels[ch];
+        let bank = c.bank + if ch == 9 { 128 } else { 0 };
+        let get = |id: i32| self.presets.get(&id).copied();
+        let i = get((bank << 16) | c.patch)
+            .or_else(|| get(if bank < 128 { c.patch } else { 128 << 16 }))
+            .unwrap_or(self.default);
+        let mut can = ANY_SHIFT;
+        let Some(p) = self.font.get_presets().get(i) else {
+            return can;
+        };
+        for pr in p.get_regions().iter().filter(|r| r.contains(key, vel)) {
+            let Some(inst) = self.font.get_instruments().get(pr.get_instrument_id()) else {
+                continue;
+            };
+            for ir in inst.get_regions().iter().filter(|r| r.contains(key, vel)) {
+                if let Some(s) = self.font.get_sample_headers().get(ir.get_sample_id()) {
+                    let (lo, hi) = Pitching::of(pr, ir, s, self.rate).shifts(key);
+                    can = (can.0.max(lo), can.1.min(hi));
+                }
+            }
+        }
+        can
+    }
+
+    /// How many of the notes in `events`, played on from here, are left out, and how
+    /// many there are.
+    pub fn count<'a>(&mut self, events: impl IntoIterator<Item = &'a MidiEvent>) -> (usize, usize) {
+        let (mut dropped, mut all) = (0, 0);
+        for e in events.into_iter().filter(|e| e.is_channel()) {
+            let (d1, d2) = (i32::from(e.data[0] & 0x7F), i32::from(e.data[1] & 0x7F));
+            let cmd = i32::from(e.status & 0xF0);
+            let r = self.check(i32::from(e.status & 0x0F), cmd, d1, d2);
+            all += usize::from(cmd == 0x90 && d2 > 0);
+            dropped += usize::from(r == Guarded::Drop);
+        }
+        (dropped, all)
+    }
 }
 
 /// Load the SoundFont at `path`.

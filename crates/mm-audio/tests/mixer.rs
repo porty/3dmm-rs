@@ -321,10 +321,19 @@ fn a_synthesizer_going_to_infinity_is_silenced() {
     assert!(m.midi_failed());
 }
 
-// Runs everywhere: a font that would make rustysynth panic (an abort on wasm, where
-// nothing can catch it) is refused before anything plays.
+fn ev(status: u8, d0: u8, d1: u8) -> mm_audio::mids::MidiEvent {
+    mm_audio::mids::MidiEvent {
+        time_ms: 0,
+        status,
+        data: [d0, d1],
+        len: 3,
+    }
+}
+
+// Runs everywhere: notes that would make rustysynth panic (an abort on wasm, where
+// nothing can catch it) are never struck, and the others are played.
 #[test]
-fn fonts_that_would_step_past_their_samples_are_refused_before_playing() {
+fn notes_that_would_step_past_their_samples_are_left_out() {
     // The sample's rate at ~16.8 MHz (found by fuzzing): rustysynth loads it, but its
     // oscillator then steps past the 48-sample loop and out of the sample data.
     let e = mm_audio::soundfont::parse(&font_at_rate(0x0100_5622)).unwrap_err();
@@ -332,35 +341,98 @@ fn fonts_that_would_step_past_their_samples_are_refused_before_playing() {
     let e = mm_audio::soundfont::parse(&font_at_rate(0x8000_0000)).unwrap_err();
     assert!(e.contains("sample rate"), "{e}");
     // 384 kHz loads, and plays middle C at 44.1 kHz (8.7 samples a step), but not the
-    // top key (420 a step), nor middle C at a bend range of 36 (71 a step): the mixer
-    // leaves MIDI out and says why.
+    // top key (420 a step), nor middle C with the wheel up at a bend range of 36 (71 a
+    // step).
     let font = mm_audio::soundfont::parse(&font_at_rate(384_000)).unwrap();
-    let ev = |status: u8, d0: u8, d1: u8| mm_audio::mids::MidiEvent {
-        time_ms: 0,
-        status,
-        data: [d0, d1],
-        len: 3,
-    };
-    let ok = Mixer::new(midi_only(vec![ev(0x90, 60, 100)]), 44100, Some(&font));
-    assert!(ok.midi_notice.is_none(), "{:?}", ok.midi_notice);
-    for events in [
-        vec![ev(0x90, 127, 100)],
-        vec![
-            ev(0xB0, 101, 0),
-            ev(0xB0, 100, 0),
-            ev(0xB0, 6, 36),
-            ev(0x90, 60, 100),
-        ],
-    ] {
+    let play = |events: Vec<mm_audio::mids::MidiEvent>| {
         let mut m = Mixer::new(midi_only(events), 44100, Some(&font));
-        let n = m.midi_notice.clone().unwrap();
-        assert!(n.contains("step") && n.contains("loop"), "{n}");
-        assert!(m.midi_mut().is_none());
-        let mut out = vec![0f32; 2 * 4096];
+        assert!(m.midi_notice.is_none());
+        let mut out = vec![0f32; 2 * 8192];
         m.render(0, &mut out);
         assert!(!m.midi_failed());
-    }
+        (m.midi_left_out, out)
+    };
+    let heard = |o: &[f32]| o.iter().any(|v| v.abs() > 1e-3);
+    let bend = [ev(0xB0, 101, 0), ev(0xB0, 100, 0), ev(0xB0, 6, 36)];
+    let at = |time_ms, e| mm_audio::mids::MidiEvent { time_ms, ..e };
+    let c = ev(0x90, 60, 100);
+    let (left, plain) = play(vec![c]);
+    assert_eq!(left, (0, 0), "nothing to guard");
+    assert!(heard(&plain));
+    // The top key is left out, and middle C sounds just as it does alone.
+    let (left, out) = play(vec![ev(0x90, 127, 100), c]);
+    assert_eq!(left, (1, 2));
+    assert_eq!(out, plain);
+    let (left, out) = play(vec![ev(0x90, 127, 100)]);
+    assert_eq!(left, (1, 1));
+    assert!(!heard(&out));
+    // A wide bend range harms nothing while the wheel is centred ...
+    let with = |more: &[mm_audio::mids::MidiEvent]| [&bend[..], more].concat();
+    let (left, out) = play(with(&[c]));
+    assert_eq!((left, out == plain), ((0, 1), true));
+    // ... is refused with the wheel up, not down, and only on that channel.
+    let (up, down) = (ev(0xE0, 127, 127), ev(0xE0, 0, 0));
+    assert_eq!(play(with(&[up, c])).0, (1, 1));
+    let (left, out) = play(with(&[down, c]));
+    assert!(left == (0, 1) && heard(&out));
+    assert_eq!(play(with(&[up, c, ev(0x91, 60, 100)])).0, (1, 2));
+    // The wheel going up under a sounding note silences it first.
+    let (left, out) = play(with(&[c, at(60, up)]));
+    assert_eq!(left, (0, 1));
+    assert!(heard(&out[..2 * 2000]));
+    // ... for good: what is struck once it is back sounds.
+    let (left, out) = play(with(&[c, at(40, up), at(60, ev(0xE0, 0, 64)), at(80, c)]));
+    assert_eq!(left, (0, 2));
+    assert!(heard(&out[2 * 5000..]));
+    // Coarse tuning up by 63 semitones does the same; down by 64 does nothing bad.
+    let tune = |v| vec![ev(0xB0, 101, 0), ev(0xB0, 100, 2), ev(0xB0, 6, v), c];
+    assert_eq!(play(tune(127)).0, (1, 1));
+    assert_eq!(play(tune(0)).0, (0, 1));
     // A note-off (velocity 0) strikes nothing.
-    let m = Mixer::new(midi_only(vec![ev(0x90, 127, 0)]), 44100, Some(&font));
-    assert!(m.midi_notice.is_none());
+    assert_eq!(play(vec![ev(0x90, 127, 0)]).0, (0, 0));
+}
+
+#[test]
+fn guarded_music_never_fails_the_synthesizer() {
+    // Any messages at all, started anywhere: nothing catches a panic here but the mixer,
+    // which would say so.
+    let mut x = 0x2545_F491_4F6C_DD1Du64;
+    let mut rnd = |n: u64| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 11) % n
+    };
+    let mut left = 0;
+    for rate in [22_050, 96_000, 384_000] {
+        let font = mm_audio::soundfont::parse(&font_at_rate(rate)).unwrap();
+        for _ in 0..60 {
+            let mut events = Vec::new();
+            for i in 0..400u64 {
+                let ch = rnd(2) as u8;
+                let v = rnd(128) as u8;
+                let e = match rnd(8) {
+                    0 => ev(0xB0 | ch, 101, rnd(2) as u8),
+                    1 => ev(0xB0 | ch, 100, rnd(3) as u8),
+                    2 => ev(0xB0 | ch, [6, 38][rnd(2) as usize], v),
+                    3 => ev(0xE0 | ch, rnd(128) as u8, v),
+                    4 => ev(0xB0 | ch, [0, 1, 98, 120, 121, 123][rnd(6) as usize], v),
+                    5 => ev(0xC0 | ch, rnd(3) as u8, 0),
+                    _ => ev(0x90 | ch, v, rnd(128) as u8),
+                };
+                events.push(mm_audio::mids::MidiEvent {
+                    time_ms: i * 2,
+                    ..e
+                });
+            }
+            let mut m = Mixer::new(midi_only(events), 16_000, Some(&font));
+            left += m.midi_left_out.0;
+            let mut out = vec![0f32; 2 * 4096];
+            for at in [0, 4096, 8192, 5000, 3] {
+                m.render(at, &mut out);
+                assert!(!m.midi_failed());
+            }
+        }
+    }
+    assert!(left > 100, "{left}");
 }

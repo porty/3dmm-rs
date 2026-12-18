@@ -158,9 +158,19 @@ mixer checks the font against the music at the output rate (`soundfont::check_pl
 mirroring the oscillator): for every region a key of the music can strike, the largest
 pitch change (scale tuning, tuning, LFO and envelope modulation, the modulation wheel,
 and the channel's pitch wheel and tuning as far as the music's registered-parameter
-data entries can set them, `soundfont::MidiReach`) must not step past its loop. A font
-that fails is not played (the reason is shown); GeneralUser GS passes for every song of
-the library at 44.1 and 48 kHz (the songs set bend ranges of 2 and 4). Where panics
+data entries can set them, `soundfont::MidiReach`) must not step past its loop.
+GeneralUser GS passes for every song of the library at 44.1 and 48 kHz (the songs set
+bend ranges of 2 and 4).
+
+Music that does not pass is played with a guard (`soundfont::NoteGuard`). The check
+above takes the worst of all its songs, channels and presets together, and fan-made
+songs set bend ranges and tunings of up to 127 semitones somewhere. The guard follows each
+channel's bank, program, bend range, tuning and wheel as the synthesizer does, and works
+out the pitch changes each note's own regions can take: a note that steps too far at its
+channel's present pitch is left out, and a message moving the pitch further than a note
+struck on its channel can go silences that channel first (All Sound Off). So no voice
+ever renders a step it can't take, and everything else sounds as it would without the
+guard. Notes left out are counted (`Mixer::midi_left_out`) and reported. Where panics
 unwind, the mixer still catches one as a last resort, and it silences MIDI if the
 synthesizer's output goes infinite or NaN (extreme filter, envelope or modulation
 values): `Mixer::midi_failed`, which `mmmovie` and the player's status line report.

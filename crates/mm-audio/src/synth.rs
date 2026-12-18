@@ -25,6 +25,7 @@ use std::sync::Arc;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 
 use crate::mids::{MidiEvent, MidiStream};
+use crate::soundfont::{Guarded, NoteGuard};
 use crate::timeline::{Clip, MidiSegment, Timeline};
 
 /// The synthesizer's output level relative to waves (rustysynth's master volume). The
@@ -69,6 +70,8 @@ pub struct MidiBus {
     /// Never allocate while rendering.
     realtime: bool,
     cur: Option<Current>,
+    /// Keeps notes the synthesizer can't play from it (music that needs it).
+    guard: Option<NoteGuard>,
     left: Vec<f32>,
     right: Vec<f32>,
     /// Scratch for the catch-up (`start_stream`), allocated once.
@@ -87,10 +90,18 @@ impl MidiBus {
             used: false,
             realtime: false,
             cur: None,
+            guard: None,
             left: vec![0.0; 256],
             right: vec![0.0; 256],
             keys: Vec::with_capacity(16 * SLOTS),
         })
+    }
+
+    /// Leave out the notes that would make the synthesizer read outside its samples: for
+    /// music [`check_playable`](crate::soundfont::check_playable) does not pass. Call
+    /// before anything is rendered.
+    pub fn guard_notes(&mut self) {
+        self.guard = Some(NoteGuard::new(&self.font, self.rate));
     }
 
     /// The SoundFont and rate, to make spares with ([`new_synth`]).
@@ -135,6 +146,10 @@ impl MidiBus {
         if !self.used {
             return;
         }
+        // Whichever way, the synthesizer's channels start over below.
+        if let Some(g) = &mut self.guard {
+            g.reset();
+        }
         if self.retired.is_none()
             && let Some(s) = self.spare.take()
         {
@@ -161,10 +176,20 @@ impl MidiBus {
         let cmd = i32::from(e.status & 0xF0);
         let (d1, d2) = (i32::from(e.data[0] & 0x7F), i32::from(e.data[1] & 0x7F));
         if cmd == 0x90 && d2 == 0 {
-            self.synth.process_midi_message(ch, 0x80, d1, 0);
+            self.message(ch, 0x80, d1, 0);
         } else {
-            self.synth.process_midi_message(ch, cmd, d1, d2);
+            self.message(ch, cmd, d1, d2);
         }
+    }
+
+    /// Everything the synthesizer is told goes through here, past the guard.
+    fn message(&mut self, ch: i32, cmd: i32, d1: i32, d2: i32) {
+        match self.guard.as_mut().map(|g| g.check(ch, cmd, d1, d2)) {
+            Some(Guarded::Drop) => return,
+            Some(Guarded::Silence) => self.synth.process_midi_message(ch, 0xB0, 120, 0),
+            Some(Guarded::Send) | None => {}
+        }
+        self.synth.process_midi_message(ch, cmd, d1, d2);
     }
 
     /// `MISI::_Reset` after a stream stops.
@@ -172,8 +197,8 @@ impl MidiBus {
         if self.cur.take().is_some() {
             self.synth.note_off_all(false);
             for ch in 0..16 {
-                self.synth.process_midi_message(ch, 0xB0, 121, 0);
-                self.synth.process_midi_message(ch, 0xE0, 0, 0x40);
+                self.message(ch, 0xB0, 121, 0);
+                self.message(ch, 0xE0, 0, 0x40);
             }
         }
     }

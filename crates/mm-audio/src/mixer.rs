@@ -19,6 +19,7 @@ use std::sync::Arc;
 use rustysynth::SoundFont;
 
 use crate::resample::{Kernel, TAPS};
+use crate::soundfont::{MidiReach, NoteGuard, check_playable};
 use crate::synth::MidiBus;
 use crate::timeline::{Clip, Timeline};
 
@@ -36,6 +37,10 @@ pub struct Mixer {
     midi: Option<MidiBus>,
     /// Why MIDI is not heard, if it isn't.
     pub midi_notice: Option<String>,
+    /// Struck notes of the music the synthesizer can't play on this font without
+    /// reading outside its samples, left out ([`crate::soundfont::NoteGuard`]), and how
+    /// many there are in all (0, 0 when the music needs no such care).
+    pub midi_left_out: (usize, usize),
     /// The frame after the last one rendered.
     next: Option<u64>,
     /// The synthesizer panicked or produced a non-finite sample (a bad SoundFont): MIDI
@@ -71,6 +76,7 @@ impl Mixer {
                     .or_insert_with(|| Kernel::new(p.rate, rate));
             }
         }
+        let mut midi_left_out = (0, 0);
         let (midi, midi_notice) = if !tl.has_midi() {
             (None, None)
         } else {
@@ -80,21 +86,25 @@ impl Mixer {
                     Some("MIDI music is not played: no SoundFont (see docs/audio.md)".into()),
                 ),
                 Some(f) => {
-                    // Before playing: whether any note of this music would make the
+                    // Before playing: whether any note of this music could make the
                     // synthesizer read outside its sample data (a panic, an abort on
-                    // wasm) at this rate.
-                    let reach =
-                        crate::soundfont::MidiReach::of(tl.cues.iter().flat_map(
-                            |c| match &c.clip {
-                                Clip::Midi(m) => &m.events[..],
-                                _ => &[],
-                            },
-                        ));
-                    match crate::soundfont::check_playable(f, rate, &reach)
-                        .map_err(|e| format!("the SoundFont is unusable here: {e}"))
-                        .and_then(|()| MidiBus::new(f, rate))
-                    {
-                        Ok(b) => (Some(b), None),
+                    // wasm) at this rate. If so, each is checked as it is struck.
+                    let stream = |cue: usize| match tl.cues.get(cue).map(|c| &c.clip) {
+                        Some(Clip::Midi(m)) => &m.events[..],
+                        _ => &[],
+                    };
+                    let reach = MidiReach::of((0..tl.cues.len()).flat_map(stream));
+                    let safe = check_playable(f, rate, &reach).is_ok();
+                    match MidiBus::new(f, rate) {
+                        Ok(mut b) => {
+                            if !safe {
+                                b.guard_notes();
+                                // Near enough: each song heard, once through.
+                                midi_left_out = NoteGuard::new(f, rate)
+                                    .count(tl.midi.iter().flat_map(|s| stream(s.cue)));
+                            }
+                            (Some(b), None)
+                        }
                         Err(e) => (None, Some(format!("MIDI music is not played: {e}"))),
                     }
                 }
@@ -108,6 +118,7 @@ impl Mixer {
             max_end,
             midi,
             midi_notice,
+            midi_left_out,
             next: None,
             midi_failed: false,
         }
@@ -187,8 +198,8 @@ impl Mixer {
             if let Some(m) = self.midi.as_mut()
                 && !self.midi_failed
             {
-                // A last resort where panics unwind (fonts are checked before playing,
-                // `soundfont::check_playable`): if rustysynth still panics, MIDI goes
+                // A last resort where panics unwind (what is played is checked,
+                // `soundfont::check_playable` and `NoteGuard`): if rustysynth still panics, MIDI goes
                 // silent rather than the audio thread dying. On wasm a panic aborts.
                 let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     m.render(&tl, a, block, !first, &gain)
