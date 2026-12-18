@@ -13,6 +13,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 mm-audio = { path = ".." }
+mm-movie = { path = "../../mm-movie", default-features = false }
 
 [[bin]]
 name = "wave_decode"

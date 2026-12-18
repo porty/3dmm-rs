@@ -28,7 +28,7 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-movie | `movie` | a `.3mm`: decode, load against an empty in-memory 3DMM product, play 300 frames with posing, render 3, seek |
 | mm-movie | `vmm` | a v3DMM `.vmm`: the container (parsed, then written again from what was read: the same bytes), its expansions' zips read within small budgets, the movie loaded against an empty product plus them and played 100 frames; seeded with synthesised files (`fuzz/seeds/vmm`) |
 | mm-movie | `codec` | a `.3mm`: decode, rebuild every decoded chunk with `mm_movie::encode`, decode again: the same `MovieFile`; every stored rich text writes back unchanged |
-| mm-audio | `wave_decode` | RIFF WAVE decoding (PCM, float, MS/IMA ADPCM): samples finite and in [-1, 1] |
+| mm-audio | `wave_decode` | RIFF WAVE decoding (PCM, float, MS/IMA ADPCM, GSM 6.10, MP3): samples finite and in [-1, 1], and as many as `wave_info` says for the last two |
 | mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
 | mm-audio | `soundfont` | `soundfont::validate`, then, if it accepts, rustysynth's reader and a few rendered notes under `-malloc_limit_mb` (an allocation the size of a corrupt length would crash) |
 | mm-gltf | `gltf_import` | a `.glb`/`.gltf` imported as a template (textures at most 64 px); whatever is accepted must write as a `TMPL` tree, load back and pose for every action |
