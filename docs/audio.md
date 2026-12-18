@@ -63,7 +63,7 @@ header says; only its sample rate is used.
 
 **MP3** is decoded by [`symphonia-bundle-mp3`](https://github.com/pdeljanov/Symphonia)
 (pure Rust, MPL-2.0 like the symphonia crates Rune uses), only its frame decoder; it and the
-GSM decoder add 84 KB to the web player (32 KB compressed). `nanomp3`, a port of minimp3,
+GSM decoder add 88 KB to the web player (34 KB compressed). `nanomp3`, a port of minimp3,
 was the other candidate, but in about 30 of the 536 distinct sounds it differs from ffmpeg
 by more than −90 dB (−15 dB at worst), where symphonia agrees with ffmpeg. Finding the
 frames is ours (`mm_movie::mp3`), because the movie's timing needs the same length as the
