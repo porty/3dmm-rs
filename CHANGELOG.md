@@ -8,6 +8,15 @@ may break things).
 
 ### Added
 
+- Movie player: movies in several folders are listed folder by folder, with counts, the way
+  back up, and a search over all of them; on the desktop too, for the folders under
+  `MM_MOVIES_DIR`. A single folder, as on the web site, stays a plain list. A movie that
+  doesn't open says why above the stage.
+
+- `scripts/serve-local.py`: the movie player with your own folders of movies, for this
+  computer or the home network (`--movies NAME=DIR --lan`). See docs/web.md, "Your own
+  movies on your network".
+
 - Movie editor: turn, size and stretch an actor with the mouse. *Spin*, *Tip*, *Roll*, *Size*
   and *Stretch* above the stage (keys 1 to 5) draw over the selected actor the line it
   turns about and a ring to pull round, or the corners and the knob to pull. The actor

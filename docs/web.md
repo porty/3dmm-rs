@@ -106,6 +106,36 @@ that is running or done is not repeated), opens the sample and plays it;
 `?content=original` loads the content at start. Picking a movie supersedes a download for
 an earlier pick still running.
 
+A page can give the player more movies than the samples:
+
+- `globalThis.MM_MOVIES_URL`: a movie list, one `path<TAB>size[<TAB>note[<TAB>url]]` a line
+  (`mm_web::parse_movie_list`; UTF-8, `#` comments). The path's folders become folders of
+  the player's list, the first naming the set. The note shows beside the name (*won't
+  open*). Without a URL the movie is at its path beside the list (percent-encoded by the
+  player); with one, at that URL relative to the list. Only the player reads it. The public
+  site sets no list, and nothing is asked for then.
+- `globalThis.MM_CONTENT = "original"`: load the original content at start, as
+  `?content=original` does.
+
+A listed movie is downloaded when it is picked, checked against its size, and not put in
+Cache Storage (the browser's own HTTP cache may keep it). The title and status line show the
+progress; picking another movie stops the download.
+
+### The movie list's folders
+
+`apps/movie-player/src/folders.rs`, the same on the desktop (the folders under
+`MM_MOVIES_DIR` or the settings file's `movies`). With one folder of movies, as on the public
+site, the list is plain. With more (or 100 movies) it shows a folder at a time, with the way
+back up above it and a search over every movie: words in the name, narrowed by words of the
+folders. A folder holding one movie is listed as that movie, and one holding only a folder is
+left out, so `archive/A/one.zip/One.3mm` is *One* in *A*. Names sort with numbers by value.
+
+Up and Down move in the list without opening anything; Enter opens a folder or movie,
+Backspace goes up. In the search, Enter opens the first hit, Down goes to the list, Esc
+clears. The open folder is remembered (`3dmm-rs.player.folder` in `localStorage`). On a page
+with a movie list the address follows the open movie, `player/?movie=Club/A/one.zip/One.3mm`,
+so it can be reloaded or sent to someone; a bare name still finds a sample first.
+
 ### Content packs
 
 Imported actors and props come as content packs ([import.md](import.md)): a folder with
@@ -179,7 +209,7 @@ changes:
   menu is open, the pointer rests on them (not on touch screens, where nothing hovers), or a
   wait-for-click pause waits (they say so). Paused, nothing wakes the page to check.
 - **Remembered** in `localStorage` (`3dmm-rs.player.sidebar`, `.speed`, `.volume`,
-  `.muted`), every access in `try`/`catch`: a private window or blocked site data just
+  `.muted`, `.folder`), every access in `try`/`catch`: a private window or blocked site data just
   starts with the defaults. Each change is written at once (storage is quick, and a tab can
   be closed at any moment), and only the values this tab changed, so two tabs don't undo
   each other's choices. (The desktop player keeps the same in its settings file, a second
@@ -350,12 +380,53 @@ python3 -m http.server 8000 -d target/site     # http://localhost:8000/player/?m
 ```
 
 `--apps movie-player` builds one app; `--dev` builds fast, unoptimized. Cache Storage and
-WebGPU need a secure context: `localhost` or HTTPS.
+WebGPU need a secure context: `localhost` or HTTPS (see below for what that means on a
+network).
+
+`scripts/web-folders-test.mjs` checks the movie list's folders, search and links, with
+`scripts/serve-local.py` serving made-up movies; run it with `BIND=` an address of this
+computer other than 127.0.0.1 to check a page that is not a secure context.
 
 Headless checks used Playwright with the system Chromium: wait for
 `canvas[data-rune-canvas]`, read the accessibility mirror (`[data-rune-a11y]`) for the
 status lines, click to start the sound, answer file choosers with `fileChooser.setFiles`
 (a directory for *Folder…*), and take screenshots.
+
+## Your own movies on your network
+
+`scripts/serve-local.py` serves the player with folders of your own movies, to watch them
+from another computer, tablet or phone at home:
+
+```sh
+scripts/serve-local.py --movies Club=/data/movies --lan
+```
+
+It prints the addresses to open (`http://192.168.1.20:8080/player/`). `--movies NAME=DIR` can
+be repeated; without `--lan` (or `--bind ADDRESS`) only this computer can connect. The first
+run builds the player in `target/site-local` (`--build` builds it again, after an update);
+the movies are served from where they are. It needs only Python 3, and for the build what
+[Building and testing locally](#building-and-testing-locally) needs.
+
+What it answers: GET and HEAD for the site's files and for the `.3mm` and `.vmm` files found
+under each DIR when it started. Links, hidden files, other files, folder listings and
+anything else on the disk are a 404. `--lan` refuses addresses outside private networks, and
+requests for another host's name are refused, so that a web page can't reach it through the
+browser. There is no password: anyone on the network can watch. A firewall must let the port
+in.
+
+If DIR, or the folder around it, has the `index.json` of the
+[community corpus](community-corpus.md), movies that didn't load there are marked *won't
+open*, and those that need another product's content *needs add-on*. The player refuses the
+latter until their content pack is added.
+
+**Plain HTTP.** Browsers treat `http://` pages of another computer as not secure and leave
+out Cache Storage, `crypto.subtle`, WebGPU, Web Locks and the clipboard. The player works
+without them, checked in headless Chromium on a LAN address: drawing (WebGL2 and the CPU
+canvas), sound (cpal's WebAudio backend needs no AudioWorklet), full screen, downloads
+(checked by size only, not hash). The difference: the 80 MB of original content is kept only
+by the browser's HTTP cache, so some visits download it again. For HTTPS give `--cert` and
+`--key` (PEM), from a local authority your devices trust, such as `mkcert`'s. With a
+self-signed certificate each browser warns first.
 
 ## Deployment
 
