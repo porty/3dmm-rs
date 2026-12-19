@@ -1,6 +1,6 @@
 //! Decode arbitrary bytes as a RIFF WAVE: never a panic, and decoded samples are finite
 //! and in [-1, 1], and no more than `most_samples` says. Of GSM 6.10 and MP3, there are as
-//! many as the movie's timing expects, and none if they can't be decoded.
+//! many as the movie's timing expects.
 //!
 //! The first byte picks a compressed format to put the rest in, plain or as
 //! `WAVE_FORMAT_EXTENSIBLE`, so that the decoders are reached without a valid RIFF in the
@@ -22,7 +22,8 @@ fn check(data: &[u8]) {
         assert!(p.samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
         ms = p.duration_ms();
     }
-    if matches!(w.format.effective_tag(), 0x31 | 0x55) {
+    // (An MP3 none of whose frames can be decoded is as long as if they could.)
+    if w.format.effective_tag() == 0x31 || w.format.effective_tag() == 0x55 && pcm.is_ok() {
         let (_, info) = mm_movie::sound::wave_info(data).unwrap();
         assert!((info - ms).abs() < 1e-3, "{info} {ms}");
     }

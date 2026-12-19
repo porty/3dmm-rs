@@ -105,7 +105,7 @@ impl fmt::Display for WaveError {
             WaveError::NoFmt => write!(f, "WAVE without a fmt chunk"),
             WaveError::NoData => write!(f, "WAVE without a data chunk"),
             WaveError::BadFmt(w) => write!(f, "bad WAVE fmt: {w}"),
-            WaveError::NoSound => write!(f, "WAVE without sound in its data"),
+            WaveError::NoSound => write!(f, "damaged: no sound in its data can be decoded"),
             WaveError::TooLong => write!(f, "too long to hold in memory"),
             WaveError::Unsupported(t) => match format_name(*t) {
                 // (One without a name has the number in it.)
@@ -283,15 +283,15 @@ pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
 
 /// Whether [`decode_parsed`] makes sound of it, or nothing of a sound that is empty (as a
 /// recording of no length is): a format it decodes, a header it accepts and data that holds
-/// some sound. At most the first block is decoded, and only an MP3's data is looked through.
+/// some sound. Only the first block is decoded, or an MP3's frames up to the first good one.
 pub fn check(w: &WaveFile<'_>) -> Result<(), WaveError> {
     let f = &w.format;
     let empty = w.data_len == 0;
     if f.effective_tag() == format::MPEG_LAYER3 {
-        return match packed_length(w) {
-            None if !empty => Err(WaveError::NoSound),
-            _ => Ok(()),
-        };
+        if !empty && !mp3::decodes(w.data)? {
+            return Err(WaveError::NoSound);
+        }
+        return Ok(());
     }
     let block = match f.effective_tag() {
         format::MS_ADPCM | format::IMA_ADPCM => usize::from(f.block_align),

@@ -245,3 +245,20 @@ fn what_is_refused_has_no_length() {
         assert_eq!(dec(&wave(0x55, ch, rate, 1, None, MP3_MONO)), mp3(MP3_MONO));
     }
 }
+
+/// An MP3 with nothing in it that can be decoded is damaged, not silent; its length, which
+/// the movie's timing uses, is that of its frames all the same. With one good frame it plays.
+#[test]
+fn mp3_without_a_good_frame_is_damaged() {
+    let mut bad = MP3_MONO[..104].to_vec();
+    bad[4..].fill(0xFF);
+    let bad = bad.repeat(6);
+    let w = |d: &[u8]| wave(0x55, 1, 22050, 1, None, d);
+    assert_eq!(decode(&w(&bad)), Err(WaveError::NoSound));
+    let (_, ms) = wave_info(&w(&bad)).unwrap();
+    assert!((ms - 6.0 * 576.0 / 22.05).abs() < 1e-6, "{ms}");
+    let mut silent = vec![0xFF, 0xF3, 0x40, 0xC0];
+    silent.resize(104, 0);
+    assert_eq!(mp3(&silent.repeat(4)).samples, vec![0.0; 4 * 576]);
+    assert_eq!(mp3(&[&bad[..], &silent].concat()).samples.len(), 7 * 576);
+}

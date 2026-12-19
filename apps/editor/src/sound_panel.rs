@@ -196,8 +196,18 @@ impl SoundWarning {
     }
 }
 
+/// What a sound file was chosen for, when it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SoundFor {
+    /// `Project::id`.
+    pub project: u64,
+    /// Speech or an effect.
+    sty: SoundType,
+}
+
 /// A sound file waiting to be imported.
 struct WaitingImport {
+    sty: SoundType,
     name: String,
     bytes: Vec<u8>,
     /// Dropped on the window, rather than chosen in the panel.
@@ -614,16 +624,28 @@ impl Studio {
         });
     }
 
-    /// A sound file was chosen: import a WAVE or MP3 as an effect (or speech, on the speech
-    /// tab), a MIDI file as music.
+    /// What a sound file chosen now is for: this movie; as speech on the speech tab, else as
+    /// an effect.
+    pub(crate) fn sound_for(&self) -> SoundFor {
+        SoundFor {
+            project: self.project.id,
+            sty: match self.sound.tab {
+                SoundTab::Class(SoundType::Speech) => SoundType::Speech,
+                _ => SoundType::Effect,
+            },
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn import_sound(&mut self, name: &str, bytes: Vec<u8>) -> Option<Tag> {
+        self.import_sound_as(name, bytes, self.sound_for().sty)
+    }
+
+    /// Import a WAVE or MP3 as `sty`, a MIDI file as music.
+    fn import_sound_as(&mut self, name: &str, bytes: Vec<u8>, sty: SoundType) -> Option<Tag> {
         let stem = std::path::Path::new(name)
             .file_stem()
             .map_or_else(|| name.to_string(), |s| s.to_string_lossy().into_owned());
-        let sty = match self.sound.tab {
-            SoundTab::Class(SoundType::Speech) => SoundType::Speech,
-            _ => SoundType::Effect,
-        };
         let tag = self.sound_op(SoundOp::Import {
             name: stem,
             sty,
@@ -672,13 +694,27 @@ impl Studio {
     }
 
     /// Import a sound file chosen or dropped: a small one at once, a large one when the
-    /// status line has been drawn.
-    pub(crate) fn import_soon(&mut self, name: String, bytes: Vec<u8>, dropped: bool) {
+    /// status line has been drawn. One chosen for a movie that isn't open any more (the file
+    /// took that long to read) is left out.
+    pub(crate) fn import_soon(
+        &mut self,
+        to: SoundFor,
+        name: String,
+        bytes: Vec<u8>,
+        dropped: bool,
+    ) {
+        if to.project != self.project.id {
+            self.alert(format!(
+                "{name} was not imported: another movie was opened before it was read"
+            ));
+            return;
+        }
         let large = bytes.len() >= SLOW_IMPORT_BYTES;
         if large {
             self.status = format!("Importing {name}…");
         }
         self.sound.imports.push_back(WaitingImport {
+            sty: to.sty,
             name,
             bytes,
             dropped,
@@ -695,7 +731,11 @@ impl Studio {
         let Some(w) = self.sound.imports.pop_front() else {
             return;
         };
-        if self.import_sound(&w.name, w.bytes).is_some() && w.dropped {
+        if self.import_sound_as(&w.name, w.bytes, w.sty).is_none() {
+            // The status line may go on to something else at once (the save this was for).
+            let why = self.status.split_once(": ").map_or("", |s| s.1);
+            self.alert(format!("{} was not imported: {why}", w.name));
+        } else if w.dropped {
             self.open_library(LibTab::Sounds);
             self.notify(format!("Imported {}", w.name));
         }
@@ -728,10 +768,10 @@ impl Studio {
         !self.sound.imports.is_empty()
     }
 
-    fn on_wave(&mut self, r: OpenedResult) {
+    pub(crate) fn on_wave(&mut self, to: SoundFor, r: OpenedResult) {
         match r {
             Ok(Some(f)) => {
-                self.import_soon(f.name, f.bytes, false);
+                self.import_soon(to, f.name, f.bytes, false);
             }
             Ok(None) => {}
             Err(e) => self.status = format!("Import: {e}"),
@@ -884,13 +924,15 @@ impl Studio {
                 .wrap(),
             );
         }
+        // (The button's dialog keeps what it was when the button was pressed.)
+        let to = self.sound_for();
         c = c.child(open_file_button(
             theme,
             "snd-import",
             "Import…",
             FileRequest::new("Import a sound")
                 .filter("Sounds (WAVE, MP3, MIDI)", &crate::SOUND_EXTENSIONS),
-            |s: &mut Studio, r| s.on_wave(r),
+            move |s: &mut Studio, r| s.on_wave(to, r),
         ));
         // Where it goes and how.
         let actor = self.selected.map(|a| self.actor_name(a));

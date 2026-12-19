@@ -100,6 +100,9 @@ const TILE: (f32, f32) = (136.0, 77.0);
 const CENTRE_MIN_W: f32 = 480.0;
 /// How long a notice ("Saved") shows, in seconds.
 const TOAST_S: f64 = 2.5;
+/// Seconds a notice of something that went wrong stays, and how many show at a time.
+const ALERT_S: f64 = 8.0;
+const ALERTS: usize = 3;
 /// Remembered preferences are written this long (seconds) after the last change.
 const PREFS_SAVE_S: f64 = 1.0;
 
@@ -568,6 +571,8 @@ struct Studio {
     prefs_error_shown: bool,
     /// A notice over the bottom of the stage ("Saved") and the clock it goes at.
     toast: Option<(String, f64)>,
+    /// What went wrong, above it, where the status line may not say it for long.
+    alerts: Vec<(String, f64)>,
     /// The warning about sounds that can't be played.
     sound_warning: sound_panel::SoundWarning,
     /// The window's title as last set.
@@ -683,6 +688,7 @@ impl Studio {
             prefs_on: false,
             prefs_error_shown: false,
             toast: None,
+            alerts: Vec::new(),
             sound_warning: Default::default(),
             window_title: String::new(),
             menu: None,
@@ -695,6 +701,15 @@ impl Studio {
     /// Shows `msg` over the bottom of the stage for a moment.
     fn notify(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), self.clock + TOAST_S));
+    }
+
+    /// Say that something went wrong, in the status line and over the stage.
+    fn alert(&mut self, msg: String) {
+        self.status = msg.clone();
+        if self.alerts.len() == ALERTS {
+            self.alerts.remove(0);
+        }
+        self.alerts.push((msg, self.clock + ALERT_S));
     }
 
     /// The window's title: the movie's name, a dot while there are unsaved changes.
@@ -1438,6 +1453,17 @@ impl Studio {
     /// A file dropped on the window: a movie opens (asking about unsaved changes first),
     /// a sound joins the movie's sounds, a zip of a content pack joins the library.
     pub(crate) fn dropped(&mut self, name: String, path: Option<PathBuf>, bytes: Vec<u8>) {
+        self.dropped_for(self.sound_for(), name, path, bytes);
+    }
+
+    /// [`Self::dropped`], a sound being for `to`, as it was when it was dropped.
+    pub(crate) fn dropped_for(
+        &mut self,
+        to: sound_panel::SoundFor,
+        name: String,
+        path: Option<PathBuf>,
+        bytes: Vec<u8>,
+    ) {
         match drop_kind(&name) {
             Some(DropKind::Movie) => {
                 // Not the file a pending Open… picked: its save-in-place handle is dropped.
@@ -1447,10 +1473,10 @@ impl Studio {
                 self.on_opened(Ok(Some(mm_gui::files::OpenedFile { name, path, bytes })))
             }
             Some(DropKind::Sound) => {
-                if self.cursor().scene.is_none() {
+                if to.project == self.project.id && self.cursor().scene.is_none() {
                     self.status = format!("{name}: add a scene first, then drop the sound");
                 } else {
-                    self.import_soon(name, bytes, true);
+                    self.import_soon(to, name, bytes, true);
                 }
             }
             Some(DropKind::Pack) => {
@@ -2584,6 +2610,18 @@ impl App for Studio {
                 t.wake_at(*until);
             }
         }
+        if self.prompt.is_some() {
+            // They are behind the question, and stay until after it.
+            for a in &mut self.alerts {
+                a.1 = now + ALERT_S;
+            }
+        }
+        let shown = self.alerts.len();
+        self.alerts.retain(|a| now < a.1);
+        changed |= self.alerts.len() != shown;
+        if let Some((_, until)) = self.alerts.first() {
+            t.wake_at(*until);
+        }
         let title = self.window_title();
         if title != self.window_title {
             t.rune().set_title(title.clone());
@@ -2969,6 +3007,35 @@ impl App for Studio {
                             .child(mm_gui::rune::icon(&icons::CHECK, 16.0).color(theme.accent))
                             .child(label(theme, msg.clone())),
                     ),
+            );
+        }
+        if !self.alerts.is_empty() {
+            let mut list = col()
+                .key("alerts")
+                .role("alert")
+                .w_full()
+                .max_w(560.0)
+                .min_w(0.0)
+                .px(12.0)
+                .py(10.0)
+                .gap(6.0)
+                .radius(10.0)
+                .fill(theme.panel)
+                .border(1.0, theme.panel_border)
+                .shadow(3.0, 12.0, mm_gui::Color::BLACK.alpha(0.4));
+            for (msg, _) in &self.alerts {
+                let icon = mm_gui::rune::icon(&icons::WARNING, 16.0).color(theme.accent);
+                list = list.child(
+                    (row().w_full().gap(8.0).child(icon))
+                        .child(label(theme, msg.clone()).wrap().w(0.0).min_w(0.0).grow(1.0)),
+                );
+            }
+            stage_box = stage_box.child(
+                row()
+                    .key("alerts-row")
+                    .pin(Some(8.0), None, Some(8.0), Some(58.0))
+                    .center()
+                    .child(list),
             );
         }
         if let Some(o) = self.text_overlay(cx, theme) {

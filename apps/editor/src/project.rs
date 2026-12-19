@@ -19,6 +19,8 @@ pub struct Project {
     /// Bumped by every change to the document (commands, undo, redo). Unique across
     /// projects too, so views made for another movie are never taken for this one's.
     pub generation: u64,
+    /// Unique, and the same for as long as this movie is open.
+    pub id: u64,
     /// Unsaved apart from the history: restored from a browser autosave.
     pub unsaved: bool,
     /// The state being written to the movie's file, by a save that finishes later (web).
@@ -56,6 +58,7 @@ impl Project {
             path: None,
             name: "Untitled.3mm".into(),
             generation: next_generation(),
+            id: next_generation(),
             unsaved: false,
             writing: None,
             vmm: None,
@@ -92,6 +95,7 @@ impl Project {
             path,
             name,
             generation: next_generation(),
+            id: next_generation(),
             unsaved: false,
             writing: None,
             vmm,

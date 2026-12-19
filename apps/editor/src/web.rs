@@ -63,6 +63,8 @@ type Job = Box<dyn FnOnce(&mut Studio)>;
 #[derive(Default)]
 pub struct Web {
     pub content: mm_web::Content,
+    /// The files dropped and not read yet, by number, and what a sound was dropped for.
+    dropped: Vec<(u64, crate::sound_panel::SoundFor)>,
     /// `content.generation` last taken over.
     generation: u64,
     /// Bumped when the document is replaced (New, Open, Restore).
@@ -191,11 +193,21 @@ impl Studio {
             |name| crate::drop_kind(name).is_some(),
             |s, d| match d {
                 web::Dropped::Refused { name, .. } => s.dropped(name, None, Vec::new()),
-                web::Dropped::Started { name, .. } => s.status = format!("Reading {name}…"),
-                web::Dropped::Read { name, bytes, .. } => match bytes {
-                    Ok(bytes) => s.dropped(name, None, bytes),
-                    Err(e) => s.status = e,
-                },
+                web::Dropped::Started { drop, name } => {
+                    s.status = format!("Reading {name}…");
+                    s.web.dropped.push((drop, s.sound_for()));
+                }
+                web::Dropped::Read { drop, name, bytes } => {
+                    // Those before it that were never read were superseded.
+                    let to = (s.web.dropped.iter().find(|d| d.0 == drop)).map(|d| d.1);
+                    s.web.dropped.retain(|d| d.0 > drop);
+                    match bytes {
+                        Ok(bytes) => {
+                            s.dropped_for(to.unwrap_or(s.sound_for()), name, None, bytes);
+                        }
+                        Err(e) => s.status = e,
+                    }
+                }
             },
         );
         self.web.want_movie = web::query("movie");

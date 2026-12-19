@@ -89,7 +89,8 @@ decoder:
   reported and left out; shorter ones after it may still fit, and music doesn't count.
 
 Both are also known in a `WAVE_FORMAT_EXTENSIBLE` header. One that can't be decoded has no
-length, so nothing waits for it.
+length, so nothing waits for it; but MP3 frames none of which can be decoded keep theirs. Those
+are damaged, not silent: they don't play, with a warning, and can't be imported.
 
 Against ffmpeg, all 536 distinct MP3 sounds have the same length to the sample; the
 difference is below −106 dB in all but one, which starts in the middle of a stream, where
@@ -108,7 +109,7 @@ the movie plays. The reasons (`mm_audio::unplayable`) are a format without a dec
 (`wave::format_name`: TrueSpeech for 0x22, MSN Audio for 0x32; else the number), damaged data,
 and the limit on the waves of one movie. `mmmovie` uses the same names in its messages.
 
-All of it is found when the movie is opened without decoding, in sounds that a scene uses (in
+All of it is found when the movie is opened without decoding more than a first block or frame, in sounds that a scene uses (in
 the editor, all the movie stores; the limit counts those its scenes play); each sound counts
 once. Damaged are a header that makes no sense, data without a whole block or frame of sound
 in it, and MIDI without an event that can be read. A sound whose data has no length is empty,

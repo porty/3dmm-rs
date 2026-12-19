@@ -1340,8 +1340,13 @@ fn mp3_files() {
     assert_eq!(sound.info.sty, SoundType::Effect);
     let ms = sound.info.duration_ms.unwrap();
     assert!((ms - 9000.0 / 22.05).abs() < 0.2, "{ms}");
-    s.import_soon("named wrong.wav".into(), SHORT.to_vec(), false);
-    s.import_soon("the other way.mp3".into(), wave(), false);
+    s.import_soon(
+        s.sound_for(),
+        "named wrong.wav".into(),
+        SHORT.to_vec(),
+        false,
+    );
+    s.import_soon(s.sound_for(), "the other way.mp3".into(), wave(), false);
     assert_eq!(s.sound_list().len(), 3);
 
     // The long one, with a short one after it, through the window's frames.
@@ -1366,6 +1371,7 @@ fn mp3_files() {
     assert_eq!(s.prompt, Some(Pending::Open));
 
     s.import_soon(
+        s.sound_for(),
         "broken.mp3".into(),
         b"ID3\x03\0\0\0\0\0\x05".to_vec(),
         false,
@@ -1375,7 +1381,12 @@ fn mp3_files() {
         "{}",
         s.status
     );
-    s.import_soon("text.mp3".into(), b"not music".to_vec(), false);
+    s.import_soon(
+        s.sound_for(),
+        "text.mp3".into(),
+        b"not music".to_vec(),
+        false,
+    );
     assert!(s.status.contains("not a WAVE, MP3 or MIDI"), "{}", s.status);
     assert_eq!(s.sound_list().len(), 6);
 }
@@ -1438,6 +1449,114 @@ fn waiting_imports_stay_with_their_movie() {
     s.replace_project(Project::new_movie().unwrap());
     assert!(!s.imports_wait());
     let _ = lib;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A sound chosen for one movie and read after another was opened goes into neither.
+#[test]
+fn a_sound_read_too_late_is_left_out() {
+    let Some((mut s, _ed, lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    let file = |name: &str| {
+        Ok(Some(mm_gui::files::OpenedFile {
+            name: name.into(),
+            path: None,
+            bytes: wave(),
+        }))
+    };
+    let to = s.sound_for();
+    // Changes to the movie, and saving it under a name, don't matter.
+    s.extend_scene();
+    s.project.name = "other name.3mm".into();
+    s.on_wave(to, file("in time.wav"));
+    assert_eq!((s.sound_list().len(), s.alerts.len()), (1, 0));
+    let bytes = s.project.save_bytes(Some(lib)).unwrap().0;
+    s.open_bytes_now("b.3mm".into(), None, bytes);
+    s.on_wave(to, file("late.wav"));
+    s.dropped_for(to, "late too.wav".into(), None, wave());
+    assert_eq!(s.sound_list().len(), 1);
+    assert!(!s.imports_wait() && !s.modified());
+    let said: Vec<&str> = s.alerts.iter().map(|a| a.0.as_str()).collect();
+    assert_eq!(said.len(), 2);
+    assert!(said[0].starts_with("late.wav was not imported: another movie was opened"));
+    assert!(said[1].starts_with("late too.wav was not imported"));
+    s.on_wave(s.sound_for(), file("new.wav"));
+    assert_eq!(s.sound_list().len(), 2);
+}
+
+/// Speech or an effect: what it was chosen as, though the list shows something else by the
+/// time it is imported.
+#[test]
+fn queued_sounds_keep_their_class() {
+    let plain = include_bytes!("../../../crates/mm-audio/tests/fixtures/plain.mp3");
+    let long = plain[..104 * 17].repeat(175);
+    let Some((mut s, _ed, _lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    s.sound.tab = crate::sound_panel::SoundTab::Class(SoundType::Speech);
+    s.import_soon(s.sound_for(), "one.mp3".into(), long.clone(), false);
+    s.import_soon(s.sound_for(), "two.mp3".into(), long.clone(), false);
+    s.sound.tab = crate::sound_panel::SoundTab::Class(SoundType::Music);
+    s.import_soon(s.sound_for(), "three.mp3".into(), long, false);
+    s.finish_imports();
+    let sounds = s.project.doc().sounds().iter();
+    let got: Vec<_> = sounds.map(|s| (s.info.name.as_str(), s.info.sty)).collect();
+    assert_eq!(
+        got,
+        [
+            ("one", SoundType::Speech),
+            ("two", SoundType::Speech),
+            ("three", SoundType::Effect)
+        ]
+    );
+}
+
+/// A waiting sound that can't be imported after all is told over the stage, also when saving
+/// or opening has the status line at once; behind a question, until after it.
+#[test]
+fn a_failed_import_is_seen_after_a_save() {
+    let Some((mut s, _ed, _lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("mm-editor-failed-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = |s: &mut Studio, name: &str| {
+        s.import_soon(s.sound_for(), name.into(), vec![7; 300 << 10], false);
+        assert!(s.imports_wait());
+    };
+    bad(&mut s, "bad.mp3");
+    assert!(s.save_to(dir.join("m.3mm")));
+    assert!(s.status.starts_with("Saved") && s.toast.is_some());
+    assert_eq!(s.alerts.len(), 1);
+    let text = s.alerts[0].0.clone();
+    assert!(
+        text.starts_with("bad.mp3 was not imported: ") && text.contains("not a WAVE, MP3 or MIDI"),
+        "{text}"
+    );
+    bad(&mut s, &format!("worse{}.mp3", " and worse".repeat(12)));
+    s.extend_scene();
+    s.run_cmd(Cmd::New);
+    assert_eq!((s.prompt, s.alerts.len()), (Some(Pending::New), 2));
+
+    let mut rt = crate::scene_time::tests::window(s, (1000.0, 700.0));
+    let wait = |rt: &mut mm_gui::rune::Runtime<Studio>, s: f32| {
+        for _ in 0..(s / 0.1) as usize {
+            rt.frame(0.1);
+        }
+    };
+    wait(&mut rt, 2.0 * ALERT_S as f32);
+    assert_eq!(rt.state.alerts.len(), 2);
+    rt.state.finish_pending();
+    wait(&mut rt, 1.0);
+    assert_eq!(rt.state.scene_count(), 0);
+    let [x, y, w, h] = rt.presented("alerts").unwrap().0;
+    assert!(
+        x > 0.0 && x + w < 1000.0 && y > 0.0 && (70.0..160.0).contains(&h),
+        "{x} {y} {w} {h}"
+    );
+    wait(&mut rt, 1.5 * ALERT_S as f32);
+    assert!(rt.state.alerts.is_empty() && rt.presented("alerts").is_none());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

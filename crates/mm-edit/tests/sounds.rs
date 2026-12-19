@@ -743,6 +743,15 @@ fn gsm_and_mp3_sounds_are_converted() {
     assert!(e.contains("longer than"), "{e}");
 }
 
+/// Damaged through and through, it is refused like an `.mp3` file.
+#[test]
+fn mp3_waves_without_a_good_frame_are_refused() {
+    let mut bad = [0xFF; 104];
+    bad[..4].copy_from_slice(&[0xFF, 0xF3, 0x40, 0xC0]);
+    let e = mm_edit::convert_wave(&wave(0x55, 1, 22050, 0, &bad.repeat(20))).unwrap_err();
+    assert!(e.to_string().contains("damaged"), "{e}");
+}
+
 /// An `.mp3` is stored in the format of retail's own imports, which it plays, and comes back
 /// from the saved movie as the sound that was encoded: 9000 samples at 22050 Hz, a tone from
 /// sample 2000 to 7000.

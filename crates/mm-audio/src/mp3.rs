@@ -3,7 +3,7 @@
 //!
 //! The sound of a WAVE is as long as its frames, whatever they hold: one that can't be decoded (its
 //! data is corrupt, or began in a frame that is missing) is silence, and the encoder's delay
-//! at the start stays (what the Windows codec did with it isn't known). The rate and
+//! at the start stays; with none that can be decoded it is damaged, not silent (what the Windows codec did with it isn't known). The rate and
 //! channels are the frames', not the `fmt` chunk's.
 
 use mm_movie::mp3::{Frame, MAX_SAMPLES, frames, header, length};
@@ -26,8 +26,66 @@ fn decoder() -> Result<MpaDecoder, WaveError> {
 /// Decode a WAVE's data to mono samples.
 pub fn decode(data: &[u8]) -> Result<Pcm, WaveError> {
     let (rate, n) = length(data).ok_or(WaveError::NoSound)?;
-    let (samples, _) = decode_frames(data, frames(data), n)?;
+    let (samples, decoded) = decode_frames(data, frames(data), n)?;
+    if decoded == 0 {
+        return Err(WaveError::NoSound);
+    }
     Ok(Pcm { rate, samples })
+}
+
+/// Whether [`decode`] finds a frame that can be decoded: it goes on only to the first one.
+pub(crate) fn decodes(data: &[u8]) -> Result<bool, WaveError> {
+    let mut of = FrameDecoder::new(data)?;
+    let mut n = 0;
+    for f in frames(data) {
+        if n >= MAX_SAMPLES {
+            break;
+        }
+        if of.decode(&f)?.is_some() {
+            return Ok(true);
+        }
+        n += usize::from(f.samples);
+    }
+    Ok(false)
+}
+
+/// The decoder, fed the frames of `data` in order.
+struct FrameDecoder<'a> {
+    data: &'a [u8],
+    dec: MpaDecoder,
+    /// Channels of the frame before, and where it ended.
+    before: Option<(u16, usize)>,
+    last: Vec<u8>,
+}
+
+impl<'a> FrameDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<FrameDecoder<'a>, WaveError> {
+        Ok(FrameDecoder {
+            data,
+            dec: decoder()?,
+            before: None,
+            last: Vec::new(),
+        })
+    }
+
+    /// What `f` decodes to; `None` if it can't be decoded.
+    fn decode(&mut self, f: &Frame) -> Result<Option<GenericAudioBufferRef<'_>>, WaveError> {
+        // The decoder keeps to the number of channels it started with; and after a gap, what
+        // it holds of the frames before isn't what the next one goes on from.
+        if self.before.is_some_and(|b| b != (f.channels, f.start)) {
+            self.dec = decoder()?;
+        }
+        self.before = Some((f.channels, f.start + f.len));
+        let data = self.data;
+        let bytes = data.get(f.start..f.start + f.len).unwrap_or_else(|| {
+            self.last.clear();
+            self.last.extend_from_slice(&data[f.start..]);
+            self.last.resize(f.len, 0);
+            &self.last
+        });
+        let packet = PacketRef::new(0, Timestamp::ZERO, Duration::ZERO, bytes);
+        Ok(self.dec.decode_ref(&packet).ok())
+    }
 }
 
 /// The mono samples of `frames`, which are in `data` and have `n` samples, and how many of
@@ -41,29 +99,14 @@ fn decode_frames(
     samples
         .try_reserve_exact(n + 1152)
         .map_err(|_| WaveError::TooLong)?;
-    let mut dec = decoder()?;
+    let mut of = FrameDecoder::new(data)?;
     let mut decoded = 0;
-    let mut before = None;
-    let mut last = Vec::new();
     for f in frames {
         if samples.len() >= MAX_SAMPLES {
             break;
         }
-        // The decoder keeps to the number of channels it started with; and after a gap, what
-        // it holds of the frames before isn't what the next one goes on from.
-        let now = (f.channels, f.start);
-        if before.is_some_and(|b| b != now) {
-            dec = decoder()?;
-        }
-        before = Some((f.channels, f.start + f.len));
-        let bytes = data.get(f.start..f.start + f.len).unwrap_or_else(|| {
-            last.extend_from_slice(&data[f.start..]);
-            last.resize(f.len, 0);
-            &last
-        });
         let end = samples.len() + usize::from(f.samples);
-        let packet = PacketRef::new(0, Timestamp::ZERO, Duration::ZERO, bytes);
-        if let Ok(GenericAudioBufferRef::F32(b)) = dec.decode_ref(&packet) {
+        if let Some(GenericAudioBufferRef::F32(b)) = of.decode(&f)? {
             decoded += 1;
             let planes = || (0..b.num_planes()).filter_map(|i| b.plane(i));
             let ch = planes().count().max(1) as f32;

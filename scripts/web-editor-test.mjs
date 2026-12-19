@@ -1287,7 +1287,29 @@ if (want('mp3')) {
   const [ms, said] = await p.evaluate(() => [window.__long, window.__said]);
   check(said, `a dropped one too; the status line said so first (longest task ${Math.round(ms)} ms)`);
   await choose('notes.mp3', Buffer.from('not music'));
-  check(/not a WAVE, MP3 or MIDI file/.test(await waitText(p, /Import Sound: /, 10000)), 'what is not one is refused');
+  check(/not a WAVE, MP3 or MIDI file/.test(await waitText(p, /notes\.mp3 was not imported: /, 10000)), 'what is not one is refused');
+  // Chosen for one movie, and read only after another was opened: it goes into neither.
+  await p.evaluate(() => {
+    const read = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = async function () {
+      if (this.name === 'late.mp3') await new Promise(r => { window.__readLate = r; });
+      return read.call(this);
+    };
+  });
+  await choose('late.mp3', read('id3-gapless.mp3'));
+  await p.waitForFunction(() => window.__readLate, null, { timeout: 10000 });
+  await p.evaluate(async () => {
+    const bytes = await (await fetch('../data/samples/JUNGLE.3MM')).arrayBuffer();
+    const t = new DataTransfer();
+    t.items.add(new File([bytes], 'other.3mm'));
+    for (const k of ['dragenter', 'dragover', 'drop']) document.body.dispatchEvent(new DragEvent(k, { dataTransfer: t, bubbles: true, cancelable: true }));
+  });
+  await waitText(p, /Don't Save, Open/, 10000);
+  await click(p, "Don't Save, Open");
+  await waitText(p, /Opened other/, 20000);
+  await p.evaluate(() => window.__readLate());
+  const late = await waitText(p, /late\.mp3 was not imported/, 10000);
+  check(/another movie was opened/.test(late) && !/Play “late”/.test(late), 'one read after another movie was opened is left out, and that is said');
   await ctx.close();
 }
 

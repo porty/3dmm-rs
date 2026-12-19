@@ -65,10 +65,6 @@ pub fn check_with<D: AsRef<[u8]>>(
         Some(SoundKind::Wave { format, .. }) if id.tag == tags::WAVE => format,
         _ => return Some(Reason::Damaged),
     };
-    // Measuring it looked for its frames.
-    if tag == format::MPEG_LAYER3 && info.duration_ms.is_some_and(|ms| ms > 0.0) {
-        return None;
-    }
     if !format::DECODED.contains(&tag) {
         return Some(Reason::Format(tag));
     }
@@ -213,6 +209,8 @@ mod tests {
     fn reasons() {
         let mut frame = vec![0xFF, 0xF3, 0x40, 0xC0];
         frame.resize(104, 0);
+        let mut broken = frame.clone();
+        broken[4..].fill(0xFF);
         let msnd = [1, 0, 3, 3, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0].to_vec();
         for (tag, data, want) in [
             (tags::WAVE, wav(0x22, 1, &[0; 64]), Some("TrueSpeech")),
@@ -228,6 +226,13 @@ mod tests {
             (tags::WAVE, wav(0x31, 0, &[0; 65]), None),
             (tags::WAVE, wav(0x55, 0, &frame.repeat(3)), None),
             (tags::WAVE, wav(0x55, 0, b"no frames"), Some("damaged")),
+            // (Those above are silent.) None can be decoded; or one of them.
+            (tags::WAVE, wav(0x55, 0, &broken.repeat(5)), Some("damaged")),
+            (
+                tags::WAVE,
+                wav(0x55, 0, &[&broken.repeat(5)[..], &frame, &broken].concat()),
+                None,
+            ),
             (tags::WAVE, b"nonsense".to_vec(), Some("damaged")),
             // Less than a frame or block of sound, or none of what the header says.
             (tags::WAVE, wav(0x31, 0, &[0; 32]), Some("damaged")),
