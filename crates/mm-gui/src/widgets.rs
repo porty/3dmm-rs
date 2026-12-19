@@ -351,7 +351,6 @@ pub fn warning_row<S: 'static>(
     let mut c = col()
         .key(key)
         .role("status")
-        .label(text)
         .w_full()
         .px(12.0)
         .py(6.0)
@@ -363,16 +362,21 @@ pub fn warning_row<S: 'static>(
             col()
                 .key(format!("{key}-list").as_str())
                 .role("list")
+                .label("Details")
+                // (By the keyboard, to scroll it.)
+                .focusable(true)
+                .keyboard_focus_only()
                 .w_full()
                 .max_h(132.0)
                 .px(26.0)
                 .gap(2.0)
                 .scroll(ScrollSpec::default())
-                .children(
-                    lines
-                        .iter()
-                        .map(|l| caption(theme, l.clone()).role("listitem").truncate()),
-                ),
+                .children(lines.iter().map(|l| {
+                    row()
+                        .role("listitem")
+                        .w_full()
+                        .child(caption(theme, l.clone()).truncate().min_w(0.0))
+                })),
         );
     }
     c
