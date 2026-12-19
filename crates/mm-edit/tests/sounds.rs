@@ -742,3 +742,50 @@ fn gsm_and_mp3_sounds_are_converted() {
     let e = convert_wave(&gsm).unwrap_err().to_string();
     assert!(e.contains("longer than"), "{e}");
 }
+
+/// An `.mp3` is stored in the format of retail's own imports, which it plays, and comes back
+/// from the saved movie as the sound that was encoded: 9000 samples at 22050 Hz, a tone from
+/// sample 2000 to 7000.
+#[test]
+fn mp3_files_are_stored_as_retail_plays_them() {
+    let file = include_bytes!("../../mm-audio/tests/fixtures/id3-gapless.mp3");
+    for pcm in [false, true] {
+        let mut doc = MovieDoc::new("t").unwrap();
+        let tag = doc
+            .import_sound("song.mp3", SoundType::Speech, file, pcm)
+            .unwrap();
+        let info = &doc.user_sound(tag.cno).unwrap().info;
+        assert_eq!(
+            (info.sty, info.name.as_str()),
+            (SoundType::Speech, "song.mp3")
+        );
+        let saved = mm_chunky::ChunkyFile::from_bytes(bytes(&doc)).unwrap();
+        let wave = saved.data_of(tags::WAVE, mm_core::ChunkNumber(0)).unwrap();
+        let w = mm_audio::wave::parse(&wave).unwrap();
+        let f = &w.format;
+        let want = if pcm { (1, 1, 1, 8) } else { (2, 1, 256, 4) };
+        assert_eq!((f.tag, f.channels, f.block_align, f.bits), want);
+        assert_eq!(f.rate, IMPORT_RATE);
+        let p = mm_audio::wave::decode(&wave).unwrap().samples;
+        assert_eq!(p.len(), 4500);
+        let loud = |r: std::ops::Range<usize>| p[r].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(loud(0..900) < 0.05 && loud(3600..4500) < 0.05);
+        assert!(loud(1010..1100) > 0.4 && loud(3390..3490) > 0.4);
+    }
+}
+
+#[test]
+fn mp3_files_are_limited_and_refused_with_a_reason() {
+    let error = |f: &[u8]| convert_wave(f).unwrap_err().to_string();
+    // A silent frame of 8000 Hz: 576 samples in 72 bytes. 600 s is 8333.3 of them.
+    let mut frame = vec![0xFF, 0xE3, 0x18, 0xC0];
+    frame.resize(72, 0);
+    let e = error(&frame.repeat(8334));
+    assert!(e.contains("longer than 10 minutes"), "{e}");
+    assert!(convert_wave(&frame.repeat(8333)).is_ok());
+    let e = error(include_bytes!("../../mm-audio/tests/fixtures/free.mp3"));
+    assert!(e.contains("free-format"), "{e}");
+    let e = error(b"ID3\x03\0\0\0\0\x10\0 cut off");
+    assert!(e.contains("MP3") && e.contains("damaged"), "{e}");
+    assert!(error(b"words").contains("not a WAVE, MP3 or MIDI file"));
+}

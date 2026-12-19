@@ -31,7 +31,7 @@ const KBPS_1: [u32; 14] = [
 const KBPS_2: [u32; 14] = [8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
 
 /// The frame whose header is at `start`, which may reach past the end of the data.
-fn header(data: &[u8], start: usize) -> Option<Frame> {
+pub fn header(data: &[u8], start: usize) -> Option<Frame> {
     let h = data.get(start..start.checked_add(4)?)?;
     // 11 sync bits, Layer III.
     if h[0] != 0xFF || h[1] & 0xE6 != 0xE2 {

@@ -197,6 +197,7 @@ jobs:
           - { crate: mm-movie, target: codec, max_len: 1048576 }
           - { crate: mm-movie, target: vmm, max_len: 1048576 }
           - { crate: mm-audio, target: wave_decode, max_len: 65536 }
+          - { crate: mm-audio, target: mp3_file, max_len: 65536 }
           - { crate: mm-audio, target: mids_parse, max_len: 4096 }
           - { crate: mm-audio, target: soundfont, max_len: 65536 }
           - { crate: mm-gltf, target: gltf_import, max_len: 1048576 }

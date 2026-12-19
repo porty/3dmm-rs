@@ -1,7 +1,7 @@
 //! Sounds (editor milestone M5): scene sounds (`SCEN::FAddSndCore`, `RemSndCore`,
 //! `SetSndVlmCore`), actor sounds (`ACTR::FSetSndCore`, `FDeleteSndCore`,
-//! `FSetVlmSnd`, through the port in `mm_movie::play::actor`), and importing WAVE and
-//! MIDI files as user sounds (`MVIE::FCopySndFileToMvie`, `MSND::FCopyWave`,
+//! `FSetVlmSnd`, through the port in `mm_movie::play::actor`), and importing WAVE, MP3
+//! and MIDI files as user sounds (`MVIE::FCopySndFileToMvie`, `MSND::FCopyWave`,
 //! `MSND::FCopyMidi`).
 //!
 //! A sound is named by its `MSND` tag: a library sound by its product's sid, a user
@@ -17,6 +17,9 @@ use mm_movie::encode::{self, Format};
 use mm_movie::file::{SceneEvent, SceneEventKind, SceneSound, SoundType, tags};
 use mm_movie::play::actor::{ActorPlay, EditLookup, SoundFacts};
 use mm_movie::sound::{SoundInfo, SoundKind, midi_stream_duration, wave_info};
+
+use mm_audio::mp3::Mp3File;
+use mm_audio::wave::Pcm;
 
 use crate::actor::{ActorEnv, EditSink, no_actor, play_at, store};
 use crate::doc::{MovieDoc, SceneDoc, UserSound};
@@ -91,7 +94,8 @@ pub const MAX_MIDI_IMPORT_SECONDS: u32 = 1800;
 /// rules, nibbles rounded to the nearest step). Anything the decoder reads can be
 /// imported: PCM 8/16/24/32-bit, IEEE float, MS and IMA ADPCM, GSM 6.10 and MP3, at
 /// [`MIN_IMPORT_RATE`]..=[`MAX_IMPORT_RATE`] Hz, mono or stereo (mixed down), up to
-/// [`MAX_IMPORT_SECONDS`] long. Fails with a message for anything else; the limits are
+/// [`MAX_IMPORT_SECONDS`] long. So can `.mp3` files, told by what is in them
+/// ([`mm_audio::mp3::Mp3File`]). Fails with a message for anything else; the limits are
 /// checked before anything the size of the sound is allocated.
 pub fn convert_wave(file: &[u8]) -> Result<Vec<u8>> {
     convert(file, true)
@@ -103,14 +107,50 @@ pub fn convert_wave_pcm(file: &[u8]) -> Result<Vec<u8>> {
     convert(file, false)
 }
 
+/// A check of a sound's sample rate and length against the import's limits.
+fn check_limits(rate: u32, samples: u64) -> Result<()> {
+    if !(MIN_IMPORT_RATE..=MAX_IMPORT_RATE).contains(&rate) {
+        return Err(Error::invalid(format!(
+            "the sound's sample rate ({rate} Hz) is outside \
+             {MIN_IMPORT_RATE}..={MAX_IMPORT_RATE} Hz"
+        )));
+    }
+    if samples > u64::from(MAX_IMPORT_SECONDS) * u64::from(rate) {
+        return Err(too_long());
+    }
+    Ok(())
+}
+
+fn too_long() -> Error {
+    Error::too_large(format!(
+        "the sound is longer than {} minutes",
+        MAX_IMPORT_SECONDS / 60
+    ))
+}
+
 fn convert(file: &[u8], adpcm: bool) -> Result<Vec<u8>> {
-    use mm_audio::adpcm::{Layout, Rounding};
+    let (pcm, plays) = match Mp3File::parse(file) {
+        Some(m) => {
+            let bad = |e| Error::invalid(format!("can't import this MP3: {e}"));
+            let m = m.map_err(bad)?;
+            let (rate, samples) = m.length();
+            check_limits(rate, samples)?;
+            (m.decode().map_err(bad)?, false)
+        }
+        None => decode_wave(file)?,
+    };
+    to_stored(pcm, plays.then_some(file), adpcm)
+}
+
+/// Decode a WAVE file, and whether 3D Movie Maker plays it as it is.
+fn decode_wave(file: &[u8]) -> Result<(Pcm, bool)> {
     use mm_audio::wave::{self, WaveError, format};
     let bad = |e: WaveError| match e {
         WaveError::Unsupported(t) => Error::unsupported(format!(
             "can't import a WAVE in format 0x{t:04x}: 3D Movie Maker imports PCM, \
              IEEE float, MS or IMA ADPCM, GSM 6.10 and MP3 sounds"
         )),
+        WaveError::NotRiff => Error::invalid("not a WAVE, MP3 or MIDI file, or a damaged one"),
         e => Error::invalid(format!("not a sound file that can be imported: {e}")),
     };
     let w = wave::parse(file).map_err(bad)?;
@@ -120,18 +160,7 @@ fn convert(file: &[u8], adpcm: bool) -> Result<Vec<u8>> {
         Some((rate, n)) => (rate, Some(n)),
         None => (f.rate, None),
     };
-    if !(MIN_IMPORT_RATE..=MAX_IMPORT_RATE).contains(&rate) {
-        return Err(Error::invalid(format!(
-            "the sound's sample rate ({rate} Hz) is outside \
-             {MIN_IMPORT_RATE}..={MAX_IMPORT_RATE} Hz"
-        )));
-    }
-    let too_long = || {
-        Error::too_large(format!(
-            "the sound is longer than {} minutes",
-            MAX_IMPORT_SECONDS / 60
-        ))
-    };
+    check_limits(rate, 0)?;
     // Before decoding: the most frames the data can hold (at least 4 bits a sample, as
     // ADPCM; headers make this a slight overestimate, hence the slack).
     let ch = u64::from(f.channels.max(1));
@@ -145,16 +174,21 @@ fn convert(file: &[u8], adpcm: bool) -> Result<Vec<u8>> {
     if pcm.samples.is_empty() {
         return Err(Error::invalid("the sound file has no samples"));
     }
-    if pcm.samples.len() as u64 > max_frames {
-        return Err(too_long());
-    }
-    // The converted length, in u64 (no overflow: at most 600 s at 192 kHz times 11 025).
-    let n = (pcm.samples.len() as u64 * u64::from(IMPORT_RATE) / u64::from(pcm.rate)).max(1);
+    check_limits(rate, pcm.samples.len() as u64)?;
     let plays = match f.tag {
         format::PCM => matches!(f.bits, 8 | 16),
         format::MS_ADPCM => true,
         _ => false,
     } && matches!(f.channels, 1 | 2);
+    Ok((pcm, plays))
+}
+
+/// The `WAVE` to store for a decoded sound within the limits, whose file 3D Movie Maker
+/// plays if given.
+fn to_stored(pcm: Pcm, original: Option<&[u8]>, adpcm: bool) -> Result<Vec<u8>> {
+    use mm_audio::adpcm::{Layout, Rounding};
+    // The converted length, in u64 (no overflow: at most 600 s at 192 kHz times 11 025).
+    let n = (pcm.samples.len() as u64 * u64::from(IMPORT_RATE) / u64::from(pcm.rate)).max(1);
     // `if (cbCompressedFile > cbOriginalFile)` use the original; cbCompressedFile is
     // the RIFF length (the file less 8 bytes).
     let layout = Layout::mono(IMPORT_RATE);
@@ -163,7 +197,7 @@ fn convert(file: &[u8], adpcm: bool) -> Result<Vec<u8>> {
     } else {
         36 + n + (n & 1)
     };
-    if plays && riff_len > file.len() as u64 {
+    if let Some(file) = original.filter(|f| riff_len > f.len() as u64) {
         return Ok(file.to_vec());
     }
     let n = usize::try_from(n).map_err(|_| too_long())?;
@@ -290,7 +324,7 @@ impl MovieDoc {
     /// Studio uses the file name, or the name typed when recording) and return its tag.
     /// A standard MIDI file (`MThd`) becomes music ([`convert_midi`], `MSND::FCopyMidi`;
     /// `sty` is not used, as retail passes it only to the WAVE import); anything else is
-    /// a WAVE of type `sty` (effect or speech), converted as [`convert_wave`] does, or
+    /// a WAVE (or MP3) of type `sty` (effect or speech), converted as [`convert_wave`] does, or
     /// as [`convert_wave_pcm`] does with `pcm`. The `MSND` gets the lowest free chunk
     /// number, its data chunk (`WAVE` or `MIDS`, chid 0) too, and the `MSND` the lowest
     /// free `MSND` chid under `MVIE` (`_ChidMvieNewSnd`); they are written when the
@@ -862,8 +896,8 @@ pub enum SoundOp {
         sty: SoundType,
         volume: i32,
     },
-    /// `MVIE::FCopySndFileToMvie`: import a WAVE or MIDI file as a user sound
-    /// ([`MovieDoc::import_sound`]; `pcm` stores a WAVE as 8-bit PCM, not MS ADPCM).
+    /// `MVIE::FCopySndFileToMvie`: import a WAVE, MP3 or MIDI file as a user sound
+    /// ([`MovieDoc::import_sound`]; `pcm` stores a WAVE or MP3 as 8-bit PCM, not MS ADPCM).
     Import {
         name: String,
         sty: SoundType,

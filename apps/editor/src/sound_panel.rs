@@ -8,6 +8,7 @@
 //! Choosing a sound plays it (a preview, `sound_preview`), as does the button each sound
 //! has here and in the listener; that changes nothing but the panel's own state.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use mm_core::Tag;
@@ -135,7 +136,23 @@ pub struct SoundUi {
     /// The sound a held arrow key is at, and when it plays if it stays there (`None`:
     /// from the next tick on).
     settle: Option<(Tag, Option<f64>)>,
+    /// Sound files to import once the status line has said so ([`SLOW_IMPORT_BYTES`]).
+    imports: VecDeque<WaitingImport>,
 }
+
+/// A sound file waiting to be imported.
+struct WaitingImport {
+    name: String,
+    bytes: Vec<u8>,
+    /// Dropped on the window, rather than chosen in the panel.
+    dropped: bool,
+    /// The frames it has waited.
+    frames: u32,
+}
+
+/// A file at least this large is imported a moment after the status line says so: a song of
+/// 10 minutes takes over a second, in a browser without a frame drawn meanwhile.
+const SLOW_IMPORT_BYTES: usize = 256 << 10;
 
 impl Default for SoundUi {
     fn default() -> Self {
@@ -153,6 +170,7 @@ impl Default for SoundUi {
             preview_note: None,
             told: Vec::new(),
             settle: None,
+            imports: VecDeque::new(),
         }
     }
 }
@@ -532,7 +550,7 @@ impl Studio {
         });
     }
 
-    /// A sound file was chosen: import a WAVE as an effect (or speech, on the speech
+    /// A sound file was chosen: import a WAVE or MP3 as an effect (or speech, on the speech
     /// tab), a MIDI file as music.
     pub(crate) fn import_sound(&mut self, name: &str, bytes: Vec<u8>) -> Option<Tag> {
         let stem = std::path::Path::new(name)
@@ -553,10 +571,67 @@ impl Studio {
         Some(tag)
     }
 
+    /// Import a sound file chosen or dropped: a small one at once, a large one when the
+    /// status line has been drawn.
+    pub(crate) fn import_soon(&mut self, name: String, bytes: Vec<u8>, dropped: bool) {
+        let large = bytes.len() >= SLOW_IMPORT_BYTES;
+        if large {
+            self.status = format!("Importing {name}…");
+        }
+        self.sound.imports.push_back(WaitingImport {
+            name,
+            bytes,
+            dropped,
+            frames: 0,
+        });
+        // After the ones before it, if any wait.
+        if !large && self.sound.imports.len() == 1 {
+            self.import_waiting();
+        }
+    }
+
+    /// Import the file that has waited longest.
+    fn import_waiting(&mut self) {
+        let Some(w) = self.sound.imports.pop_front() else {
+            return;
+        };
+        if self.import_sound(&w.name, w.bytes).is_some() && w.dropped {
+            self.open_library(LibTab::Sounds);
+            self.notify(format!("Imported {}", w.name));
+        }
+    }
+
+    /// Import all that wait, before something else happens to the movie.
+    pub(crate) fn finish_imports(&mut self) {
+        while !self.sound.imports.is_empty() {
+            self.import_waiting();
+        }
+    }
+
+    /// One waiting file each time, the status line having been drawn. Whether one was.
+    pub(crate) fn import_tick(&mut self) -> bool {
+        let Some(w) = self.sound.imports.front_mut() else {
+            return false;
+        };
+        if w.frames < 2 {
+            w.frames += 1;
+            return false;
+        }
+        self.import_waiting();
+        if let Some(w) = self.sound.imports.front() {
+            self.status = format!("Importing {}…", w.name);
+        }
+        true
+    }
+
+    pub(crate) fn imports_wait(&self) -> bool {
+        !self.sound.imports.is_empty()
+    }
+
     fn on_wave(&mut self, r: OpenedResult) {
         match r {
             Ok(Some(f)) => {
-                self.import_sound(&f.name, f.bytes);
+                self.import_soon(f.name, f.bytes, false);
             }
             Ok(None) => {}
             Err(e) => self.status = format!("Import: {e}"),
@@ -701,7 +776,7 @@ impl Studio {
                 caption(
                     theme,
                     if self.sound.tab == SoundTab::Movie {
-                        "No sounds in the movie: Import… adds one (WAV or MIDI)."
+                        "No sounds in the movie: Import… adds one (WAV, MP3 or MIDI)."
                     } else {
                         "No sounds (load the content library)."
                     },
@@ -714,7 +789,7 @@ impl Studio {
             "snd-import",
             "Import…",
             FileRequest::new("Import a sound")
-                .filter("Sounds (WAVE, MIDI)", &["wav", "mid", "midi"]),
+                .filter("Sounds (WAVE, MP3, MIDI)", &crate::SOUND_EXTENSIONS),
             |s: &mut Studio, r| s.on_wave(r),
         ));
         // Where it goes and how.

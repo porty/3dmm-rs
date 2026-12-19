@@ -100,6 +100,24 @@ Both are decoded whole when a movie is opened, as the others are. The most GSM i
 samples; the most MP3 (52 minutes) about 0.5 s, 0.75 to 1 s and 263 MB. A usual movie takes a few hundredths of a
 second.
 
+## `.mp3` files
+
+The import of sounds takes `.mp3` files too (`mm_audio::mp3::Mp3File`). What a file is, its
+content tells, not its name: an MP3 starts with an ID3v2 tag, or with frames that follow each
+other (3, or all there are; 8 after up to 1,441 bytes of junk, the rest of a cut frame). A
+file that can hold a whole MP3, such as a zip or an MP4, isn't taken for one.
+
+- Tags are left out before looking for frames: ID3v2 and APE at the start; ID3v1 (and its
+  extension), ID3v2, APE and Lyrics3 at the end. A cover picture of any size is no trouble.
+- A first frame with the encoder's information (`Xing`, `Info`, `VBRI`) has no sound.
+- The delay and padding LAME or ffmpeg wrote there are cut off, and the decoder's own 529
+  samples, as ffmpeg does; the padding only if all frames are there. Without it nothing is.
+- The length is known from the frames' headers, before anything is decoded.
+
+Sounds in a movie's WAVEs keep all of that, as described above. Of 81 files LAME made from one
+signal (9 sample rates, mono, stereo and joint stereo, constant, average and variable bit
+rate), all have ffmpeg's length, and its samples to 0.000002.
+
 ## Encoding: the sound import
 
 The Studio's import (`MSND::FCopyWave`, `FCopyMidi`; `mm_edit::sound`) stores user sounds
@@ -363,7 +381,8 @@ that would add to it wait for a later callback.
   `--seek-time 100`, the waves are bit-identical to the offline mix at 100 s.
 - GSM 6.10 and MP3: `tests/packed.rs`, with a synthetic tone and noise; the GSM output's hash
   is that of libgsm's. The `wave_decode` fuzz target also checks that the length is the one
-  the timing uses.
+  the timing uses. `.mp3` files: `tests/mp3_files.rs` (length, alignment and samples against
+  what ffmpeg gave), and the `mp3_file` fuzz target.
 - Against `mmmovie video --audio-engine ffmpeg` (ffmpeg's resampler and mixer), waves only:
   same length to the sample, envelope lag 0 ms, same level; on Venus31, Hospital, The Book,
   Space and Jungle the sample correlation is 0.9997–0.99997 and the difference −32 dB

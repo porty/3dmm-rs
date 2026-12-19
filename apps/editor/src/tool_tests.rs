@@ -1320,6 +1320,66 @@ fn dropped_files() {
     assert!(s.waiting_open.is_some());
 }
 
+/// An `.mp3` chosen or dropped becomes a sound of the movie: a short one at once, a long one
+/// after the status line has been drawn. What tells it is the content, not the name.
+#[test]
+fn mp3_files() {
+    const SHORT: &[u8] = include_bytes!("../../../crates/mm-audio/tests/fixtures/id3-gapless.mp3");
+    let plain = include_bytes!("../../../crates/mm-audio/tests/fixtures/plain.mp3");
+    // 78 s; without the last frame, which is cut short.
+    let long = plain[..104 * 17].repeat(175);
+    let Some((mut s, _ed, _lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    s.lib_tab = LibTab::Actors;
+    s.dropped("My Song.MP3".into(), None, SHORT.to_vec());
+    assert_eq!(s.lib_tab, LibTab::Sounds);
+    let tag = s.sound.pick.unwrap();
+    assert_eq!(s.sound_name(&tag), "My Song");
+    let sound = s.project.doc().user_sound(tag.cno).unwrap();
+    assert_eq!(sound.info.sty, SoundType::Effect);
+    let ms = sound.info.duration_ms.unwrap();
+    assert!((ms - 9000.0 / 22.05).abs() < 0.2, "{ms}");
+    s.import_soon("named wrong.wav".into(), SHORT.to_vec(), false);
+    s.import_soon("the other way.mp3".into(), wave(), false);
+    assert_eq!(s.sound_list().len(), 3);
+
+    // The long one, with a short one after it, through the window's frames.
+    let mut rt = crate::scene_time::tests::window(s, (1200.0, 800.0));
+    let s = &mut rt.state;
+    s.dropped("long.mp3".into(), None, long.clone());
+    s.dropped("after.wav".into(), None, wave());
+    assert_eq!(s.status, "Importing long.mp3…");
+    assert_eq!(s.sound_list().len(), 3);
+    crate::scene_time::tests::settle(&mut rt);
+    let s = &mut rt.state;
+    let names: Vec<String> = s.sound_list().into_iter().map(|l| l.1).collect();
+    assert_eq!(names.len(), 5, "{names:?}");
+    assert!(names.contains(&"long".into()) && names.contains(&"after".into()));
+    assert!(!s.imports_wait());
+
+    // A movie opened before its turn doesn't get it: the old one does, and is asked about.
+    let bytes = s.project.save_bytes(s.lib.as_deref()).unwrap().0;
+    s.dropped("more.mp3".into(), None, long);
+    s.dropped("other.3mm".into(), None, bytes);
+    assert_eq!(s.sound_list().len(), 6);
+    assert_eq!(s.prompt, Some(Pending::Open));
+
+    s.import_soon(
+        "broken.mp3".into(),
+        b"ID3\x03\0\0\0\0\0\x05".to_vec(),
+        false,
+    );
+    assert!(
+        s.status.contains("MP3") && s.status.contains("damaged"),
+        "{}",
+        s.status
+    );
+    s.import_soon("text.mp3".into(), b"not music".to_vec(), false);
+    assert!(s.status.contains("not a WAVE, MP3 or MIDI"), "{}", s.status);
+    assert_eq!(s.sound_list().len(), 6);
+}
+
 /// A sound's context menu acts only on the sound it was opened on: opening it pauses,
 /// and once the cursor moves (another frame, another scene) its commands do nothing.
 #[test]

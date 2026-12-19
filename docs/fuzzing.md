@@ -29,6 +29,7 @@ cargo +nightly-2026-11-28 fuzz run movie -- -max_total_time=300 -max_len=1048576
 | mm-movie | `vmm` | a v3DMM `.vmm`: the container (parsed, then written again from what was read: the same bytes), its expansions' zips read within small budgets, the movie loaded against an empty product plus them and played 100 frames; seeded with synthesised files (`fuzz/seeds/vmm`) |
 | mm-movie | `codec` | a `.3mm`: decode, rebuild every decoded chunk with `mm_movie::encode`, decode again: the same `MovieFile`; every stored rich text writes back unchanged |
 | mm-audio | `wave_decode` | RIFF WAVE decoding (PCM, float, MS/IMA ADPCM, GSM 6.10, MP3): samples finite and in [-1, 1], and as many as `wave_info` says for the last two |
+| mm-audio | `mp3_file` | `.mp3` files for the sound import: as many samples as told before decoding, finite and in [-1, 1] |
 | mm-audio | `mids_parse` | Kauai MIDI streams: events in time order within the length; standard MIDI file conversion |
 | mm-audio | `soundfont` | `soundfont::validate`, then, if it accepts, rustysynth's reader and a few rendered notes under `-malloc_limit_mb` (an allocation the size of a corrupt length would crash) |
 | mm-gltf | `gltf_import` | a `.glb`/`.gltf` imported as a template (textures at most 64 px); whatever is accepted must write as a `TMPL` tree, load back and pose for every action |
@@ -92,7 +93,8 @@ last change to the MP3 frame search. No decoder panics, timeouts or oversized al
 found one file whose length `wave_info` gave differently from the decoder (two `fact`
 chunks, the second empty), now fixed. The target then also took both formats in
 `WAVE_FORMAT_EXTENSIBLE` headers, and checked `most_samples` and that what can't be decoded
-has no length: 2.4 million executions, nothing found.
+has no length: 2.4 million executions, nothing found. `mp3_file`, seeded with the fixtures and
+pieces of synthetic files of other rates, ran 1.5 million times on the same day: nothing found.
 
 The slow targets do real work on every input: `background_file` decodes 3 MB backgrounds,
 and `movie` plays and renders frames. CI runs every target for 60 s, weekly or on demand

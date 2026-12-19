@@ -135,6 +135,7 @@ fn timeline_zoom_and_drops() {
     assert_eq!(drop_kind("Jungle.3MM"), Some(DropKind::Movie));
     assert_eq!(drop_kind("a.vmm"), Some(DropKind::Movie));
     assert_eq!(drop_kind("boom.Wav"), Some(DropKind::Sound));
+    assert_eq!(drop_kind("Song.MP3"), Some(DropKind::Sound));
     assert_eq!(drop_kind("song.mid"), Some(DropKind::Sound));
     assert_eq!(drop_kind("pack.zip"), Some(DropKind::Pack));
     assert_eq!(drop_kind("notes.txt"), None);

@@ -679,6 +679,20 @@ fn scripted_sounds_save_reopen_and_play() {
     );
     assert!(err.contains("MIDI"), "{err}");
     assert!(std::fs::read(&one).unwrap() == before);
+
+    // An MP3, by either name.
+    for name in ["tune.mp3", "tune.wav"] {
+        let mp3 = dir.path().join(name);
+        let data = include_bytes!("../../../crates/mm-audio/tests/fixtures/id3-gapless.mp3");
+        std::fs::write(&mp3, data).unwrap();
+        ok(bin()
+            .args(["sound"])
+            .arg(&one)
+            .args(["add", "0", "--frame", "2", "--wav"])
+            .arg(&mp3));
+        let movie = std::fs::read(&one).unwrap();
+        assert!(movie.windows(name.len()).any(|w| w == name.as_bytes()));
+    }
 }
 
 const TEXT_SCRIPT: &str = r#"

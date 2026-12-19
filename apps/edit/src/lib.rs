@@ -535,13 +535,13 @@ pub enum SoundArg {
         /// The sound (omit with --wav)
         #[arg(required_unless_present = "wav")]
         sound: Option<String>,
-        /// Import this WAVE (or MIDI) file and add it
+        /// Import this WAVE, MP3 or MIDI file and add it
         #[arg(long, conflicts_with = "sound")]
         wav: Option<PathBuf>,
         /// The imported sound's name (default: the file name)
         #[arg(long, requires = "wav")]
         name: Option<String>,
-        /// Store the imported WAVE as 8-bit PCM instead of MS ADPCM
+        /// Store the imported sound (not MIDI) as 8-bit PCM instead of MS ADPCM
         #[arg(long, requires = "wav")]
         pcm: bool,
         #[command(flatten)]
@@ -557,13 +557,13 @@ pub enum SoundArg {
         #[arg(long = "type")]
         sty: Option<StyArg>,
     },
-    /// Import a WAVE file (converted to 11 kHz mono MS ADPCM as 3D Movie Maker does) or
+    /// Import a WAVE or MP3 file (converted to 11 kHz mono MS ADPCM as 3D Movie Maker does) or
     /// a standard MIDI file (as music) as a sound of the movie; prints its `user:CNO`
     Import {
         file: PathBuf,
         #[arg(long)]
         name: Option<String>,
-        /// Store a WAVE as 11 kHz 8-bit PCM instead of MS ADPCM
+        /// Store a WAVE or MP3 as 11 kHz 8-bit PCM instead of MS ADPCM
         #[arg(long)]
         pcm: bool,
         #[arg(long = "type", default_value = "speech")]

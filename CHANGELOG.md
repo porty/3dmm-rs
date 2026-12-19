@@ -8,6 +8,11 @@ may break things).
 
 ### Added
 
+- Movie editor and `mmedit`: `.mp3` files can be imported as sounds, chosen or dropped on the
+  window, in a browser too. Tags and cover pictures are skipped, and the silence the encoder
+  added is cut off where the file says how long it is. They are stored in the format 3D Movie
+  Maker itself uses.
+
 - Sounds in GSM 6.10 and MP3, which many movies made by 3D Movie Maker users have, play:
   in the movie player and editor, on the desktop and in a browser, and in `mmmovie audio`
   and `video`. They were silent, with a message. Their lengths are exact, so sounds waiting

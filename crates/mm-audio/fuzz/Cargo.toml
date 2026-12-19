@@ -49,3 +49,10 @@ path = "fuzz_targets/adpcm_encode.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "mp3_file"
+path = "fuzz_targets/mp3_file.rs"
+test = false
+doc = false
+bench = false

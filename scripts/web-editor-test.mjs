@@ -1,7 +1,7 @@
 // Headless Chromium checks of the web editor's autosave, saving and sound previews
 // (docs/edit.md, "In a browser"). Usage:
 //
-//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview text3d action time tracks transform]
+//   BASE=http://localhost:8000/ node scripts/web-editor-test.mjs [cap hidden tabs invalid open save download race restorefail nolocks closed future beatfail rescan saverace replaced reopen reading digest conflict empty preview mp3 text3d action time tracks transform]
 //
 // BASE is the site's root (a local `scripts/web-site.sh` build served over HTTP, or the
 // deployed site; `preview` needs its `--soundfont`); with no names every check runs (about eight minutes; `rescan` waits three). Needs
@@ -1244,6 +1244,50 @@ if (want('preview')) {
   await sleep(700);
   check(f1 && await frame() === f1, 'a preview pauses the movie');
   check(!(await text(p)).includes('unsaved') && !(await leaveWarning(p)), 'the movie is unchanged');
+  await ctx.close();
+}
+
+// An .mp3 chosen in the Sound panel, and one dropped on the page: a song of 10 minutes
+// stops the page for as long as it takes to convert, and the status line says so before.
+if (want('mp3')) {
+  console.log('== mp3');
+  const { readFileSync } = await import('node:fs');
+  const read = n => readFileSync(new URL(`../crates/mm-audio/tests/fixtures/${n}`, import.meta.url));
+  const ctx = await b.newContext();
+  const p = await open(ctx, '?movie=JUNGLE');
+  await loaded(p);
+  await focus(p);
+  await key(p, 'n');
+  await waitText(p, /Import…/, 10000);
+  const choose = async (name, buffer) => {
+    const chooser = p.waitForEvent('filechooser');
+    await click(p, 'Import…');
+    await (await chooser).setFiles({ name, mimeType: 'audio/mpeg', buffer });
+  };
+  await choose('My tune.MP3', read('id3-gapless.mp3'));
+  check(/My tune, 0\.4 s/.test(await waitText(p, /Play “My tune”/, 10000)), 'a chosen .mp3 is in the movie, with its length');
+  // 22050 Hz, 17 whole frames of 104 bytes, for 590 s; or LONG, a file.
+  const long = process.env.LONG ? readFileSync(process.env.LONG) : Buffer.concat(Array(1328).fill(read('plain.mp3').subarray(0, 104 * 17)));
+  await p.evaluate(() => {
+    window.__long = 0;
+    window.__said = false;
+    new PerformanceObserver(l => { for (const e of l.getEntries()) window.__long = Math.max(window.__long, e.duration); }).observe({ entryTypes: ['longtask'] });
+    const look = () => { if (document.querySelector('[data-rune-a11y]')?.innerHTML.includes('Importing long.mp3')) window.__said = true; requestAnimationFrame(look); };
+    look();
+  });
+  const b64 = long.toString('base64');
+  await p.evaluate(d => {
+    const bytes = Uint8Array.from(atob(d), c => c.charCodeAt(0));
+    const t = new DataTransfer();
+    t.items.add(new File([bytes], 'long.mp3', { type: 'audio/mpeg' }));
+    for (const k of ['dragenter', 'dragover', 'drop']) document.body.dispatchEvent(new DragEvent(k, { dataTransfer: t, bubbles: true, cancelable: true }));
+  }, b64);
+  await waitText(p, /Play “long”/, 30000);
+  await sleep(500);
+  const [ms, said] = await p.evaluate(() => [window.__long, window.__said]);
+  check(said, `a dropped one too; the status line said so first (longest task ${Math.round(ms)} ms)`);
+  await choose('notes.mp3', Buffer.from('not music'));
+  check(/not a WAVE, MP3 or MIDI file/.test(await waitText(p, /Import Sound: /, 10000)), 'what is not one is refused');
   await ctx.close();
 }
 

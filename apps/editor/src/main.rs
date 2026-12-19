@@ -1418,6 +1418,7 @@ impl Studio {
     /// The toolbar's Open… dialog answered. Edits made while it was open are asked about
     /// first: the file waits for the answer.
     fn on_opened(&mut self, r: OpenedResult) {
+        self.finish_imports();
         match r {
             Ok(Some(f)) if self.modified() => {
                 self.waiting_open = Some(f);
@@ -1441,9 +1442,8 @@ impl Studio {
             Some(DropKind::Sound) => {
                 if self.cursor().scene.is_none() {
                     self.status = format!("{name}: add a scene first, then drop the sound");
-                } else if self.import_sound(&name, bytes).is_some() {
-                    self.open_library(LibTab::Sounds);
-                    self.notify(format!("Imported {name}"));
+                } else {
+                    self.import_soon(name, bytes, true);
                 }
             }
             Some(DropKind::Pack) => {
@@ -1472,7 +1472,7 @@ impl Studio {
             }
             None => {
                 self.status = format!(
-                    "{name}: drop a movie (.3mm, .vmm), a sound (.wav, .mid) or a content \
+                    "{name}: drop a movie (.3mm, .vmm), a sound (.wav, .mp3, .mid) or a content \
                      pack (.zip)"
                 )
             }
@@ -2497,6 +2497,10 @@ impl App for Studio {
             self.trimming = None;
             changed = true;
         }
+        changed |= self.import_tick();
+        if self.imports_wait() {
+            t.next_frame();
+        }
         changed |= self.sound_tick(now);
         if self.audio.pending() {
             t.wake_after(std::time::Duration::from_millis(50));
@@ -3071,7 +3075,7 @@ impl App for Studio {
                     s.dropped_path(p);
                 }
             })
-            .accepts_extensions(&["3mm", "vmm", "wav", "mid", "midi", "zip"]);
+            .accepts_extensions(&["3mm", "vmm", "wav", "mp3", "mid", "midi", "zip"]);
         root
     }
 }
@@ -3104,6 +3108,9 @@ fn read_bounded(p: &std::path::Path, max: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// The sound files that can be imported. (What is in one tells which it is.)
+const SOUND_EXTENSIONS: [&str; 4] = ["wav", "mp3", "mid", "midi"];
+
 /// What a dropped file is, by its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DropKind {
@@ -3116,7 +3123,7 @@ fn drop_kind(name: &str) -> Option<DropKind> {
     let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
     match ext.as_str() {
         "3mm" | "vmm" => Some(DropKind::Movie),
-        "wav" | "mid" | "midi" => Some(DropKind::Sound),
+        e if SOUND_EXTENSIONS.contains(&e) => Some(DropKind::Sound),
         "zip" => Some(DropKind::Pack),
         _ => None,
     }
