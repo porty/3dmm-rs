@@ -21,5 +21,8 @@ fuzz_target!(|data: &[u8]| {
     let w = wave(&src, layout, r).unwrap();
     assert_eq!(w.len() as u64, layout.file_len(src.len() as u64));
     let p = mm_audio::wave::decode(&w).unwrap();
-    assert_eq!(p.samples.len() as u64, layout.encoded_samples(src.len() as u64));
+    assert_eq!(
+        p.samples.len() as u64,
+        layout.encoded_samples(src.len() as u64)
+    );
 });

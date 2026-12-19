@@ -1,6 +1,7 @@
 //! One open movie: the player, the renderer, a precomputed timeline, and the pictures on
 //! screen. No GUI types; the app drives it with a movie clock in milliseconds.
 
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
@@ -110,7 +111,7 @@ pub struct Session {
     pub cues: Vec<Cue>,
     /// The sounds the movie uses that can't be played.
     pub unplayable: Vec<Unplayable>,
-    /// Render or playback problems, newest last.
+    /// Render or playback problems, newest last. (Not those of [`Self::unplayable`].)
     pub problems: Vec<String>,
     /// The player panicked: playback and seeking are off for this session.
     broken: bool,
@@ -290,7 +291,6 @@ impl Session {
             s.problems
                 .extend(v.notes().into_iter().map(|n| format!("v3DMM: {n}")));
         }
-        s.problems.extend(s.timeline.notes.iter().cloned());
         s.unplayable = s.find_unplayable();
         s.note_sounds();
         Ok(s)
@@ -299,11 +299,9 @@ impl Session {
     /// By their headers, and those the timeline left out for another reason.
     fn find_unplayable(&self) -> Vec<Unplayable> {
         let mut v = mm_audio::unplayable::in_movie(&self.movie);
-        for u in &self.timeline.unplayable {
-            if v.iter().all(|(id, _)| *id != u.0) {
-                v.push(u.clone());
-            }
-        }
+        let seen: HashSet<_> = v.iter().map(|(id, _)| *id).collect();
+        let others = self.timeline.unplayable.iter();
+        v.extend(others.filter(|(id, _)| !seen.contains(id)).cloned());
         v.into_iter().map(|(_, u)| u).collect()
     }
 

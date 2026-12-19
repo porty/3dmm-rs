@@ -273,7 +273,7 @@ picked from the list after a drop wins over the drop.
 under *File ▸ Samples…* (`editor/?movie=JUNGLE` opens one). The layout is the desktop's
 (rail and library, inspector, timeline and scenes, menus, tooltips, the shortcuts list); the
 side panels' state and widths are kept in `localStorage` (`3dmm-rs.editor.*`). A movie,
-WAVE or MIDI sound, or content pack `.zip` dropped anywhere on the page opens (the
+WAVE, MP3 or MIDI sound, or content pack `.zip` dropped anywhere on the page opens (the
 first file of a drop). What the browser adds, all in `mm_gui::web` (`web.js`):
 
 - **Saving.** Where the File System Access API exists (Chromium-based browsers),

@@ -177,7 +177,7 @@ fn mp3_around_junk() {
     // No frames.
     for d in [&b""[..], b"nothing", &[0xFF; 500]] {
         let w = wave(0x55, 1, 22050, 1, None, d);
-        assert!(matches!(decode(&w), Err(WaveError::BadFmt(_))));
+        assert!(matches!(decode(&w), Err(WaveError::NoSound)));
     }
 }
 
@@ -235,7 +235,8 @@ fn what_is_refused_has_no_length() {
         gsm(1, 1_000_001),
         wave(0x55, 1, 22050, 1, Some(700), b"no frames in here"),
     ] {
-        assert!(matches!(decode(&w), Err(WaveError::BadFmt(_))));
+        let e = decode(&w);
+        assert!(matches!(e, Err(WaveError::BadFmt(_) | WaveError::NoSound)));
         assert_eq!(wave_info(&w).unwrap().1, 0.0);
     }
     // Both are mono or say themselves what they are: these don't matter.

@@ -19,16 +19,17 @@
 //! - The end-of-movie fade (`MVIE`, `kdtsVlmFade`) lowers the master volume of both
 //!   devices by 1/12 every quarter of a second ([`Timeline::master_gain`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use mm_movie::play::sound::{SoundCue, SoundStop};
 use mm_movie::sound::SoundKind;
-use mm_movie::{FrameState, ResolvedSound};
+use mm_movie::{FrameState, Movie, Player, PlayerOptions, ResolvedSound};
 
 use crate::mids::{self, MidiStream};
 use crate::unplayable::{self, Reason, SoundId, Unplayable};
-use crate::wave::{self, Pcm};
+use crate::wave::{self, Pcm, WaveError};
 
 /// A cue's sound data.
 #[derive(Debug, Clone)]
@@ -39,13 +40,23 @@ pub enum Clip {
 
 impl Clip {
     /// Decode a sound's data chunk (`WAVE` or `MIDS`) of kind `kind`.
-    pub fn decode(kind: Option<SoundKind>, data: &[u8]) -> Result<Clip, String> {
+    pub fn decode(kind: Option<SoundKind>, data: &[u8]) -> Result<Clip, ClipError> {
         match kind {
-            Some(SoundKind::Wave { .. }) => wave::decode(data)
+            Some(SoundKind::Wave { .. }) => (wave::parse(data))
+                .and_then(|w| match wave::decode_parsed(&w) {
+                    Ok(p) if !p.samples.is_empty() => Ok(p),
+                    // Nothing: as it should be, or is something wrong with it?
+                    Ok(_) | Err(WaveError::NoSound) => wave::check(&w).map(|()| Pcm {
+                        rate: w.format.rate,
+                        samples: Vec::new(),
+                    }),
+                    Err(e) => Err(e),
+                })
                 .map(|p| Clip::Wave(Arc::new(p)))
-                .map_err(|e| e.to_string()),
+                .map_err(ClipError::Wave),
+            Some(SoundKind::Midi) if !mids::readable(data) => Err(ClipError::Midi),
             Some(SoundKind::Midi) => Ok(Clip::Midi(Arc::new(mids::parse(data)))),
-            _ => Err("not a WAVE or MIDS".into()),
+            _ => Err(ClipError::Other),
         }
     }
 
@@ -57,6 +68,41 @@ impl Clip {
         }
     }
 }
+
+/// Why a sound can't be decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipError {
+    Wave(WaveError),
+    /// MIDI that can't be read.
+    Midi,
+    /// It is neither, or there is no data.
+    Other,
+    /// A wave past what is held of one movie.
+    LeftOut,
+}
+
+impl ClipError {
+    pub fn reason(&self) -> Reason {
+        match self {
+            ClipError::Wave(WaveError::Unsupported(t)) => Reason::Format(*t),
+            ClipError::Wave(WaveError::TooLong) | ClipError::LeftOut => Reason::TooLong,
+            _ => Reason::Damaged,
+        }
+    }
+}
+
+impl fmt::Display for ClipError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ClipError::Wave(e) => e.fmt(f),
+            ClipError::Midi => f.write_str("damaged MIDI"),
+            ClipError::Other => f.write_str("not a WAVE or MIDS"),
+            ClipError::LeftOut => f.write_str("left out: the movie's sounds are too long to hold"),
+        }
+    }
+}
+
+impl std::error::Error for ClipError {}
 
 /// A sound heard from `start_ms` to `end_ms` (movie time).
 #[derive(Debug, Clone)]
@@ -99,7 +145,7 @@ pub const FADE_STEP_MS: f64 = 250.0;
 /// Most samples of waves decoded for one movie (768 MB, so that it fits a 32-bit address
 /// space; the most any movie known to us needs is 470 MB): a small file can hold hours of
 /// MP3. A wave that would go past it is left out.
-const MAX_MOVIE_SAMPLES: u64 = 3 << 26;
+pub const MAX_MOVIE_SAMPLES: u64 = 3 << 26;
 
 /// How long [`Timeline::once`] lets the last MIDI notes ring.
 pub const RING_OUT_MS: f64 = 400.0;
@@ -218,7 +264,8 @@ pub struct TimelineBuilder {
     fade: Option<Fade>,
     end_ms: f64,
     decoded: HashMap<(usize, mm_chunky::ChunkId), Option<Clip>>,
-    /// Samples in `decoded`, and the most there may be.
+    /// The most samples the waves in `decoded` can have (`wave::most_samples`), and that
+    /// there may be.
     samples: u64,
     max_samples: u64,
     notes: Vec<String>,
@@ -242,6 +289,20 @@ impl Default for TimelineBuilder {
 }
 
 impl TimelineBuilder {
+    /// With every picture of `movie` added (without posing).
+    pub fn of_movie(movie: &Arc<Movie>) -> TimelineBuilder {
+        let options = PlayerOptions {
+            pose: false,
+            ..PlayerOptions::default()
+        };
+        let mut b = TimelineBuilder::default();
+        // (A movie with more pictures than any can have.)
+        for f in Player::new(movie.clone(), options).take(5_000_000) {
+            b.add(&f);
+        }
+        b
+    }
+
     pub fn add(&mut self, s: &FrameState) {
         self.started.extend(s.sounds_started.iter().cloned());
         self.add_stops(&s.sounds_stopped);
@@ -266,35 +327,64 @@ impl TimelineBuilder {
             return c.clone();
         }
         let clip = match s.data() {
-            Some(d) if !self.fits(s.info.kind, &d) => {
-                Err("left out: the movie's sounds are too long to hold".into())
-            }
-            Some(d) => Clip::decode(s.info.kind, &d),
-            None => Err("not a WAVE or MIDS".into()),
+            Some(d) => match self.with(s.info.kind, &d) {
+                Some(samples) => Clip::decode(s.info.kind, &d).inspect(|_| self.samples = samples),
+                None => Err(ClipError::LeftOut),
+            },
+            None => Err(ClipError::Other),
         }
         .map_err(|e| {
             self.notes.push(format!("sound \"{}\": {e}", s.info.name));
-            // Nothing wrong with it as such: then it was too long.
-            let reason = unplayable::check(&s.file, &s.info).unwrap_or(Reason::TooLong);
-            let name = s.info.name.clone();
+            let (name, reason) = (s.info.name.clone(), e.reason());
             self.unplayable.push((key, Unplayable { name, reason }));
         })
         .ok();
-        if let Some(Clip::Wave(p)) = &clip {
-            self.samples = self.samples.saturating_add(p.samples.len() as u64);
-        }
         self.decoded.insert(key, clip.clone());
         clip
     }
 
-    /// Whether a sound can be decoded within `max_samples`. Only waves count.
-    fn fits(&self, kind: Option<SoundKind>, data: &[u8]) -> bool {
-        match (kind, wave::parse(data)) {
-            (Some(SoundKind::Wave { .. }), Ok(w)) => {
-                self.samples.saturating_add(wave::most_samples(&w)) <= self.max_samples
+    /// `samples` with this sound too, if that is within `max_samples`. Only waves count.
+    fn with(&self, kind: Option<SoundKind>, data: &[u8]) -> Option<u64> {
+        let n = match (kind, wave::parse(data)) {
+            (Some(SoundKind::Wave { .. }), Ok(w)) => wave::most_samples(&w),
+            _ => 0,
+        };
+        (self.samples.checked_add(n)).filter(|&n| n <= self.max_samples)
+    }
+
+    /// With another limit than [`MAX_MOVIE_SAMPLES`].
+    pub fn most(mut self, samples: u64) -> TimelineBuilder {
+        self.max_samples = samples;
+        self
+    }
+
+    /// The sounds [`finish`](Self::finish) would leave out for their length, without decoding
+    /// any.
+    pub fn left_out(mut self) -> Vec<(SoundId, Unplayable)> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for c in std::mem::take(&mut self.started) {
+            let s = &c.sound;
+            let Some(key) = unplayable::sound_id(&s.file, &s.info) else {
+                continue;
+            };
+            if s.info.is_silent() || !seen.insert(key) {
+                continue;
             }
-            _ => true,
+            let Some(data) = s.data() else { continue };
+            match self.with(s.info.kind, &data) {
+                // What can't be decoded takes no room.
+                Some(n) if unplayable::check_with(&s.info, |_| Some(&data)).is_none() => {
+                    self.samples = n;
+                }
+                Some(_) => {}
+                None => {
+                    let (name, reason) = (s.info.name.clone(), Reason::TooLong);
+                    out.push((key, Unplayable { name, reason }));
+                }
+            }
         }
+        out
     }
 
     pub fn finish(mut self) -> Timeline {
@@ -462,7 +552,7 @@ mod tests {
                 vec![0, 0x90, 60, 100, 100, 0x80, 60, 0],
             ),
         ];
-        let build = |sounds: &[(&str, mm_core::ChunkTag, Vec<u8>)], max| {
+        let collect = |sounds: &[(&str, mm_core::ChunkTag, Vec<u8>)], max: Option<u64>| {
             let mut b = TimelineBuilder {
                 end_ms: 1e6,
                 ..Default::default()
@@ -513,8 +603,10 @@ mod tests {
                     end_ms: None,
                 });
             }
-            b.finish()
+            b
         };
+        let build = |sounds: &[_], max| collect(sounds, max).finish();
+        let dry = |sounds: &[_], max| collect(sounds, max).left_out();
         let heard = |t: &Timeline| t.cues.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
         // Exactly 4000 samples fit: a shorter wave after one too long, and the music.
         let t = build(&sounds, Some(4000));
@@ -522,6 +614,25 @@ mod tests {
         assert_eq!(t.notes.len(), 2, "{:?}", t.notes);
         assert!(t.notes[0].contains("too long") && t.notes[1].contains("full"));
         assert!(t.unplayable.iter().all(|u| u.1.reason == Reason::TooLong));
+        // The same, worked out without decoding.
+        let names = |v: Vec<(SoundId, Unplayable)>| v.into_iter().map(|u| u.1).collect::<Vec<_>>();
+        assert_eq!(names(dry(&sounds, Some(4000))), names(t.unplayable));
+        assert!(dry(&sounds, None).is_empty());
+        // What can't be played takes no room, and keeps its own reason.
+        let bad = [
+            ("old", tags::WAVE, wave(0x22, &[0; 5000])),
+            ("cut", tags::WAVE, wave(0x31, &[0; 9])),
+            ("junk", tags::MIDS, vec![5; 9]),
+            ("a", tags::WAVE, wave(1, &[128; 3000])),
+        ];
+        assert!(dry(&bad, Some(3000)).is_empty());
+        let t = build(&bad, Some(3000));
+        assert_eq!(heard(&t), ["a"]);
+        let reasons: Vec<Reason> = t.unplayable.iter().map(|u| u.1.reason).collect();
+        assert_eq!(
+            reasons,
+            [Reason::Format(0x22), Reason::Damaged, Reason::Damaged]
+        );
         // Not one wave past the cap, even the first.
         assert!(build(&[("x", tags::WAVE, mp3)], Some(5759)).cues.is_empty());
         // The real cap leaves them all.

@@ -1803,7 +1803,7 @@ impl Session {
         Ok(mm_edit::find_sound(&lib, name)?)
     }
 
-    /// Import a WAVE or MIDI file; returns its tag.
+    /// Import a WAVE, MP3 or MIDI file; returns its tag.
     fn import(
         &mut self,
         file: &Path,

@@ -25,7 +25,7 @@ fn decoder() -> Result<MpaDecoder, WaveError> {
 
 /// Decode a WAVE's data to mono samples.
 pub fn decode(data: &[u8]) -> Result<Pcm, WaveError> {
-    let (rate, n) = length(data).ok_or(WaveError::BadFmt("no MP3 frames in the data"))?;
+    let (rate, n) = length(data).ok_or(WaveError::NoSound)?;
     let (samples, _) = decode_frames(data, frames(data), n)?;
     Ok(Pcm { rate, samples })
 }
@@ -40,7 +40,7 @@ fn decode_frames(
     let mut samples: Vec<f32> = Vec::new();
     samples
         .try_reserve_exact(n + 1152)
-        .map_err(|_| WaveError::BadFmt("MP3 too long"))?;
+        .map_err(|_| WaveError::TooLong)?;
     let mut dec = decoder()?;
     let mut decoded = 0;
     let mut before = None;
@@ -125,8 +125,7 @@ impl<'a> Mp3File<'a> {
             if is_container(file) {
                 return None;
             }
-            let junk = 1..d.len().min(MAX_JUNK);
-            d = &d[junk.into_iter().find(|&p| is_run(d, p, 8))?..];
+            d = &d[(1..=MAX_JUNK.min(d.len())).find(|&p| is_run(d, p, 8))?..];
         }
         let first = frames(d).next()?;
         let info = Info::read(d, &first);
@@ -287,20 +286,73 @@ fn is_free_format(d: &[u8]) -> bool {
     (24..2 * 1441 + 1).any(|n| next(n) && (2 * n - 1..=2 * n + 1).any(next))
 }
 
-/// Files that can hold whole MP3 files, or much of them, right after their own header.
+/// Files that can hold whole MP3 files, or much of them, right after their own header:
+/// archives (most of which can store files as they are), videos, and others.
 fn is_container(file: &[u8]) -> bool {
     let at = |n: usize, magic: &[u8]| file.get(n..).is_some_and(|d| d.starts_with(magic));
     [
         &b"PK"[..],
         b"Rar!",
+        b"7z\xBC\xAF\x27\x1C",
+        b"\x1F\x8B\x08",
+        b"!<arch>\n",
+        b"!<thin>\n",
+        // cpio: text, and binary of either byte order.
+        b"070701",
+        b"070702",
+        b"070707",
+        b"\xC7\x71",
+        b"\x71\xC7",
+        b"xar!",
+        b"MSCF",
+        b"ITSF",
+        b"StuffIt",
+        b"SIT!",
+        b"\xD0\xCF\x11\xE0",
+        // A movie of 3D Movie Maker, or its content.
+        b"CHN2",
         b"RIFF",
+        b"RIFX",
+        b"RF64",
+        b"FORM",
+        b"caff",
+        b"OggS",
+        b"fLaC",
+        b"MThd",
+        b"FLV\x01",
+        b"FWS",
+        b"\x30\x26\xB2\x75\x8E\x66\xCF\x11",
         b"\x1A\x45\xDF\xA3",
         b"\0\0\x01",
+        b"%PDF",
+        b"\x7FELF",
+        b"SQLite format 3\0",
     ]
     .iter()
     .any(|m| at(0, m))
-        || at(4, b"ftyp")
-        || at(257, b"ustar")
+        || [&b"ftyp"[..], b"moov", b"mdat", b"wide", b"skip"]
+            .iter()
+            .any(|m| at(4, m))
+        // LHA: "-lh0-" and the like.
+        || at(2, b"-lh") && at(6, b"-")
+        || is_tar(file)
+}
+
+/// Whether the file starts with the header of a tar archive, of any age: the sum of its bytes
+/// is in it, in octal, counted with spaces there.
+fn is_tar(file: &[u8]) -> bool {
+    let Some(h) = file.get(..512) else {
+        return false;
+    };
+    let digits = h[148..156]
+        .iter()
+        .skip_while(|&&b| b == b' ')
+        .take_while(|b| matches!(b, b'0'..=b'7'))
+        .fold(None, |n: Option<u32>, &b| {
+            Some(n.unwrap_or(0) << 3 | u32::from(b - b'0'))
+        });
+    let sum = |s: &[u8]| s.iter().map(|&b| u32::from(b)).sum::<u32>();
+    digits == Some(sum(&h[..148]) + 8 * 0x20 + sum(&h[156..]))
 }
 
 /// What an encoder says about a stream in a first frame without sound.
@@ -349,7 +401,9 @@ impl Info {
                 .iter()
                 .any(|m| x.starts_with(*m));
             let v = u32::from_be_bytes([0, x[21], x[22], x[23]]);
-            known.then_some(((v >> 12) as u16, (v & 0xFFF) as u16))
+            // All zeros is a field that wasn't filled in (no encoder is without a delay):
+            // ffmpeg still cuts off the decoder's own delay, which could be sound.
+            (known && v != 0).then_some(((v >> 12) as u16, (v & 0xFFF) as u16))
         });
         Some(Info { frames, gapless })
     }

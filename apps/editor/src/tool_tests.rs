@@ -1380,6 +1380,116 @@ fn mp3_files() {
     assert_eq!(s.sound_list().len(), 6);
 }
 
+/// A sound still waiting to be imported never lands in another movie: what replaces this one
+/// takes it in first, and asks about it; given up, it is gone with the movie.
+#[test]
+fn waiting_imports_stay_with_their_movie() {
+    let plain = include_bytes!("../../../crates/mm-audio/tests/fixtures/plain.mp3");
+    let long = plain[..104 * 17].repeat(175);
+    let Some((mut s, _ed, lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    let dir = std::env::temp_dir().join(format!("mm-editor-imports-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("m.3mm");
+    let drop_long = |s: &mut Studio| {
+        s.dropped("long.mp3".into(), None, long.clone());
+        assert!(s.imports_wait());
+    };
+    // Saved, there is nothing to ask about but the sound that waits.
+    assert!(s.save_to(file.clone()) && !s.modified());
+    drop_long(&mut s);
+    s.run_cmd(Cmd::New);
+    assert_eq!(s.prompt, Some(Pending::New));
+    assert_eq!((s.sound_list().len(), s.imports_wait()), (1, false));
+    // Save takes one that waits with it, and then the new movie has none.
+    drop_long(&mut s);
+    assert!(s.save() && !s.modified());
+    let saved = std::fs::read(&file).unwrap();
+    let f = mm_chunky::ChunkyFile::from_bytes(saved.clone()).unwrap();
+    assert_eq!(f.chunks_with_tag(mm_movie::file::tags::MSND).count(), 2);
+    s.finish_pending();
+    assert_eq!((s.scene_count(), s.sound_list().len()), (0, 0));
+
+    // Opened by name or dropped: asked about too. One dropped while it is asked goes with
+    // the changes that are given up.
+    for closing in [false, true] {
+        s.open_bytes_now("m.3mm".into(), Some(file.clone()), saved.clone());
+        drop_long(&mut s);
+        if closing {
+            assert!(!s.close_requested());
+            assert_eq!(s.prompt, Some(Pending::Quit));
+            s.prompt = None;
+        }
+        s.dropped("other.3mm".into(), None, saved.clone());
+        assert_eq!(s.prompt, Some(Pending::Open));
+        assert_eq!(s.sound_list().len(), 3);
+        drop_long(&mut s);
+        s.finish_pending();
+        assert_eq!(s.project.name, "other.3mm");
+        assert!(!s.imports_wait() && !s.modified());
+        for _ in 0..4 {
+            s.import_tick();
+        }
+        assert_eq!(s.sound_list().len(), 2);
+    }
+    // Whatever else puts another movie here (the web's restored one).
+    drop_long(&mut s);
+    s.replace_project(Project::new_movie().unwrap());
+    assert!(!s.imports_wait());
+    let _ = lib;
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Waves past what is held of one movie are told when it opens, without decoding them; once
+/// dismissed, changes to which ones they are don't bring that back.
+#[test]
+fn waves_past_the_cap_warn() {
+    let Some((mut s, _ed, lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    for i in 0..3 {
+        s.import_sound(&format!("hours {i}.wav"), wave()).unwrap();
+        s.sound.queue = true;
+        s.add_sound();
+    }
+    let bytes = s.project.save_bytes(Some(lib)).unwrap().0;
+    let mut d = mm_chunky::ChunkyDoc::from_bytes(bytes).unwrap();
+    // 2^27 samples each, and one and a half times that is held: 24 kHz at 8 kbit/s.
+    let mut frame = vec![0xFF, 0xF3, 0x14, 0xC0];
+    frame.resize(24, 0);
+    let sound = frame.repeat((1 << 27) / 576 + 1);
+    let mut w = wave()[..40].to_vec();
+    w[20] = 0x55;
+    w.extend((sound.len() as u32).to_le_bytes());
+    w.extend(sound);
+    for i in 0..3 {
+        let id = mm_chunky::ChunkId::new(mm_movie::file::tags::WAVE, i);
+        d.replace_data(id, mm_chunky::ChunkData::Raw(w.clone()))
+            .unwrap();
+    }
+    s.open_bytes_now("hours.3mm".into(), None, d.to_bytes().unwrap());
+    let tick = |s: &mut Studio| {
+        s.refresh_preview();
+        s.sound_warning_tick();
+        s.sound_warning.text.clone()
+    };
+    let text = tick(&mut s).unwrap().0;
+    assert!(
+        text.starts_with("2 sounds in this movie can't be played: “hours 1” (too long to hold"),
+        "{text}"
+    );
+    s.sound_warning.dismiss();
+    s.set_frame(1);
+    s.extend_scene();
+    assert!(tick(&mut s).is_none());
+    s.duplicate_scene();
+    assert!(tick(&mut s).is_none());
+    // Opened again, it is told again.
+    s.open_bytes_now("hours.3mm".into(), None, d.to_bytes().unwrap());
+    assert!(tick(&mut s).is_some());
+}
+
 /// Sounds that can't be played are told when a movie with them opens, until dismissed:
 /// editing, undo and saving don't bring the warning back, a sound pasted from another movie
 /// does. Saving keeps their data.

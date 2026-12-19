@@ -3,13 +3,16 @@
 
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 
 use mm_chunky::{ChunkId, ChunkyFile};
 use mm_movie::file::tags;
 use mm_movie::sound::SoundKind;
 use mm_movie::{Movie, SoundInfo};
 
-use crate::wave::{self, WaveError, format};
+use crate::mids;
+use crate::timeline::{ClipError, TimelineBuilder};
+use crate::wave::{self, format};
 
 /// Why a sound can't be played.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -55,13 +58,16 @@ pub fn check_with<D: AsRef<[u8]>>(
     }
     let id = info.data?;
     let tag = match info.kind {
-        Some(SoundKind::Midi) => return None,
+        Some(SoundKind::Midi) => {
+            let ok = data(id).is_some_and(|d| mids::readable(d.as_ref()));
+            return (!ok).then_some(Reason::Damaged);
+        }
         Some(SoundKind::Wave { format, .. }) if id.tag == tags::WAVE => format,
         _ => return Some(Reason::Damaged),
     };
     // Measuring it looked for its frames.
-    if tag == format::MPEG_LAYER3 {
-        return (info.duration_ms == Some(0.0)).then_some(Reason::Damaged);
+    if tag == format::MPEG_LAYER3 && info.duration_ms.is_some_and(|ms| ms > 0.0) {
+        return None;
     }
     if !format::DECODED.contains(&tag) {
         return Some(Reason::Format(tag));
@@ -71,8 +77,7 @@ pub fn check_with<D: AsRef<[u8]>>(
     };
     match wave::parse(data.as_ref()).and_then(|w| wave::check(&w)) {
         Ok(()) => None,
-        Err(WaveError::Unsupported(t)) => Some(Reason::Format(t)),
-        Err(_) => Some(Reason::Damaged),
+        Err(e) => Some(ClipError::Wave(e).reason()),
     }
 }
 
@@ -96,15 +101,34 @@ pub fn in_movie(movie: &Movie) -> Vec<(SoundId, Unplayable)> {
     out
 }
 
+/// The sounds of `movie` left out of its [`Timeline`](crate::Timeline) because its waves are
+/// more than `max_samples` ([`MAX_MOVIE_SAMPLES`](crate::timeline::MAX_MOVIE_SAMPLES)), from
+/// their lengths, without decoding.
+pub fn left_out(movie: &Arc<Movie>, max_samples: u64) -> Vec<(SoundId, Unplayable)> {
+    let mut seen = HashSet::new();
+    let total = (movie.sounds())
+        .filter(|(_, s)| sound_id(&s.file, &s.info).is_some_and(|id| seen.insert(id)))
+        .filter_map(|(_, s)| {
+            let id = s.info.data.filter(|id| id.tag == tags::WAVE)?;
+            let data = s.file.data_of(id.tag, id.number).ok()?;
+            Some(wave::most_samples(&wave::parse(&data).ok()?))
+        })
+        .fold(0, u64::saturating_add);
+    // Nearly always: then their order, which playing the movie tells, doesn't matter.
+    if total <= max_samples {
+        return Vec::new();
+    }
+    TimelineBuilder::of_movie(movie)
+        .most(max_samples)
+        .left_out()
+}
+
 /// Which sound it is: its file (while that is open) and the chunk of its data.
 pub type SoundId = (usize, ChunkId);
 
 /// The [`SoundId`] of the sound `info` of `file`; none if it has no data.
-pub fn sound_id(file: &std::sync::Arc<ChunkyFile>, info: &SoundInfo) -> Option<SoundId> {
-    Some((
-        std::sync::Arc::as_ptr(file) as *const () as usize,
-        info.data?,
-    ))
+pub fn sound_id(file: &Arc<ChunkyFile>, info: &SoundInfo) -> Option<SoundId> {
+    Some((Arc::as_ptr(file) as *const () as usize, info.data?))
 }
 
 /// Sounds named in [`summary`].
@@ -170,6 +194,7 @@ fn line(s: &Unplayable) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::timeline::Clip;
     use mm_chunky::{ChunkData, ChunkyWriter};
     use mm_core::ChunkTag;
 
@@ -204,7 +229,27 @@ mod tests {
             (tags::WAVE, wav(0x55, 0, &frame.repeat(3)), None),
             (tags::WAVE, wav(0x55, 0, b"no frames"), Some("damaged")),
             (tags::WAVE, b"nonsense".to_vec(), Some("damaged")),
+            // Less than a frame or block of sound, or none of what the header says.
+            (tags::WAVE, wav(0x31, 0, &[0; 32]), Some("damaged")),
+            (tags::WAVE, wav(0x31, 0, &[0; 33]), None),
+            (tags::WAVE, wav(1, 16, &[0]), Some("damaged")),
+            (tags::WAVE, wav(2, 4, &[0; 6]), Some("damaged")),
+            (
+                tags::WAVE,
+                wav(1, 8, &[0; 9])[..44].to_vec(),
+                Some("damaged"),
+            ),
+            // A recording of no length is as it should be.
+            (tags::WAVE, wav(1, 8, b""), None),
+            (tags::WAVE, wav(0x31, 0, b""), None),
+            (tags::WAVE, wav(0x55, 0, b""), None),
             (tags::MIDS, vec![0, 0x90, 60, 100], None),
+            // An empty stream, with its end or without; then no event, and one cut off.
+            (tags::MIDS, vec![0, 0xFF, 0x2F, 0], None),
+            (tags::MIDS, vec![], None),
+            (tags::MIDS, vec![0, 5, 5, 5, 5], Some("damaged")),
+            (tags::MIDS, vec![0, 0x90, 60], Some("damaged")),
+            (tags::MIDS, vec![0xFF; 40], Some("damaged")),
             (ChunkTag::new(b"WHAT"), vec![0; 9], Some("damaged")),
         ] {
             let mut w = ChunkyWriter::new(ChunkTag::new(b"TEST"));
@@ -216,9 +261,9 @@ mod tests {
             let info = SoundInfo::from_chunk(&f, c).unwrap();
             let got = check(&f, &info).map(|r| r.to_string());
             assert_eq!(got.as_deref(), want);
-            if tag == tags::WAVE {
-                assert_eq!(wave::decode(&data).is_err(), want.is_some());
-            }
+            // Decoding it says the same.
+            let clip = Clip::decode(info.kind, &data);
+            assert_eq!(clip.err().map(|e| e.reason()), check(&f, &info));
         }
     }
 

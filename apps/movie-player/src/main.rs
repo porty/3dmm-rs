@@ -2567,6 +2567,8 @@ mod warning_tests {
         );
         assert!(text.contains("(unknown format 0x9999) and 2 more. The rest of the movie plays"));
         assert_eq!(lines.len(), 5);
+        // Not said a second time in the status line.
+        assert_eq!(p.problems(), "");
 
         for size in [(1280.0, 800.0), (360.0, 640.0)] {
             open(&mut p, "bad.3mm", bad.clone());

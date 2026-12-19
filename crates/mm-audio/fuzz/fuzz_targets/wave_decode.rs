@@ -12,6 +12,9 @@ use mm_audio::wave;
 fn check(data: &[u8]) {
     let Ok(w) = wave::parse(data) else { return };
     let pcm = wave::decode(data);
+    // The look at the header, for the warning about sounds that can't be played, agrees.
+    let sound = pcm.as_ref().is_ok_and(|p| !p.samples.is_empty());
+    assert_eq!(wave::check(&w).is_ok() && w.data_len > 0, sound);
     let mut ms = 0.0;
     if let Ok(p) = &pcm {
         assert!(p.samples.len() <= wave::MAX_SAMPLES + 65536);

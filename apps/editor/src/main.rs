@@ -1349,6 +1349,9 @@ impl Studio {
         let relib = carried(&self.project) || carried(&p);
         self.project = p;
         self.sound_warning = Default::default();
+        // Sounds still waiting were for the old movie: what asks about its changes took them
+        // in first (`finish_imports`), so that these were given up with it.
+        self.sound.drop_imports();
         self.gesture = tools::Gesture::None;
         self.end_drag = None;
         self.trimming = None;
@@ -1507,6 +1510,7 @@ impl Studio {
     /// The file chosen after giving up the changes there were in the state `agreed`: those
     /// made while the dialog was up or the file was read are asked about.
     fn on_opened_agreed(&mut self, agreed: &State, r: OpenedResult) {
+        self.finish_imports();
         if matches!(r, Ok(Some(_))) && self.changed_since(agreed) {
             self.on_opened(r);
         } else {
@@ -1531,6 +1535,7 @@ impl Studio {
         if !self.commit_text() {
             return false;
         }
+        self.finish_imports();
         #[cfg(target_arch = "wasm32")]
         {
             self.web_save();
@@ -1548,6 +1553,7 @@ impl Studio {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn save_to(&mut self, path: PathBuf) -> bool {
+        self.finish_imports();
         if !self.commit_text() {
             return false;
         }
@@ -1606,6 +1612,7 @@ impl Studio {
         if !self.commit_text() {
             return false;
         }
+        self.finish_imports();
         if self.modified() {
             self.prompt = Some(what);
             false

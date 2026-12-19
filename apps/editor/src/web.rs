@@ -434,6 +434,7 @@ impl Studio {
         }
         let picked = self.web.picked.take();
         self.defer(status, move |s| {
+            s.finish_imports();
             if s.changed_since(&agreed) {
                 s.web.picked = picked;
                 s.on_opened(Ok(Some(OpenedFile { name, path, bytes })));
@@ -509,6 +510,7 @@ impl Studio {
         if !self.commit_text() {
             return;
         }
+        self.finish_imports();
         self.web.saving = true;
         self.web.overwrite = None;
         let serial = self.web.serial;
@@ -1075,6 +1077,7 @@ impl Studio {
                 };
                 // Changed while the record was read: the changes are asked about again (the
                 // answer restores, reading the record anew).
+                s.finish_imports();
                 if asked.is_none_or(|a| s.changed_since(&a)) && s.modified() {
                     s.status = format!("Not restored yet: {} changed meanwhile", s.project.name);
                     s.prompt = Some(Pending::Restore);

@@ -19,7 +19,7 @@ use mm_audio::soundfont::SoundFont;
 use mm_audio::timeline::Clip;
 use mm_audio::{Controller, Mixer, Timeline, TimelineBuilder};
 use mm_core::Tag;
-use mm_movie::{Movie, Player, PlayerOptions};
+use mm_movie::Movie;
 
 #[cfg(target_arch = "wasm32")]
 use crate::sound_preview::context_gate;
@@ -127,23 +127,7 @@ pub struct EditorAudio {
 
 /// The sound cues of a movie, timed as the editor's player times its pictures.
 pub fn timeline(movie: &Arc<Movie>) -> Timeline {
-    let mut b = TimelineBuilder::default();
-    let mut p = Player::new(
-        movie.clone(),
-        PlayerOptions {
-            pose: false,
-            ..PlayerOptions::default()
-        },
-    );
-    let mut n = 0usize;
-    while let Some(f) = p.next_frame() {
-        b.add(&f);
-        n += 1;
-        if n > 5_000_000 {
-            break;
-        }
-    }
-    b.finish()
+    TimelineBuilder::of_movie(movie).finish()
 }
 
 impl EditorAudio {

@@ -154,6 +154,15 @@ fn the_end_is_trimmed_only_if_it_is_there() {
     let at = d.windows(4).position(|w| w == b"LAME").unwrap();
     d[at..at + 4].copy_from_slice(b"Some");
     assert_eq!(open(&d).samples.len(), 18 * 576);
+    // Nor does a field left at zero, where ffmpeg cuts off 529 samples of sound.
+    let mut d = bare().to_vec();
+    d[at + 21..at + 24].fill(0);
+    assert_eq!(open(&d).samples.len(), 18 * 576);
+    // A delay alone, or a padding, is meant.
+    d[at + 21] = 0x24;
+    assert_eq!(open(&d).samples.len(), 18 * 576 - 1105);
+    d[at + 21..at + 24].copy_from_slice(&[0, 4, 0]);
+    assert_eq!(open(&d).samples.len(), 18 * 576 - 1024);
     // Fraunhofer's: 36 bytes into the first frame.
     let mut d = bare().to_vec();
     d[4..208].fill(0);
@@ -178,6 +187,27 @@ fn junk_is_skipped_but_other_files_are_not_mp3() {
     mp4.extend([1; 40]);
     mp4.extend(PLAIN);
     assert!(Mp3File::parse(&mp4).is_none());
+    // An archive that stores it as it is: `ar`, cpio, and tar without a magic number.
+    let mut ar = b"!<arch>\nsong.mp3/       0           0     0     100644  1884      `\n".to_vec();
+    assert_eq!(ar.len(), 68);
+    ar.extend(PLAIN);
+    assert!(Mp3File::parse(&ar).is_none());
+    let cpio = [&b"070701"[..], &[b'0'; 104], b"song.mp3\0\0", PLAIN].concat();
+    assert!(Mp3File::parse(&cpio).is_none());
+    let mut tar = b"song.mp3".to_vec();
+    tar.resize(512, 0);
+    tar[148..156].fill(b' ');
+    let sum: u32 = tar.iter().map(|&b| u32::from(b)).sum();
+    tar[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+    tar.extend(PLAIN);
+    assert!(Mp3File::parse(&tar).is_none());
+    tar[0] = b't';
+    assert_eq!(open(&tar).samples.len(), 18 * 576);
+    // Up to the longest junk there can be.
+    for (n, found) in [(1, true), (1441, true), (1442, false)] {
+        let d = [&vec![1; n][..], PLAIN].concat();
+        assert_eq!(Mp3File::parse(&d).is_some(), found, "{n}");
+    }
     let far = [&[1; 5000], PLAIN].concat();
     assert!(Mp3File::parse(&far).is_none());
     // Two frames in other data, and headers alone.

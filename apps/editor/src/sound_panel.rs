@@ -1,7 +1,7 @@
 //! The sound panel (milestone M7c): the library's sounds by class with their names
 //! (retail's sound browsers, `BRWM`), the movie's own (imported) sounds, adding the chosen
 //! one to the scene or to the selected actor (the Sounder, Looper and Matcher tools, Ctrl
-//! to queue), importing a WAVE or MIDI file (`MVIE::FCopySndFileToMvie`), and the listener
+//! to queue), importing a WAVE, MP3 or MIDI file (`MVIE::FCopySndFileToMvie`), and the listener
 //! (`ESLL`): the sounds at this frame with their volume, and deleting them. Every change is
 //! a `SoundCommand` (`mm_edit::sound`).
 //!
@@ -11,7 +11,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-use mm_audio::unplayable::{self, Unplayable};
+use mm_audio::unplayable::{self, Reason, Unplayable};
 use mm_core::Tag;
 use mm_edit::{SoundCommand, SoundHere, SoundOp, SoundTarget};
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
@@ -149,6 +149,10 @@ pub(crate) struct SoundWarning {
     /// Whether the list shows.
     pub open: bool,
     sounds: Vec<Unplayable>,
+    /// Those of the movie's waves that are more than are held in memory, and the sounds the
+    /// scenes used, at what generation, when that was worked out.
+    left_out: Vec<Unplayable>,
+    used: (Option<u64>, Vec<mm_movie::load::SoundKey>),
     /// The sounds it was dismissed with: it comes back only for others (pasted from another
     /// movie), not with an undo or a save.
     dismissed: HashSet<Unplayable>,
@@ -159,8 +163,36 @@ pub(crate) struct SoundWarning {
 
 impl SoundWarning {
     pub fn dismiss(&mut self) {
-        self.dismissed.extend(self.sounds.iter().cloned());
+        let all = self.sounds.iter().chain(&self.left_out);
+        self.dismissed.extend(all.cloned());
         self.text = None;
+    }
+
+    /// Whether it says something it wasn't dismissed with. Which waves are too many changes
+    /// with the order the scenes play them in: that there are some is told once.
+    fn has_news(&self) -> bool {
+        let long = |s: &Unplayable| s.reason == Reason::TooLong;
+        let told = self.dismissed.iter().any(long);
+        (self.sounds.iter().chain(&self.left_out))
+            .any(|s| !self.dismissed.contains(s) && !(told && long(s)))
+    }
+
+    /// Look at the waves' lengths in the playable `movie` of `generation`, if its scenes use
+    /// other sounds than when they were last looked at. Whether that was done.
+    fn measure(&mut self, generation: u64, movie: &Arc<mm_movie::Movie>) -> bool {
+        if self.used.0 == Some(generation) {
+            return false;
+        }
+        let first = self.used.0.replace(generation).is_none();
+        if !first && movie.sounds().map(|(k, _)| k).eq(&self.used.1) {
+            return false;
+        }
+        self.used.1 = movie.sounds().map(|(k, _)| *k).collect();
+        self.left_out = unplayable::left_out(movie, mm_audio::timeline::MAX_MOVIE_SAMPLES)
+            .into_iter()
+            .map(|(_, u)| u)
+            .collect();
+        true
     }
 }
 
@@ -196,6 +228,13 @@ impl Default for SoundUi {
             settle: None,
             imports: VecDeque::new(),
         }
+    }
+}
+
+impl SoundUi {
+    /// Forget the files waiting to be imported.
+    pub fn drop_imports(&mut self) {
+        self.imports.clear();
     }
 }
 
@@ -275,6 +314,7 @@ impl Studio {
     /// A sound decoded, and its data if it is the movie's own.
     pub(crate) fn sound_clip(&self, tag: &Tag) -> Result<(Clip, Option<OwnData>), String> {
         const NO_DATA: &str = "it is silent (a deleted sound)";
+        let decode = |kind, data: &[u8]| Clip::decode(kind, data).map_err(|e| e.to_string());
         if tag.sid == mm_core::SID_USE_CRF {
             let doc = self.project.doc();
             let kind = doc.user_sound(tag.cno).and_then(|s| s.info.kind);
@@ -282,11 +322,11 @@ impl Studio {
                 .user_sound_data(tag.cno)
                 .map_err(|e| e.to_string())?
                 .ok_or(NO_DATA)?;
-            return Ok((Clip::decode(kind, &data)?, Some(data)));
+            return Ok((decode(kind, &data)?, Some(data)));
         }
         let lib = self.lib.as_deref().ok_or("the content is not loaded")?;
         let clip = crate::browse::library_sound(lib, tag, |info, data| {
-            Clip::decode(info.kind, data.ok_or(NO_DATA)?)
+            decode(info.kind, data.ok_or(NO_DATA)?)
         })??;
         Ok((clip, None))
     }
@@ -599,22 +639,32 @@ impl Studio {
     /// warning did.
     pub(crate) fn sound_warning_tick(&mut self) -> bool {
         let w = &mut self.sound_warning;
-        if w.seen == Some(self.project.generation) {
+        let generation = self.project.generation;
+        let mut look = false;
+        if w.seen != Some(generation) {
+            w.seen = Some(generation);
+            let doc = self.project.doc();
+            let of = || (doc.sounds().iter()).map(|s| (s.id, s.info.data, &s.info.name));
+            if !of().eq(w.of.iter().map(|(a, b, c)| (*a, *b, c))) {
+                w.of = of().map(|(a, b, c)| (a, b, c.clone())).collect();
+                w.sounds = doc.unplayable_sounds();
+                look = true;
+            }
+        }
+        // (The playable form of the movie can be made later than its document.)
+        if let Some(p) = &self.preview
+            && p.generation == generation
+        {
+            look |= w.measure(generation, &p.movie);
+        }
+        if !look {
             return false;
         }
-        w.seen = Some(self.project.generation);
-        let doc = self.project.doc();
-        let of = || (doc.sounds().iter()).map(|s| (s.id, s.info.data, &s.info.name));
-        if of().eq(w.of.iter().map(|(a, b, c)| (*a, *b, c))) {
-            return false;
-        }
-        w.of = of().map(|(a, b, c)| (a, b, c.clone())).collect();
-        w.sounds = doc.unplayable_sounds();
-        let news = w.sounds.iter().any(|s| !w.dismissed.contains(s));
-        let text = news.then(|| unplayable::summary(&w.sounds)).flatten();
+        let all: Vec<Unplayable> = w.sounds.iter().chain(&w.left_out).cloned().collect();
+        let text = (w.has_news().then(|| unplayable::summary(&all))).flatten();
         let text = text.map(|t| {
             let kept = " Saving keeps these sounds.";
-            (t + kept, unplayable::lines(&w.sounds))
+            (t + kept, unplayable::lines(&all))
         });
         let changed = text != w.text;
         w.text = text;
@@ -998,5 +1048,31 @@ impl Studio {
             );
         }
         c
+    }
+}
+
+#[cfg(test)]
+mod warning_tests {
+    use super::*;
+
+    #[test]
+    fn dismissed_for_all_waves_past_the_cap() {
+        let u = |name: &str, reason| Unplayable {
+            name: name.into(),
+            reason,
+        };
+        let mut w = SoundWarning {
+            left_out: vec![u("a", Reason::TooLong)],
+            ..Default::default()
+        };
+        assert!(w.has_news());
+        w.dismiss();
+        assert!(!w.has_news());
+        // Others are too many after an edit.
+        w.left_out = vec![u("b", Reason::TooLong), u("c", Reason::TooLong)];
+        assert!(!w.has_news());
+        // Something else is news.
+        w.sounds = vec![u("d", Reason::Damaged)];
+        assert!(w.has_news());
     }
 }

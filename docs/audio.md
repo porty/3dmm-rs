@@ -108,8 +108,11 @@ the movie plays. The reasons (`mm_audio::unplayable`) are a format without a dec
 (`wave::format_name`: TrueSpeech for 0x22, MSN Audio for 0x32; else the number), damaged data,
 and the limit on the waves of one movie. `mmmovie` uses the same names in its messages.
 
-The formats and damage are found from the headers when the movie is opened, in sounds that a
-scene uses (in the editor, all the movie stores); each sound counts once. The row is above the
+All of it is found when the movie is opened without decoding, in sounds that a scene uses (in
+the editor, all the movie stores; the limit counts those its scenes play); each sound counts
+once. Damaged are a header that makes no sense, data without a whole block or frame of sound
+in it, and MIDI without an event that can be read. A sound whose data has no length is empty,
+not damaged. The player's status line doesn't repeat them. The row is above the
 picture, not on it, takes no keyboard focus, and doesn't show in full screen. Dismissed, it
 stays away until a movie is opened again, also when the player loads the movie anew for
 another edition.
@@ -119,13 +122,16 @@ another edition.
 The import of sounds takes `.mp3` files too (`mm_audio::mp3::Mp3File`). What a file is, its
 content tells, not its name: an MP3 starts with an ID3v2 tag, or with frames that follow each
 other (3, or all there are; 8 after up to 1,441 bytes of junk, the rest of a cut frame). A
-file that can hold a whole MP3, such as a zip or an MP4, isn't taken for one.
+file that can hold a whole MP3, such as an archive (zip, tar, `ar`, cpio and others), an MP4
+or a 3D Movie Maker movie, isn't taken for one.
 
 - Tags are left out before looking for frames: ID3v2 and APE at the start; ID3v1 (and its
   extension), ID3v2, APE and Lyrics3 at the end. A cover picture of any size is no trouble.
 - A first frame with the encoder's information (`Xing`, `Info`, `VBRI`) has no sound.
 - The delay and padding LAME or ffmpeg wrote there are cut off, and the decoder's own 529
   samples, as ffmpeg does; the padding only if all frames are there. Without it nothing is.
+  Both at zero means that the encoder didn't fill them in: nothing is cut off either (ffmpeg
+  still takes off the 529 samples, which could be sound).
 - The length is known from the frames' headers, before anything is decoded.
 
 Sounds in a movie's WAVEs keep all of that, as described above. Of 81 files LAME made from one

@@ -90,6 +90,10 @@ pub enum WaveError {
     NoFmt,
     NoData,
     BadFmt(&'static str),
+    /// There is data, but no whole frame or block of sound in it (or it is missing).
+    NoSound,
+    /// More than is decoded of one sound, or than there is memory for.
+    TooLong,
     /// A format this decoder does not know (the `wFormatTag`).
     Unsupported(u16),
 }
@@ -101,6 +105,8 @@ impl fmt::Display for WaveError {
             WaveError::NoFmt => write!(f, "WAVE without a fmt chunk"),
             WaveError::NoData => write!(f, "WAVE without a data chunk"),
             WaveError::BadFmt(w) => write!(f, "bad WAVE fmt: {w}"),
+            WaveError::NoSound => write!(f, "WAVE without sound in its data"),
+            WaveError::TooLong => write!(f, "too long to hold in memory"),
             WaveError::Unsupported(t) => match format_name(*t) {
                 // (One without a name has the number in it.)
                 std::borrow::Cow::Owned(n) => write!(f, "unsupported WAVE: {n}"),
@@ -157,7 +163,9 @@ pub struct WaveFile<'a> {
     pub format: WaveFormat,
     /// `fact`: samples per channel (compressed formats).
     pub fact: Option<u32>,
+    /// What there is of the `data` chunk, and its length by its header.
     pub data: &'a [u8],
+    pub data_len: u32,
 }
 
 fn le16(b: &[u8], i: usize) -> u16 {
@@ -177,7 +185,7 @@ pub fn parse(data: &[u8]) -> Result<WaveFile<'_>, WaveError> {
     let mut pos = 12usize;
     let mut fmt: Option<WaveFormat> = None;
     let mut fact = None;
-    let mut body_data: Option<&[u8]> = None;
+    let mut body_data: Option<(&[u8], u32)> = None;
     while let Some(body_start) = pos.checked_add(8).filter(|&e| e <= data.len()) {
         let id = &data[pos..pos + 4];
         let len = usize::try_from(le32(data, pos + 4)).unwrap_or(usize::MAX);
@@ -201,7 +209,9 @@ pub fn parse(data: &[u8]) -> Result<WaveFile<'_>, WaveError> {
                 });
             }
             b"fact" if body.len() >= 4 => fact = Some(le32(body, 0)),
-            b"data" if body_data.is_none() => body_data = Some(body),
+            b"data" if body_data.is_none() => {
+                body_data = Some((body, le32(data, pos + 4)));
+            }
             _ => {}
         }
         match body_start
@@ -213,8 +223,13 @@ pub fn parse(data: &[u8]) -> Result<WaveFile<'_>, WaveError> {
         }
     }
     let format = fmt.ok_or(WaveError::NoFmt)?;
-    let data = body_data.ok_or(WaveError::NoData)?;
-    Ok(WaveFile { format, fact, data })
+    let (data, data_len) = body_data.ok_or(WaveError::NoData)?;
+    Ok(WaveFile {
+        format,
+        fact,
+        data,
+        data_len,
+    })
 }
 
 /// Most samples decoded from one sound (about 6 hours at 44.1 kHz): a guard against
@@ -266,21 +281,33 @@ pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
     })
 }
 
-/// Whether the format is one [`decode_parsed`] decodes, with a header it accepts: nothing is
-/// decoded, and only an MP3's data is looked at.
+/// Whether [`decode_parsed`] makes sound of it, or nothing of a sound that is empty (as a
+/// recording of no length is): a format it decodes, a header it accepts and data that holds
+/// some sound. At most the first block is decoded, and only an MP3's data is looked through.
 pub fn check(w: &WaveFile<'_>) -> Result<(), WaveError> {
-    if w.format.effective_tag() == format::MPEG_LAYER3 {
+    let f = &w.format;
+    let empty = w.data_len == 0;
+    if f.effective_tag() == format::MPEG_LAYER3 {
         return match packed_length(w) {
-            Some(_) => Ok(()),
-            None => Err(WaveError::BadFmt("no MP3 frames in the data")),
+            None if !empty => Err(WaveError::NoSound),
+            _ => Ok(()),
         };
     }
-    decode_parsed(&WaveFile {
-        format: w.format.clone(),
-        data: &[],
+    let block = match f.effective_tag() {
+        format::MS_ADPCM | format::IMA_ADPCM => usize::from(f.block_align),
+        format::GSM610 => mm_movie::sound::GSM_BLOCK,
+        _ => usize::from(f.bits.div_ceil(8)) * usize::from(f.channels),
+    };
+    let first = decode_parsed(&WaveFile {
+        format: f.clone(),
+        data: &w.data[..block.min(w.data.len())],
         fact: None,
-    })
-    .map(drop)
+        data_len: w.data_len,
+    })?;
+    if first.samples.is_empty() && !empty {
+        return Err(WaveError::NoSound);
+    }
+    Ok(())
 }
 
 /// Samples (per channel) a full block of a block-based codec decodes to.
@@ -364,11 +391,10 @@ fn float(d: &[u8], ch: usize, bits: u16) -> Result<Vec<f32>, WaveError> {
 }
 
 fn gsm(d: &[u8]) -> Result<Vec<f32>, WaveError> {
-    let too_long = WaveError::BadFmt("GSM 6.10 too long");
     if gsm_samples(d.len()) > MAX_SAMPLES as u64 {
-        return Err(too_long);
+        return Err(WaveError::TooLong);
     }
-    crate::gsm::decode(d).ok_or(too_long)
+    crate::gsm::decode(d).ok_or(WaveError::TooLong)
 }
 
 /// Rate and samples of what `w` decodes to, for the formats whose size tells little about

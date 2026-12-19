@@ -61,16 +61,37 @@ fn read_var(d: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// Parse a MIDS chunk as `MSTP::FGetEvent` reads it.
 pub fn parse(d: &[u8]) -> MidiStream {
+    let (events, _) = read_events(d, MAX_EVENTS);
+    let duration_ms = events.last().map_or(0, |e| e.time_ms);
+    MidiStream {
+        events,
+        duration_ms,
+    }
+}
+
+/// Whether a MIDS chunk can be read: it has an event, or is an empty stream that ends as
+/// one does. Reads up to the first event.
+pub fn readable(d: &[u8]) -> bool {
+    let (events, ended) = read_events(d, 1);
+    ended || !events.is_empty()
+}
+
+/// Up to `max` events; and whether they end there, or where the stream does, rather than at
+/// something that makes no sense or is cut off.
+fn read_events(d: &[u8], max: usize) -> (Vec<MidiEvent>, bool) {
     let mut pos = 0usize;
     let mut ts: u64 = 0;
     let mut status: u8 = 0;
     let mut events = Vec::new();
-    while pos < d.len() && events.len() < MAX_EVENTS {
+    let ended = loop {
+        if pos >= d.len() || events.len() >= max {
+            break true;
+        }
         let Some(dt) = read_var(d, &mut pos) else {
-            break;
+            break false;
         };
         if pos >= d.len() {
-            break;
+            break false;
         }
         ts = ts.saturating_add(dt);
         if d[pos] & 0x80 != 0 {
@@ -97,33 +118,36 @@ pub fn parse(d: &[u8]) -> MidiStream {
                 0x00 | 0x07 => {
                     // System exclusive: skipped.
                     let Some(n) = read_var(d, &mut pos) else {
-                        break;
+                        break false;
                     };
                     if n == 0 || n > (d.len() - pos) as u64 {
-                        break;
+                        break false;
                     }
                     pos += n as usize;
                     continue;
                 }
                 0x0F => {
                     // Meta event: skipped; end of track ends the stream.
-                    let Some(&ty) = d.get(pos) else { break };
+                    let Some(&ty) = d.get(pos) else { break false };
                     pos += 1;
                     let Some(n) = read_var(d, &mut pos) else {
-                        break;
+                        break false;
                     };
-                    if n > (d.len() - pos) as u64 || ty == 0x2F || (ty == 0x51 && n != 3) {
-                        break;
+                    if ty == 0x2F {
+                        break true;
+                    }
+                    if n > (d.len() - pos) as u64 || (ty == 0x51 && n != 3) {
+                        break false;
                     }
                     pos += n as usize;
                     continue;
                 }
-                _ => break,
+                _ => break false,
             },
-            _ => break,
+            _ => break false,
         };
         if pos + params > d.len() {
-            break;
+            break false;
         }
         let mut data = [0u8; 2];
         data[..params].copy_from_slice(&d[pos..pos + params]);
@@ -134,12 +158,8 @@ pub fn parse(d: &[u8]) -> MidiStream {
             data,
             len: params as u8,
         });
-    }
-    let duration_ms = events.last().map_or(0, |e| e.time_ms);
-    MidiStream {
-        events,
-        duration_ms,
-    }
+    };
+    (events, ended)
 }
 
 fn write_var(out: &mut Vec<u8>, v: u32) {
