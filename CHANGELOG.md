@@ -8,6 +8,11 @@ may break things).
 
 ### Added
 
+- Movie player and editor: a movie with sounds that can't be played (in TrueSpeech, say, or
+  damaged) says so when it opens, with their names and why, in a row above the picture that
+  can be dismissed. Before, only the player's status line did. `mmmovie` names the formats
+  too.
+
 - Movie editor and `mmedit`: `.mp3` files can be imported as sounds, chosen or dropped on the
   window, in a browser too. Tags and cover pictures are skipped, and the silence the encoder
   added is cut off where the file says how long it is. They are stored in the format 3D Movie

@@ -28,6 +28,12 @@ icon!(
     r#"<rect x="6" y="4.5" width="4.25" height="15" rx="1" fill="currentColor"/><rect x="13.75" y="4.5" width="4.25" height="15" rx="1" fill="currentColor"/>"#
 );
 icon!(
+    /// A triangle with an exclamation mark.
+    WARNING,
+    "warning",
+    r#"<path d="M12 4L21 19.5H3Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M12 10V14.2" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><circle cx="12" cy="16.9" r="1.1" fill="currentColor"/>"#
+);
+icon!(
     /// ■
     STOP,
     "stop",

@@ -31,7 +31,7 @@ Every sound of the content library and of the 24 distinct sample movies (McZee's
 No IMA ADPCM, GSM 6.10 or stereo sound occurs there. Movies of the 3DMM community, made on
 many versions of Windows, have [GSM 6.10 and MP3](#gsm-610-and-mp3) too. `mm_audio::wave`
 decodes PCM 8/16/24/32-bit, IEEE float, MS ADPCM, IMA ADPCM, GSM 6.10 and MP3, mono or
-stereo; any other format is reported and the sound skipped. MS ADPCM is decoded as the Windows codec does it (the prediction is *divided* by
+stereo; any other format is [reported](#sounds-that-cant-be-played) and the sound skipped. MS ADPCM is decoded as the Windows codec does it (the prediction is *divided* by
 256, truncating toward zero, not shifted): on all 447 waves of the content and samples the
 output is bit-identical to ffmpeg's decoder (one sound differs by its last sample, which
 ffmpeg plays past the `fact` length). Decoded lengths agree with the lengths the timing
@@ -99,6 +99,20 @@ Both are decoded whole when a movie is opened, as the others are. The most GSM i
 (85 minutes) takes 1.3 to 1.7 s on a desktop computer, 1.7 to 2.2 s as wasm, and 430 MB as
 samples; the most MP3 (52 minutes) about 0.5 s, 0.75 to 1 s and 263 MB. A usual movie takes a few hundredths of a
 second.
+
+## Sounds that can't be played
+
+When a movie opens, the player and the editor warn about its sounds that can't be played: how
+many, the first three by name with the reason (the rest on *Show all*), and that the rest of
+the movie plays. The reasons (`mm_audio::unplayable`) are a format without a decoder, by name
+(`wave::format_name`: TrueSpeech for 0x22, MSN Audio for 0x32; else the number), damaged data,
+and the limit on the waves of one movie. `mmmovie` uses the same names in its messages.
+
+The formats and damage are found from the headers when the movie is opened, in sounds that a
+scene uses (in the editor, all the movie stores); each sound counts once. The row is above the
+picture, not on it, takes no keyboard focus, and doesn't show in full screen. Dismissed, it
+stays away until a movie is opened again, also when the player loads the movie anew for
+another edition.
 
 ## `.mp3` files
 

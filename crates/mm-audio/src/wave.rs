@@ -57,6 +57,30 @@ pub mod format {
     pub const GSM610: u16 = mm_movie::sound::WAVE_GSM610;
     pub const MPEG_LAYER3: u16 = mm_movie::sound::WAVE_MPEG_LAYER3;
     pub const EXTENSIBLE: u16 = 0xFFFE;
+    /// Those there is a decoder for.
+    pub const DECODED: [u16; 6] = [PCM, MS_ADPCM, IEEE_FLOAT, IMA_ADPCM, GSM610, MPEG_LAYER3];
+}
+
+/// What a format tag is called.
+pub fn format_name(tag: u16) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(match tag {
+        format::PCM => "PCM",
+        format::MS_ADPCM => "MS ADPCM",
+        format::IEEE_FLOAT => "IEEE float",
+        0x06 => "A-law",
+        0x07 => "µ-law",
+        format::IMA_ADPCM => "IMA ADPCM",
+        0x22 => "TrueSpeech",
+        format::GSM610 => "GSM 6.10",
+        0x32 => "MSN Audio",
+        0x42 => "MS G.723.1",
+        0x50 => "MPEG Layer I or II",
+        format::MPEG_LAYER3 => "MP3",
+        0x75 => "Voxware",
+        0x130 => "ACELP.net",
+        0x160 | 0x161 => "Windows Media Audio",
+        _ => return format!("unknown format 0x{tag:04x}").into(),
+    })
 }
 
 /// Why a WAVE could not be decoded.
@@ -77,7 +101,11 @@ impl fmt::Display for WaveError {
             WaveError::NoFmt => write!(f, "WAVE without a fmt chunk"),
             WaveError::NoData => write!(f, "WAVE without a data chunk"),
             WaveError::BadFmt(w) => write!(f, "bad WAVE fmt: {w}"),
-            WaveError::Unsupported(t) => write!(f, "unsupported WAVE format 0x{t:04x}"),
+            WaveError::Unsupported(t) => match format_name(*t) {
+                // (One without a name has the number in it.)
+                std::borrow::Cow::Owned(n) => write!(f, "unsupported WAVE: {n}"),
+                n => write!(f, "unsupported WAVE format 0x{t:04x} ({n})"),
+            },
         }
     }
 }
@@ -236,6 +264,23 @@ pub fn decode_parsed(w: &WaveFile<'_>) -> Result<Pcm, WaveError> {
         rate: f.rate,
         samples,
     })
+}
+
+/// Whether the format is one [`decode_parsed`] decodes, with a header it accepts: nothing is
+/// decoded, and only an MP3's data is looked at.
+pub fn check(w: &WaveFile<'_>) -> Result<(), WaveError> {
+    if w.format.effective_tag() == format::MPEG_LAYER3 {
+        return match packed_length(w) {
+            Some(_) => Ok(()),
+            None => Err(WaveError::BadFmt("no MP3 frames in the data")),
+        };
+    }
+    decode_parsed(&WaveFile {
+        format: w.format.clone(),
+        data: &[],
+        fact: None,
+    })
+    .map(drop)
 }
 
 /// Samples (per channel) a full block of a block-based codec decodes to.

@@ -74,6 +74,17 @@ impl Player {
             if let Some(failed) = &self.failed {
                 main = main.child(self.failed_row(theme, failed));
             }
+            if let Some((text, lines)) = &self.warning {
+                main = main.child(warning_row(
+                    theme,
+                    "sounds-warning",
+                    text,
+                    lines,
+                    self.warning_open,
+                    |s: &mut Player| s.warning_open = !s.warning_open,
+                    |s: &mut Player| s.warning = None,
+                ));
+            }
             #[cfg(not(target_arch = "wasm32"))]
             if self.export.open && self.session.is_some() {
                 main = main.child(self.export_panel(theme, main_w));

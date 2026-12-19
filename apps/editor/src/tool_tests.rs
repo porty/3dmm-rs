@@ -1380,6 +1380,86 @@ fn mp3_files() {
     assert_eq!(s.sound_list().len(), 6);
 }
 
+/// Sounds that can't be played are told when a movie with them opens, until dismissed:
+/// editing, undo and saving don't bring the warning back, a sound pasted from another movie
+/// does. Saving keeps their data.
+#[test]
+fn unplayable_sounds_warn() {
+    let Some((mut s, _ed, lib, _bg, _arid)) = setup() else {
+        return;
+    };
+    // A movie whose sounds are in other formats, made by changing the files' tags.
+    let data = |tag: u8| {
+        let mut w = wave();
+        w[20] = tag;
+        w
+    };
+    let bad = |s: &mut Studio, tags: &[(&str, u8)]| {
+        for (name, _) in tags {
+            s.import_sound(&format!("{name}.wav"), wave()).unwrap();
+            s.sound.queue = true;
+            s.add_sound();
+        }
+        let bytes = s.project.save_bytes(Some(lib)).unwrap().0;
+        let mut d = mm_chunky::ChunkyDoc::from_bytes(bytes).unwrap();
+        for (i, (_, tag)) in tags.iter().enumerate() {
+            let id = mm_chunky::ChunkId::new(mm_movie::file::tags::WAVE, i as u32);
+            d.replace_data(id, mm_chunky::ChunkData::Raw(data(*tag)))
+                .unwrap();
+        }
+        d.to_bytes().unwrap()
+    };
+    assert!(!s.sound_warning_tick() && s.sound_warning.text.is_none());
+    let one = bad(&mut s, &[("speech", 0x22), ("chat", 0x32), ("fine", 1)]);
+    s.open_bytes_now("one.3mm".into(), None, one);
+    assert!(s.sound_warning_tick());
+    let text = s.sound_warning.text.clone().unwrap().0;
+    assert!(
+        text.starts_with(
+            "2 sounds in this movie can't be played: “speech” (TrueSpeech) and “chat” (MSN Audio)."
+        ),
+        "{text}"
+    );
+
+    let mut rt = crate::scene_time::tests::window(s, (1000.0, 700.0));
+    crate::scene_time::tests::click(&mut rt, "sounds-warning-close");
+    assert!(rt.presented("sounds-warning").is_none());
+    let s = &mut rt.state;
+    let gone = |s: &mut Studio| {
+        s.sound_warning_tick();
+        s.sound_warning.text.is_none()
+    };
+    s.import_sound("new.wav", wave()).unwrap();
+    assert!(gone(s));
+    s.undo();
+    assert!(gone(s));
+    // Saved, their data is as it was.
+    let saved = s.project.save_bytes(Some(lib)).unwrap().0;
+    let f = mm_chunky::ChunkyFile::from_bytes(saved.clone()).unwrap();
+    for (i, tag) in [0x22, 0x32, 1].into_iter().enumerate() {
+        let d = f.data_of(mm_movie::file::tags::WAVE, mm_core::ChunkNumber(i as u32));
+        assert_eq!(d.unwrap()[..], data(tag)[..]);
+    }
+    assert!(gone(s));
+
+    // A scene of another movie, with a sound of its own.
+    let clip = s.project.doc().copy_scene(None, 0).unwrap();
+    s.new_movie();
+    assert!(gone(s), "a new movie has none");
+    s.clipboard = Some(clip);
+    s.paste();
+    assert!(!gone(s), "pasted ones count: {}", s.status);
+    s.sound_warning.dismiss();
+    s.undo();
+    assert!(gone(s));
+    s.redo();
+    assert!(gone(s), "it was dismissed");
+
+    // Opened again, it is told again.
+    s.open_bytes_now("one.3mm".into(), None, saved);
+    assert!(s.sound_warning_tick() && s.sound_warning.text.is_some());
+}
+
 /// A sound's context menu acts only on the sound it was opened on: opening it pauses,
 /// and once the cursor moves (another frame, another scene) its commands do nothing.
 #[test]

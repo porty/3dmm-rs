@@ -4,6 +4,7 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
+use mm_audio::unplayable::Unplayable;
 use mm_audio::{Mixer, Timeline, TimelineBuilder};
 use mm_image::RgbaImage;
 use mm_movie::render::{Dissolver, FrameRenderer, RenderSettings};
@@ -107,6 +108,8 @@ pub struct Session {
     step: Option<(u64, Option<Arc<StepBlend>>)>,
     blender: Blender,
     pub cues: Vec<Cue>,
+    /// The sounds the movie uses that can't be played.
+    pub unplayable: Vec<Unplayable>,
     /// Render or playback problems, newest last.
     pub problems: Vec<String>,
     /// The player panicked: playback and seeking are off for this session.
@@ -275,6 +278,7 @@ impl Session {
             trans_gen: None,
             cues: Vec::new(),
             problems: Vec::new(),
+            unplayable: Vec::new(),
             broken: false,
             timeline,
             mixer,
@@ -287,8 +291,20 @@ impl Session {
                 .extend(v.notes().into_iter().map(|n| format!("v3DMM: {n}")));
         }
         s.problems.extend(s.timeline.notes.iter().cloned());
+        s.unplayable = s.find_unplayable();
         s.note_sounds();
         Ok(s)
+    }
+
+    /// By their headers, and those the timeline left out for another reason.
+    fn find_unplayable(&self) -> Vec<Unplayable> {
+        let mut v = mm_audio::unplayable::in_movie(&self.movie);
+        for u in &self.timeline.unplayable {
+            if v.iter().all(|(id, _)| *id != u.0) {
+                v.push(u.clone());
+            }
+        }
+        v.into_iter().map(|(_, u)| u).collect()
     }
 
     pub fn title(&self) -> &str {

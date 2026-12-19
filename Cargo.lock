@@ -2371,7 +2371,9 @@ name = "movie-player"
 version = "0.1.0"
 dependencies = [
  "mm-audio",
+ "mm-chunky",
  "mm-content",
+ "mm-edit",
  "mm-gui",
  "mm-image",
  "mm-movie",

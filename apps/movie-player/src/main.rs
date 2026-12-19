@@ -73,6 +73,7 @@ use std::sync::Arc;
 use audio::Audio;
 use controls::{Action, HideState, controls_hiding, key_action};
 use folders::{Folders, Item};
+use mm_audio::unplayable;
 use mm_content::Library;
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button_tagged};
 use mm_gui::icons;
@@ -82,6 +83,7 @@ use mm_gui::widgets::toggle_button;
 use mm_gui::widgets::{
     ListRow, RowAct, button, caption, heading, icon_button, label, list_rows_high, list_with, menu,
     menu_button, menu_choice, menu_heading, menu_item, slider_with, small_icon_button, spacer,
+    warning_row,
 };
 use mm_gui::{
     App, Cx, El, Filter, Framebuffer, FramebufferView, KeyEvent, KeyInfo, MouseButton, Scaling,
@@ -275,6 +277,11 @@ struct Player {
     folder_click: Option<f64>,
     /// The movie that didn't open, and why, until another is opened.
     failed: Option<(String, String)>,
+    /// The open movie has sounds that can't be played: what to say and, if that doesn't name
+    /// them all, the list. Gone when dismissed, until a movie is opened again.
+    warning: Option<(String, Vec<String>)>,
+    /// Whether the list shows.
+    warning_open: bool,
     selected_movie: Option<usize>,
     /// Bumped by every open that finishes later (a movie picked in the list, a file chosen
     /// with Open…, a drop, the page's `?movie=`): a download or read for an earlier one that
@@ -800,6 +807,9 @@ impl Player {
                     );
                 }
                 self.failed = None;
+                self.warning = unplayable::summary(&s.unplayable)
+                    .map(|text| (text, unplayable::lines(&s.unplayable)));
+                self.warning_open = false;
                 self.session = Some(s);
                 self.pos_ms = 0.0;
                 self.playing = false;
@@ -1748,13 +1758,8 @@ fn load_library(_dirs: &[PathBuf], _choice: mm_content::EditionChoice) -> Found 
     }
 }
 
-impl App for Player {
-    const TITLE: &'static str = "3DMM movie player";
-    const SIZE: (f32, f32) = (1280.0, 800.0);
-    const APP_ID: &'static str = "3dmm-rs.movie-player";
-
-    fn init() -> Self {
-        let args = parse_args(mm_gui::rune::extra_args());
+impl Player {
+    fn with_args(args: Args) -> Self {
         // Runs that capture the sound or ask not to leave the remembered settings alone.
         let prefs_on = !args.no_prefs && args.audio_capture.is_none();
         let (edition, edition_problems) = edition::remembered(args.edition, prefs_on);
@@ -1858,6 +1863,8 @@ impl App for Player {
             list_scroll: None,
             folder_click: None,
             failed: None,
+            warning: None,
+            warning_open: false,
             #[cfg(not(target_arch = "wasm32"))]
             picker,
             selected_movie: None,
@@ -1970,6 +1977,16 @@ impl App for Player {
         // The values in effect are the baseline: only what changes from here is written.
         p.prefs = p.current_prefs();
         p
+    }
+}
+
+impl App for Player {
+    const TITLE: &'static str = "3DMM movie player";
+    const SIZE: (f32, f32) = (1280.0, 800.0);
+    const APP_ID: &'static str = "3dmm-rs.movie-player";
+
+    fn init() -> Self {
+        Player::with_args(parse_args(mm_gui::rune::extra_args()))
     }
 
     fn tick(&mut self, t: &mut Ticker) -> bool {
@@ -2403,5 +2420,207 @@ mod load_tests {
         assert_eq!(read_movie(&small).unwrap(), b"CHN2");
         assert!(read_movie(&d.join("missing.3mm")).is_err());
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+/// The warning about sounds that can't be played. Needs the content.
+#[cfg(test)]
+mod warning_tests {
+    use super::*;
+    use mm_edit::{BackgroundInfo, Editor, MovieDoc, SceneCommand, SoundCommand, SoundOp};
+    use mm_gui::rune::{Env, Runtime};
+
+    fn wave(tag: u16) -> Vec<u8> {
+        let mut w = b"RIFF\x64\0\0\0WAVEfmt \x10\0\0\0".to_vec();
+        w.extend(tag.to_le_bytes());
+        w.extend(*b"\x01\0\x11\x2b\0\0\x11\x2b\0\0\x01\0\x08\0data\x40\0\0\0");
+        w.extend([128; 64]);
+        w
+    }
+
+    /// A movie of one scene with these sounds (name, format, whether the scene uses it).
+    fn movie(lib: &Library, sounds: &[(&str, u16, bool)]) -> Vec<u8> {
+        let mut ed = Editor::new(MovieDoc::new("Warning").unwrap());
+        let bg = lib
+            .entries_of(mm_content::EntryKind::Background)
+            .next()
+            .unwrap()
+            .tag;
+        ed.run(&mut SceneCommand::Add {
+            at: 0,
+            background: BackgroundInfo::from_library(lib, bg).unwrap(),
+            camera: 0,
+        })
+        .unwrap();
+        for (name, _, used) in sounds {
+            let mut import = SoundCommand::new(
+                None,
+                0,
+                1,
+                SoundOp::Import {
+                    name: name.to_string(),
+                    sty: mm_movie::SoundType::Effect,
+                    file: wave(1).into(),
+                    pcm: false,
+                },
+            );
+            ed.run(&mut import).unwrap();
+            if *used {
+                let add = SoundOp::Add {
+                    target: mm_edit::SoundTarget::Scene,
+                    sound: import.tag.unwrap(),
+                    looping: false,
+                    queue: true,
+                    volume: None,
+                    sty: None,
+                };
+                ed.run(&mut SoundCommand::new(None, 0, 1, add)).unwrap();
+            }
+        }
+        let bytes = ed.doc_mut().save(&Default::default()).unwrap();
+        let mut d = mm_chunky::ChunkyDoc::from_bytes(bytes).unwrap();
+        for (i, (_, tag, _)) in sounds.iter().enumerate() {
+            let id = mm_chunky::ChunkId::new(mm_movie::file::tags::WAVE, i as u32);
+            d.replace_data(id, mm_chunky::ChunkData::Raw(wave(*tag)))
+                .unwrap();
+        }
+        d.to_bytes().unwrap()
+    }
+
+    fn open(p: &mut Player, name: &str, bytes: Vec<u8>) {
+        p.open_bytes(name.into(), bytes);
+        while p.loading.is_some() {
+            p.poll_loading();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(p.failed.is_none(), "{:?}", p.failed);
+    }
+
+    type Rt = Runtime<Player>;
+
+    fn window(p: Player, size: (f32, f32)) -> Rt {
+        fn view(s: &Player, cx: &mut Cx<Player>) -> El {
+            s.view(cx, &Theme::new(true))
+        }
+        let mut rt = Runtime::new(p, view, size, Env::new(true, 1.0));
+        rt.on_key = mm_gui::spec::<Player>().on_key;
+        rt.poll = mm_gui::spec::<Player>().poll;
+        for _ in 0..5 {
+            rt.frame(0.02);
+        }
+        rt
+    }
+
+    fn click(rt: &mut Rt, key: &str) {
+        let [x, y, w, h] = rt.presented(key).unwrap_or_else(|| panic!("no {key}")).0;
+        let (x, y) = (x + w / 2.0, y + h / 2.0);
+        rt.pointer_move(x, y);
+        rt.frame(0.02);
+        rt.pointer_down(x, y);
+        rt.frame(0.02);
+        rt.pointer_up(x, y);
+        settle(rt);
+    }
+
+    /// Frames enough for what goes to have faded out.
+    fn settle(rt: &mut Rt) {
+        for _ in 0..40 {
+            rt.frame(0.02);
+        }
+    }
+
+    #[test]
+    fn shown_dismissed_and_shown_again() {
+        let mut p = Player::with_args(Args {
+            no_audio: true,
+            no_prefs: true,
+            ..Args::default()
+        });
+        let Some(lib) = p.lib.clone() else {
+            eprintln!("no content; skipping");
+            return;
+        };
+        let long = "A very long name of a sound ".repeat(6);
+        let bad = movie(
+            &lib,
+            &[
+                ("one", 0x22, true),
+                ("fine", 1, true),
+                ("two", 0x32, true),
+                ("unused", 0x22, false),
+                (&long, 0x9999, true),
+                ("four", 0x22, true),
+                ("five", 0x22, true),
+            ],
+        );
+        let good = movie(&lib, &[("fine", 1, true), ("unused", 0x22, false)]);
+
+        open(&mut p, "good.3mm", good.clone());
+        assert!(p.warning.is_none(), "{:?}", p.warning);
+        open(&mut p, "bad.3mm", bad.clone());
+        let (text, lines) = p.warning.clone().unwrap();
+        assert!(
+            text.starts_with(
+                "5 sounds in this movie can't be played: “one” (TrueSpeech), “two” (MSN Audio), "
+            ),
+            "{text}"
+        );
+        assert!(text.contains("(unknown format 0x9999) and 2 more. The rest of the movie plays"));
+        assert_eq!(lines.len(), 5);
+
+        for size in [(1280.0, 800.0), (360.0, 640.0)] {
+            open(&mut p, "bad.3mm", bad.clone());
+            let mut rt = window(p, size);
+            let rect = |rt: &Rt, key: &str| rt.presented(key).map(|r| r.0);
+            let [x, _, w, h] = rect(&rt, "sounds-warning").unwrap();
+            assert!(
+                x >= 0.0 && x + w <= size.0 + 0.5 && h < 220.0,
+                "{x} {w} {h}"
+            );
+            let [cx, _, cw, _] = rect(&rt, "sounds-warning-close").unwrap();
+            assert!(cx + cw <= size.0, "{cx} {cw}");
+            // Above the picture, not on it; the keys are still the player's.
+            let stage = rect(&rt, "stage").unwrap();
+            let bar = rect(&rt, "sounds-warning").unwrap();
+            assert!(bar[1] + bar[3] <= stage[1] + 0.5 && stage[3] > 100.0);
+            let playing = rt.state.playing;
+            rt.key(mm_gui::KeyEvent {
+                key: mm_gui::Key::Text(" ".into()),
+                mods: Default::default(),
+            });
+            rt.frame(0.02);
+            assert_ne!(rt.state.playing, playing, "Space plays");
+            assert!(rect(&rt, "sounds-warning-list").is_none());
+            click(&mut rt, "sounds-warning-more");
+            assert!(rect(&rt, "sounds-warning-list").is_some_and(|r| r[3] <= 132.5));
+            // Full screen shows the picture alone.
+            rt.update(|s, _| s.fake_fullscreen = true);
+            settle(&mut rt);
+            assert!(rect(&rt, "sounds-warning").is_none());
+            rt.update(|s, _| s.fake_fullscreen = false);
+            settle(&mut rt);
+
+            click(&mut rt, "sounds-warning-close");
+            assert!(rect(&rt, "sounds-warning").is_none());
+            // Playing it again, or with another edition, doesn't bring it back.
+            rt.update(|s, _| s.seek_time(0.0));
+            rt.frame(0.02);
+            assert!(rt.state.warning.is_none());
+            let s = Session::open(
+                &lib,
+                "bad.3mm".into(),
+                bad.clone(),
+                rt.state.settings(),
+                None,
+            );
+            rt.state.reloaded("bad.3mm", 0, s);
+            assert!(rt.state.session.is_some() && rt.state.warning.is_none());
+            // Another movie, and this one opened again, have their own.
+            p = rt.state;
+            open(&mut p, "good.3mm", good.clone());
+            assert!(p.warning.is_none());
+            open(&mut p, "bad.3mm", bad.clone());
+            assert!(p.warning.is_some());
+        }
     }
 }

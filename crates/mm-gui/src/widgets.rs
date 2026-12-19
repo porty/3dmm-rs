@@ -294,6 +294,89 @@ pub fn small_icon_button<S: 'static>(
         .child(rune::icon(icon, 14.0).color(ink))
 }
 
+/// A warning above the content, which stays until it is dismissed: `text`, and `lines` with
+/// the details, if any, which a button shows (`open`) and hides. It takes no keyboard focus,
+/// and is announced politely.
+pub fn warning_row<S: 'static>(
+    theme: &Theme,
+    key: &str,
+    text: &str,
+    lines: &[String],
+    open: bool,
+    toggle: impl Fn(&mut S) + 'static,
+    dismiss: impl Fn(&mut S) + 'static,
+) -> El {
+    let mut head = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(rune::icon(&crate::icons::WARNING, 18.0).color(theme.accent))
+        .child(
+            label(theme, text)
+                .key(format!("{key}-text").as_str())
+                .wrap()
+                .max_lines(10)
+                .grow(1.0)
+                .min_w(0.0),
+        );
+    if !lines.is_empty() {
+        let name = if open { "Hide list" } else { "Show all" };
+        head = head.child(
+            el().key(format!("{key}-more").as_str())
+                .role("button")
+                .label(name)
+                .expanded(open)
+                .h(26.0)
+                .px(9.0)
+                .radius(6.0)
+                .center()
+                .fill(theme.hover)
+                .hover_fill(theme.press)
+                .press_fill(theme.press)
+                .on_press(toggle)
+                .focusable(true)
+                .keyboard_focus_only()
+                .press_on_return()
+                .child(label(theme, name)),
+        );
+    }
+    head = head.child(small_icon_button(
+        &format!("{key}-close"),
+        &crate::icons::CLOSE,
+        "Dismiss this warning",
+        theme.text,
+        dismiss,
+    ));
+    let mut c = col()
+        .key(key)
+        .role("status")
+        .label(text)
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .fill(theme.track)
+        .child(head);
+    if open && !lines.is_empty() {
+        c = c.child(
+            col()
+                .key(format!("{key}-list").as_str())
+                .role("list")
+                .w_full()
+                .max_h(132.0)
+                .px(26.0)
+                .gap(2.0)
+                .scroll(ScrollSpec::default())
+                .children(
+                    lines
+                        .iter()
+                        .map(|l| caption(theme, l.clone()).role("listitem").truncate()),
+                ),
+        );
+    }
+    c
+}
+
 /// A button that opens a menu: `label` and a chevron. `open` marks it expanded (for assistive
 /// technology) and highlights it. `key` is what [`menu`] anchors to.
 pub fn menu_button<S: 'static>(

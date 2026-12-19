@@ -23,6 +23,11 @@ mm-movie-cli = { path = "../movie" }
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 mm-web = { path = "../../crates/mm-web" }
 
+# Movies made for the tests.
+[dev-dependencies]
+mm-chunky = { path = "../../crates/mm-chunky" }
+mm-edit = { path = "../../crates/mm-edit" }
+
 [lints]
 workspace = true
 

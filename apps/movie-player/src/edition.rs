@@ -285,7 +285,16 @@ impl Player {
         let (pos_ms, playing) = (self.pos_ms, self.playing);
         let e = match r {
             Ok(s) => {
+                // The same movie: a dismissed warning doesn't come back.
+                let before = self.session.as_ref();
+                let dismissed =
+                    self.warning.is_none() && before.is_some_and(|s| !s.unplayable.is_empty());
+                let open = self.warning_open;
                 if self.opened(name, Ok(s)) {
+                    self.warning_open = open;
+                    if dismissed {
+                        self.warning = None;
+                    }
                     self.sync.loaded(made_with);
                     self.seek_time(pos_ms);
                     self.playing = playing;

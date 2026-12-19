@@ -27,6 +27,7 @@ use mm_movie::sound::SoundKind;
 use mm_movie::{FrameState, ResolvedSound};
 
 use crate::mids::{self, MidiStream};
+use crate::unplayable::{self, Reason, SoundId, Unplayable};
 use crate::wave::{self, Pcm};
 
 /// A cue's sound data.
@@ -113,6 +114,8 @@ pub struct Timeline {
     pub end_ms: f64,
     /// Sounds that could not be decoded, one line each.
     pub notes: Vec<String>,
+    /// The same sounds, with the reason.
+    pub unplayable: Vec<(SoundId, Unplayable)>,
 }
 
 impl Timeline {
@@ -137,6 +140,7 @@ impl Timeline {
             fade,
             end_ms,
             notes: Vec::new(),
+            unplayable: Vec::new(),
         }
     }
 
@@ -218,6 +222,7 @@ pub struct TimelineBuilder {
     samples: u64,
     max_samples: u64,
     notes: Vec<String>,
+    unplayable: Vec<(SoundId, Unplayable)>,
 }
 
 impl Default for TimelineBuilder {
@@ -231,6 +236,7 @@ impl Default for TimelineBuilder {
             samples: 0,
             max_samples: MAX_MOVIE_SAMPLES,
             notes: Vec::new(),
+            unplayable: Vec::new(),
         }
     }
 }
@@ -255,8 +261,7 @@ impl TimelineBuilder {
     }
 
     fn clip(&mut self, s: &Arc<ResolvedSound>) -> Option<Clip> {
-        let id = s.info.data?;
-        let key = (Arc::as_ptr(&s.file) as *const () as usize, id);
+        let key = unplayable::sound_id(&s.file, &s.info)?;
         if let Some(c) = self.decoded.get(&key) {
             return c.clone();
         }
@@ -267,7 +272,13 @@ impl TimelineBuilder {
             Some(d) => Clip::decode(s.info.kind, &d),
             None => Err("not a WAVE or MIDS".into()),
         }
-        .map_err(|e| self.notes.push(format!("sound \"{}\": {e}", s.info.name)))
+        .map_err(|e| {
+            self.notes.push(format!("sound \"{}\": {e}", s.info.name));
+            // Nothing wrong with it as such: then it was too long.
+            let reason = unplayable::check(&s.file, &s.info).unwrap_or(Reason::TooLong);
+            let name = s.info.name.clone();
+            self.unplayable.push((key, Unplayable { name, reason }));
+        })
         .ok();
         if let Some(Clip::Wave(p)) = &clip {
             self.samples = self.samples.saturating_add(p.samples.len() as u64);
@@ -313,6 +324,7 @@ impl TimelineBuilder {
         let mut t = Timeline::new(cues, self.fade, end);
         self.notes.dedup();
         t.notes = self.notes;
+        t.unplayable = self.unplayable;
         t
     }
 }
@@ -509,6 +521,7 @@ mod tests {
         assert_eq!(heard(&t), ["a", "b", "music"]);
         assert_eq!(t.notes.len(), 2, "{:?}", t.notes);
         assert!(t.notes[0].contains("too long") && t.notes[1].contains("full"));
+        assert!(t.unplayable.iter().all(|u| u.1.reason == Reason::TooLong));
         // Not one wave past the cap, even the first.
         assert!(build(&[("x", tags::WAVE, mp3)], Some(5759)).cues.is_empty());
         // The real cap leaves them all.

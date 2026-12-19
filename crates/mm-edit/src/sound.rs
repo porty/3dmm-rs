@@ -147,8 +147,9 @@ fn decode_wave(file: &[u8]) -> Result<(Pcm, bool)> {
     use mm_audio::wave::{self, WaveError, format};
     let bad = |e: WaveError| match e {
         WaveError::Unsupported(t) => Error::unsupported(format!(
-            "can't import a WAVE in format 0x{t:04x}: 3D Movie Maker imports PCM, \
-             IEEE float, MS or IMA ADPCM, GSM 6.10 and MP3 sounds"
+            "can't import a WAVE in format 0x{t:04x} ({}): it can be PCM, IEEE float, MS or \
+             IMA ADPCM, GSM 6.10 or MP3",
+            wave::format_name(t)
         )),
         WaveError::NotRiff => Error::invalid("not a WAVE, MP3 or MIDI file, or a damaged one"),
         e => Error::invalid(format!("not a sound file that can be imported: {e}")),
@@ -318,6 +319,26 @@ impl MovieDoc {
     /// The user sound `MSND` `cno`, if the movie has it.
     pub fn user_sound(&self, cno: ChunkNumber) -> Option<&UserSound> {
         self.sounds.iter().find(|s| s.id.number == cno)
+    }
+
+    /// The movie's own sounds that can't be played, used or not.
+    pub fn unplayable_sounds(&self) -> Vec<mm_audio::unplayable::Unplayable> {
+        let reason = |s: &UserSound| {
+            mm_audio::unplayable::check_with(&s.info, |id| match self.imported_sound(s.id.number) {
+                Some(i) => Some(std::borrow::Cow::Borrowed(i.data())),
+                None => self.chunks.data(id).ok(),
+            })
+        };
+        let mut seen = std::collections::HashSet::new();
+        (self.sounds.iter())
+            .filter(|s| s.info.data.is_some_and(|id| seen.insert(id)))
+            .filter_map(|s| {
+                Some(mm_audio::unplayable::Unplayable {
+                    reason: reason(s)?,
+                    name: s.info.name.clone(),
+                })
+            })
+            .collect()
     }
 
     /// `MVIE::FCopySndFileToMvie`: store `file` as a new user sound named `name` (the

@@ -568,6 +568,8 @@ struct Studio {
     prefs_error_shown: bool,
     /// A notice over the bottom of the stage ("Saved") and the clock it goes at.
     toast: Option<(String, f64)>,
+    /// The warning about sounds that can't be played.
+    sound_warning: sound_panel::SoundWarning,
     /// The window's title as last set.
     window_title: String,
     /// The menu that is open, and the dialog that shows.
@@ -681,6 +683,7 @@ impl Studio {
             prefs_on: false,
             prefs_error_shown: false,
             toast: None,
+            sound_warning: Default::default(),
             window_title: String::new(),
             menu: None,
             dialog: None,
@@ -1345,6 +1348,7 @@ impl Studio {
         let carried = |p: &Project| p.vmm.as_ref().is_some_and(|v| v.content.is_some());
         let relib = carried(&self.project) || carried(&p);
         self.project = p;
+        self.sound_warning = Default::default();
         self.gesture = tools::Gesture::None;
         self.end_drag = None;
         self.trimming = None;
@@ -2498,6 +2502,7 @@ impl App for Studio {
             changed = true;
         }
         changed |= self.import_tick();
+        changed |= self.sound_warning_tick();
         if self.imports_wait() {
             t.next_frame();
         }
@@ -2853,6 +2858,18 @@ impl App for Studio {
         #[cfg(target_arch = "wasm32")]
         let main = match self.recovery_bar(theme) {
             Some(r) => main.child(r),
+            None => main,
+        };
+        let main = match &self.sound_warning.text {
+            Some((text, lines)) => main.child(mm_gui::widgets::warning_row(
+                theme,
+                "sounds-warning",
+                text,
+                lines,
+                self.sound_warning.open,
+                |s: &mut Studio| s.sound_warning.open = !s.sound_warning.open,
+                |s: &mut Studio| s.sound_warning.dismiss(),
+            )),
             None => main,
         };
         let stage = self.view.element_with(

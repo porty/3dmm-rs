@@ -42,10 +42,11 @@ fn sound_desc(info: &SoundInfo) -> String {
                 rate,
                 if channels == 1 { "mono" } else { "stereo" },
                 match format {
-                    2 => " adpcm",
-                    0x31 => " gsm",
-                    0x55 => " mp3",
-                    _ => "",
+                    2 => " adpcm".to_string(),
+                    0x31 => " gsm".to_string(),
+                    0x55 => " mp3".to_string(),
+                    1 => String::new(),
+                    f => format!(" {}", mm_audio::wave::format_name(f)),
                 }
             )
         }

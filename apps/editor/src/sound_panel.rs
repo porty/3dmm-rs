@@ -8,9 +8,10 @@
 //! Choosing a sound plays it (a preview, `sound_preview`), as does the button each sound
 //! has here and in the listener; that changes nothing but the panel's own state.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
+use mm_audio::unplayable::{self, Unplayable};
 use mm_core::Tag;
 use mm_edit::{SoundCommand, SoundHere, SoundOp, SoundTarget};
 use mm_gui::files::{FileRequest, OpenedResult, open_file_button};
@@ -138,6 +139,29 @@ pub struct SoundUi {
     settle: Option<(Tag, Option<f64>)>,
     /// Sound files to import once the status line has said so ([`SLOW_IMPORT_BYTES`]).
     imports: VecDeque<WaitingImport>,
+}
+
+/// The warning that the movie has sounds that can't be played.
+#[derive(Default)]
+pub(crate) struct SoundWarning {
+    /// What it says, and the list if that doesn't name them all; while it shows.
+    pub text: Option<(String, Vec<String>)>,
+    /// Whether the list shows.
+    pub open: bool,
+    sounds: Vec<Unplayable>,
+    /// The sounds it was dismissed with: it comes back only for others (pasted from another
+    /// movie), not with an undo or a save.
+    dismissed: HashSet<Unplayable>,
+    /// The document's generation, and its sounds, it was made for.
+    seen: Option<u64>,
+    of: Vec<(mm_chunky::ChunkId, Option<mm_chunky::ChunkId>, String)>,
+}
+
+impl SoundWarning {
+    pub fn dismiss(&mut self) {
+        self.dismissed.extend(self.sounds.iter().cloned());
+        self.text = None;
+    }
 }
 
 /// A sound file waiting to be imported.
@@ -569,6 +593,32 @@ impl Studio {
         self.sound.tab = SoundTab::Movie;
         self.sound.pick = Some(tag);
         Some(tag)
+    }
+
+    /// Look again for sounds that can't be played, if the movie's sounds changed. Whether the
+    /// warning did.
+    pub(crate) fn sound_warning_tick(&mut self) -> bool {
+        let w = &mut self.sound_warning;
+        if w.seen == Some(self.project.generation) {
+            return false;
+        }
+        w.seen = Some(self.project.generation);
+        let doc = self.project.doc();
+        let of = || (doc.sounds().iter()).map(|s| (s.id, s.info.data, &s.info.name));
+        if of().eq(w.of.iter().map(|(a, b, c)| (*a, *b, c))) {
+            return false;
+        }
+        w.of = of().map(|(a, b, c)| (a, b, c.clone())).collect();
+        w.sounds = doc.unplayable_sounds();
+        let news = w.sounds.iter().any(|s| !w.dismissed.contains(s));
+        let text = news.then(|| unplayable::summary(&w.sounds)).flatten();
+        let text = text.map(|t| {
+            let kept = " Saving keeps these sounds.";
+            (t + kept, unplayable::lines(&w.sounds))
+        });
+        let changed = text != w.text;
+        w.text = text;
+        changed
     }
 
     /// Import a sound file chosen or dropped: a small one at once, a large one when the

@@ -2,6 +2,7 @@
 //!
 //! - [`wave`]: RIFF WAVE decoding (PCM, MS and IMA ADPCM, GSM 6.10, MP3) to mono samples.
 //! - [`mp3`]: MP3 decoding, and `.mp3` files for the sound import.
+//! - [`unplayable`]: which of a movie's sounds can't be played, and why.
 //! - [`adpcm`]: MS ADPCM encoding, as the Studio's sound import stores sounds.
 //! - [`mids`]: Kauai midi streams (`MIDS`): timed events, standard MIDI files both
 //!   ways.
@@ -28,6 +29,7 @@ pub mod resample;
 pub mod soundfont;
 pub mod synth;
 pub mod timeline;
+pub mod unplayable;
 pub mod wav;
 pub mod wave;
 
